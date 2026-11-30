@@ -1,5 +1,9 @@
+pub mod amneziawg;
 pub mod connector;
+pub(crate) mod inbound;
+pub(crate) mod json;
 pub(crate) mod keys;
+pub(crate) mod service;
 pub mod singbox;
 pub mod template;
 pub mod types;
@@ -8,52 +12,60 @@ pub mod xray;
 
 use async_trait::async_trait;
 
-use crate::error::BackendError;
+use crate::error::{config_err, BackendError};
+use crate::runner::CommandRunner;
 pub use connector::{
     Bound, Connector, ConnectorSide, LinuxInterface, Socks5, Socks5Auth, VlessKcp, VlessReality,
 };
 pub use types::{ClientConfig, Protocol};
 
+/// uTLS fingerprint client configs use unless told otherwise.
+pub const DEFAULT_FINGERPRINT: &str = "chrome";
+
+/// Smallest MTU an interface may have: what IPv4 requires every link to carry.
+pub(crate) const MIN_MTU: u16 = 576;
+
+/// For `#[serde(default = "default_true")]`.
+pub(crate) fn default_true() -> bool {
+    true
+}
+
+/// Whether `s` has 1 to `max_len` characters, each an ASCII letter or digit or one of `extra`.
+pub(crate) fn is_name(s: &str, max_len: usize, extra: &[char]) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
+}
+
+/// Whether `name` is a valid user name: what [`VpnBackend::add_user`] accepts.
+pub fn is_valid_user_name(name: &str) -> bool {
+    is_name(name, 64, &['.', '_', '@', '-'])
+}
+
 pub(crate) fn validate_user(user: &str) -> Result<(), BackendError> {
-    let ok = !user.is_empty()
-        && user.len() <= 64
-        && user
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '-'));
-    if ok {
+    if is_valid_user_name(user) {
         Ok(())
     } else {
-        Err(BackendError::Config(format!("invalid user name: {user:?}")))
+        Err(config_err(format!("invalid user name: {user:?}")))
     }
 }
 
 /// Hostname or IP address (IPv6 optionally in brackets).
 pub(crate) fn validate_host(host: &str) -> Result<(), BackendError> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let ok = !bare.is_empty()
-        && bare.len() <= 253
-        && bare
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
-    if ok {
+    if is_name(bare, 253, &['.', '-', ':']) {
         Ok(())
     } else {
-        Err(BackendError::Config(format!("invalid address: {host:?}")))
+        Err(config_err(format!("invalid address: {host:?}")))
     }
 }
 
 pub(crate) fn validate_tag(tag: &str) -> Result<(), BackendError> {
-    let ok = !tag.is_empty()
-        && tag.len() <= 64
-        && tag
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if ok {
+    if is_name(tag, 64, &['.', '_', '-']) {
         Ok(())
     } else {
-        Err(BackendError::Config(format!(
-            "invalid inbound tag: {tag:?}"
-        )))
+        Err(config_err(format!("invalid inbound tag: {tag:?}")))
     }
 }
 
@@ -63,16 +75,48 @@ pub(crate) fn validate_short_id(id: &str) -> Result<(), BackendError> {
     if ok {
         Ok(())
     } else {
-        Err(BackendError::Config(format!(
+        Err(config_err(format!(
             "invalid reality short id {id:?}: expected up to 16 hex chars of even length"
         )))
     }
 }
 
+/// Whether `fp` can be a uTLS fingerprint name, e.g. `chrome`.
+pub(crate) fn is_fingerprint(fp: &str) -> bool {
+    is_name(fp, usize::MAX, &['_'])
+}
+
+pub(crate) fn validate_fingerprint(fp: &str) -> Result<(), BackendError> {
+    if is_fingerprint(fp) {
+        Ok(())
+    } else {
+        Err(config_err(format!("invalid fingerprint: {fp:?}")))
+    }
+}
+
+/// The options xray and sing-box clients have in common: inbound tag, address, port,
+/// fingerprint and REALITY short id.
+pub(crate) fn validate_client_options(
+    inbound_tag: Option<&str>,
+    address: Option<&str>,
+    port: Option<u16>,
+    fingerprint: Option<&str>,
+    short_id: Option<&str>,
+) -> Result<(), BackendError> {
+    inbound_tag.map(validate_tag).transpose()?;
+    address.map(validate_host).transpose()?;
+    if port == Some(0) {
+        return Err(config_err("client port must be non-zero"));
+    }
+    fingerprint.map(validate_fingerprint).transpose()?;
+    short_id.map(validate_short_id).transpose()?;
+    Ok(())
+}
+
 /// Fail unless `service` is still running a moment after a restart. `systemctl restart`
 /// returns as soon as a simple service has started, even if it exits right after (e.g. on a
 /// config it can't read), so check again and report its last log lines.
-pub(crate) async fn check_running<R: crate::runner::CommandRunner + ?Sized>(
+pub(crate) async fn check_running<R: CommandRunner + ?Sized>(
     runner: &R,
     service: &str,
 ) -> Result<(), BackendError> {
@@ -81,16 +125,10 @@ systemctl is-active --quiet -- "$1" && exit 0
 journalctl -u "$1" -n 20 --no-pager -o cat
 exit 1"#;
     let args = ["-c", SCRIPT, "sh", service].map(str::to_string);
-    let out = runner.run("sh", &args).await?;
-    if out.success() {
-        Ok(())
-    } else {
-        Err(BackendError::CommandFailed {
-            program: format!("{service} is not running after restart; systemctl status {service}"),
-            code: Some(out.status),
-            stderr: out.error_text(),
-        })
-    }
+    runner.run("sh", &args).await?.check(format!(
+        "{service} is not running after restart; systemctl status {service}"
+    ))?;
+    Ok(())
 }
 
 #[async_trait]

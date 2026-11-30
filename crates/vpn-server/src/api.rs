@@ -216,15 +216,18 @@ pub struct NodeProtocol {
 impl NodeProtocol {
     /// `xray`, `xray@relay`, `sing-box`.
     pub fn label(&self) -> String {
-        let name = match self.protocol {
-            Protocol::Xray => "xray",
-            Protocol::SingBox => "sing-box",
-            Protocol::AmneziaWg => "amneziawg",
-        };
         match &self.instance {
-            Some(instance) => format!("{name}@{instance}"),
-            None => name.to_string(),
+            Some(instance) => format!("{}@{instance}", self.protocol),
+            None => self.protocol.name().to_string(),
         }
+    }
+
+    /// Whether `other` is the same backend, instance and config path: installing one replaces
+    /// the other.
+    pub fn same_install(&self, other: &Self) -> bool {
+        self.protocol == other.protocol
+            && self.instance == other.instance
+            && self.config_path == other.config_path
     }
 }
 
@@ -258,7 +261,7 @@ pub struct RemoveByName {
 
 /// A VPN user on one protocol of a node. Owned by an account, it is one of that account's
 /// subscriptions and shows up in its subscription.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolUser {
     pub id: String,
     pub node: String,
@@ -273,6 +276,11 @@ pub struct ProtocolUser {
 impl ProtocolUser {
     pub fn link(&self) -> String {
         self.config.share_string()
+    }
+
+    /// Whether this is one of `account`'s subscriptions.
+    pub fn owned_by(&self, account: &str) -> bool {
+        self.account.as_deref() == Some(account)
     }
 }
 
@@ -297,7 +305,7 @@ pub struct ConnectorEndSpec {
 
 /// Chain two protocols, like `matswuuu-vpn connector install`: traffic leaving `a` goes on
 /// to `b`. B's inbound is applied first, then A's outbound. Both ends may be on one node.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorSpec {
     #[serde(rename = "type")]
     pub kind: ConnectorType,
@@ -315,14 +323,13 @@ pub struct ConnectorResult {
     pub steps: Vec<String>,
 }
 
-/// Valid account and protocol user names: what xray and sing-box accept as user names.
+/// Valid account and protocol user names: what the backends accept as user names.
 pub fn valid_user_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | '-'))
+    vpn_api::is_valid_user_name(name)
 }
+
+/// The characters [`valid_user_name`] accepts, for error messages.
+pub const USER_NAME_CHARS: &str = "letters, digits, '.', '_', '@' and '-'";
 
 #[cfg(test)]
 mod tests {

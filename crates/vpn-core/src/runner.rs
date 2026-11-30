@@ -1,8 +1,10 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
 
 use async_trait::async_trait;
+use tokio::io::AsyncWriteExt;
 
 use crate::error::BackendError;
 use crate::ssh::SshRunner;
@@ -43,6 +45,47 @@ impl CommandOutput {
             stderr: stderr.into(),
         }
     }
+
+    /// `self` if the command succeeded, otherwise a [`BackendError::CommandFailed`] naming
+    /// `program` with the [`error_text`](Self::error_text).
+    pub fn check(self, program: impl Into<String>) -> Result<Self, BackendError> {
+        if self.success() {
+            Ok(self)
+        } else {
+            Err(BackendError::CommandFailed {
+                program: program.into(),
+                code: Some(self.status),
+                stderr: self.error_text(),
+            })
+        }
+    }
+}
+
+impl From<Output> for CommandOutput {
+    fn from(output: Output) -> Self {
+        Self {
+            status: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+}
+
+/// Run `cmd` with `stdin` as its input and collect its output.
+pub(crate) async fn output_with_stdin(
+    cmd: &mut tokio::process::Command,
+    stdin: &[u8],
+) -> std::io::Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut input) = child.stdin.take() {
+        input.write_all(stdin).await?;
+        input.shutdown().await?;
+    }
+    child.wait_with_output().await
 }
 
 /// Runs commands and file operations on the machine being managed.
@@ -133,14 +176,10 @@ impl CommandRunner for SystemRunner {
     async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, BackendError> {
         let output = tokio::process::Command::new(program)
             .args(args)
-            .stdin(std::process::Stdio::null())
+            .stdin(Stdio::null())
             .output()
             .await?;
-        Ok(CommandOutput {
-            status: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        Ok(output.into())
     }
 
     async fn run_with_stdin(
@@ -149,23 +188,9 @@ impl CommandRunner for SystemRunner {
         args: &[String],
         stdin: &[u8],
     ) -> Result<CommandOutput, BackendError> {
-        use tokio::io::AsyncWriteExt;
-        let mut child = tokio::process::Command::new(program)
-            .args(args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
-        if let Some(mut si) = child.stdin.take() {
-            si.write_all(stdin).await?;
-            si.shutdown().await?;
-        }
-        let output = child.wait_with_output().await?;
-        Ok(CommandOutput {
-            status: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args);
+        Ok(output_with_stdin(&mut cmd, stdin).await?.into())
     }
 }
 
@@ -217,13 +242,19 @@ pub enum HostRunner {
     Ssh(SshRunner),
 }
 
+impl HostRunner {
+    fn inner(&self) -> &dyn CommandRunner {
+        match self {
+            Self::Local(r) => r,
+            Self::Ssh(r) => r,
+        }
+    }
+}
+
 #[async_trait]
 impl CommandRunner for HostRunner {
     async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, BackendError> {
-        match self {
-            Self::Local(r) => r.run(program, args).await,
-            Self::Ssh(r) => r.run(program, args).await,
-        }
+        self.inner().run(program, args).await
     }
 
     async fn run_with_stdin(
@@ -232,17 +263,11 @@ impl CommandRunner for HostRunner {
         args: &[String],
         stdin: &[u8],
     ) -> Result<CommandOutput, BackendError> {
-        match self {
-            Self::Local(r) => r.run_with_stdin(program, args, stdin).await,
-            Self::Ssh(r) => r.run_with_stdin(program, args, stdin).await,
-        }
+        self.inner().run_with_stdin(program, args, stdin).await
     }
 
     async fn read_file(&self, path: &Path) -> Result<Option<Vec<u8>>, BackendError> {
-        match self {
-            Self::Local(r) => r.read_file(path).await,
-            Self::Ssh(r) => r.read_file(path).await,
-        }
+        self.inner().read_file(path).await
     }
 
     async fn write_file(
@@ -251,31 +276,19 @@ impl CommandRunner for HostRunner {
         data: &[u8],
         perms_from: &Path,
     ) -> Result<(), BackendError> {
-        match self {
-            Self::Local(r) => r.write_file(path, data, perms_from).await,
-            Self::Ssh(r) => r.write_file(path, data, perms_from).await,
-        }
+        self.inner().write_file(path, data, perms_from).await
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> Result<(), BackendError> {
-        match self {
-            Self::Local(r) => r.rename(from, to).await,
-            Self::Ssh(r) => r.rename(from, to).await,
-        }
+        self.inner().rename(from, to).await
     }
 
     async fn remove_file(&self, path: &Path) -> Result<(), BackendError> {
-        match self {
-            Self::Local(r) => r.remove_file(path).await,
-            Self::Ssh(r) => r.remove_file(path).await,
-        }
+        self.inner().remove_file(path).await
     }
 
     async fn canonicalize(&self, path: &Path) -> PathBuf {
-        match self {
-            Self::Local(r) => r.canonicalize(path).await,
-            Self::Ssh(r) => r.canonicalize(path).await,
-        }
+        self.inner().canonicalize(path).await
     }
 }
 

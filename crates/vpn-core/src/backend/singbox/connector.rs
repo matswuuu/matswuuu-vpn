@@ -4,41 +4,26 @@
 //! unknown fields, so the routing rule added for both sides can't carry a tag of its own; it is
 //! recognised as the rule whose `inbound` is exactly the connector's inbound.
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
-use crate::backend::connector::{Bound, Connector, ConnectorSide, LinuxInterface, Socks5};
-use crate::error::BackendError;
-
-fn config_err(msg: impl Into<String>) -> BackendError {
-    BackendError::Config(msg.into())
-}
+use crate::backend::connector::{
+    default_outbound_tag, Bound, Connector, ConnectorSide, LinuxInterface, Socks5,
+};
+use crate::backend::json::{array_mut, has_str, object_mut};
+use crate::error::{config_err, BackendError};
+use crate::ssh::bare_host;
 
 fn unsupported(bound: &dyn Bound, direction: &str) -> BackendError {
-    BackendError::Unsupported(format!(
-        "sing-box has no {} {direction} connector",
-        bound.kind()
-    ))
-}
-
-pub(crate) fn inbound_tag(id: &str) -> String {
-    format!("connector-{id}-in")
-}
-
-pub(crate) fn outbound_tag(id: &str) -> String {
-    format!("connector-{id}-out")
-}
-
-fn bare(address: &str) -> &str {
-    address.trim_start_matches('[').trim_end_matches(']')
+    crate::backend::connector::unsupported(super::NAME, bound, direction)
 }
 
 /// sing-box's socks inbound always accepts UDP ASSOCIATE, so `udp` only affects outbounds.
-fn inbound(bound: &dyn Bound, tag: String) -> Result<Value, BackendError> {
+fn inbound(bound: &dyn Bound, tag: &str) -> Result<Value, BackendError> {
     if let Some(socks) = bound.as_any().downcast_ref::<Socks5>() {
         let mut inbound = json!({
             "type": "socks",
             "tag": tag,
-            "listen": bare(&socks.address),
+            "listen": bare_host(&socks.address),
             "listen_port": socks.port,
         });
         if let Some(auth) = &socks.auth {
@@ -56,12 +41,12 @@ fn inbound(bound: &dyn Bound, tag: String) -> Result<Value, BackendError> {
     Err(unsupported(bound, "inbound"))
 }
 
-fn outbound(bound: &dyn Bound, tag: String) -> Result<Value, BackendError> {
+fn outbound(bound: &dyn Bound, tag: &str) -> Result<Value, BackendError> {
     if let Some(socks) = bound.as_any().downcast_ref::<Socks5>() {
         let mut outbound = json!({
             "type": "socks",
             "tag": tag,
-            "server": bare(&socks.address),
+            "server": bare_host(&socks.address),
             "server_port": socks.port,
             "version": "5",
         });
@@ -80,20 +65,6 @@ fn outbound(bound: &dyn Bound, tag: String) -> Result<Value, BackendError> {
     Err(unsupported(bound, "outbound"))
 }
 
-fn array_mut<'a>(
-    obj: &'a mut Map<String, Value>,
-    key: &str,
-) -> Result<&'a mut Vec<Value>, BackendError> {
-    obj.entry(key)
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or_else(|| config_err(format!("config {key} must be an array")))
-}
-
-fn has_tag(v: &Value, tag: &str) -> bool {
-    v.get("tag").and_then(Value::as_str) == Some(tag)
-}
-
 fn is_loop_rule(rule: &Value, in_tag: &str) -> bool {
     rule.get("inbound") == Some(&json!([in_tag]))
 }
@@ -110,15 +81,14 @@ pub(crate) fn apply(
     connector: &Connector,
     side: ConnectorSide,
 ) -> Result<(), BackendError> {
-    let id = &connector.id;
-    let (in_tag, out_tag) = (inbound_tag(id), outbound_tag(id));
+    let (in_tag, out_tag) = (connector.inbound_tag(), connector.outbound_tag());
     let root = config
         .as_object_mut()
         .ok_or_else(|| config_err("sing-box config must be a JSON object"))?;
 
     // Drop what an earlier apply of this connector added.
-    array_mut(root, "inbounds")?.retain(|i| !has_tag(i, &in_tag));
-    array_mut(root, "outbounds")?.retain(|o| !has_tag(o, &out_tag));
+    array_mut(root, "inbounds")?.retain(|i| !has_str(i, "tag", &in_tag));
+    array_mut(root, "outbounds")?.retain(|o| !has_str(o, "tag", &out_tag));
     if let Some(rules) = root
         .get_mut("route")
         .and_then(|r| r.get_mut("rules"))
@@ -128,7 +98,7 @@ pub(crate) fn apply(
     }
 
     if side.has_inbound() {
-        let inbound = inbound(connector.inbound.as_ref(), in_tag.clone())?;
+        let inbound = inbound(connector.inbound.as_ref(), &in_tag)?;
         array_mut(root, "inbounds")?.push(inbound);
     }
     if side.has_outbound() {
@@ -142,32 +112,15 @@ pub(crate) fn apply(
                  remove route.final (the first outbound is then the default)"
             )));
         }
-        let outbound = outbound(connector.outbound.as_ref(), out_tag)?;
+        let outbound = outbound(connector.outbound.as_ref(), &out_tag)?;
         let outbounds = array_mut(root, "outbounds")?;
-        let previous_default = outbounds
-            .first()
-            .map(|o| o.get("tag").and_then(Value::as_str).map(str::to_string));
+        let target = (side == ConnectorSide::Both)
+            .then(|| default_outbound_tag(outbounds))
+            .transpose()?;
         outbounds.insert(0, outbound);
 
-        if side == ConnectorSide::Both {
-            let target =
-                match previous_default {
-                    Some(Some(tag)) => tag,
-                    Some(None) => {
-                        return Err(config_err(
-                            "the first outbound needs a tag to route the connector's inbound to it",
-                        ))
-                    }
-                    None => return Err(config_err(
-                        "connector with both sides needs another outbound for its inbound traffic",
-                    )),
-                };
-            let route = root
-                .entry("route")
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .ok_or_else(|| config_err("config route must be an object"))?;
-            array_mut(route, "rules")?
+        if let Some(target) = target {
+            array_mut(object_mut(root, "route")?, "rules")?
                 .insert(0, json!({ "inbound": [in_tag], "outbound": target }));
         }
     }

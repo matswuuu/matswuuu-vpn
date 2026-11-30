@@ -6,7 +6,9 @@ use vpn_core::backend::template::{
     resolve_placeholder, RANDOM_PASSWORD, RANDOM_PATH, RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID,
     RANDOM_UUID,
 };
-use vpn_core::backend::{Connector, LinuxInterface, Socks5, Socks5Auth, VlessKcp, VlessReality};
+use vpn_core::backend::{
+    Connector, ConnectorSide, LinuxInterface, Socks5, Socks5Auth, VlessKcp, VlessReality,
+};
 
 use crate::{ApiError, BackendError};
 
@@ -20,6 +22,21 @@ pub enum ConnectorType {
     VlessKcp,
 }
 
+impl ConnectorType {
+    /// The connector type a settings file name is for: its prefix, as in `configs/connectors`.
+    pub fn from_file_name(file_name: &str) -> Option<Self> {
+        [
+            ("socks5-", Self::Socks5),
+            ("interface-", Self::Interface),
+            ("vless-kcp-", Self::VlessKcp),
+            ("vless-", Self::Vless),
+        ]
+        .into_iter()
+        .find(|(prefix, _)| file_name.starts_with(prefix))
+        .map(|(_, kind)| kind)
+    }
+}
+
 /// Where B is as seen from A.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Link {
@@ -27,6 +44,28 @@ pub enum Link {
     SameServer,
     /// B is another server; `b_host` is its address, when known.
     Remote { b_host: Option<String> },
+}
+
+impl Link {
+    /// [`SameServer`](Self::SameServer), or [`Remote`](Self::Remote) with B's host.
+    pub fn new(same_server: bool, b_host: impl FnOnce() -> Option<String>) -> Self {
+        if same_server {
+            Self::SameServer
+        } else {
+            Self::Remote { b_host: b_host() }
+        }
+    }
+}
+
+/// Where to apply a connector from A to B, in order: one instance playing both sides when A and
+/// B are the same instance, otherwise B's inbound first (so A's outbound has somewhere to go),
+/// then A's outbound.
+pub fn connector_steps<T>(a: T, b: T, same_instance: bool) -> Vec<(T, ConnectorSide)> {
+    if same_instance {
+        vec![(a, ConnectorSide::Both)]
+    } else {
+        vec![(b, ConnectorSide::Inbound), (a, ConnectorSide::Outbound)]
+    }
 }
 
 fn default_true() -> bool {
@@ -77,8 +116,8 @@ fn random_short_id() -> String {
 fn random_password() -> String {
     RANDOM_PASSWORD.into()
 }
-fn chrome() -> String {
-    "chrome".into()
+fn default_fingerprint() -> String {
+    vpn_core::backend::DEFAULT_FINGERPRINT.into()
 }
 
 /// A VLESS + REALITY + XHTTP inbound on B and the matching outbound on A. The secrets default
@@ -108,7 +147,7 @@ pub struct VlessConnectorSettings {
     pub private_key: String,
     #[serde(default = "random_short_id")]
     pub short_id: String,
-    #[serde(default = "chrome")]
+    #[serde(default = "default_fingerprint")]
     pub fingerprint: String,
 }
 
@@ -150,13 +189,13 @@ pub enum ConnectorSettings {
 /// B's listen address and A's connect address for `link`, unless set explicitly.
 fn endpoints(
     kind: &str,
-    listen: &Option<String>,
-    address: &Option<String>,
+    listen: Option<&String>,
+    address: Option<&String>,
     link: &Link,
 ) -> Result<(String, String), ApiError> {
     let same = *link == Link::SameServer;
     let listen = listen
-        .clone()
+        .cloned()
         .unwrap_or_else(|| if same { "127.0.0.1" } else { "0.0.0.0" }.into());
     let address = match (address, link) {
         (Some(address), _) => address.clone(),
@@ -199,7 +238,8 @@ impl ConnectorSettings {
     pub fn build(&self, link: &Link) -> Result<Connector, ApiError> {
         let connector = match self {
             Self::Socks5(s) => {
-                let (listen, address) = endpoints("socks5", &s.listen, &s.address, link)?;
+                let (listen, address) =
+                    endpoints("socks5", s.listen.as_ref(), s.address.as_ref(), link)?;
                 let auth = s
                     .auth
                     .as_ref()
@@ -222,7 +262,8 @@ impl ConnectorSettings {
                 Connector::new(s.id.clone(), s.inbound.clone(), s.outbound.clone())
             }
             Self::Vless(s) => {
-                let (listen, address) = endpoints("vless", &s.listen, &s.address, link)?;
+                let (listen, address) =
+                    endpoints("vless", s.listen.as_ref(), s.address.as_ref(), link)?;
                 let template = VlessReality {
                     address: String::new(),
                     port: s.port,
@@ -244,7 +285,8 @@ impl ConnectorSettings {
                 Connector::new(s.id.clone(), side(listen), side(address))
             }
             Self::VlessKcp(s) => {
-                let (listen, address) = endpoints("vless-kcp", &s.listen, &s.address, link)?;
+                let (listen, address) =
+                    endpoints("vless-kcp", s.listen.as_ref(), s.address.as_ref(), link)?;
                 let template = VlessKcp {
                     address: String::new(),
                     port: s.port,

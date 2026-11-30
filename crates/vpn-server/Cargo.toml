@@ -26,6 +26,7 @@ server = [
     "dep:rcgen",
     "dep:rustls",
     "dep:sha2",
+    "dep:thiserror",
     "dep:tokio",
     "dep:uuid",
 ]
@@ -43,8 +44,9 @@ clap = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 # `ring` everywhere, like russh: no aws-lc-rs build requirements.
 rcgen = { version = "0.14", optional = true, default-features = false, features = ["crypto", "pem", "ring"] }
-rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
-sha2 = { version = "0.11", optional = true }
+rustls = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["macros", "rt-multi-thread", "net", "signal", "sync", "fs"] }
 uuid = { workspace = true, optional = true }
 
@@ -57,4 +59,7 @@ vpn-core = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }
-http-body-util = "0.1"
+http-body-util.workspace = true
+
+[lints]
+workspace = true

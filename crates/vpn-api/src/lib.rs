@@ -8,6 +8,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use vpn_core::backend::amneziawg::{
+    AmneziaWgBackend, AmneziaWgClientConfig, AmneziaWgClientOptions, AmneziaWgServerSettings,
+};
 use vpn_core::backend::singbox::{
     SingBoxBackend, SingBoxClientConfig, SingBoxClientOptions, SingBoxServerSettings,
 };
@@ -32,6 +35,15 @@ pub mod singbox {
     };
 }
 pub use singbox::DEFAULT_CONFIG_PATH as DEFAULT_SINGBOX_CONFIG_PATH;
+/// AmneziaWG types.
+pub mod amneziawg {
+    pub use vpn_core::backend::amneziawg::{
+        interface_config_path, AmneziaWgClientConfig, AmneziaWgClientOptions,
+        AmneziaWgServerSettings, ParamValue, CONFIG_DIR, DEFAULT_ADDRESS, DEFAULT_ALLOWED_IPS,
+        DEFAULT_CONFIG_PATH, DEFAULT_INTERFACE, DEFAULT_LISTEN_PORT,
+    };
+}
+pub use amneziawg::DEFAULT_CONFIG_PATH as DEFAULT_AMNEZIAWG_CONFIG_PATH;
 /// Placeholders a server settings config (xray or sing-box) may use for values generated on
 /// install.
 pub mod placeholders {
@@ -41,8 +53,8 @@ pub mod placeholders {
     };
 }
 pub use connector::{
-    ConnectorSettings, ConnectorType, InterfaceConnectorSettings, Link, Socks5ConnectorSettings,
-    VlessConnectorSettings, VlessKcpConnectorSettings,
+    connector_steps, ConnectorSettings, ConnectorType, InterfaceConnectorSettings, Link,
+    Socks5ConnectorSettings, VlessConnectorSettings, VlessKcpConnectorSettings,
 };
 pub use placeholders as xray_placeholders;
 /// How a [`VpnManager`] reaches the machine it manages, for front ends that bring their own
@@ -55,11 +67,11 @@ pub mod runner {
     pub use vpn_core::ssh_client;
 }
 pub use vpn_core::backend::{
-    Bound, ClientConfig, Connector, ConnectorSide, LinuxInterface, Protocol, Socks5, Socks5Auth,
-    VlessKcp, VlessReality,
+    is_valid_user_name, Bound, ClientConfig, Connector, ConnectorSide, LinuxInterface, Protocol,
+    Socks5, Socks5Auth, VlessKcp, VlessReality,
 };
 pub use vpn_core::error::BackendError;
-pub use vpn_core::ssh::{SshAuth, SshTarget};
+pub use vpn_core::ssh::{bare_host, endpoint, SshAuth, SshTarget};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerConfig {
@@ -70,6 +82,8 @@ pub struct ManagerConfig {
     pub xray: XrayConfig,
     #[serde(default)]
     pub singbox: SingBoxConfig,
+    #[serde(default)]
+    pub amneziawg: AmneziaWgConfig,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +145,30 @@ impl Default for SingBoxConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmneziaWgConfig {
+    /// `/etc/amnezia/amneziawg/<interface>.conf`; the file name picks the interface (and the
+    /// `awg-quick@<interface>` service, which only reads that directory).
+    #[serde(default = "default_amneziawg_config_path")]
+    pub config_path: PathBuf,
+    /// Public address put into client configs; see [`XrayConfig::server_host`].
+    #[serde(default)]
+    pub server_host: Option<String>,
+}
+
+fn default_amneziawg_config_path() -> PathBuf {
+    DEFAULT_AMNEZIAWG_CONFIG_PATH.into()
+}
+
+impl Default for AmneziaWgConfig {
+    fn default() -> Self {
+        Self {
+            config_path: default_amneziawg_config_path(),
+            server_host: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "protocol", rename_all = "lowercase")]
 pub enum InstallRequest {
     /// `config` is a complete xray server `config.json`, optionally with placeholders
@@ -138,6 +176,33 @@ pub enum InstallRequest {
     Xray { config: XrayServerSettings },
     /// `config` is a complete sing-box server `config.json`, optionally with placeholders.
     SingBox { config: SingBoxServerSettings },
+    /// AmneziaWG interface settings; `{}` takes the defaults.
+    AmneziaWg { config: AmneziaWgServerSettings },
+}
+
+impl InstallRequest {
+    /// The request installing `protocol` with the settings in the JSON `bytes`.
+    pub fn from_json(protocol: Protocol, bytes: &[u8]) -> Result<Self, BackendError> {
+        Ok(match protocol {
+            Protocol::Xray => Self::Xray {
+                config: XrayServerSettings::from_json(bytes)?,
+            },
+            Protocol::SingBox => Self::SingBox {
+                config: SingBoxServerSettings::from_json(bytes)?,
+            },
+            Protocol::AmneziaWg => Self::AmneziaWg {
+                config: AmneziaWgServerSettings::from_json(bytes)?,
+            },
+        })
+    }
+
+    pub fn protocol(&self) -> Protocol {
+        match self {
+            Self::Xray { .. } => Protocol::Xray,
+            Self::SingBox { .. } => Protocol::SingBox,
+            Self::AmneziaWg { .. } => Protocol::AmneziaWg,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,21 +218,109 @@ pub enum AddUserRequest {
         #[serde(default)]
         options: SingBoxClientOptions,
     },
+    AmneziaWg {
+        user: String,
+        #[serde(default)]
+        options: AmneziaWgClientOptions,
+    },
+}
+
+impl AddUserRequest {
+    /// A request adding `user` to `protocol` with the default options.
+    pub fn new(protocol: Protocol, user: impl Into<String>) -> Self {
+        let user = user.into();
+        match protocol {
+            Protocol::Xray => Self::Xray {
+                user,
+                options: XrayClientOptions::default(),
+            },
+            Protocol::SingBox => Self::SingBox {
+                user,
+                options: SingBoxClientOptions::default(),
+            },
+            Protocol::AmneziaWg => Self::AmneziaWg {
+                user,
+                options: AmneziaWgClientOptions::default(),
+            },
+        }
+    }
+
+    pub fn protocol(&self) -> Protocol {
+        match self {
+            Self::Xray { .. } => Protocol::Xray,
+            Self::SingBox { .. } => Protocol::SingBox,
+            Self::AmneziaWg { .. } => Protocol::AmneziaWg,
+        }
+    }
+
+    pub fn user(&self) -> &str {
+        match self {
+            Self::Xray { user, .. } | Self::SingBox { user, .. } | Self::AmneziaWg { user, .. } => {
+                user
+            }
+        }
+    }
+
+    pub fn user_mut(&mut self) -> &mut String {
+        match self {
+            Self::Xray { user, .. } | Self::SingBox { user, .. } | Self::AmneziaWg { user, .. } => {
+                user
+            }
+        }
+    }
+
+    /// The client address the request sets, if any.
+    pub fn address(&self) -> Option<&str> {
+        match self {
+            Self::Xray { options, .. } => options.address.as_deref(),
+            Self::SingBox { options, .. } => options.address.as_deref(),
+            Self::AmneziaWg { options, .. } => options.address.as_deref(),
+        }
+    }
 }
 
 /// Config for the user added by an [`AddUserRequest`] of the same protocol.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "protocol", rename_all = "lowercase")]
 pub enum AddUserResponse {
     Xray(XrayClientConfig),
     SingBox(SingBoxClientConfig),
+    AmneziaWg(AmneziaWgClientConfig),
 }
 
 impl AddUserResponse {
     fn inner(&self) -> &dyn ClientConfig {
         match self {
-            AddUserResponse::Xray(cfg) => cfg,
-            AddUserResponse::SingBox(cfg) => cfg,
+            Self::Xray(cfg) => cfg,
+            Self::SingBox(cfg) => cfg,
+            Self::AmneziaWg(cfg) => cfg,
+        }
+    }
+
+    /// The client's own config file: xray or sing-box `config.json`, or the AmneziaWG `.conf`.
+    pub fn client_config_text(&self) -> serde_json::Result<String> {
+        match self {
+            Self::Xray(cfg) => serde_json::to_string_pretty(&cfg.client_json()),
+            Self::SingBox(cfg) => serde_json::to_string_pretty(&cfg.client_json()),
+            Self::AmneziaWg(cfg) => Ok(cfg.conf()),
+        }
+    }
+
+    /// The address and port of the server the client connects to.
+    pub fn server(&self) -> (&str, u16) {
+        match self {
+            Self::Xray(c) => (&c.address, c.port),
+            Self::SingBox(c) => (&c.address, c.port),
+            Self::AmneziaWg(c) => (&c.address, c.port),
+        }
+    }
+
+    /// Like [`server`](Self::server), with the address editable.
+    pub fn server_mut(&mut self) -> (&mut String, u16) {
+        match self {
+            Self::Xray(c) => (&mut c.address, c.port),
+            Self::SingBox(c) => (&mut c.address, c.port),
+            Self::AmneziaWg(c) => (&mut c.address, c.port),
         }
     }
 }
@@ -196,12 +349,8 @@ pub struct RemoveUserRequest {
 pub enum ApiError {
     #[error(transparent)]
     Backend(#[from] BackendError),
-    #[error(
-        "no server host configured for {0:?}: set it in the manager config or pass an address"
-    )]
+    #[error("no server host configured for {0}: set it in the manager config or pass an address")]
     MissingHost(Protocol),
-    #[error("protocol {0:?} is not supported")]
-    UnsupportedProtocol(Protocol),
 }
 
 pub struct VpnManager<R: CommandRunner = HostRunner> {
@@ -210,6 +359,8 @@ pub struct VpnManager<R: CommandRunner = HostRunner> {
     xray: XrayBackend<Arc<R>>,
     singbox_host: Option<String>,
     singbox: SingBoxBackend<Arc<R>>,
+    amneziawg_host: Option<String>,
+    amneziawg: AmneziaWgBackend<Arc<R>>,
 }
 
 impl VpnManager<HostRunner> {
@@ -235,6 +386,7 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
         };
         let xray_host = host(&config.xray.server_host);
         let singbox_host = host(&config.singbox.server_host);
+        let amneziawg_host = host(&config.amneziawg.server_host);
         let xray = match &config.xray.instance {
             Some(instance) => XrayBackend::with_instance(
                 runner.clone(),
@@ -249,9 +401,14 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             ),
         };
         let singbox = SingBoxBackend::with_runner(
-            runner,
+            runner.clone(),
             &config.singbox.config_path,
             singbox_host.clone().unwrap_or_default(),
+        );
+        let amneziawg = AmneziaWgBackend::with_runner(
+            runner,
+            &config.amneziawg.config_path,
+            amneziawg_host.clone().unwrap_or_default(),
         );
         Ok(Self {
             config,
@@ -259,6 +416,8 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             xray,
             singbox_host,
             singbox,
+            amneziawg_host,
+            amneziawg,
         })
     }
 
@@ -267,42 +426,49 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
     }
 
     pub fn supported_protocols(&self) -> &'static [Protocol] {
-        &[Protocol::Xray, Protocol::SingBox]
+        &Protocol::ALL
+    }
+
+    /// The public address client configs for `protocol` get, if one is known.
+    fn host(&self, protocol: Protocol) -> Option<&str> {
+        match protocol {
+            Protocol::Xray => self.xray_host.as_deref(),
+            Protocol::SingBox => self.singbox_host.as_deref(),
+            Protocol::AmneziaWg => self.amneziawg_host.as_deref(),
+        }
     }
 
     pub async fn install(&self, request: &InstallRequest) -> Result<(), ApiError> {
         match request {
             InstallRequest::Xray { config } => Ok(self.xray.install(config).await?),
             InstallRequest::SingBox { config } => Ok(self.singbox.install(config).await?),
+            InstallRequest::AmneziaWg { config } => Ok(self.amneziawg.install(config).await?),
         }
     }
 
     pub async fn add_user(&self, request: &AddUserRequest) -> Result<AddUserResponse, ApiError> {
-        match request {
+        let protocol = request.protocol();
+        if request.address().is_none() && self.host(protocol).is_none() {
+            return Err(ApiError::MissingHost(protocol));
+        }
+        Ok(match request {
             AddUserRequest::Xray { user, options } => {
-                if options.address.is_none() && self.xray_host.is_none() {
-                    return Err(ApiError::MissingHost(Protocol::Xray));
-                }
-                Ok(AddUserResponse::Xray(
-                    self.xray.add_user(user, options).await?,
-                ))
+                AddUserResponse::Xray(self.xray.add_user(user, options).await?)
             }
             AddUserRequest::SingBox { user, options } => {
-                if options.address.is_none() && self.singbox_host.is_none() {
-                    return Err(ApiError::MissingHost(Protocol::SingBox));
-                }
-                Ok(AddUserResponse::SingBox(
-                    self.singbox.add_user(user, options).await?,
-                ))
+                AddUserResponse::SingBox(self.singbox.add_user(user, options).await?)
             }
-        }
+            AddUserRequest::AmneziaWg { user, options } => {
+                AddUserResponse::AmneziaWg(self.amneziawg.add_user(user, options).await?)
+            }
+        })
     }
 
     pub async fn remove_user(&self, request: &RemoveUserRequest) -> Result<(), ApiError> {
         match request.protocol {
             Protocol::Xray => Ok(self.xray.remove_user(&request.user).await?),
             Protocol::SingBox => Ok(self.singbox.remove_user(&request.user).await?),
-            other => Err(ApiError::UnsupportedProtocol(other)),
+            Protocol::AmneziaWg => Ok(self.amneziawg.remove_user(&request.user).await?),
         }
     }
 
@@ -316,7 +482,7 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
         match protocol {
             Protocol::Xray => Ok(self.xray.apply_connector(connector, side).await?),
             Protocol::SingBox => Ok(self.singbox.apply_connector(connector, side).await?),
-            other => Err(ApiError::UnsupportedProtocol(other)),
+            Protocol::AmneziaWg => Ok(self.amneziawg.apply_connector(connector, side).await?),
         }
     }
 }
@@ -326,7 +492,7 @@ mod tests {
     use std::path::Path;
 
     use serde_json::json;
-    use vpn_core::test_support::FakeRunner;
+    use vpn_core::test_support::{example_config, FakeRunner};
 
     use super::*;
 
@@ -341,6 +507,11 @@ mod tests {
             },
             singbox: SingBoxConfig {
                 config_path: config_path.to_path_buf(),
+                server_host: host.map(str::to_string),
+            },
+            // AmneziaWG needs a `<interface>.conf` name.
+            amneziawg: AmneziaWgConfig {
+                config_path: config_path.with_extension("conf"),
                 server_host: host.map(str::to_string),
             },
         };
@@ -458,20 +629,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_user_unsupported_protocol() {
+    async fn amneziawg_install_add_remove_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
-        let m = manager(&dir.path().join("config.json"), None);
-        let err = m
-            .remove_user(&RemoveUserRequest {
-                protocol: Protocol::AmneziaWg,
-                user: "alice".into(),
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            ApiError::UnsupportedProtocol(Protocol::AmneziaWg)
-        ));
+        let path = dir.path().join("awg0.json");
+        let conf = path.with_extension("conf");
+        let m = manager(&path, Some("vpn.example.com"));
+        let install: InstallRequest =
+            serde_json::from_value(json!({ "protocol": "amneziawg", "config": {} })).unwrap();
+        m.install(&install).await.unwrap();
+        let add: AddUserRequest = serde_json::from_value(json!({
+            "protocol": "amneziawg",
+            "user": "alice",
+            "options": { "allowed_ips": ["10.8.0.0/24"] }
+        }))
+        .unwrap();
+        let cfg = m.add_user(&add).await.unwrap();
+        assert_eq!(cfg.protocol(), Protocol::AmneziaWg);
+        assert!(cfg
+            .share_string()
+            .contains("Endpoint = vpn.example.com:51820"));
+        assert!(cfg.share_string().contains("AllowedIPs = 10.8.0.0/24"));
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["protocol"], "amneziawg");
+        assert!(std::fs::read_to_string(&conf)
+            .unwrap()
+            .contains("# Name = alice"));
+
+        m.remove_user(&RemoveUserRequest {
+            protocol: Protocol::AmneziaWg,
+            user: "alice".into(),
+        })
+        .await
+        .unwrap();
+        assert!(!std::fs::read_to_string(&conf).unwrap().contains("alice"));
+
+        let err = manager(&path, None).add_user(&add).await.unwrap_err();
+        assert!(matches!(err, ApiError::MissingHost(Protocol::AmneziaWg)));
     }
 
     #[test]
@@ -586,7 +778,7 @@ mod tests {
     }
 
     fn example_connectors() -> Vec<(PathBuf, ConnectorSettings)> {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/connectors");
+        let dir = example_config("connectors");
         let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -603,17 +795,8 @@ mod tests {
             .map(|path| {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 // The file name's prefix is the connector type.
-                let kind = if name.starts_with("socks5-") {
-                    ConnectorType::Socks5
-                } else if name.starts_with("interface-") {
-                    ConnectorType::Interface
-                } else if name.starts_with("vless-kcp-") {
-                    ConnectorType::VlessKcp
-                } else if name.starts_with("vless-") {
-                    ConnectorType::Vless
-                } else {
-                    panic!("{name}: name must start with the connector type")
-                };
+                let kind = ConnectorType::from_file_name(&name)
+                    .unwrap_or_else(|| panic!("{name}: name must start with the connector type"));
                 let settings = ConnectorSettings::from_json(kind, &std::fs::read(&path).unwrap())
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 (path, settings)
@@ -621,28 +804,22 @@ mod tests {
             .collect()
     }
 
+    /// The example `configs/<dir>/<file>` as an install request for `protocol`.
+    fn example_install(protocol: Protocol, dir: &str, file: &str) -> InstallRequest {
+        let bytes = std::fs::read(example_config(dir).join(file)).unwrap();
+        InstallRequest::from_json(protocol, &bytes).unwrap()
+    }
+
     fn singbox_install(example: &str) -> InstallRequest {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../configs/sing-box")
-            .join(example);
-        InstallRequest::SingBox {
-            config: SingBoxServerSettings::from_json(&std::fs::read(path).unwrap()).unwrap(),
-        }
+        example_install(Protocol::SingBox, "sing-box", example)
     }
 
     /// The vision example of `protocol`.
     fn vision_install(protocol: Protocol) -> InstallRequest {
         match protocol {
-            Protocol::Xray => {
-                let example = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../configs/xray/vless-reality-vision.json");
-                InstallRequest::Xray {
-                    config: XrayServerSettings::from_json(&std::fs::read(example).unwrap())
-                        .unwrap(),
-                }
-            }
+            Protocol::Xray => example_install(Protocol::Xray, "xray", "vless-reality-vision.json"),
             Protocol::SingBox => singbox_install("vless-reality-vision.json"),
-            other => panic!("no example for {other:?}"),
+            Protocol::AmneziaWg => panic!("no vision example for amneziawg"),
         }
     }
 
@@ -711,12 +888,7 @@ mod tests {
         ] {
             let settings = ConnectorSettings::from_json(
                 kind,
-                &std::fs::read(
-                    Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../configs/connectors")
-                        .join(file),
-                )
-                .unwrap(),
+                &std::fs::read(example_config("connectors").join(file)).unwrap(),
             )
             .unwrap();
             let connector = settings.build(&Link::SameServer).unwrap();

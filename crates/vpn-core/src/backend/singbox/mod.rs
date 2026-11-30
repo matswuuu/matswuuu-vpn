@@ -4,15 +4,19 @@ mod link;
 mod settings;
 mod template;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::backend::xray::{Flow, VISION_FLOW};
-use crate::backend::{check_running, keys, validate_user, Connector, ConnectorSide, VpnBackend};
-use crate::error::BackendError;
+use crate::backend::inbound::{self, pick_short_id, resolve_flow};
+use crate::backend::service::{self, ConfigCheck, Package};
+use crate::backend::{
+    check_running, keys, validate_user, Connector, ConnectorSide, Protocol, VpnBackend,
+    DEFAULT_FINGERPRINT,
+};
+use crate::error::{config_err, BackendError};
 use crate::runner::{CommandRunner, SystemRunner};
 
 pub use client::{ClientSecurity, Credentials, SingBoxClientConfig};
@@ -21,12 +25,17 @@ pub use settings::{
     Transport,
 };
 pub use template::SingBoxServerSettings;
+use template::USERS;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/sing-box/config.json";
-const DEFAULT_FINGERPRINT: &str = "chrome";
-const SERVICE: &str = "sing-box";
-/// Installs curl if a fresh server lacks it, then runs the official sing-box installer.
-const INSTALL_SCRIPT: &str = include_str!("../../../resources/sing-box/install.sh");
+/// Backend name, also the name of the binary and of the systemd unit.
+const NAME: &str = Protocol::SingBox.name();
+const PACKAGE: Package = Package {
+    name: NAME,
+    check: "command -v sing-box",
+    // Installs curl if a fresh server lacks it, then runs the official sing-box installer.
+    install_script: include_str!("../../../resources/sing-box/install.sh"),
+};
 
 pub struct SingBoxBackend<R: CommandRunner> {
     runner: R,
@@ -55,106 +64,36 @@ impl<R: CommandRunner> SingBoxBackend<R> {
         }
     }
 
-    async fn is_installed(&self) -> Result<bool, BackendError> {
-        let args = ["-c", "command -v sing-box"].map(str::to_string);
-        Ok(self.runner.run("sh", &args).await?.success())
-    }
-
-    async fn ensure_installed(&self) -> Result<(), BackendError> {
-        if self.is_installed().await? {
-            Ok(())
-        } else {
-            Err(BackendError::NotInstalled { backend: SERVICE })
-        }
-    }
-
-    async fn install_binary(&self) -> Result<(), BackendError> {
-        if self.is_installed().await? {
-            return Ok(());
-        }
-        let out = self
-            .runner
-            .run("bash", &["-c".to_string(), INSTALL_SCRIPT.to_string()])
-            .await?;
-        if out.success() {
-            Ok(())
-        } else {
-            Err(BackendError::CommandFailed {
-                program: "sing-box-install".to_string(),
-                code: Some(out.status),
-                stderr: out.error_text(),
-            })
-        }
-    }
-
     async fn read_config(&self) -> Result<Value, BackendError> {
-        self.read_config_if_exists().await?.ok_or_else(|| {
-            BackendError::Config(format!(
-                "sing-box config {} not found; run install first",
-                self.config_path.display()
-            ))
-        })
+        self.read_config_if_exists()
+            .await?
+            .ok_or_else(|| service::config_not_found(NAME, &self.config_path))
     }
 
     async fn read_config_if_exists(&self) -> Result<Option<Value>, BackendError> {
-        match self.runner.read_file(&self.config_path).await? {
-            Some(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| BackendError::Config(format!("sing-box config: {e}"))),
-            None => Ok(None),
-        }
+        service::read_json_config(&self.runner, &self.config_path, NAME).await
     }
 
     /// Write `value` to a temp file, check it with `sing-box check`, then move it into place
     /// and restart the service. A config sing-box rejects never replaces the live one.
     async fn apply_config(&self, value: &Value) -> Result<(), BackendError> {
-        let data =
-            serde_json::to_vec_pretty(value).map_err(|e| BackendError::Config(e.to_string()))?;
+        let data = serde_json::to_vec_pretty(value).map_err(|e| config_err(e.to_string()))?;
         let target = self.runner.canonicalize(&self.config_path).await;
         // Not `.json`: the packaged service runs with `-C /etc/sing-box`, which loads every
         // .json file in the directory.
         let tmp = target.with_extension("json.tmp");
-        self.runner.write_file(&tmp, &data, &target).await?;
-        let result = self.check_and_commit(&tmp, &target).await;
-        if result.is_err() {
-            let _ = self.runner.remove_file(&tmp).await;
-        }
-        result?;
-        self.systemctl("restart").await?;
-        check_running(&self.runner, SERVICE).await
-    }
-
-    async fn check_and_commit(&self, tmp: &Path, target: &Path) -> Result<(), BackendError> {
-        let args = [
-            "check".to_string(),
-            "-c".to_string(),
-            tmp.to_string_lossy().into_owned(),
-        ];
-        let out = self.runner.run("sing-box", &args).await?;
-        if !out.success() {
-            return Err(BackendError::CommandFailed {
-                program: "sing-box check".to_string(),
-                code: Some(out.status),
-                stderr: out.error_text(),
-            });
-        }
-        self.runner.rename(tmp, target).await
-    }
-
-    async fn systemctl(&self, action: &str) -> Result<(), BackendError> {
-        let out = self
-            .runner
-            .run("systemctl", &[action.to_string(), SERVICE.to_string()])
-            .await?;
-        if out.success() {
-            Ok(())
-        } else {
-            Err(BackendError::CommandFailed {
-                program: "systemctl".to_string(),
-                code: Some(out.status),
-                stderr: out.stderr,
-            })
-        }
+        let check = ConfigCheck {
+            label: "sing-box check",
+            program: NAME,
+            args: vec![
+                "check".to_string(),
+                "-c".to_string(),
+                tmp.to_string_lossy().into_owned(),
+            ],
+        };
+        service::replace_file(&self.runner, &target, &tmp, &data, &target, Some(check)).await?;
+        service::systemctl(&self.runner, "restart", NAME).await?;
+        check_running(&self.runner, NAME).await
     }
 
     fn client_security(
@@ -170,7 +109,7 @@ impl<R: CommandRunner> SingBoxBackend<R> {
             return Ok(ClientSecurity::None);
         }
         if inbound.protocol.is_quic() && !matches!(inbound.security, Security::Tls(_)) {
-            return Err(BackendError::Config(format!(
+            return Err(config_err(format!(
                 "{} inbound {:?} needs tls (without reality)",
                 inbound.protocol.as_str(),
                 inbound.tag
@@ -188,37 +127,31 @@ impl<R: CommandRunner> SingBoxBackend<R> {
             },
             Security::Reality(reality) => {
                 if reality.server_name.is_empty() {
-                    return Err(BackendError::Config(
-                        "reality inbound has no tls.server_name".into(),
-                    ));
+                    return Err(config_err("reality inbound has no tls.server_name"));
                 }
                 if let Some(name) = options
                     .server_name
                     .as_ref()
                     .filter(|n| **n != reality.server_name)
                 {
-                    return Err(BackendError::Config(format!(
+                    return Err(config_err(format!(
                         "server name {name:?} is not the reality inbound's server_name {:?}",
                         reality.server_name
                     )));
                 }
-                let private_key = reality.private_key.as_deref().ok_or_else(|| {
-                    BackendError::Config("reality inbound has no private_key".into())
-                })?;
-                let short_id = match &options.short_id {
-                    Some(id) if !reality.short_ids.contains(id) => {
-                        return Err(BackendError::Config(format!(
-                            "short id {id:?} is not in the inbound's reality short_id"
-                        )))
-                    }
-                    Some(id) => Some(id.clone()),
-                    None => reality.short_ids.first().cloned(),
-                };
+                let private_key = reality
+                    .private_key
+                    .as_deref()
+                    .ok_or_else(|| config_err("reality inbound has no private_key"))?;
                 ClientSecurity::Reality {
                     server_name: reality.server_name.clone(),
                     fingerprint,
                     public_key: keys::reality_public_key(private_key)?,
-                    short_id,
+                    short_id: pick_short_id(
+                        options.short_id.as_ref(),
+                        &reality.short_ids,
+                        "short_id",
+                    )?,
                 }
             }
         })
@@ -249,7 +182,7 @@ fn new_user(
             )
         }
         InboundProtocol::Trojan => {
-            let password = keys::random_hex::<16>()?;
+            let password = keys::random_password()?;
             (
                 json!({ "name": user, "password": password }),
                 Credentials::Trojan { password },
@@ -266,7 +199,7 @@ fn new_user(
                 }
             };
             if password.is_empty() {
-                return Err(BackendError::Config(format!(
+                return Err(config_err(format!(
                     "shadowsocks inbound {:?} has no password",
                     inbound.tag
                 )));
@@ -280,7 +213,7 @@ fn new_user(
             )
         }
         InboundProtocol::Hysteria2 { obfs_password } => {
-            let password = keys::random_hex::<16>()?;
+            let password = keys::random_password()?;
             (
                 json!({ "name": user, "password": password }),
                 Credentials::Hysteria2 {
@@ -291,7 +224,7 @@ fn new_user(
         }
         InboundProtocol::Tuic { congestion_control } => {
             let uuid = Uuid::new_v4().to_string();
-            let password = keys::random_hex::<16>()?;
+            let password = keys::random_password()?;
             (
                 json!({ "name": user, "uuid": uuid, "password": password }),
                 Credentials::Tuic {
@@ -306,34 +239,16 @@ fn new_user(
 
 fn find_inbound(inbounds: &[Value], tag: Option<&str>) -> Result<usize, BackendError> {
     match tag {
-        Some(tag) => inbounds
-            .iter()
-            .position(|i| i.get("tag").and_then(Value::as_str) == Some(tag))
-            .ok_or_else(|| BackendError::Config(format!("inbound with tag {tag:?} not found"))),
+        Some(tag) => inbound::position_tagged(inbounds, tag),
         None => inbounds
             .iter()
             .position(settings::is_user_type)
             .ok_or_else(|| {
-                BackendError::Config(format!(
+                config_err(format!(
                     "no {} inbound in config",
                     settings::USER_TYPES.join("/")
                 ))
             }),
-    }
-}
-
-fn resolve_flow(
-    inbound: &InboundSettings,
-    requested: Option<Flow>,
-) -> Result<Option<&'static str>, BackendError> {
-    match requested {
-        Some(Flow::None) => Ok(None),
-        Some(Flow::Vision) if !inbound.supports_vision() => Err(BackendError::Config(format!(
-            "inbound {:?} does not support the vision flow (needs vless without transport, with tls/reality)",
-            inbound.tag
-        ))),
-        Some(Flow::Vision) => Ok(Some(VISION_FLOW)),
-        None => Ok(inbound.supports_vision().then_some(VISION_FLOW)),
     }
 }
 
@@ -346,66 +261,12 @@ fn same_user_kind(new: &Value, old: &Value) -> bool {
             || new.get("method") == old.get("method"))
 }
 
-/// Keep the users of inbounds whose tag and kind are unchanged: old users are appended unless
-/// the settings already list a user with the same name. The vision flow is dropped from users
-/// of an inbound that no longer supports it.
+/// Keep the users of inbounds whose tag and kind are unchanged (see
+/// [`UserLayout::carry_users`](crate::backend::template::UserLayout::carry_users)).
 fn carry_users(config: &mut Value, previous: &Value) -> Result<(), BackendError> {
-    let Some(old_inbounds) = previous.get("inbounds").and_then(Value::as_array) else {
-        return Ok(());
-    };
-    let Some(inbounds) = config.get_mut("inbounds").and_then(Value::as_array_mut) else {
-        return Ok(());
-    };
-    for inbound in inbounds {
-        let tag = inbound.get("tag").and_then(Value::as_str);
-        let Some(old) = tag.and_then(|tag| {
-            old_inbounds
-                .iter()
-                .find(|o| o.get("tag").and_then(Value::as_str) == Some(tag))
-        }) else {
-            continue;
-        };
-        if !same_user_kind(inbound, old) {
-            continue;
-        }
-        let vision = settings::parse_inbound(inbound).is_ok_and(|i| i.supports_vision());
-        let old_users = old
-            .get("users")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let users = users_mut(inbound)?;
-        for mut user in old_users {
-            let listed = user
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|name| users.iter().any(|u| is_user(u, name)));
-            if listed {
-                continue;
-            }
-            if !vision {
-                if let Some(obj) = user.as_object_mut() {
-                    obj.remove("flow");
-                }
-            }
-            users.push(user);
-        }
-    }
-    Ok(())
-}
-
-fn users_mut(inbound: &mut Value) -> Result<&mut Vec<Value>, BackendError> {
-    inbound
-        .as_object_mut()
-        .ok_or_else(|| BackendError::Config("inbound must be an object".into()))?
-        .entry("users")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or_else(|| BackendError::Config("inbound users must be an array".into()))
-}
-
-fn is_user(entry: &Value, user: &str) -> bool {
-    entry.get("name").and_then(Value::as_str) == Some(user)
+    USERS.carry_users(config, previous, same_user_kind, |inbound| {
+        settings::parse_inbound(inbound).is_ok_and(|i| i.supports_vision())
+    })
 }
 
 #[async_trait]
@@ -415,7 +276,7 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
     type ClientConfig = SingBoxClientConfig;
 
     fn name(&self) -> &'static str {
-        SERVICE
+        NAME
     }
 
     /// Install sing-box if needed and write `settings` as the server config, with placeholders
@@ -423,7 +284,7 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
     /// and users of inbounds whose tag and type are unchanged are kept.
     async fn install(&self, settings: &SingBoxServerSettings) -> Result<(), BackendError> {
         settings.validate()?;
-        self.install_binary().await?;
+        PACKAGE.install(&self.runner).await?;
         let _guard = self.lock.lock().await;
 
         let existing = self.read_config_if_exists().await?;
@@ -431,7 +292,7 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
         if let Some(existing) = &existing {
             carry_users(&mut config, existing)?;
         }
-        self.systemctl("enable").await?;
+        service::systemctl(&self.runner, "enable", NAME).await?;
         self.apply_config(&config).await
     }
 
@@ -442,17 +303,19 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
     ) -> Result<SingBoxClientConfig, BackendError> {
         validate_user(user)?;
         options.validate()?;
-        self.ensure_installed().await?;
+        PACKAGE.ensure_installed(&self.runner).await?;
         let _guard = self.lock.lock().await;
 
         let mut root = self.read_config().await?;
-        let inbounds = root
-            .pointer_mut("/inbounds")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| BackendError::Config("config has no inbounds array".into()))?;
+        let inbounds = inbound::inbounds_mut(&mut root)?;
         let idx = find_inbound(inbounds, options.inbound_tag.as_deref())?;
         let inbound = settings::parse_inbound(&inbounds[idx])?;
-        let flow = resolve_flow(&inbound, options.flow)?;
+        let flow = resolve_flow(
+            &inbound.tag,
+            inbound.supports_vision(),
+            options.flow,
+            "vless without transport, with tls/reality",
+        )?;
         let security = self.client_security(&inbound, options)?;
         let (entry, credentials) = new_user(user, &inbound, flow)?;
         let transport = match inbound.protocol {
@@ -475,8 +338,8 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
             remark: options.remark.clone().unwrap_or_else(|| user.to_string()),
         };
 
-        let users = users_mut(&mut inbounds[idx])?;
-        users.retain(|u| !is_user(u, user));
+        let users = USERS.users_or_insert(&mut inbounds[idx])?;
+        users.retain(|u| !USERS.is_user(u, user));
         users.push(entry);
         self.apply_config(&root).await?;
         Ok(config)
@@ -485,20 +348,14 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
     /// Remove the user from every inbound.
     async fn remove_user(&self, user: &str) -> Result<(), BackendError> {
         validate_user(user)?;
-        self.ensure_installed().await?;
+        PACKAGE.ensure_installed(&self.runner).await?;
         let _guard = self.lock.lock().await;
         let mut root = self.read_config().await?;
-        let mut changed = false;
-        if let Some(inbounds) = root.pointer_mut("/inbounds").and_then(Value::as_array_mut) {
-            for inbound in inbounds.iter_mut().filter(|i| settings::is_user_type(i)) {
-                if let Some(users) = inbound.get_mut("users").and_then(Value::as_array_mut) {
-                    let before = users.len();
-                    users.retain(|u| !is_user(u, user));
-                    changed |= users.len() != before;
-                }
-            }
-        }
-        if !changed {
+        let removed = match root.get_mut("inbounds").and_then(Value::as_array_mut) {
+            Some(inbounds) => USERS.remove_user(inbounds, user, settings::is_user_type),
+            None => false,
+        };
+        if !removed {
             return Ok(());
         }
         self.apply_config(&root).await
@@ -512,7 +369,7 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
         side: ConnectorSide,
     ) -> Result<(), BackendError> {
         connector.validate()?;
-        self.ensure_installed().await?;
+        PACKAGE.ensure_installed(&self.runner).await?;
         let _guard = self.lock.lock().await;
         let mut root = self.read_config().await?;
         connector::apply(&mut root, connector, side)?;
@@ -529,23 +386,13 @@ mod tests {
     use crate::backend::template::{
         RANDOM_BASE64_16, RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID, RANDOM_UUID,
     };
+    use crate::backend::xray::{Flow, VISION_FLOW};
     use crate::backend::{ClientConfig, Protocol, Socks5, VpnBackend};
     use crate::error::BackendError;
     use crate::runner::CommandOutput;
-    use crate::test_support::FakeRunner;
+    use crate::test_support::{assert_command_ok, read_json, temp_config, FakeRunner};
 
     use super::*;
-
-    fn temp_config(json: &str) -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        std::fs::write(&path, json).unwrap();
-        (dir, path)
-    }
-
-    fn read_json(path: &PathBuf) -> Value {
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-    }
 
     fn reality_inbound() -> Value {
         json!({
@@ -601,7 +448,7 @@ mod tests {
         config.to_string()
     }
 
-    fn backend(runner: FakeRunner, path: &PathBuf) -> SingBoxBackend<FakeRunner> {
+    fn backend(runner: FakeRunner, path: &Path) -> SingBoxBackend<FakeRunner> {
         SingBoxBackend::with_runner(runner, path, "vpn.example.com")
     }
 
@@ -945,26 +792,7 @@ mod tests {
     }
 
     fn example_configs() -> Vec<(PathBuf, SingBoxServerSettings)> {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/sing-box");
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|e| e == "json"))
-            .collect();
-        files.sort();
-        assert!(
-            files.len() >= 3,
-            "expected example configs in {}",
-            dir.display()
-        );
-        files
-            .into_iter()
-            .map(|path| {
-                let settings = SingBoxServerSettings::from_json(&std::fs::read(&path).unwrap())
-                    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                (path, settings)
-            })
-            .collect()
+        crate::test_support::example_configs("sing-box", 3, SingBoxServerSettings::from_json)
     }
 
     /// Installs `settings` and adds a user `tester` to every user inbound; returns the
@@ -1016,18 +844,7 @@ mod tests {
     }
 
     fn sing_box_check(path: &Path) {
-        let out = std::process::Command::new("sing-box")
-            .args(["check", "-c"])
-            .arg(path)
-            .output()
-            .expect("running sing-box");
-        assert!(
-            out.status.success(),
-            "{}: {}{}",
-            path.display(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert_command_ok("sing-box", &["check", "-c"], path);
     }
 
     /// Checks the examples, with a user in every inbound, and every client config made for

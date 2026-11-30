@@ -1,4 +1,4 @@
-# Builds vpn-server and the matswuuu-vpn-app GUI for every platform and publishes them as a
+# Builds vpn-server and the matswuuu-vpn-app GUI (Tauri) for every platform and publishes them as a
 # GitHub release for a git tag.
 #
 # Runs on pushing a tag `v*`, or by hand (Actions → Release → Run workflow) for an existing tag.
@@ -40,12 +40,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ env.TAG }}
-      - name: Linux GUI build dependencies
+      - name: Linux GUI build dependencies (Tauri, WebKitGTK)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev \
-            libfreetype-dev libxkbcommon-dev libwayland-dev libgl-dev libudev-dev \
-            libinput-dev libgbm-dev libdrm-dev
+          sudo apt-get install -y --no-install-recommends pkg-config build-essential \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev libxdo-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p vpn-core -p vpn-api -p vpn-server -p vpn-app
@@ -99,33 +98,34 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ env.TAG }}
-      - name: Build dependencies
+      - name: Build dependencies (Tauri, WebKitGTK)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev \
-            libfreetype-dev libxkbcommon-dev libwayland-dev libgl-dev libudev-dev \
-            libinput-dev libgbm-dev libdrm-dev
+          sudo apt-get install -y --no-install-recommends pkg-config build-essential file \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev libxdo-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p vpn-app --bin matswuuu-vpn-app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: crates/vpn-app/package-lock.json
+      - run: npm ci
+        working-directory: crates/vpn-app
+      # The xray and sing-box cores "Connect" runs, bundled with the app.
+      - run: scripts/fetch-cores.sh
+      - run: npx tauri build --bundles deb,appimage
+        working-directory: crates/vpn-app
       - name: Package
         run: |
-          name="matswuuu-vpn-app-$TAG-${{ matrix.arch }}-linux"
-          mkdir -p "dist/$name"
-          cp target/release/matswuuu-vpn-app README.md "dist/$name/"
-          cat > "dist/$name/matswuuu-vpn.desktop" <<'EOF'
-          [Desktop Entry]
-          Type=Application
-          Name=matswuuu-vpn
-          Exec=matswuuu-vpn-app
-          Categories=Network;Utility;
-          Terminal=false
-          EOF
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          mkdir -p dist
+          bundle=target/release/bundle
+          cp "$(ls $bundle/deb/*.deb | head -1)" "dist/matswuuu-vpn-app-$TAG-${{ matrix.arch }}-linux.deb"
+          cp "$(ls $bundle/appimage/*.AppImage | head -1)" "dist/matswuuu-vpn-app-$TAG-${{ matrix.arch }}-linux.AppImage"
       - uses: actions/upload-artifact@v4
         with:
           name: app-linux-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          path: dist/*
           if-no-files-found: error
 
   windows:
@@ -138,18 +138,31 @@ jobs:
           ref: refs/tags/${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p vpn-app --bin matswuuu-vpn-app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: crates/vpn-app/package-lock.json
+      - run: npm ci
+        working-directory: crates/vpn-app
+      - run: scripts/fetch-cores.sh --target x86_64-pc-windows-msvc
+        shell: bash
+      - run: npx tauri build --bundles nsis
+        working-directory: crates/vpn-app
       - name: Package
         shell: pwsh
         run: |
-          $name = "matswuuu-vpn-app-$env:TAG-x86_64-windows"
-          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
-          Copy-Item target/release/matswuuu-vpn-app.exe, README.md "dist/$name/"
-          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $setup = Get-ChildItem target/release/bundle/nsis/*.exe | Select-Object -First 1
+          Copy-Item $setup "dist/matswuuu-vpn-app-$env:TAG-x86_64-windows-setup.exe"
+          # The bare program, for those who don't want an installer (needs WebView2, part of Windows 10/11).
+          Compress-Archive -Path target/release/matswuuu-vpn-app.exe, target/release/matswuuu-vpn-xray.exe, `
+            target/release/matswuuu-vpn-sing-box.exe, README.md `
+            -DestinationPath "dist/matswuuu-vpn-app-$env:TAG-x86_64-windows.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: app-windows-x86_64
-          path: dist/*.zip
+          path: dist/*
           if-no-files-found: error
 
   macos:
@@ -164,37 +177,24 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - run: |
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --locked -p vpn-app --bin matswuuu-vpn-app --target "$target"
-          done
-      - name: Package (unsigned .app)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: crates/vpn-app/package-lock.json
+      - run: npm ci
+        working-directory: crates/vpn-app
+      - run: scripts/fetch-cores.sh --target universal-apple-darwin
+      - name: Build (unsigned, ad-hoc signature)
+        working-directory: crates/vpn-app
+        # "-": ad-hoc signature, required to launch on Apple silicon.
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
+        run: npx tauri build --target universal-apple-darwin --bundles app
+      - name: Package
         run: |
-          version="${TAG#v}"
-          app="dist/matswuuu-vpn.app"
-          mkdir -p "$app/Contents/MacOS"
-          lipo -create -output "$app/Contents/MacOS/matswuuu-vpn-app" \
-            target/aarch64-apple-darwin/release/matswuuu-vpn-app \
-            target/x86_64-apple-darwin/release/matswuuu-vpn-app
-          cat > "$app/Contents/Info.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key><string>matswuuu-vpn</string>
-            <key>CFBundleDisplayName</key><string>matswuuu-vpn</string>
-            <key>CFBundleIdentifier</key><string>dev.matswuuu.vpn</string>
-            <key>CFBundleExecutable</key><string>matswuuu-vpn-app</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>$version</string>
-            <key>CFBundleVersion</key><string>$version</string>
-            <key>LSMinimumSystemVersion</key><string>11.0</string>
-            <key>NSHighResolutionCapable</key><true/>
-          </dict>
-          </plist>
-          EOF
-          # Ad-hoc signature: required to launch on Apple silicon.
-          codesign --force --deep --sign - "$app"
+          app="$(ls -d target/universal-apple-darwin/release/bundle/macos/*.app | head -1)"
+          mkdir -p dist
           ditto -c -k --keepParent "$app" "dist/matswuuu-vpn-app-$TAG-macos-universal.zip"
       - uses: actions/upload-artifact@v4
         with:
@@ -216,10 +216,15 @@ jobs:
           java-version: "17"
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-apk2
-        run: cargo install --locked cargo-apk2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: crates/vpn-app/package-lock.json
+      - run: npm ci
+        working-directory: crates/vpn-app
       - name: Release keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -236,13 +241,13 @@ jobs:
               -alias matswuuu-vpn -keyalg RSA -keysize 4096 -validity 10000 -dname 'CN=matswuuu-vpn'
           fi
           echo "::add-mask::$password"
-          echo "CARGO_APK_RELEASE_KEYSTORE=$keystore" >> "$GITHUB_ENV"
-          echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PASSWORD=$password" >> "$GITHUB_ENV"
       - name: Build APK
         run: |
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           scripts/build-apk.sh --all-targets | tee "$RUNNER_TEMP/build.log"
           apk="$(sed -n 's/^APK: //p' "$RUNNER_TEMP/build.log" | tail -1)"
-          [[ -f "$apk" ]] || apk="crates/vpn-app/$apk"   # the script runs cargo from there
           [[ -f "$apk" ]] || { echo "APK not found" >&2; exit 1; }
           mkdir -p dist
           cp "$apk" "dist/matswuuu-vpn-app-$TAG-android.apk"
@@ -263,21 +268,33 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
-      # Xcode keeps cargo's target dir under DerivedSources; this still caches the registry.
       - uses: Swatinem/rust-cache@v2
-      - run: brew install xcodegen
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: crates/vpn-app/package-lock.json
+      - run: npm ci
+        working-directory: crates/vpn-app
+      # The Xcode project isn't kept in git (gen/apple); generate it, then build it without
+      # signing. Its build phase compiles the Rust library through the Tauri CLI.
       - name: Build
-        working-directory: crates/vpn-app/ios
+        working-directory: crates/vpn-app
         run: |
-          xcodegen
-          xcodebuild -project "matswuuu-vpn.xcodeproj" -target MatswuuuVpn \
-            -configuration Release -sdk iphoneos ARCHS=arm64 \
+          npx tauri ios init --ci
+          # The Packet Tunnel extension "Connect" needs, with LibXray (XcodeGen is on the runner).
+          command -v xcodegen >/dev/null || brew install xcodegen
+          ../../scripts/ios-tunnel.sh
+          project="$(ls -d gen/apple/*.xcodeproj | head -1)"
+          scheme="$(basename "$project" .xcodeproj)_iOS"
+          xcodebuild -project "$project" -scheme "$scheme" -configuration release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build/ios ARCHS=arm64 \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             MARKETING_VERSION="${TAG#v}" CURRENT_PROJECT_VERSION="${TAG#v}" \
             build
       - name: Package (unsigned .ipa)
         run: |
-          app="$(find crates/vpn-app/ios/build -maxdepth 3 -type d -path '*Release-iphoneos/*.app' | head -1)"
+          app="$(find crates/vpn-app/build/ios -type d -path '*-iphoneos/*.app' | head -1)"
           [[ -d "$app" ]] || { echo "app bundle not found" >&2; exit 1; }
           mkdir -p dist/ipa/Payload
           cp -R "$app" dist/ipa/Payload/

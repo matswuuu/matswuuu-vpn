@@ -26,16 +26,42 @@ jobs:
         os: [ubuntu-22.04, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
-      - name: Linux GUI build dependencies
+      - name: Linux GUI build dependencies (Tauri, WebKitGTK)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev \
-            libfreetype-dev libxkbcommon-dev libwayland-dev libgl-dev libudev-dev \
-            libinput-dev libgbm-dev libdrm-dev
+          sudo apt-get install -y --no-install-recommends pkg-config build-essential \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev libxdo-dev
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      # Debug builds load the UI from the dev server, so the frontend isn't needed here.
       - run: cargo build --locked --workspace
+      # The lints themselves are configured in the workspace Cargo.toml.
+      - name: Lint
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         if: runner.os == 'Linux'
         run: cargo test --locked --workspace
+
+  frontend:
+    name: Frontend (crates/vpn-app)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: crates/vpn-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: crates/vpn-app/package-lock.json
+      - run: npm ci
+      # Type-checks and builds the React UI.
+      - run: npm run build

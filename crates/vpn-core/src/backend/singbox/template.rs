@@ -2,57 +2,26 @@
 //! be placeholders (see [`PLACEHOLDERS`](crate::backend::template::PLACEHOLDERS)) that `install`
 //! replaces with fresh random values.
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-use crate::backend::template::{self, UserLayout};
-use crate::error::BackendError;
+use crate::backend::template::{json_server_settings, UserLayout};
 
 /// Protocol users have a `name`; socks/http/mixed inbound users a `username`.
-const USERS: UserLayout = UserLayout {
+pub(super) const USERS: UserLayout = UserLayout {
     users: "/users",
     names: &["name", "username"],
 };
 
-/// Server settings for `SingBoxBackend::install`: a complete sing-box server `config.json`,
-/// optionally containing placeholders.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct SingBoxServerSettings {
-    config: Value,
-}
-
-impl SingBoxServerSettings {
-    pub fn from_value(config: Value) -> Self {
-        Self { config }
-    }
-
-    pub fn from_json(bytes: &[u8]) -> Result<Self, BackendError> {
-        serde_json::from_slice(bytes)
-            .map(Self::from_value)
-            .map_err(|e| BackendError::Config(format!("sing-box settings: {e}")))
-    }
-
-    pub fn config(&self) -> &Value {
-        &self.config
-    }
-
-    /// Structural checks that don't need the server; sing-box itself validates the rest
-    /// (`sing-box check`) before the config goes live.
-    pub fn validate(&self) -> Result<(), BackendError> {
-        template::validate(&self.config, "sing-box")
-    }
-
-    /// The config with every placeholder replaced, reusing values from `previous` for inbounds
-    /// with the same tag (users matched by `name`, or `username` for socks/http/mixed).
-    pub(crate) fn resolve(&self, previous: Option<&Value>) -> Result<Value, BackendError> {
-        template::resolve(&self.config, previous, USERS)
-    }
-}
+json_server_settings!(
+    /// Server settings for `SingBoxBackend::install`: a complete sing-box server
+    /// `config.json`, optionally containing placeholders. sing-box itself checks the config
+    /// (`sing-box check`) before it goes live.
+    SingBoxServerSettings,
+    "sing-box",
+    USERS
+);
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     use super::*;
     use crate::backend::template::{RANDOM_BASE64_16, RANDOM_REALITY_PRIVATE_KEY};

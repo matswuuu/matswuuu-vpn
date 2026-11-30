@@ -28,42 +28,27 @@ pub struct SshLogin<'a> {
 }
 
 /// Why a connection could not be set up.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectError {
     /// First connection to `endpoint`: the user has to decide whether to trust the key.
+    #[error("{endpoint}: unknown host key {fingerprint}")]
     UnknownHostKey {
         endpoint: String,
         fingerprint: String,
     },
     /// The server presented a different key than the one trusted before.
+    #[error(
+        "{endpoint}: HOST KEY CHANGED (trusted {expected}, server sent {actual}). \
+         This can mean someone is intercepting the connection. If the server was \
+         reinstalled, forget its host key in the server settings."
+    )]
     HostKeyChanged {
         endpoint: String,
         expected: String,
         actual: String,
     },
+    #[error("{0}")]
     Other(String),
-}
-
-impl std::fmt::Display for ConnectError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownHostKey {
-                endpoint,
-                fingerprint,
-            } => write!(f, "{endpoint}: unknown host key {fingerprint}"),
-            Self::HostKeyChanged {
-                endpoint,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "{endpoint}: HOST KEY CHANGED (trusted {expected}, server sent {actual}). \
-                 This can mean someone is intercepting the connection. If the server was \
-                 reinstalled, forget its host key in the server settings."
-            ),
-            Self::Other(msg) => f.write_str(msg),
-        }
-    }
 }
 
 /// SHA-256 fingerprint as OpenSSH prints it (`SHA256:...`).

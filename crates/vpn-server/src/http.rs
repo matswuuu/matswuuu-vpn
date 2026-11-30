@@ -16,17 +16,17 @@ use base64::Engine;
 use serde::Deserialize;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use vpn_api::runner::ssh_client::ConnectError;
-use vpn_api::{AddUserRequest, ConnectorSettings, ConnectorSide, InstallRequest, Link, Protocol};
+use vpn_api::{AddUserRequest, ConnectorSettings, ConnectorSide, Link, Protocol};
 
 use crate::api::{
     codes, valid_user_name, Account, AccountSpec, CheckResult, ConnectorResult, ConnectorSpec,
     ErrorBody, HostKey, InstallSpec, Me, NewAccount, NewKey, NewProtocolUser, Node, NodeKind,
     NodeProtocol, NodeSpec, ProtocolUser, RemoveByName, ServerInfo, API_PREFIX,
-    SUBSCRIPTION_PREFIX,
+    SUBSCRIPTION_PREFIX, USER_NAME_CHARS,
 };
 use crate::nodes::{self, Connector, NodeConn, NodeError};
 use crate::secrets;
-use crate::state::{AccountRecord, NodeRecord, State};
+use crate::state::{self, AccountRecord, NodeRecord, State};
 
 /// An API error: a status and an [`ErrorBody`].
 #[derive(Debug)]
@@ -106,9 +106,7 @@ impl ApiErr {
         err.body.fingerprint = fingerprint;
         err
     }
-}
 
-impl ApiErr {
     /// What a non-admin may see of a node error: not how the node is reached.
     fn for_caller(self, admin: bool) -> Self {
         let node_error = [
@@ -139,6 +137,37 @@ impl IntoResponse for ApiErr {
 }
 
 type ApiResult<T> = Result<T, ApiErr>;
+
+trait OrNotFound<T> {
+    /// The value, or a 404 saying `what` was not found.
+    fn or_404(self, what: &str) -> ApiResult<T>;
+}
+
+impl<T> OrNotFound<T> for Option<T> {
+    fn or_404(self, what: &str) -> ApiResult<T> {
+        self.ok_or_else(|| ApiErr::not_found(what))
+    }
+}
+
+fn protocol_of(node: &NodeRecord, id: &str) -> ApiResult<NodeProtocol> {
+    node.protocol(id).cloned().or_404("protocol")
+}
+
+/// `s` trimmed, or `None` if nothing is left.
+fn trimmed(s: Option<String>) -> Option<String> {
+    state::trimmed(s.as_deref()).map(str::to_string)
+}
+
+/// Refuse a name [`valid_user_name`] rejects; `what` names it in the message.
+fn check_name(what: &str, name: &str) -> ApiResult<()> {
+    if valid_user_name(name) {
+        Ok(())
+    } else {
+        Err(ApiErr::bad_request(format!(
+            "{what} names use {USER_NAME_CHARS}"
+        )))
+    }
+}
 
 struct Loaded {
     state: State,
@@ -238,9 +267,37 @@ impl Server {
     }
 
     async fn node_record(&self, id: &str) -> ApiResult<NodeRecord> {
-        self.read(|s| s.node(id).cloned())
-            .await?
-            .ok_or_else(|| ApiErr::not_found("node"))
+        self.read(|s| s.node(id).cloned()).await?.or_404("node")
+    }
+
+    /// Lock node `id`, then read it: what operations on one node start with.
+    async fn locked_node(&self, id: &str) -> ApiResult<(OwnedMutexGuard<()>, NodeRecord)> {
+        let guard = self.lock_node(id).await;
+        Ok((guard, self.node_record(id).await?))
+    }
+
+    /// Connect to `node`, run `op` and close the connection, whatever `op` returned.
+    async fn with_conn<T>(
+        &self,
+        node: &NodeRecord,
+        op: impl AsyncFnOnce(&NodeConn) -> ApiResult<T>,
+    ) -> ApiResult<T> {
+        let conn = self.connect(node).await?;
+        let result = op(&conn).await;
+        conn.close().await;
+        result
+    }
+
+    /// [`with_conn`](Self::with_conn) for one operation on the node.
+    async fn on_node<T>(
+        &self,
+        node: &NodeRecord,
+        op: impl AsyncFnOnce(&NodeConn) -> Result<T, NodeError>,
+    ) -> ApiResult<T> {
+        self.with_conn(node, async |conn| {
+            op(conn).await.map_err(|e| ApiErr::node(node, e))
+        })
+        .await
     }
 
     /// Remove `users` from their nodes, forgetting each one that is gone. Stops at the first
@@ -258,32 +315,44 @@ impl Server {
                 continue;
             };
             let _guard = self.lock_node(&node.id).await;
-            let conn = self.connect(&node).await?;
-            let mut result = Ok(());
-            for user in &users {
-                let Some(protocol) = node.protocol(&user.protocol) else {
-                    continue;
-                };
-                if let Err(e) = nodes::remove_user(&conn, &node, protocol, &user.name).await {
-                    result = Err(ApiErr::node(&node, e));
-                    break;
-                }
-                let id = user.id.clone();
-                if let Err(e) = self
-                    .mutate(|s| {
-                        s.users.retain(|u| u.id != id);
+            self.with_conn(&node, async |conn| {
+                for user in &users {
+                    let Some(protocol) = node.protocol(&user.protocol) else {
+                        continue;
+                    };
+                    nodes::remove_user(conn, &node, protocol, &user.name)
+                        .await
+                        .map_err(|e| ApiErr::node(&node, e))?;
+                    self.mutate(|s| {
+                        s.users.retain(|u| u.id != user.id);
                         Ok(())
                     })
-                    .await
-                {
-                    result = Err(e);
-                    break;
+                    .await?;
                 }
-            }
-            conn.close().await;
-            result?;
+                Ok(())
+            })
+            .await?;
         }
         Ok(())
+    }
+
+    /// Revoke `users`, then run `finish` on the state. It either completes the change, or
+    /// returns the subscriptions added meanwhile: those are revoked in the next round.
+    async fn revoke_then<T>(
+        &self,
+        mut users: Vec<ProtocolUser>,
+        mut finish: impl FnMut(&mut State) -> ApiResult<Result<T, Vec<ProtocolUser>>>,
+    ) -> ApiResult<T> {
+        for _ in 0..REVOKE_ROUNDS {
+            self.revoke(users).await?;
+            match self.mutate(&mut finish).await? {
+                Ok(done) => return Ok(done),
+                Err(remaining) => users = remaining,
+            }
+        }
+        Err(ApiErr::conflict(
+            "the account keeps getting new subscriptions; try again",
+        ))
     }
 }
 
@@ -391,16 +460,14 @@ async fn subscription(
         .read(|st| {
             let account = st.account_by_token(&token)?;
             let links: Vec<String> = st
-                .users
-                .iter()
-                .filter(|u| u.account.as_deref() == Some(account.id.as_str()))
+                .users_of(&account.id)
                 .filter(|u| account.can_use(&u.node))
                 .map(ProtocolUser::link)
                 .collect();
             Some((account.name.clone(), links))
         })
         .await?
-        .ok_or_else(|| ApiErr::not_found("subscription"))?;
+        .or_404("subscription")?;
     let title = format!("base64:{}", STANDARD.encode(format!("vpn-server: {name}")));
     let mut response = STANDARD.encode(links.join("\n")).into_response();
     let headers = response.headers_mut();
@@ -429,10 +496,6 @@ async fn list_nodes(AxState(s): AxState<Shared>, Caller(c): Caller) -> ApiResult
         })
         .await?;
     Ok(Json(nodes))
-}
-
-fn trimmed(s: Option<String>) -> Option<String> {
-    s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// Check `spec`; `stored` is the auth kept when the spec has none.
@@ -526,7 +589,7 @@ async fn update_node(
     caller.admin()?;
     let view = s
         .mutate(|st| {
-            let node = st.node_mut(&id).ok_or_else(|| ApiErr::not_found("node"))?;
+            let node = st.node_mut(&id).or_404("node")?;
             check_node_spec(&spec, node.auth.as_ref())?;
             apply_node_spec(node, spec);
             Ok(node.view(true))
@@ -543,7 +606,7 @@ async fn delete_node(
 ) -> ApiResult<StatusCode> {
     caller.admin()?;
     s.mutate(|st| {
-        st.node(&id).ok_or_else(|| ApiErr::not_found("node"))?;
+        st.node(&id).or_404("node")?;
         st.remove_node(&id);
         Ok(())
     })
@@ -557,12 +620,10 @@ async fn check_node(
     Path(id): Path<String>,
 ) -> ApiResult<Json<CheckResult>> {
     caller.admin()?;
-    let _guard = s.lock_node(&id).await;
-    let node = s.node_record(&id).await?;
-    let conn = s.connect(&node).await?;
-    let result = nodes::check(&conn).await;
-    conn.close().await;
-    let info = result.map_err(|e| ApiErr::node(&node, e))?;
+    let (_guard, node) = s.locked_node(&id).await?;
+    let info = s
+        .on_node(&node, async |conn| nodes::check(conn).await)
+        .await?;
     Ok(Json(CheckResult { info }))
 }
 
@@ -581,7 +642,7 @@ async fn set_host_key(
     }
     let view = s
         .mutate(|st| {
-            let node = st.node_mut(&id).ok_or_else(|| ApiErr::not_found("node"))?;
+            let node = st.node_mut(&id).or_404("node")?;
             node.host_key = fingerprint;
             Ok(node.view(true))
         })
@@ -591,13 +652,6 @@ async fn set_host_key(
 
 // ---- protocols ------------------------------------------------------------------------------
 
-fn protocol_of_install(request: &InstallRequest) -> Protocol {
-    match request {
-        InstallRequest::Xray { .. } => Protocol::Xray,
-        InstallRequest::SingBox { .. } => Protocol::SingBox,
-    }
-}
-
 async fn install(
     AxState(s): AxState<Shared>,
     caller: Caller,
@@ -605,7 +659,7 @@ async fn install(
     Json(spec): Json<InstallSpec>,
 ) -> ApiResult<Json<NodeProtocol>> {
     caller.admin()?;
-    let protocol = protocol_of_install(&spec.install);
+    let protocol = spec.install.protocol();
     let instance = trimmed(spec.instance);
     let config_path = trimmed(spec.config_path);
     if let Some(instance) = &instance {
@@ -618,32 +672,43 @@ async fn install(
     if config_path.as_deref().is_some_and(|p| !p.starts_with('/')) {
         return Err(ApiErr::bad_request("config path must be absolute"));
     }
-    let _guard = s.lock_node(&id).await;
-    let node = s.node_record(&id).await?;
+    // awg-quick@<interface> only reads /etc/amnezia/amneziawg/<interface>.conf.
+    if protocol == Protocol::AmneziaWg {
+        if let Some(path) = &config_path {
+            let interface = path
+                .strip_prefix(vpn_api::amneziawg::CONFIG_DIR)
+                .and_then(|p| p.strip_prefix('/'))
+                .and_then(|p| p.strip_suffix(".conf"))
+                .filter(|i| vpn_api::Bound::validate(&vpn_api::LinuxInterface::new(*i)).is_ok());
+            if interface.is_none() {
+                return Err(ApiErr::bad_request(format!(
+                    "amneziawg config path must be {}/<interface>.conf",
+                    vpn_api::amneziawg::CONFIG_DIR
+                )));
+            }
+        }
+    }
+    let (_guard, node) = s.locked_node(&id).await?;
+    let new = NodeProtocol {
+        id: secrets::new_id(),
+        protocol,
+        instance,
+        config_path,
+    };
     let entry = node
         .protocols
         .iter()
-        .find(|p| p.protocol == protocol && p.instance == instance && p.config_path == config_path)
+        .find(|p| p.same_install(&new))
         .cloned()
-        .unwrap_or_else(|| NodeProtocol {
-            id: secrets::new_id(),
-            protocol,
-            instance,
-            config_path,
-        });
-    let conn = s.connect(&node).await?;
-    let result = nodes::install(&conn, &node, &entry, &spec.install).await;
-    conn.close().await;
-    result.map_err(|e| ApiErr::node(&node, e))?;
+        .unwrap_or(new);
+    s.on_node(&node, async |conn| {
+        nodes::install(conn, &node, &entry, &spec.install).await
+    })
+    .await?;
     let saved = entry.clone();
     s.mutate(|st| {
-        let node = st.node_mut(&id).ok_or_else(|| ApiErr::not_found("node"))?;
-        let same = |p: &NodeProtocol| {
-            p.id == saved.id
-                || (p.protocol == saved.protocol
-                    && p.instance == saved.instance
-                    && p.config_path == saved.config_path)
-        };
+        let node = st.node_mut(&id).or_404("node")?;
+        let same = |p: &NodeProtocol| p.id == saved.id || p.same_install(&saved);
         if !node.protocols.iter().any(same) {
             node.protocols.push(saved);
         }
@@ -661,7 +726,7 @@ async fn delete_protocol(
 ) -> ApiResult<StatusCode> {
     caller.admin()?;
     s.mutate(|st| {
-        let node = st.node_mut(&id).ok_or_else(|| ApiErr::not_found("node"))?;
+        let node = st.node_mut(&id).or_404("node")?;
         let before = node.protocols.len();
         node.protocols.retain(|p| p.id != pid);
         if node.protocols.len() == before {
@@ -683,24 +748,15 @@ async fn remove_by_name(
 ) -> ApiResult<StatusCode> {
     caller.admin()?;
     let name = body.name.trim().to_string();
-    if !valid_user_name(&name) {
-        return Err(ApiErr::bad_request(
-            "user names use letters, digits, '.', '_', '@' and '-'",
-        ));
-    }
-    let _guard = s.lock_node(&id).await;
-    let node = s.node_record(&id).await?;
-    let protocol = node
-        .protocol(&pid)
-        .cloned()
-        .ok_or_else(|| ApiErr::not_found("protocol"))?;
-    let conn = s.connect(&node).await?;
-    let result = nodes::remove_user(&conn, &node, &protocol, &name).await;
-    conn.close().await;
-    result.map_err(|e| ApiErr::node(&node, e))?;
+    check_name("user", &name)?;
+    let (_guard, node) = s.locked_node(&id).await?;
+    let protocol = protocol_of(&node, &pid)?;
+    s.on_node(&node, async |conn| {
+        nodes::remove_user(conn, &node, &protocol, &name).await
+    })
+    .await?;
     s.mutate(|st| {
-        st.users
-            .retain(|u| !(u.node == id && u.protocol == pid && u.name == name));
+        st.forget_user_named(&id, &pid, &name);
         Ok(())
     })
     .await?;
@@ -721,45 +777,24 @@ async fn install_connector(
     let settings = ConnectorSettings::from_json(spec.kind, &bytes)
         .map_err(|e| ApiErr::bad_request(e.to_string()))?;
     // Lock in a fixed order, so two connectors between the same nodes can't deadlock.
-    let mut ids = vec![spec.a.node.clone(), spec.b.node.clone()];
-    ids.sort();
-    ids.dedup();
     let mut guards = Vec::new();
-    for id in &ids {
+    for id in &sorted_unique(vec![spec.a.node.clone(), spec.b.node.clone()]) {
         guards.push(s.lock_node(id).await);
     }
-    let end = |node: NodeRecord, protocol: &str| {
-        let protocol = node
-            .protocol(protocol)
-            .cloned()
-            .ok_or_else(|| ApiErr::not_found("protocol"))?;
-        Ok::<_, ApiErr>((node, protocol))
-    };
-    let (a_node, a_protocol) = end(s.node_record(&spec.a.node).await?, &spec.a.protocol)?;
-    let (b_node, b_protocol) = end(s.node_record(&spec.b.node).await?, &spec.b.protocol)?;
+    let a_node = s.node_record(&spec.a.node).await?;
+    let a_protocol = protocol_of(&a_node, &spec.a.protocol)?;
+    let b_node = s.node_record(&spec.b.node).await?;
+    let b_protocol = protocol_of(&b_node, &spec.b.protocol)?;
     let same_node = a_node.id == b_node.id;
-    let link = if same_node {
-        Link::SameServer
-    } else {
-        Link::Remote {
-            b_host: b_node.link_host(),
-        }
-    };
     let connector = settings
-        .build(&link)
+        .build(&Link::new(same_node, || b_node.link_host()))
         .map_err(|e| ApiErr::bad_request(e.to_string()))?;
-    let steps = if same_node && a_protocol.id == b_protocol.id {
-        vec![(a_node, a_protocol, ConnectorSide::Both)]
-    } else {
-        vec![
-            (b_node, b_protocol, ConnectorSide::Inbound),
-            (a_node, a_protocol, ConnectorSide::Outbound),
-        ]
-    };
+    let same_instance = same_node && a_protocol.id == b_protocol.id;
+    let steps = vpn_api::connector_steps((a_node, a_protocol), (b_node, b_protocol), same_instance);
 
     let mut conns: Vec<(String, NodeConn)> = Vec::new();
     let mut result = Ok(Vec::new());
-    for (node, _, _) in &steps {
+    for ((node, _), _) in &steps {
         if conns.iter().any(|(id, _)| *id == node.id) {
             continue;
         }
@@ -772,7 +807,7 @@ async fn install_connector(
         }
     }
     if let Ok(done) = &mut result {
-        for (node, protocol, side) in &steps {
+        for ((node, protocol), side) in &steps {
             let conn = &conns
                 .iter()
                 .find(|(id, _)| *id == node.id)
@@ -782,12 +817,12 @@ async fn install_connector(
                 result = Err(ApiErr::node(node, e));
                 break;
             }
-            let side = match side {
-                ConnectorSide::Inbound => "inbound",
-                ConnectorSide::Outbound => "outbound",
-                ConnectorSide::Both => "both sides",
-            };
-            done.push(format!("{side} on {} ({})", node.name, protocol.label()));
+            done.push(format!(
+                "{} on {} ({})",
+                side_text(*side),
+                node.name,
+                protocol.label()
+            ));
         }
     }
     for (_, conn) in conns {
@@ -798,6 +833,15 @@ async fn install_connector(
         id: connector.id.clone(),
         steps: result?,
     }))
+}
+
+/// How a connector step reports `side`.
+fn side_text(side: ConnectorSide) -> &'static str {
+    match side {
+        ConnectorSide::Inbound => "inbound",
+        ConnectorSide::Outbound => "outbound",
+        ConnectorSide::Both => "both sides",
+    }
 }
 
 // ---- protocol users -------------------------------------------------------------------------
@@ -817,13 +861,9 @@ async fn list_users(
         .read(|st| {
             st.users
                 .iter()
-                .filter(|u| c.admin || u.account.as_deref() == Some(c.id.as_str()))
+                .filter(|u| c.admin || u.owned_by(&c.id))
                 .filter(|u| q.node.as_ref().is_none_or(|n| *n == u.node))
-                .filter(|u| {
-                    q.account
-                        .as_ref()
-                        .is_none_or(|a| u.account.as_deref() == Some(a.as_str()))
-                })
+                .filter(|u| q.account.as_ref().is_none_or(|a| u.owned_by(a)))
                 .cloned()
                 .collect()
         })
@@ -845,25 +885,18 @@ async fn add_user(
     // Everything below runs under the node lock, so it sees what other operations on the
     // node did.
     let _guard = s.lock_node(&node).await;
-    let (node, owner, taken_by) = s
+    let (node, owner) = s
         .read(|st| {
-            let node = st
-                .node(&node)
-                .cloned()
-                .ok_or_else(|| ApiErr::not_found("node"))?;
+            let node = st.node(&node).cloned().or_404("node")?;
             let owner = match account {
-                Some(id) if c.admin => Some(
-                    st.account(&id)
-                        .cloned()
-                        .ok_or_else(|| ApiErr::not_found("account"))?,
-                ),
+                Some(id) if c.admin => Some(st.account(&id).cloned().or_404("account")?),
                 Some(id) if id != c.id => {
                     return Err(ApiErr::forbidden("you can only add your own subscriptions"))
                 }
                 _ if c.admin => None,
                 _ => Some(c.clone()),
             };
-            Ok((node, owner, st.clone()))
+            Ok((node, owner))
         })
         .await??;
     if let Some(owner) = &owner {
@@ -878,51 +911,33 @@ async fn add_user(
             });
         }
     }
-    let protocol = node
-        .protocol(&protocol)
-        .cloned()
-        .ok_or_else(|| ApiErr::not_found("protocol"))?;
-    // Non-admins get the defaults (first user inbound, no level, ...); only the remark is
-    // theirs to choose.
-    let (request_protocol, name) = match &mut request {
-        AddUserRequest::Xray { user, options } => {
-            if !c.admin {
-                *options = vpn_api::XrayClientOptions {
-                    remark: options.remark.take(),
-                    ..Default::default()
-                };
-            }
-            (Protocol::Xray, user)
-        }
-        AddUserRequest::SingBox { user, options } => {
-            if !c.admin {
-                *options = vpn_api::singbox::SingBoxClientOptions {
-                    remark: options.remark.take(),
-                    ..Default::default()
-                };
-            }
-            (Protocol::SingBox, user)
-        }
-    };
-    if request_protocol != protocol.protocol {
+    let protocol = protocol_of(&node, &protocol)?;
+    if !c.admin {
+        reset_options(&mut request);
+    }
+    if request.protocol() != protocol.protocol {
         return Err(ApiErr::bad_request(format!(
-            "the request is for {request_protocol:?} but the protocol is {}",
+            "the request is for {} but the protocol is {}",
+            request.protocol(),
             protocol.label()
         )));
     }
+    let name = request.user_mut();
     *name = name.trim().to_string();
     if let Some(owner) = owner.as_ref().filter(|_| !c.admin || name.is_empty()) {
         *name = owner.name.clone();
     }
-    if !valid_user_name(name) {
-        return Err(ApiErr::bad_request(
-            "user names use letters, digits, '.', '_', '@' and '-'",
-        ));
-    }
+    check_name("user", name)?;
     let name = name.clone();
     let owner_id = owner.map(|o| o.id);
-    if let Some(existing) = taken_by.user_named(&node.id, &protocol.id, &name) {
-        if !c.admin && existing.account != owner_id {
+    let taken_by = s
+        .read(|st| {
+            st.user_named(&node.id, &protocol.id, &name)
+                .map(|u| u.account.clone())
+        })
+        .await?;
+    if let Some(existing_owner) = taken_by {
+        if !c.admin && existing_owner != owner_id {
             return Err(ApiErr::conflict(format!(
                 "{name:?} on {} is someone else's user",
                 protocol.label()
@@ -930,58 +945,77 @@ async fn add_user(
         }
     }
 
-    let conn = s.connect(&node).await.map_err(|e| e.for_caller(c.admin))?;
-    let config = match nodes::add_user(&conn, &node, &protocol, &request).await {
-        Ok(config) => config,
-        Err(e) => {
-            conn.close().await;
-            return Err(ApiErr::node(&node, e).for_caller(c.admin));
-        }
-    };
-    let user = ProtocolUser {
-        id: secrets::new_id(),
-        node: node.id.clone(),
-        protocol: protocol.id.clone(),
-        name,
-        account: owner_id,
-        config,
-    };
-    let saved = user.clone();
-    let recorded = s
-        .mutate(|st| {
-            if st
-                .node(&saved.node)
-                .and_then(|n| n.protocol(&saved.protocol))
-                .is_none()
-            {
-                return Err(ApiErr::conflict(
-                    "the node or protocol was removed meanwhile",
-                ));
-            }
-            // The owner may have been deleted or lost access while the node was busy.
-            if let Some(owner) = &saved.account {
-                if !st.account(owner).is_some_and(|a| a.can_use(&saved.node)) {
-                    return Err(ApiErr::conflict(
-                        "the account was deleted or lost access to the node meanwhile",
-                    ));
+    let user = s
+        .with_conn(&node, async |conn| {
+            let config = nodes::add_user(conn, &node, &protocol, &request)
+                .await
+                .map_err(|e| ApiErr::node(&node, e))?;
+            let user = ProtocolUser {
+                id: secrets::new_id(),
+                node: node.id.clone(),
+                protocol: protocol.id.clone(),
+                name,
+                account: owner_id,
+                config,
+            };
+            let recorded = s.mutate(|st| record_new_user(st, user.clone())).await;
+            if recorded.is_err() {
+                // Take the credential back off the node: nobody may hold it.
+                if let Err(e) = nodes::remove_user(conn, &node, &protocol, &user.name).await {
+                    eprintln!(
+                        "vpn-server: could not remove {:?} from node {:?} again: {e}",
+                        user.name, node.name
+                    );
                 }
             }
-            st.record_user(saved);
-            Ok(())
+            recorded.map(|()| user)
         })
-        .await;
-    if recorded.is_err() {
-        // Take the credential back off the node: nobody may hold it.
-        if let Err(e) = nodes::remove_user(&conn, &node, &protocol, &user.name).await {
-            eprintln!(
-                "vpn-server: could not remove {:?} from node {:?} again: {e}",
-                user.name, node.name
-            );
+        .await
+        .map_err(|e| e.for_caller(c.admin))?;
+    Ok(Json(user))
+}
+
+/// Non-admins get the defaults (first user inbound, no level, ...); only the remark is theirs
+/// to choose.
+fn reset_options(request: &mut AddUserRequest) {
+    match request {
+        AddUserRequest::Xray { options, .. } => {
+            *options = vpn_api::XrayClientOptions {
+                remark: options.remark.take(),
+                ..Default::default()
+            };
+        }
+        AddUserRequest::SingBox { options, .. } => {
+            *options = vpn_api::singbox::SingBoxClientOptions {
+                remark: options.remark.take(),
+                ..Default::default()
+            };
+        }
+        AddUserRequest::AmneziaWg { options, .. } => *options = Default::default(),
+    }
+}
+
+/// Record `user`, just added to its node, unless its node or protocol is gone by now.
+fn record_new_user(st: &mut State, user: ProtocolUser) -> ApiResult<()> {
+    if st
+        .node(&user.node)
+        .and_then(|n| n.protocol(&user.protocol))
+        .is_none()
+    {
+        return Err(ApiErr::conflict(
+            "the node or protocol was removed meanwhile",
+        ));
+    }
+    // The owner may have been deleted or lost access while the node was busy.
+    if let Some(owner) = &user.account {
+        if !st.account(owner).is_some_and(|a| a.can_use(&user.node)) {
+            return Err(ApiErr::conflict(
+                "the account was deleted or lost access to the node meanwhile",
+            ));
         }
     }
-    conn.close().await;
-    recorded?;
-    Ok(Json(user))
+    st.record_user(user);
+    Ok(())
 }
 
 async fn delete_user(
@@ -992,8 +1026,8 @@ async fn delete_user(
     let user = s
         .read(|st| st.user(&id).cloned())
         .await?
-        .filter(|u| c.admin || u.account.as_deref() == Some(c.id.as_str()))
-        .ok_or_else(|| ApiErr::not_found("user"))?;
+        .filter(|u| c.admin || u.owned_by(&c.id))
+        .or_404("user")?;
     s.revoke(vec![user])
         .await
         .map_err(|e| e.for_caller(c.admin))?;
@@ -1015,11 +1049,7 @@ async fn list_accounts(
 
 /// Check `spec` for account `id` (`None` for a new one) against `st`.
 fn check_account_spec(st: &State, id: Option<&str>, spec: &AccountSpec) -> ApiResult<()> {
-    if !valid_user_name(spec.name.trim()) {
-        return Err(ApiErr::bad_request(
-            "account names use letters, digits, '.', '_', '@' and '-'",
-        ));
-    }
+    check_name("account", spec.name.trim())?;
     if st
         .account_by_name(spec.name.trim())
         .is_some_and(|a| Some(a.id.as_str()) != id)
@@ -1035,10 +1065,22 @@ fn check_account_spec(st: &State, id: Option<&str>, spec: &AccountSpec) -> ApiRe
     Ok(())
 }
 
-fn dedup(mut nodes: Vec<String>) -> Vec<String> {
-    nodes.sort();
-    nodes.dedup();
-    nodes
+/// Refuse to leave the server without an admin. `spec` is what `account` changes to, `None`
+/// when it is deleted.
+fn keep_an_admin(st: &State, account: &AccountRecord, spec: Option<&AccountSpec>) -> ApiResult<()> {
+    if !account.admin || spec.is_some_and(|s| s.admin) || st.admins() != 1 {
+        return Ok(());
+    }
+    Err(ApiErr::conflict(match spec {
+        Some(_) => "the last admin must stay an admin",
+        None => "the last admin can't be deleted",
+    }))
+}
+
+fn sorted_unique(mut ids: Vec<String>) -> Vec<String> {
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 async fn create_account(
@@ -1047,7 +1089,8 @@ async fn create_account(
     Json(spec): Json<AccountSpec>,
 ) -> ApiResult<(StatusCode, Json<NewAccount>)> {
     caller.admin()?;
-    let (record, key) = AccountRecord::new(spec.name.trim(), spec.admin, dedup(spec.nodes.clone()));
+    let nodes = sorted_unique(spec.nodes.clone());
+    let (record, key) = AccountRecord::new(spec.name.trim(), spec.admin, nodes);
     let account = s.account_view(&record);
     s.mutate(|st| {
         check_account_spec(st, None, &spec)?;
@@ -1066,51 +1109,31 @@ async fn update_account(
     Json(spec): Json<AccountSpec>,
 ) -> ApiResult<Json<Account>> {
     caller.admin()?;
-    let nodes = dedup(spec.nodes.clone());
-    let lost: Vec<ProtocolUser> = s
+    let nodes = sorted_unique(spec.nodes.clone());
+    let lost = s
         .read(|st| {
-            let account = st
-                .account(&id)
-                .ok_or_else(|| ApiErr::not_found("account"))?;
+            let account = st.account(&id).or_404("account")?;
             check_account_spec(st, Some(&id), &spec)?;
-            if account.admin && !spec.admin && st.admins() == 1 {
-                return Err(ApiErr::conflict("the last admin must stay an admin"));
-            }
+            keep_an_admin(st, account, Some(&spec))?;
             Ok(owned_outside(st, &id, &spec, &nodes))
         })
         .await??;
-    let mut lost = lost;
-    // Subscriptions added while revoking come back from the final check: revoke them too.
-    for _ in 0..REVOKE_ROUNDS {
-        s.revoke(lost).await?;
-        let applied = s
-            .mutate(|st| {
-                check_account_spec(st, Some(&id), &spec)?;
-                let remaining = owned_outside(st, &id, &spec, &nodes);
-                if !remaining.is_empty() {
-                    return Ok(Err(remaining));
-                }
-                let admins = st.admins();
-                let account = st
-                    .account_mut(&id)
-                    .ok_or_else(|| ApiErr::not_found("account"))?;
-                if account.admin && !spec.admin && admins == 1 {
-                    return Err(ApiErr::conflict("the last admin must stay an admin"));
-                }
-                account.name = spec.name.trim().to_string();
-                account.admin = spec.admin;
-                account.nodes = nodes.clone();
-                Ok(Ok(account.clone()))
-            })
-            .await?;
-        match applied {
-            Ok(view) => return Ok(Json(s.account_view(&view))),
-            Err(remaining) => lost = remaining,
-        }
-    }
-    Err(ApiErr::conflict(
-        "the account keeps getting new subscriptions; try again",
-    ))
+    let account = s
+        .revoke_then(lost, |st| {
+            check_account_spec(st, Some(&id), &spec)?;
+            let remaining = owned_outside(st, &id, &spec, &nodes);
+            if !remaining.is_empty() {
+                return Ok(Err(remaining));
+            }
+            keep_an_admin(st, st.account(&id).or_404("account")?, Some(&spec))?;
+            let account = st.account_mut(&id).or_404("account")?;
+            account.name = spec.name.trim().to_string();
+            account.admin = spec.admin;
+            account.nodes = nodes.clone();
+            Ok(Ok(account.clone()))
+        })
+        .await?;
+    Ok(Json(s.account_view(&account)))
 }
 
 /// How often account changes revoke subscriptions added meanwhile before giving up.
@@ -1119,9 +1142,7 @@ const REVOKE_ROUNDS: usize = 5;
 /// Subscriptions of account `id` on nodes outside `nodes` (none if `spec` makes the account
 /// an admin).
 fn owned_outside(st: &State, id: &str, spec: &AccountSpec, nodes: &[String]) -> Vec<ProtocolUser> {
-    st.users
-        .iter()
-        .filter(|u| u.account.as_deref() == Some(id))
+    st.users_of(id)
         .filter(|_| !spec.admin)
         .filter(|u| !nodes.contains(&u.node))
         .cloned()
@@ -1135,54 +1156,21 @@ async fn delete_account(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     caller.admin()?;
-    let subscriptions: Vec<ProtocolUser> = s
-        .read(|st| {
-            let account = st
-                .account(&id)
-                .ok_or_else(|| ApiErr::not_found("account"))?;
-            if account.admin && st.admins() == 1 {
-                return Err(ApiErr::conflict("the last admin can't be deleted"));
-            }
-            Ok(st
-                .users
-                .iter()
-                .filter(|u| u.account.as_deref() == Some(id.as_str()))
-                .cloned()
-                .collect())
-        })
-        .await??;
-    let mut subscriptions = subscriptions;
-    // Subscriptions added while revoking come back from the final check: revoke them too.
-    for _ in 0..REVOKE_ROUNDS {
-        s.revoke(subscriptions).await?;
-        let remaining = s
-            .mutate(|st| {
-                let account = st
-                    .account(&id)
-                    .ok_or_else(|| ApiErr::not_found("account"))?;
-                if account.admin && st.admins() == 1 {
-                    return Err(ApiErr::conflict("the last admin can't be deleted"));
-                }
-                let remaining: Vec<ProtocolUser> = st
-                    .users
-                    .iter()
-                    .filter(|u| u.account.as_deref() == Some(id.as_str()))
-                    .cloned()
-                    .collect();
-                if remaining.is_empty() {
-                    st.accounts.retain(|a| a.id != id);
-                }
-                Ok(remaining)
-            })
-            .await?;
-        if remaining.is_empty() {
-            return Ok(StatusCode::NO_CONTENT);
+    let subscriptions = |st: &State| {
+        keep_an_admin(st, st.account(&id).or_404("account")?, None)?;
+        Ok(st.users_of(&id).cloned().collect::<Vec<_>>())
+    };
+    let first = s.read(subscriptions).await??;
+    s.revoke_then(first, |st| {
+        let remaining = subscriptions(st)?;
+        if !remaining.is_empty() {
+            return Ok(Err(remaining));
         }
-        subscriptions = remaining;
-    }
-    Err(ApiErr::conflict(
-        "the account keeps getting new subscriptions; try again",
-    ))
+        st.accounts.retain(|a| a.id != id);
+        Ok(Ok(()))
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Issue a new API key; the old one stops working.
@@ -1195,10 +1183,7 @@ async fn new_key(
     let key = secrets::new_key();
     let hash = secrets::hash_key(&key);
     s.mutate(|st| {
-        let account = st
-            .account_mut(&id)
-            .ok_or_else(|| ApiErr::not_found("account"))?;
-        account.key_hash = hash;
+        st.account_mut(&id).or_404("account")?.key_hash = hash;
         Ok(())
     })
     .await?;
@@ -1214,9 +1199,7 @@ async fn new_subscription_token(
     caller.admin_or_self(&id)?;
     let account = s
         .mutate(|st| {
-            let account = st
-                .account_mut(&id)
-                .ok_or_else(|| ApiErr::not_found("account"))?;
+            let account = st.account_mut(&id).or_404("account")?;
             account.subscription_token = secrets::new_token();
             Ok(account.clone())
         })

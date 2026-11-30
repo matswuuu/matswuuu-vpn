@@ -10,8 +10,13 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::backend::{check_running, keys, validate_user, Connector, ConnectorSide, VpnBackend};
-use crate::error::BackendError;
+use crate::backend::inbound::{self, pick_short_id, resolve_flow};
+use crate::backend::service::{self, ConfigCheck, Package};
+use crate::backend::{
+    check_running, keys, validate_user, Connector, ConnectorSide, Protocol, VpnBackend,
+    DEFAULT_FINGERPRINT,
+};
+use crate::error::{config_err, BackendError};
 use crate::runner::{CommandRunner, SystemRunner};
 
 pub use client::{ClientSecurity, XrayClientConfig};
@@ -19,6 +24,7 @@ pub use settings::{
     Flow, InboundProtocol, InboundSettings, RealitySettings, Security, TlsSettings, Transport,
     XHttpMode, XrayClientOptions, VISION_FLOW,
 };
+use template::USERS;
 pub use template::{
     resolve_placeholder, XrayServerSettings, PLACEHOLDERS, RANDOM_BASE64_16, RANDOM_BASE64_32,
     RANDOM_HEX, RANDOM_PASSWORD, RANDOM_PATH, RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID,
@@ -27,10 +33,14 @@ pub use template::{
 
 pub const DEFAULT_CONFIG_PATH: &str = "/usr/local/etc/xray/config.json";
 const CONFIG_DIR: &str = "/usr/local/etc/xray";
-const SERVICE: &str = "xray";
-const DEFAULT_FINGERPRINT: &str = "chrome";
-/// Installs curl if a fresh server lacks it, then runs the official XTLS installer.
-const INSTALL_SCRIPT: &str = include_str!("../../../resources/xray/install.sh");
+/// Backend name, also the name of the binary and of the default systemd unit.
+const NAME: &str = Protocol::Xray.name();
+const PACKAGE: Package = Package {
+    name: NAME,
+    check: "command -v xray",
+    // Installs curl if a fresh server lacks it, then runs the official XTLS installer.
+    install_script: include_str!("../../../resources/xray/install.sh"),
+};
 
 /// Config file of xray instance `name`: what the installer's `xray@<name>` service runs.
 pub fn instance_config_path(name: &str) -> PathBuf {
@@ -50,17 +60,11 @@ fn sibling(path: &Path, name: &str) -> PathBuf {
 /// Name of a second (third, ...) xray instance on one server, run as `xray@<name>`.
 pub fn validate_instance(name: &str) -> Result<(), BackendError> {
     // No dots: `<name>.json` must not collide with temp files like `config.tmp.json`.
-    let ok = !name.is_empty()
-        && name.len() <= 32
-        && name != "config"
-        && !name.starts_with('-')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    let ok = super::is_name(name, 32, &['_', '-']) && name != "config" && !name.starts_with('-');
     if ok {
         Ok(())
     } else {
-        Err(BackendError::Config(format!(
+        Err(config_err(format!(
             "invalid xray instance name {name:?}: use letters, digits, '_' and '-' (not \"config\")"
         )))
     }
@@ -90,7 +94,7 @@ impl<R: CommandRunner> XrayBackend<R> {
         Self {
             runner,
             config_path: config_path.into(),
-            service: SERVICE.to_string(),
+            service: NAME.to_string(),
             server_host: server_host.into(),
             lock: tokio::sync::Mutex::new(()),
         }
@@ -107,65 +111,24 @@ impl<R: CommandRunner> XrayBackend<R> {
         validate_instance(instance)?;
         let path = config_path.unwrap_or_else(|| instance_config_path(instance));
         let mut backend = Self::with_runner(runner, path, server_host);
-        backend.service = format!("{SERVICE}@{instance}");
+        backend.service = format!("{NAME}@{instance}");
         Ok(backend)
     }
 
-    async fn is_installed(&self) -> Result<bool, BackendError> {
-        let args = ["-c", "command -v xray"].map(str::to_string);
-        Ok(self.runner.run("sh", &args).await?.success())
-    }
-
-    async fn ensure_installed(&self) -> Result<(), BackendError> {
-        if self.is_installed().await? {
-            Ok(())
-        } else {
-            Err(BackendError::NotInstalled { backend: "xray" })
-        }
-    }
-
-    async fn install_binary(&self) -> Result<(), BackendError> {
-        if self.is_installed().await? {
-            return Ok(());
-        }
-        let out = self
-            .runner
-            .run("bash", &["-c".to_string(), INSTALL_SCRIPT.to_string()])
-            .await?;
-        if out.success() {
-            Ok(())
-        } else {
-            Err(BackendError::CommandFailed {
-                program: "xray-install".to_string(),
-                code: Some(out.status),
-                stderr: out.error_text(),
-            })
-        }
-    }
-
     async fn read_config(&self) -> Result<Value, BackendError> {
-        self.read_config_if_exists().await?.ok_or_else(|| {
-            BackendError::Config(format!(
-                "xray config {} not found; run install first",
-                self.config_path.display()
-            ))
-        })
+        self.read_config_if_exists()
+            .await?
+            .ok_or_else(|| service::config_not_found(NAME, &self.config_path))
     }
 
     async fn read_config_if_exists(&self) -> Result<Option<Value>, BackendError> {
-        match self.runner.read_file(&self.config_path).await? {
-            Some(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| BackendError::Config(format!("xray config: {e}"))),
-            None => Ok(None),
-        }
+        service::read_json_config(&self.runner, &self.config_path, NAME).await
     }
 
     /// Write `value` to a temp file, check it with `xray run -test`, then move it into place
     /// and restart the service. A config xray rejects never replaces the live one.
     async fn apply_config(&self, value: &Value) -> Result<(), BackendError> {
-        let data =
-            serde_json::to_vec_pretty(value).map_err(|e| BackendError::Config(e.to_string()))?;
+        let data = serde_json::to_vec_pretty(value).map_err(|e| config_err(e.to_string()))?;
         let target = self.runner.canonicalize(&self.config_path).await;
         // Keep a .json extension: xray picks the config format from it.
         let tmp = target.with_extension("tmp.json");
@@ -176,47 +139,18 @@ impl<R: CommandRunner> XrayBackend<R> {
         } else {
             sibling(&target, "config.json")
         };
-        self.runner.write_file(&tmp, &data, &perms_from).await?;
-        let result = self.test_and_commit(&tmp, &target).await;
-        if result.is_err() {
-            let _ = self.runner.remove_file(&tmp).await;
-        }
-        result?;
-        self.systemctl("restart").await?;
+        let check = ConfigCheck {
+            label: "xray run -test",
+            program: NAME,
+            args: ["run", "-test", "-config"]
+                .into_iter()
+                .map(str::to_string)
+                .chain([tmp.to_string_lossy().into_owned()])
+                .collect(),
+        };
+        service::replace_file(&self.runner, &target, &tmp, &data, &perms_from, Some(check)).await?;
+        service::systemctl(&self.runner, "restart", &self.service).await?;
         check_running(&self.runner, &self.service).await
-    }
-
-    async fn test_and_commit(&self, tmp: &Path, target: &Path) -> Result<(), BackendError> {
-        let args = ["run", "-test", "-config"]
-            .into_iter()
-            .map(str::to_string)
-            .chain([tmp.to_string_lossy().into_owned()])
-            .collect::<Vec<_>>();
-        let out = self.runner.run("xray", &args).await?;
-        if !out.success() {
-            return Err(BackendError::CommandFailed {
-                program: "xray run -test".to_string(),
-                code: Some(out.status),
-                stderr: out.error_text(),
-            });
-        }
-        self.runner.rename(tmp, target).await
-    }
-
-    async fn systemctl(&self, action: &str) -> Result<(), BackendError> {
-        let out = self
-            .runner
-            .run("systemctl", &[action.to_string(), self.service.clone()])
-            .await?;
-        if out.success() {
-            Ok(())
-        } else {
-            Err(BackendError::CommandFailed {
-                program: "systemctl".to_string(),
-                code: Some(out.status),
-                stderr: out.stderr,
-            })
-        }
     }
 
     fn client_config(
@@ -244,32 +178,30 @@ impl<R: CommandRunner> XrayBackend<R> {
             Security::Reality(reality) => {
                 let server_name = match &options.server_name {
                     Some(name) if !reality.server_names.contains(name) => {
-                        return Err(BackendError::Config(format!(
+                        return Err(config_err(format!(
                             "server name {name:?} is not in the inbound's reality serverNames"
                         )))
                     }
                     Some(name) => name.clone(),
-                    None => reality.server_names.first().cloned().ok_or_else(|| {
-                        BackendError::Config("reality inbound has no serverNames".into())
-                    })?,
+                    None => reality
+                        .server_names
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| config_err("reality inbound has no serverNames"))?,
                 };
-                let private_key = reality.private_key.as_deref().ok_or_else(|| {
-                    BackendError::Config("reality inbound has no privateKey".into())
-                })?;
-                let short_id = match &options.short_id {
-                    Some(id) if !reality.short_ids.contains(id) => {
-                        return Err(BackendError::Config(format!(
-                            "short id {id:?} is not in the inbound's reality shortIds"
-                        )))
-                    }
-                    Some(id) => Some(id.clone()),
-                    None => reality.short_ids.first().cloned(),
-                };
+                let private_key = reality
+                    .private_key
+                    .as_deref()
+                    .ok_or_else(|| config_err("reality inbound has no privateKey"))?;
                 ClientSecurity::Reality {
                     server_name,
                     fingerprint,
                     public_key: keys::reality_public_key(private_key)?,
-                    short_id,
+                    short_id: pick_short_id(
+                        options.short_id.as_ref(),
+                        &reality.short_ids,
+                        "shortIds",
+                    )?,
                 }
             }
         };
@@ -291,107 +223,34 @@ impl<R: CommandRunner> XrayBackend<R> {
     }
 }
 
+/// Whether clients can be added to `inbound`: a vless, vmess or trojan inbound.
+fn takes_clients(inbound: &Value) -> bool {
+    inbound
+        .get("protocol")
+        .and_then(Value::as_str)
+        .and_then(InboundProtocol::parse)
+        .is_some()
+}
+
 fn find_inbound(inbounds: &[Value], tag: Option<&str>) -> Result<usize, BackendError> {
     match tag {
-        Some(tag) => inbounds
-            .iter()
-            .position(|i| i.get("tag").and_then(Value::as_str) == Some(tag))
-            .ok_or_else(|| BackendError::Config(format!("inbound with tag {tag:?} not found"))),
+        Some(tag) => inbound::position_tagged(inbounds, tag),
         None => inbounds
             .iter()
-            .position(|i| {
-                i.get("protocol")
-                    .and_then(Value::as_str)
-                    .and_then(InboundProtocol::parse)
-                    .is_some()
-            })
-            .ok_or_else(|| BackendError::Config("no vless/vmess/trojan inbound in config".into())),
+            .position(takes_clients)
+            .ok_or_else(|| config_err("no vless/vmess/trojan inbound in config")),
     }
 }
 
-fn resolve_flow(
-    inbound: &InboundSettings,
-    requested: Option<Flow>,
-) -> Result<Option<&'static str>, BackendError> {
-    match requested {
-        Some(Flow::None) => Ok(None),
-        Some(Flow::Vision) if !inbound.supports_vision() => Err(BackendError::Config(format!(
-            "inbound {:?} does not support the vision flow (needs vless over tcp with tls/reality)",
-            inbound.tag
-        ))),
-        Some(Flow::Vision) => Ok(Some(VISION_FLOW)),
-        None => Ok(inbound.supports_vision().then_some(VISION_FLOW)),
-    }
-}
-
-/// Keep the users of inbounds whose tag and protocol are unchanged: old clients are appended
-/// unless the settings already list a client with the same email. The vision flow is dropped
-/// from clients of an inbound that no longer supports it.
+/// Keep the clients of inbounds whose tag and protocol are unchanged (see
+/// [`UserLayout::carry_users`](crate::backend::template::UserLayout::carry_users)).
 fn carry_clients(config: &mut Value, previous: &Value) -> Result<(), BackendError> {
-    let Some(old_inbounds) = previous.get("inbounds").and_then(Value::as_array) else {
-        return Ok(());
-    };
-    let Some(inbounds) = config.get_mut("inbounds").and_then(Value::as_array_mut) else {
-        return Ok(());
-    };
-    for inbound in inbounds {
-        let tag = inbound.get("tag").and_then(Value::as_str);
-        let Some(old) = tag.and_then(|tag| {
-            old_inbounds
-                .iter()
-                .find(|o| o.get("tag").and_then(Value::as_str) == Some(tag))
-        }) else {
-            continue;
-        };
-        let protocol = inbound.get("protocol").and_then(Value::as_str);
-        if protocol.and_then(InboundProtocol::parse).is_none()
-            || old.get("protocol").and_then(Value::as_str) != protocol
-        {
-            continue;
-        }
-        let vision = settings::parse_inbound(inbound).is_ok_and(|i| i.supports_vision());
-        let old_clients = old
-            .pointer("/settings/clients")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let clients = clients_mut(inbound)?;
-        for mut client in old_clients {
-            let listed = client
-                .get("email")
-                .and_then(Value::as_str)
-                .is_some_and(|email| clients.iter().any(|c| is_user(c, email)));
-            if listed {
-                continue;
-            }
-            if !vision {
-                if let Some(obj) = client.as_object_mut() {
-                    obj.remove("flow");
-                }
-            }
-            clients.push(client);
-        }
-    }
-    Ok(())
-}
-
-fn clients_mut(inbound: &mut Value) -> Result<&mut Vec<Value>, BackendError> {
-    let bad = || BackendError::Config("inbound settings must be an object".into());
-    inbound
-        .as_object_mut()
-        .ok_or_else(bad)?
-        .entry("settings")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(bad)?
-        .entry("clients")
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or_else(|| BackendError::Config("inbound settings.clients must be an array".into()))
-}
-
-fn is_user(client: &Value, user: &str) -> bool {
-    client.get("email").and_then(Value::as_str) == Some(user)
+    USERS.carry_users(
+        config,
+        previous,
+        |new, old| takes_clients(new) && new.get("protocol") == old.get("protocol"),
+        |inbound| settings::parse_inbound(inbound).is_ok_and(|i| i.supports_vision()),
+    )
 }
 
 #[async_trait]
@@ -401,7 +260,7 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
     type ClientConfig = XrayClientConfig;
 
     fn name(&self) -> &'static str {
-        "xray"
+        NAME
     }
 
     /// Install xray if needed and write `settings` as the server config, with placeholders
@@ -409,7 +268,7 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
     /// and users of inbounds whose tag and protocol are unchanged are kept.
     async fn install(&self, settings: &XrayServerSettings) -> Result<(), BackendError> {
         settings.validate()?;
-        self.install_binary().await?;
+        PACKAGE.install(&self.runner).await?;
         let _guard = self.lock.lock().await;
 
         let existing = self.read_config_if_exists().await?;
@@ -417,7 +276,7 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
         if let Some(existing) = &existing {
             carry_clients(&mut config, existing)?;
         }
-        self.systemctl("enable").await?;
+        service::systemctl(&self.runner, "enable", &self.service).await?;
         self.apply_config(&config).await
     }
 
@@ -428,25 +287,29 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
     ) -> Result<XrayClientConfig, BackendError> {
         validate_user(user)?;
         options.validate()?;
-        self.ensure_installed().await?;
+        PACKAGE.ensure_installed(&self.runner).await?;
         let _guard = self.lock.lock().await;
 
         let mut root = self.read_config().await?;
-        let inbounds = root
-            .pointer_mut("/inbounds")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| BackendError::Config("config has no inbounds array".into()))?;
+        let inbounds = inbound::inbounds_mut(&mut root)?;
         let idx = find_inbound(inbounds, options.inbound_tag.as_deref())?;
         let inbound = settings::parse_inbound(&inbounds[idx])?;
-        let flow = resolve_flow(&inbound, options.flow)?;
+        let flow = resolve_flow(
+            &inbound.tag,
+            inbound.supports_vision(),
+            options.flow,
+            "vless over tcp with tls/reality",
+        )?;
 
-        let secret = match inbound.protocol {
-            InboundProtocol::Vless | InboundProtocol::Vmess => Uuid::new_v4().to_string(),
-            InboundProtocol::Trojan => keys::random_hex::<16>()?,
-        };
-        let mut entry = match inbound.protocol {
-            InboundProtocol::Vless | InboundProtocol::Vmess => json!({ "id": secret }),
-            InboundProtocol::Trojan => json!({ "password": secret }),
+        let (secret, mut entry) = match inbound.protocol {
+            InboundProtocol::Vless | InboundProtocol::Vmess => {
+                let id = Uuid::new_v4().to_string();
+                (id.clone(), json!({ "id": id }))
+            }
+            InboundProtocol::Trojan => {
+                let password = keys::random_password()?;
+                (password.clone(), json!({ "password": password }))
+            }
         };
         entry["email"] = json!(user);
         entry["level"] = json!(options.level);
@@ -455,8 +318,8 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
         }
 
         let config = self.client_config(user, &inbound, secret, flow, options)?;
-        let clients = clients_mut(&mut inbounds[idx])?;
-        clients.retain(|c| !is_user(c, user));
+        let clients = USERS.users_or_insert(&mut inbounds[idx])?;
+        clients.retain(|c| !USERS.is_user(c, user));
         clients.push(entry);
         self.apply_config(&root).await?;
 
@@ -466,23 +329,14 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
     /// Remove the user from every inbound.
     async fn remove_user(&self, user: &str) -> Result<(), BackendError> {
         validate_user(user)?;
-        self.ensure_installed().await?;
+        PACKAGE.ensure_installed(&self.runner).await?;
         let _guard = self.lock.lock().await;
         let mut root = self.read_config().await?;
-        let mut changed = false;
-        if let Some(inbounds) = root.pointer_mut("/inbounds").and_then(Value::as_array_mut) {
-            for inbound in inbounds {
-                if let Some(clients) = inbound
-                    .pointer_mut("/settings/clients")
-                    .and_then(Value::as_array_mut)
-                {
-                    let before = clients.len();
-                    clients.retain(|c| !is_user(c, user));
-                    changed |= clients.len() != before;
-                }
-            }
-        }
-        if !changed {
+        let removed = match root.get_mut("inbounds").and_then(Value::as_array_mut) {
+            Some(inbounds) => USERS.remove_user(inbounds, user, |_| true),
+            None => false,
+        };
+        if !removed {
             return Ok(());
         }
         self.apply_config(&root).await
@@ -496,7 +350,7 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
         side: ConnectorSide,
     ) -> Result<(), BackendError> {
         connector.validate()?;
-        self.ensure_installed().await?;
+        PACKAGE.ensure_installed(&self.runner).await?;
         let _guard = self.lock.lock().await;
         let mut root = self.read_config().await?;
         connector::apply(&mut root, connector, side)?;
@@ -506,29 +360,16 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
     use std::path::{Path, PathBuf};
 
     use serde_json::{json, Value};
 
     use crate::backend::{ClientConfig, Protocol, VpnBackend};
     use crate::error::BackendError;
-    use crate::test_support::FakeRunner;
+    use crate::test_support::{assert_command_ok, read_json, temp_config, FakeRunner};
 
     use super::*;
     use crate::runner::CommandOutput;
-
-    fn temp_config(json: &str) -> (tempfile::TempDir, PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(json.as_bytes()).unwrap();
-        (dir, path)
-    }
-
-    fn read_json(path: &PathBuf) -> Value {
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-    }
 
     fn reality_inbound() -> Value {
         json!({
@@ -582,7 +423,7 @@ mod tests {
         config.to_string()
     }
 
-    fn backend(runner: FakeRunner, path: &PathBuf) -> XrayBackend<FakeRunner> {
+    fn backend(runner: FakeRunner, path: &Path) -> XrayBackend<FakeRunner> {
         XrayBackend::with_runner(runner, path, "vpn.example.com")
     }
 
@@ -800,26 +641,7 @@ mod tests {
     }
 
     fn example_configs() -> Vec<(PathBuf, XrayServerSettings)> {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/xray");
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|e| e == "json"))
-            .collect();
-        files.sort();
-        assert!(
-            files.len() >= 3,
-            "expected example configs in {}",
-            dir.display()
-        );
-        files
-            .into_iter()
-            .map(|path| {
-                let settings = XrayServerSettings::from_json(&std::fs::read(&path).unwrap())
-                    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                (path, settings)
-            })
-            .collect()
+        crate::test_support::example_configs("xray", 3, XrayServerSettings::from_json)
     }
 
     /// vless/vmess/trojan inbounds take users; others (e.g. the relay's socks) are left alone.
@@ -905,18 +727,8 @@ mod tests {
                 };
                 b.add_user("tester", &options).await.unwrap();
             }
-            let out = std::process::Command::new("xray")
-                .args(["run", "-test", "-config"])
-                .arg(&path)
-                .output()
-                .expect("running xray");
-            assert!(
-                out.status.success(),
-                "{}: {}{}",
-                file.display(),
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            println!("{}", file.display());
+            assert_command_ok("xray", &["run", "-test", "-config"], &path);
         }
     }
 

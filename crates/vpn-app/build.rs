@@ -26,30 +26,55 @@ fn embed(out: &mut String, constant: &str, dir: &Path) {
     writeln!(out, "];").unwrap();
 }
 
+/// Desktop builds bundle the xray and sing-box cores as Tauri sidecars (`externalBin` in
+/// `tauri.{linux,macos,windows}.conf.json`), fetched by `scripts/fetch-cores.sh`. Without them,
+/// debug builds (and release builds with `MATSWUUU_VPN_NO_CORES=1`) get empty placeholders, so
+/// they still build: connecting then uses the cores in `PATH` (debug) or says they're missing.
+fn sidecars(manifest: &Path) {
+    println!("cargo:rerun-if-env-changed=MATSWUUU_VPN_NO_CORES");
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
+    if os == "android" || os == "ios" {
+        return;
+    }
+    let target = std::env::var("TARGET").unwrap();
+    let exe = if os == "windows" { ".exe" } else { "" };
+    let release = std::env::var("PROFILE").as_deref() == Ok("release")
+        && std::env::var_os("MATSWUUU_VPN_NO_CORES").is_none();
+    for core in ["xray", "sing-box"] {
+        let path = manifest
+            .join("binaries")
+            .join(format!("matswuuu-vpn-{core}-{target}{exe}"));
+        println!("cargo:rerun-if-changed={}", path.display());
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+            continue;
+        }
+        if release {
+            panic!(
+                "{} is missing: run scripts/fetch-cores.sh --target {target} first (or set \
+                 MATSWUUU_VPN_NO_CORES=1 to build without the cores)",
+                path.display()
+            );
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        println!(
+            "cargo:warning=no {core} core bundled (scripts/fetch-cores.sh fetches it); connecting \
+             uses the one in PATH"
+        );
+    }
+}
+
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    sidecars(&manifest);
     let configs = manifest.join("../../configs");
     let mut out = String::new();
     embed(&mut out, "XRAY", &configs.join("xray"));
     embed(&mut out, "SINGBOX", &configs.join("sing-box"));
+    embed(&mut out, "AMNEZIAWG", &configs.join("amneziawg"));
     embed(&mut out, "CONNECTORS", &configs.join("connectors"));
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(out_dir.join("templates.rs"), out).unwrap();
 
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let mut config = slint_build::CompilerConfiguration::new();
-    // Phones have no access to the build machine's files: bake resources into the binary.
-    if matches!(target_os.as_str(), "android" | "ios") {
-        config = config.embed_resources(slint_build::EmbedResourcesKind::EmbedFiles);
-    }
-    // Native look per platform; `material` on Android, `cupertino` on iOS, `fluent` elsewhere.
-    let style = match target_os.as_str() {
-        "android" => "material",
-        "ios" => "cupertino",
-        _ => "fluent",
-    };
-    if std::env::var_os("SLINT_STYLE").is_none() {
-        config = config.with_style(style.into());
-    }
-    slint_build::compile_with_config("ui/app.slint", config).unwrap();
+    tauri_build::build();
 }

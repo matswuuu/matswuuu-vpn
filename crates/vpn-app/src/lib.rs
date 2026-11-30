@@ -1,815 +1,1080 @@
 //! Cross-platform GUI for matswuuu-vpn: a client of `vpn-server`, which keeps the nodes, their
 //! protocols and users, and the accounts. Through it the app installs xray / sing-box on
 //! nodes, manages their users and chains nodes with connectors; it also sets up new
-//! vpn-servers over SSH. Built with Slint for Android, iOS, Windows and Linux.
+//! vpn-servers over SSH. A Tauri app: this crate is the backend, `ui/` the React frontend.
+//!
+//! Every command returns the new [`AppView`] (inside a [`Done`]) or a [`CmdError`]. An
+//! unknown host key or certificate comes back as [`CmdError::Trust`]: the UI asks the user,
+//! calls [`trust`], and retries the command.
 
+mod forms;
 mod ops;
 mod qr;
 mod remote;
 pub mod store;
 mod templates;
-mod workspace;
+pub mod tunnel;
+mod view;
 
-use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
-use vpn_api::singbox::SingBoxClientOptions;
-use vpn_api::{
-    AddUserRequest, AddUserResponse, ClientConfig, ConnectorType, Flow, Protocol, XrayClientOptions,
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, State};
+use vpn_api::runner::ssh_client::ConnectError;
+use vpn_api::{AddUserRequest, ConnectorType, Protocol};
+use vpn_server::api::{
+    default_ssh_port, default_ssh_user, Account, NewProtocolUser, NodeKind, NodeSpec, ProtocolUser,
 };
 
-use crate::ops::{OpError, OpResult};
+use crate::forms::{
+    AccountForm, AddUserForm, ConnectorForm, DeployForm, DeployPlan, InstallForm, NodeForm,
+};
+use crate::ops::OpError;
+use crate::remote::{Client, RemoteError, ServerUrl, Snapshot};
 use crate::store::{RemoteServer, Store};
-use vpn_api::runner::ssh_client::ConnectError;
+use crate::tunnel::{Target, Tunnel, TunnelStatus, TunnelSupport};
+use crate::view::{AppView, Session, Shown};
 
-slint::include_modules!();
+/// Event with progress messages of a running deploy.
+pub const PROGRESS_EVENT: &str = "progress";
 
-const PROTOCOLS: [Protocol; 2] = [Protocol::Xray, Protocol::SingBox];
-const CONNECTOR_TYPES: [ConnectorType; 4] = [
-    ConnectorType::Socks5,
-    ConnectorType::Interface,
-    ConnectorType::Vless,
-    ConnectorType::VlessKcp,
-];
-
-fn protocol_at(index: i32) -> Protocol {
-    PROTOCOLS[(index.max(0) as usize).min(PROTOCOLS.len() - 1)]
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn connector_type_at(index: i32) -> ConnectorType {
-    CONNECTOR_TYPES[(index.max(0) as usize).min(CONNECTOR_TYPES.len() - 1)]
+/// A port number, 1-65535.
+fn parse_port(s: &str) -> Option<u16> {
+    s.parse().ok().filter(|p| *p != 0)
 }
-
-fn opt(s: &SharedString) -> Option<String> {
-    let s = s.trim();
-    (!s.is_empty()).then(|| s.to_string())
-}
-
-fn templates_of(kind: i32) -> &'static [(&'static str, &'static str)] {
-    match kind {
-        0 => templates::XRAY,
-        1 => templates::SINGBOX,
-        _ => templates::CONNECTORS,
-    }
-}
-
-fn template_names(list: &[(&str, &str)]) -> ModelRc<SharedString> {
-    ModelRc::new(VecModel::from(
-        list.iter()
-            .map(|(n, _)| SharedString::from(*n))
-            .collect::<Vec<_>>(),
-    ))
-}
-
-fn connector_templates(kind: ConnectorType) -> Vec<(&'static str, &'static str)> {
-    templates::CONNECTORS
-        .iter()
-        .copied()
-        .filter(|(name, _)| ops::connector_type_of(name) == Some(kind))
-        .collect()
-}
-
-fn utc_time() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let day = secs % 86_400;
-    format!(
-        "{:02}:{:02}:{:02} UTC",
-        day / 3600,
-        (day % 3600) / 60,
-        day % 60
-    )
-}
-
-fn shorten(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        s.chars().take(max).collect::<String>() + "…"
-    }
-}
-
-fn user_subtitle(config: &AddUserResponse) -> String {
-    let (inbound, address, port) = match config {
-        AddUserResponse::Xray(c) => (&c.inbound, &c.address, c.port),
-        AddUserResponse::SingBox(c) => (&c.inbound, &c.address, c.port),
-    };
-    format!("inbound {inbound} · {address}:{port}")
-}
-
-/// Re-runs an action, e.g. after the user trusted a new host key.
-type Retry = Rc<dyn Fn(&Rc<Controller>)>;
 
 /// What the user is asked to trust.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Trust {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrustKind {
     /// The SSH host key of a machine vpn-server is being set up on.
     Ssh,
     /// The SSH host key of a vpn-server node (stored on the server).
-    Node(String),
+    Node,
     /// A vpn-server's TLS certificate.
     Cert,
 }
 
-struct PendingTrust {
-    endpoint: String,
-    fingerprint: String,
-    kind: Trust,
-    retry: Retry,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum CmdError {
+    /// Ask the user to trust `fingerprint`, then retry.
+    Trust {
+        trust: TrustKind,
+        endpoint: String,
+        fingerprint: String,
+        /// The node, for [`TrustKind::Node`].
+        node: Option<String>,
+    },
+    Failed {
+        message: String,
+    },
 }
-/// Runs once the user confirms.
-type Confirmed = Box<dyn FnOnce(&Rc<Controller>)>;
 
-type AccountEditing = (Option<String>, Vec<(String, String, bool)>);
+impl From<OpError> for CmdError {
+    fn from(e: OpError) -> Self {
+        match e {
+            OpError::Connect(ConnectError::UnknownHostKey {
+                endpoint,
+                fingerprint,
+            }) => Self::Trust {
+                trust: TrustKind::Ssh,
+                endpoint,
+                fingerprint,
+                node: None,
+            },
+            OpError::NodeHostKey {
+                node,
+                endpoint,
+                fingerprint,
+            } => Self::Trust {
+                trust: TrustKind::Node,
+                endpoint,
+                fingerprint,
+                node: Some(node),
+            },
+            OpError::UnknownCert {
+                endpoint,
+                fingerprint,
+            } => Self::Trust {
+                trust: TrustKind::Cert,
+                endpoint,
+                fingerprint,
+                node: None,
+            },
+            other => Self::Failed {
+                message: other.to_string(),
+            },
+        }
+    }
+}
 
-struct Controller {
-    ui: slint::Weak<AppWindow>,
-    store: RefCell<Store>,
+impl From<RemoteError> for CmdError {
+    fn from(e: RemoteError) -> Self {
+        OpError::from(e).into()
+    }
+}
+
+impl From<String> for CmdError {
+    fn from(message: String) -> Self {
+        Self::Failed { message }
+    }
+}
+
+impl From<&str> for CmdError {
+    fn from(message: &str) -> Self {
+        Self::Failed {
+            message: message.into(),
+        }
+    }
+}
+
+type CmdResult<T> = Result<T, CmdError>;
+
+/// A finished command: the new state, its result, and what to tell the user. `error` is set
+/// when the change was made but something after it failed (e.g. reloading).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Done<T> {
+    pub view: AppView,
+    pub value: T,
+    pub info: Option<String>,
+    pub error: Option<String>,
+}
+
+/// The app's state: saved logins, and the open vpn-server.
+pub struct App {
+    store: Mutex<Store>,
     store_path: PathBuf,
     /// SSH host keys trusted while setting up vpn-servers, by `host:port`. Not saved: the
     /// app keeps no SSH logins.
-    known_hosts: RefCell<std::collections::BTreeMap<String, String>>,
-    /// Id of the node being edited, if the node editor is open on an existing node.
-    editing: RefCell<Option<String>>,
-    /// Action waiting for the host-key decision.
-    pending_retry: RefCell<Option<PendingTrust>>,
-    /// The open vpn-server, if any. Without one only the Workspace and Activity pages work.
-    remote: RefCell<Option<workspace::RemoteSession>>,
-    /// Account being edited: its id (`None` for a new one) and (node id, name, access).
-    account_editing: RefCell<Option<AccountEditing>>,
-    /// Action waiting for the confirm dialog.
-    pending_confirm: RefCell<Option<Confirmed>>,
-    runtime: tokio::runtime::Runtime,
-    log: Rc<VecModel<LogItem>>,
-    toast_timer: slint::Timer,
+    known_hosts: Mutex<BTreeMap<String, String>>,
+    /// The open vpn-server, if any.
+    session: Mutex<Option<Session>>,
+    /// Why the saved state could not be read, reported once.
+    load_error: Mutex<Option<String>>,
 }
 
-impl Controller {
-    fn ui(&self) -> AppWindow {
-        self.ui.upgrade().expect("window alive while callbacks run")
-    }
-
-    fn save(&self) {
-        if let Err(e) = self.store.borrow().save(&self.store_path) {
-            self.error(e);
-        }
-    }
-
-    // ---- feedback -------------------------------------------------------------------------
-
-    fn push_log(&self, text: String, error: bool) {
-        self.log.insert(
-            0,
-            LogItem {
-                time: utc_time().into(),
-                text: text.into(),
-                error,
-            },
-        );
-        while self.log.row_count() > 200 {
-            self.log.remove(self.log.row_count() - 1);
-        }
-    }
-
-    fn toast(&self, text: &str, error: bool) {
-        let ui = self.ui();
-        let state = ui.global::<AppState>();
-        state.set_toast(shorten(text, 300).into());
-        state.set_toast_error(error);
-        let ui = self.ui.clone();
-        self.toast_timer.start(
-            slint::TimerMode::SingleShot,
-            Duration::from_secs(if error { 12 } else { 5 }),
-            move || {
-                if let Some(ui) = ui.upgrade() {
-                    ui.global::<AppState>().set_toast("".into());
-                }
-            },
-        );
-    }
-
-    fn info(&self, text: impl Into<String>) {
-        let text = text.into();
-        self.toast(&text, false);
-        self.push_log(text, false);
-    }
-
-    fn error(&self, text: impl Into<String>) {
-        let text = text.into();
-        self.toast(&text, true);
-        self.push_log(text, true);
-    }
-
-    fn set_busy(&self, text: Option<&str>) {
-        let ui = self.ui();
-        let state = ui.global::<AppState>();
-        state.set_busy(text.is_some());
-        state.set_busy_text(text.unwrap_or_default().into());
-    }
-
-    fn confirm(
-        &self,
-        title: &str,
-        text: String,
-        ok: &str,
-        action: impl FnOnce(&Rc<Controller>) + 'static,
-    ) {
-        *self.pending_confirm.borrow_mut() = Some(Box::new(action));
-        let ui = self.ui();
-        let d = ui.global::<ConfirmDialog>();
-        d.set_title(title.into());
-        d.set_text(text.into());
-        d.set_ok_text(ok.into());
-        d.set_visible(true);
-    }
-
-    // ---- model refresh --------------------------------------------------------------------
-
-    fn refresh(&self) {
-        self.refresh_workspace();
-        if let Some(session) = self.remote.borrow().as_ref() {
-            self.refresh_remote(session);
-        }
-    }
-
-    // ---- running operations ---------------------------------------------------------------
-
-    /// Run `fut` on the tokio runtime with the busy overlay up, then `done` on the UI thread.
-    /// An unknown host key asks the user and, if trusted, runs `retry`.
-    fn run<T: Send + 'static>(
-        self: &Rc<Self>,
-        busy: String,
-        retry: Retry,
-        fut: impl Future<Output = OpResult<T>> + Send + 'static,
-        done: impl FnOnce(&Rc<Self>, T) + 'static,
-    ) {
-        self.set_busy(Some(&busy));
-        let handle = self.runtime.spawn(fut);
-        let this = self.clone();
-        let spawned = slint::spawn_local(async move {
-            let result = handle
-                .await
-                .unwrap_or_else(|e| Err(OpError::Failed(format!("operation crashed: {e}"))));
-            this.set_busy(None);
-            match result {
-                Ok(value) => done(&this, value),
-                Err(OpError::Connect(ConnectError::UnknownHostKey {
-                    endpoint,
-                    fingerprint,
-                })) => this.ask_trust(Trust::Ssh, endpoint, fingerprint, retry),
-                Err(OpError::NodeHostKey {
-                    node,
-                    endpoint,
-                    fingerprint,
-                }) => this.ask_trust(Trust::Node(node), endpoint, fingerprint, retry),
-                Err(OpError::UnknownCert {
-                    endpoint,
-                    fingerprint,
-                }) => this.ask_trust(Trust::Cert, endpoint, fingerprint, retry),
-                Err(e) => this.error(e.to_string()),
+impl App {
+    /// Load the saved state under `data_dir`. An unreadable file is moved aside, so the next
+    /// save doesn't overwrite it.
+    pub fn load(data_dir: PathBuf) -> Self {
+        let store_path = data_dir.join("state.json");
+        let (store, load_error) = match Store::load(&store_path) {
+            Ok(store) => (store, None),
+            Err(e) => {
+                let backup = store_path.with_extension("json.broken");
+                let _ = std::fs::rename(&store_path, &backup);
+                (
+                    Store::default(),
+                    Some(format!(
+                        "could not read saved state: {e}; moved it to {}",
+                        backup.display()
+                    )),
+                )
             }
-        });
-        if let Err(e) = spawned {
-            self.set_busy(None);
-            self.error(format!("could not start operation: {e}"));
-        }
-    }
-
-    fn ask_trust(&self, kind: Trust, endpoint: String, fingerprint: String, retry: Retry) {
-        let ui = self.ui();
-        let d = ui.global::<HostKeyDialog>();
-        d.set_kind(match kind {
-            Trust::Ssh => 0,
-            Trust::Node(_) => 1,
-            Trust::Cert => 2,
-        });
-        d.set_endpoint(endpoint.clone().into());
-        d.set_fingerprint(fingerprint.clone().into());
-        d.set_visible(true);
-        *self.pending_retry.borrow_mut() = Some(PendingTrust {
-            endpoint,
-            fingerprint,
-            kind,
-            retry,
-        });
-    }
-
-    /// The user trusted what `pending` asked about: remember it and retry.
-    fn trusted(self: &Rc<Self>, pending: PendingTrust) {
-        let PendingTrust {
-            endpoint,
-            fingerprint,
-            kind,
-            retry,
-        } = pending;
-        match kind {
-            Trust::Ssh => {
-                self.known_hosts
-                    .borrow_mut()
-                    .insert(endpoint.clone(), fingerprint.clone());
-            }
-            Trust::Cert => {
-                self.store
-                    .borrow_mut()
-                    .known_certs
-                    .insert(endpoint.clone(), fingerprint.clone());
-                self.save();
-            }
-            Trust::Node(node) => {
-                self.push_log(
-                    format!("trusting host key of node {endpoint}: {fingerprint}"),
-                    false,
-                );
-                return self.trust_node_key(node, fingerprint, retry);
-            }
-        }
-        self.push_log(format!("trusted {endpoint}: {fingerprint}"), false);
-        retry(self);
-    }
-
-    fn known_hosts(&self) -> std::collections::BTreeMap<String, String> {
-        self.known_hosts.borrow().clone()
-    }
-
-    fn close_editor(&self) {
-        let ui = self.ui();
-        let e = ui.global::<ServerEditor>();
-        e.set_visible(false);
-        // Don't keep secrets in UI properties longer than needed.
-        e.set_private_key("".into());
-        e.set_passphrase("".into());
-        e.set_password("".into());
-        *self.editing.borrow_mut() = None;
-    }
-
-    // ---- users ----------------------------------------------------------------------------
-
-    fn add_user_request(form: &AddUserForm) -> Result<AddUserRequest, String> {
-        let user = form.user.trim().to_string();
-        let port = opt(&form.port)
-            .map(|p| {
-                p.parse::<u16>()
-                    .map_err(|_| "port must be 1-65535".to_string())
-            })
-            .transpose()?;
-        let flow = match form.flow {
-            1 => Some(Flow::None),
-            2 => Some(Flow::Vision),
-            _ => None,
         };
-        Ok(match protocol_at(form.protocol) {
-            Protocol::SingBox => AddUserRequest::SingBox {
-                user,
-                options: SingBoxClientOptions {
-                    inbound_tag: opt(&form.inbound),
-                    flow,
-                    address: opt(&form.address),
-                    port,
-                    server_name: opt(&form.sni),
-                    fingerprint: opt(&form.fingerprint),
-                    short_id: opt(&form.short_id),
-                    remark: opt(&form.remark),
-                },
-            },
-            _ => AddUserRequest::Xray {
-                user,
-                options: XrayClientOptions {
-                    inbound_tag: opt(&form.inbound),
-                    flow,
-                    address: opt(&form.address),
-                    port,
-                    server_name: opt(&form.sni),
-                    fingerprint: opt(&form.fingerprint),
-                    short_id: opt(&form.short_id),
-                    level: opt(&form.level)
-                        .map(|l| l.parse::<u32>().map_err(|_| "level must be a number"))
-                        .transpose()?
-                        .unwrap_or(0),
-                    remark: opt(&form.remark),
-                },
-            },
-        })
-    }
-
-    /// Show a user's share link (with QR code), client config and everything as JSON.
-    fn show_client_config(&self, title: &str, config: &AddUserResponse) {
-        let link = config.share_string();
-        let client = match config {
-            AddUserResponse::Xray(x) => serde_json::to_string_pretty(&x.client_json()),
-            AddUserResponse::SingBox(s) => serde_json::to_string_pretty(&s.client_json()),
+        Self {
+            store: Mutex::new(store),
+            store_path,
+            known_hosts: Mutex::default(),
+            session: Mutex::new(None),
+            load_error: Mutex::new(load_error),
         }
-        .unwrap_or_else(|e| e.to_string());
-        let json = serde_json::to_string_pretty(config).unwrap_or_else(|e| e.to_string());
-        self.show_text(
-            title,
-            "Share link",
-            &link,
-            "Scan the QR code or import the link in v2rayNG, v2rayN, Nekobox, Hiddify, \
-             Streisand or a similar client.",
-            true,
-        );
-        let ui = self.ui();
-        let v = ui.global::<ResultView>();
-        v.set_client_config(client.into());
-        v.set_json(json.into());
     }
 
-    /// Show `text` to copy, with a QR code of it if `qr`.
-    fn show_text(&self, title: &str, label: &str, text: &str, hint: &str, qr: bool) {
-        let ui = self.ui();
-        let v = ui.global::<ResultView>();
-        match qr.then(|| qr::image(text)).flatten() {
-            Some(img) => {
-                v.set_qr(img);
-                v.set_has_qr(true);
-            }
-            None => v.set_has_qr(false),
+    fn save(&self) -> Option<String> {
+        lock(&self.store).save(&self.store_path).err()
+    }
+
+    fn view(&self) -> AppView {
+        let store = lock(&self.store);
+        let session = lock(&self.session);
+        AppView::new(&store, session.as_ref())
+    }
+
+    fn done<T>(&self, value: T, info: impl Into<Option<String>>, error: Option<String>) -> Done<T> {
+        Done {
+            view: self.view(),
+            value,
+            info: info.into(),
+            error,
         }
-        v.set_title(title.into());
-        v.set_hint(hint.into());
-        v.set_link_label(label.into());
-        v.set_link(text.into());
-        v.set_client_config("".into());
-        v.set_json("".into());
-        v.set_visible(true);
-    }
-}
-
-fn wire(c: &Rc<Controller>) {
-    let ui = c.ui();
-    let state = ui.global::<AppState>();
-    state.set_xray_templates(template_names(templates::XRAY));
-    state.set_singbox_templates(template_names(templates::SINGBOX));
-    state.set_connector_templates(template_names(templates::CONNECTORS));
-    state.set_placeholders_help(
-        vpn_api::placeholders::PLACEHOLDERS
-            .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .into(),
-    );
-    state.set_log(ModelRc::from(c.log.clone()));
-    let forms = ui.global::<Forms>();
-    // The quick-start example from the README, if present.
-    let start = templates::XRAY
-        .iter()
-        .position(|(n, _)| *n == "vless-reality-vision.json")
-        .unwrap_or(0);
-    if let Some((_, json)) = templates::XRAY.get(start) {
-        forms.set_install_template(start as i32);
-        forms.set_install_settings((*json).into());
-    }
-    if let Some((_, json)) = connector_templates(ConnectorType::Socks5).first() {
-        forms.set_connector_settings((*json).into());
     }
 
-    let actions = ui.global::<Actions>();
-    let weak = Rc::downgrade(c);
-    // Wraps a handler so it gets the controller (held weakly: the UI owns the callbacks).
-    macro_rules! on {
-        ($register:ident, |$c:ident $(, $arg:ident: $ty:ty)*| $body:expr) => {{
-            let weak = weak.clone();
-            actions.$register(move |$($arg: $ty),*| {
-                if let Some($c) = weak.upgrade() {
-                    $body
-                }
-            });
-        }};
+    /// Read the open session.
+    fn session<R>(&self, f: impl FnOnce(&Session) -> R) -> CmdResult<R> {
+        lock(&self.session)
+            .as_ref()
+            .map(f)
+            .ok_or_else(|| "log in to a vpn-server first".into())
     }
 
-    on!(on_new_server, |c| c.open_node_editor(None));
-    on!(on_edit_server, |c, i: i32| if let Some(n) = c.node_at(i) {
-        c.open_node_editor(Some(n))
-    });
-    on!(on_delete_server, |c, i: i32| c.delete_node(i));
-    on!(on_select_server, |c, i: i32| c.select_node(i));
-    on!(on_check_server, |c, i: i32| c.check_node(i));
-    on!(on_load_template, |c, kind: i32, name: SharedString| {
-        if let Some((_, json)) = templates_of(kind).iter().find(|(n, _)| *n == name.as_str()) {
-            let ui = c.ui();
-            let forms = ui.global::<Forms>();
-            if kind == 2 {
-                forms.set_connector_settings((*json).into());
-            } else {
-                forms.set_install_settings((*json).into());
-            }
-        }
-    });
-    on!(on_install, |c| c.remote_install());
-    on!(on_add_user, |c, form: AddUserForm| c.remote_add_user(form));
-    on!(on_remove_user, |c, protocol: i32, user: SharedString| c
-        .remote_remove_by_name(protocol, user.trim().to_string()));
-    on!(on_remove_issued_user, |c, i: i32| c.remove_node_user(i));
-    on!(on_show_user, |c, i: i32| c.show_node_user(i));
-    on!(on_install_connector, |c, form: ConnectorForm| c
-        .remote_install_connector(form));
-    actions.on_connector_templates_for(|kind| {
-        let kind = connector_type_at(kind);
-        let names: Vec<SharedString> = connector_templates(kind)
-            .into_iter()
-            .map(|(n, _)| n.into())
-            .collect();
-        ModelRc::new(VecModel::from(names))
-    });
-    on!(on_clear_log, |c| c.log.set_vec(Vec::new()));
-
-    // Workspace and vpn-server.
-    on!(on_log_out, |c| c.log_out());
-    on!(on_open_remote, |c, i: i32| c.open_remote(i));
-    on!(on_remove_remote, |c, i: i32| c.remove_remote(i));
-    on!(on_login, |c, url: SharedString, key: SharedString| {
-        c.login(RemoteServer {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: String::new(),
-            url: url.trim().to_string(),
-            key: key.trim().to_string(),
-            account_id: String::new(),
-        })
-    });
-    on!(on_deploy, |c, form: DeployForm| c.deploy(form));
-    on!(on_new_account, |c| c.open_account_editor(None));
-    on!(on_edit_account, |c, i: i32| {
-        let account = c.remote.borrow().as_ref().and_then(|s| {
-            usize::try_from(i)
-                .ok()
-                .and_then(|i| s.snapshot.accounts.get(i).cloned())
-        });
-        if let Some(a) = account {
-            c.open_account_editor(Some(a))
-        }
-    });
-    on!(on_delete_account, |c, i: i32| c.delete_account(i));
-    on!(on_account_key, |c, i: i32| c.account_key(i));
-    on!(on_account_subscription, |c, i: i32| c
-        .account_subscription(i));
-    on!(on_subscribe, |c, node: i32, protocol: i32| c
-        .subscribe(node, protocol));
-    on!(on_show_subscription, |c, i: i32| c.show_subscription(i));
-    on!(on_remove_subscription, |c, i: i32| c.remove_subscription(i));
-    on!(on_show_subscription_url, |c| c.show_my_subscription_url());
-    on!(on_new_subscription_url, |c| c.new_my_subscription_url());
-    on!(on_new_own_key, |c| c.new_my_key());
-    {
-        let weak = weak.clone();
-        actions.on_protocols_for_node(move |i, _revision| match weak.upgrade() {
-            Some(c) => c.protocols_for_node(i),
-            None => ModelRc::default(),
-        });
-    }
-    let account_editor = ui.global::<AccountEditor>();
-    {
-        let weak = weak.clone();
-        account_editor.on_toggle_node(move |i| {
-            if let Some(c) = weak.upgrade() {
-                c.toggle_account_node(i)
-            }
-        });
-    }
-    {
-        let weak = weak.clone();
-        account_editor.on_save(move || {
-            if let Some(c) = weak.upgrade() {
-                c.save_account_editor()
-            }
-        });
-    }
-    {
-        let weak = weak.clone();
-        account_editor.on_cancel(move || {
-            if let Some(c) = weak.upgrade() {
-                c.close_account_editor()
-            }
-        });
-    }
-    {
-        let weak = weak.clone();
-        account_editor.on_new_subscription_url(move || {
-            if let Some(c) = weak.upgrade() {
-                c.account_editor_new_subscription_url()
-            }
-        });
-    }
-    on!(on_dismiss_toast, |c| {
-        c.toast_timer.stop();
-        c.ui().global::<AppState>().set_toast("".into());
-    });
-
-    // Node editor.
-    let editor = ui.global::<ServerEditor>();
-    {
-        let weak = weak.clone();
-        editor.on_save(move || {
-            if let Some(c) = weak.upgrade() {
-                c.save_node_editor()
-            }
-        });
-    }
-    {
-        let weak = weak.clone();
-        editor.on_cancel(move || {
-            if let Some(c) = weak.upgrade() {
-                c.close_editor()
-            }
-        });
-    }
-    {
-        let weak = weak.clone();
-        editor.on_forget_host_key(move || {
-            if let Some(c) = weak.upgrade() {
-                c.forget_node_host_key()
-            }
-        });
+    /// Read the protocol user `id` of the open session.
+    fn user<R>(&self, id: &str, f: impl FnOnce(&Session, &ProtocolUser) -> R) -> CmdResult<R> {
+        self.session(|s| s.user(id).map(|u| f(s, u)))?
+            .ok_or_else(|| "that user is gone".into())
     }
 
-    // Dialogs.
-    let confirm = ui.global::<ConfirmDialog>();
-    {
-        let weak = weak.clone();
-        confirm.on_ok(move || {
-            if let Some(c) = weak.upgrade() {
-                c.ui().global::<ConfirmDialog>().set_visible(false);
-                let action = c.pending_confirm.borrow_mut().take();
-                if let Some(action) = action {
-                    action(&c);
-                }
-            }
-        });
+    /// Read the account `id` of the open session.
+    fn account<R>(&self, id: &str, f: impl FnOnce(&Session, &Account) -> R) -> CmdResult<R> {
+        self.session(|s| s.account(id).map(|a| f(s, a)))?
+            .ok_or_else(|| "that account is gone".into())
     }
-    {
-        let weak = weak.clone();
-        confirm.on_cancel(move || {
-            if let Some(c) = weak.upgrade() {
-                c.ui().global::<ConfirmDialog>().set_visible(false);
-                c.pending_confirm.borrow_mut().take();
-            }
-        });
-    }
-    let host_key = ui.global::<HostKeyDialog>();
-    {
-        let weak = weak.clone();
-        host_key.on_trust(move || {
-            if let Some(c) = weak.upgrade() {
-                c.ui().global::<HostKeyDialog>().set_visible(false);
-                let pending = c.pending_retry.borrow_mut().take();
-                if let Some(pending) = pending {
-                    c.trusted(pending);
-                }
-            }
-        });
-    }
-    {
-        let weak = weak.clone();
-        host_key.on_reject(move || {
-            if let Some(c) = weak.upgrade() {
-                c.ui().global::<HostKeyDialog>().set_visible(false);
-                if let Some(pending) = c.pending_retry.borrow_mut().take() {
-                    c.push_log(format!("{} not trusted", pending.endpoint), true);
-                }
-            }
-        });
-    }
-}
 
-/// Create the window and run the app, keeping state under `data_dir`.
-pub fn run_with_data_dir(data_dir: PathBuf) -> Result<(), slint::PlatformError> {
-    let (ui, controller, last) = start(data_dir)?;
-    // Reopen the vpn-server used last.
-    if let Some(remote) = last {
-        controller.login(remote);
+    /// A saved login.
+    fn saved_remote(&self, id: &str) -> CmdResult<RemoteServer> {
+        lock(&self.store)
+            .remote(id)
+            .cloned()
+            .ok_or_else(|| "that login is gone".into())
     }
-    let result = ui.run();
-    drop(controller);
-    result
-}
 
-/// The window and its controller with the saved state loaded, plus the vpn-server login
-/// that was open last.
-fn start(
-    data_dir: PathBuf,
-) -> Result<(AppWindow, Rc<Controller>, Option<RemoteServer>), slint::PlatformError> {
-    let ui = AppWindow::new()?;
-    let store_path = data_dir.join("state.json");
-    let (store, load_error) = match Store::load(&store_path) {
-        Ok(store) => (store, None),
-        Err(e) => {
-            // Keep the unreadable file for the user instead of overwriting it on next save.
-            let backup = store_path.with_extension("json.broken");
-            let _ = std::fs::rename(&store_path, &backup);
+    /// A client for the open server, and the session's login id.
+    fn client(&self) -> CmdResult<(Client, String)> {
+        let (url, key, id) = self.session(|s| {
             (
-                Store::default(),
-                Some(format!("{e}; moved it to {}", backup.display())),
+                s.server.url.clone(),
+                s.server.key.clone(),
+                s.server.id.clone(),
             )
-        }
-    };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .map_err(|e| slint::PlatformError::Other(format!("tokio runtime: {e}")))?;
-    let controller = Rc::new(Controller {
-        ui: ui.as_weak(),
-        store: RefCell::new(store),
-        store_path,
-        known_hosts: RefCell::new(Default::default()),
-        editing: RefCell::new(None),
-        pending_retry: RefCell::new(None),
-        remote: RefCell::new(None),
-        account_editing: RefCell::new(None),
-        pending_confirm: RefCell::new(None),
-        runtime,
-        log: Rc::new(VecModel::default()),
-        toast_timer: slint::Timer::default(),
-    });
-    wire(&controller);
-    controller.refresh();
-    if let Some(e) = load_error {
-        controller.error(format!("could not read saved state: {e}"));
+        })?;
+        let client = Client::new(&url, &key, &lock(&self.store).known_certs)?;
+        Ok((client, id))
     }
+
+    /// Take a new snapshot of the session `id` (unless another server was opened since).
+    fn apply(&self, id: &str, snapshot: Snapshot) {
+        if let Some(s) = lock(&self.session).as_mut() {
+            if s.server.id == id {
+                s.snapshot = snapshot;
+            }
+        }
+    }
+
+    /// Reload everything of the session `id` through `client`. A failure comes back as the
+    /// error message, saying `what` was done first.
+    async fn reload(&self, client: &Client, id: &str, what: &str) -> Option<String> {
+        match client.snapshot().await {
+            Ok(snapshot) => {
+                self.apply(id, snapshot);
+                None
+            }
+            Err(e) => Some(format!(
+                "{what}, but reloading from the server failed: {}",
+                OpError::from(e)
+            )),
+        }
+    }
+
+    /// Run `op` against the open server, then reload everything from it. A failed reload
+    /// comes back as the error message: the change itself is made.
+    async fn remote<T, F, Fut>(&self, op: F) -> CmdResult<(T, Option<String>)>
+    where
+        F: FnOnce(Client) -> Fut,
+        Fut: Future<Output = Result<T, RemoteError>>,
+    {
+        let (client, id) = self.client()?;
+        let value = op(client.clone()).await?;
+        let reload = self.reload(&client, &id, "done").await;
+        Ok((value, reload))
+    }
+
+    async fn login(&self, remote: RemoteServer) -> CmdResult<Done<()>> {
+        let client = Client::new(&remote.url, &remote.key, &lock(&self.store).known_certs)?;
+        let snapshot = client.snapshot().await?;
+        Ok(self.enter(remote, snapshot))
+    }
+
+    /// Open `remote` with its first `snapshot`, and save the login.
+    fn enter(&self, mut remote: RemoteServer, snapshot: Snapshot) -> Done<()> {
+        let account = &snapshot.me.account;
+        remote.account_id = account.id.clone();
+        if remote.name.trim().is_empty() {
+            let host =
+                ServerUrl::parse(&remote.url).map_or_else(|_| remote.url.clone(), |u| u.host);
+            remote.name = format!("{}@{host}", account.name);
+        }
+        let info = format!(
+            "logged in to {} as {}{}",
+            remote.name,
+            account.name,
+            if account.admin { " (admin)" } else { "" }
+        );
+        let server = {
+            let mut store = lock(&self.store);
+            let id = store.upsert_remote(remote);
+            store.workspace = Some(id.clone());
+            store.remote(&id).cloned().expect("just saved")
+        };
+        let error = self.save();
+        *lock(&self.session) = Some(Session { server, snapshot });
+        self.done((), info, error)
+    }
+
+    fn log_out(&self) -> AppView {
+        *lock(&self.session) = None;
+        lock(&self.store).workspace = None;
+        // Nothing important is lost if this fails: the login itself is saved already.
+        let _ = self.save();
+        self.view()
+    }
+}
+
+// ---- start --------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Template {
+    pub name: &'static str,
+    pub json: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorTemplate {
+    pub name: &'static str,
+    pub json: &'static str,
+    pub kind: ConnectorType,
+}
+
+/// Example server and connector settings from `configs/`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Templates {
+    pub xray: Vec<Template>,
+    pub sing_box: Vec<Template>,
+    pub amneziawg: Vec<Template>,
+    pub connectors: Vec<ConnectorTemplate>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitData {
+    pub templates: Templates,
+    /// Placeholders server configs may use, one description each.
+    pub placeholders: Vec<String>,
+    pub view: AppView,
+    /// The login that was open last: reopen it.
+    pub last: Option<String>,
+    pub load_error: Option<String>,
+    /// This device's VPN connection.
+    pub tunnel: TunnelStatus,
+    pub tunnel_support: TunnelSupport,
+}
+
+fn templates() -> Templates {
+    let list = |l: &'static [(&'static str, &'static str)]| {
+        l.iter()
+            .map(|&(name, json)| Template { name, json })
+            .collect()
+    };
+    Templates {
+        xray: list(templates::XRAY),
+        sing_box: list(templates::SINGBOX),
+        amneziawg: list(templates::AMNEZIAWG),
+        connectors: templates::CONNECTORS
+            .iter()
+            .filter_map(|&(name, json)| {
+                Some(ConnectorTemplate {
+                    name,
+                    json,
+                    kind: ConnectorType::from_file_name(name)?,
+                })
+            })
+            .collect(),
+    }
+}
+
+#[tauri::command]
+fn init(state: State<'_, App>, tunnel: State<'_, Tunnel>) -> InitData {
     let last = {
-        let store = controller.store.borrow();
+        let store = lock(&state.store);
         store
             .workspace
             .as_ref()
             .and_then(|id| store.remote(id))
-            .cloned()
+            .map(|r| r.id.clone())
     };
-    // Nothing works without a vpn-server: start on the Workspace page, where one is opened.
-    ui.global::<AppState>().set_page(7);
-    Ok((ui, controller, last))
-}
-
-/// Entry point for desktop and iOS.
-pub fn run() -> Result<(), slint::PlatformError> {
-    run_with_data_dir(store::default_data_dir())
-}
-
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-fn android_main(app: slint::android::AndroidApp) {
-    let data_dir = app
-        .internal_data_path()
-        .unwrap_or_else(|| PathBuf::from("."));
-    slint::android::init(app).expect("initializing the Slint Android backend");
-    if let Err(e) = run_with_data_dir(data_dir) {
-        eprintln!("matswuuu-vpn: {e}");
+    InitData {
+        templates: templates(),
+        placeholders: vpn_api::placeholders::PLACEHOLDERS
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect(),
+        view: state.view(),
+        last,
+        load_error: lock(&state.load_error).take(),
+        tunnel: tunnel.status(),
+        tunnel_support: tunnel::support(),
     }
+}
+
+// ---- workspace ----------------------------------------------------------------------------
+
+#[tauri::command]
+async fn login(state: State<'_, App>, url: String, key: String) -> CmdResult<Done<()>> {
+    state
+        .login(RemoteServer::new(String::new(), url.trim(), key.trim()))
+        .await
+}
+
+/// Open a saved login (again: reload it).
+#[tauri::command]
+async fn open_remote(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
+    let remote = state.saved_remote(&id)?;
+    state.login(remote).await
+}
+
+/// Close the open vpn-server; its login stays saved.
+#[tauri::command]
+fn log_out(state: State<'_, App>) -> AppView {
+    state.log_out()
+}
+
+/// Forget a saved login and its key. Nothing changes on the server.
+#[tauri::command]
+fn remove_remote(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
+    let remote = state.saved_remote(&id)?;
+    let active = lock(&state.session)
+        .as_ref()
+        .is_some_and(|s| s.server.id == id);
+    if active {
+        state.log_out();
+    }
+    let endpoint = ServerUrl::parse(&remote.url).ok().map(|u| u.endpoint());
+    lock(&state.store).remove_remote(&id, endpoint.as_deref());
+    let error = state.save();
+    Ok(state.done((), format!("login {:?} removed", remote.name), error))
+}
+
+/// Check the deploy form and say what it will do.
+#[tauri::command]
+fn check_deploy(form: DeployForm) -> CmdResult<DeployPlan> {
+    Ok(form.plan()?)
+}
+
+/// Install vpn-server on a machine over SSH, then log in to it as its admin.
+#[tauri::command]
+async fn deploy(app: AppHandle, state: State<'_, App>, form: DeployForm) -> CmdResult<Done<()>> {
+    let (machine, options) = form.parse()?;
+    let known = lock(&state.known_hosts).clone();
+    let progress = move |msg: String| {
+        let _ = app.emit(PROGRESS_EVENT, msg);
+    };
+    let name = machine.link_host().unwrap_or_else(|| machine.host.clone());
+    let node = form.add_node.then(|| NodeSpec {
+        name: name.clone(),
+        kind: NodeKind::Local,
+        host: String::new(),
+        port: default_ssh_port(),
+        user: default_ssh_user(),
+        auth: None,
+        sudo: false,
+        public_host: machine.link_host(),
+    });
+    let deployed = ops::deploy_server(&machine, &known, &options, progress).await?;
+    // The server is installed now: whatever happens next, keep its key.
+    let login = first_login(&deployed, node).await;
+    if let (Some(fp), Ok(url)) = (&deployed.fingerprint, ServerUrl::parse(&deployed.url)) {
+        lock(&state.store)
+            .known_certs
+            .insert(url.endpoint(), fp.clone());
+    }
+    let remote = RemoteServer::new(name, &deployed.url, &deployed.key);
+    Ok(match login {
+        Ok(snapshot) => {
+            let mut done = state.enter(remote, snapshot);
+            done.info = Some(format!(
+                "vpn-server is running at {}; its admin key is saved in this app. Open TCP \
+                 port {} in the machine's firewall if clients can't reach it.",
+                deployed.url, options.port
+            ));
+            done
+        }
+        Err(e) => {
+            lock(&state.store).remotes.push(remote);
+            let save_error = state.save();
+            let error = format!(
+                "vpn-server was installed at {}, but logging in failed: {e}. The login is saved \
+                 on the Workspace page; open the port in the firewall and press Open.{}",
+                deployed.url,
+                save_error.map(|e| format!(" ({e})")).unwrap_or_default()
+            );
+            state.done((), None, Some(error))
+        }
+    })
+}
+
+/// Wait for a freshly started server to answer, add the machine as a node if asked, and
+/// fetch everything.
+async fn first_login(
+    deployed: &ops::Deployed,
+    node: Option<NodeSpec>,
+) -> Result<Snapshot, OpError> {
+    let mut certs = BTreeMap::new();
+    if let Some(fp) = &deployed.fingerprint {
+        certs.insert(ServerUrl::parse(&deployed.url)?.endpoint(), fp.clone());
+    }
+    let client = Client::new(&deployed.url, &deployed.key, &certs)?;
+    let mut attempt = 0;
+    let snapshot = loop {
+        match client.snapshot().await {
+            Ok(s) => break s,
+            Err(RemoteError::Other(_)) if attempt < 15 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let has_local = snapshot.nodes.iter().any(|n| {
+        n.connection
+            .as_ref()
+            .is_some_and(|c| c.kind == NodeKind::Local)
+    });
+    match node {
+        Some(spec) if !has_local => {
+            client.create_node(&spec).await?;
+            Ok(client.snapshot().await?)
+        }
+        _ => Ok(snapshot),
+    }
+}
+
+/// The user trusted what a [`CmdError::Trust`] asked about: remember it. Retry the command
+/// afterwards.
+#[tauri::command]
+async fn trust(
+    state: State<'_, App>,
+    trust: TrustKind,
+    endpoint: String,
+    fingerprint: String,
+    node: Option<String>,
+) -> CmdResult<Done<()>> {
+    match trust {
+        TrustKind::Ssh => {
+            lock(&state.known_hosts).insert(endpoint.clone(), fingerprint);
+            Ok(state.done((), format!("{endpoint} trusted"), None))
+        }
+        TrustKind::Cert => {
+            lock(&state.store)
+                .known_certs
+                .insert(endpoint.clone(), fingerprint);
+            let error = state.save();
+            Ok(state.done((), format!("{endpoint} trusted"), error))
+        }
+        TrustKind::Node => {
+            let node = node.ok_or("no node to trust the key of")?;
+            let (_, error) = state
+                .remote(|c| async move { c.set_host_key(&node, Some(fingerprint)).await })
+                .await?;
+            Ok(state.done((), format!("{endpoint} trusted"), error))
+        }
+    }
+}
+
+// ---- nodes --------------------------------------------------------------------------------
+
+fn node_name(state: &App, id: &str) -> CmdResult<String> {
+    state
+        .session(|s| {
+            s.snapshot
+                .nodes
+                .iter()
+                .find(|n| n.id == id)
+                .map(|n| n.name.clone())
+        })?
+        .ok_or_else(|| "that node is gone".into())
+}
+
+/// Create a node (`id: None`) or change one; returns its id.
+#[tauri::command]
+async fn save_node(
+    state: State<'_, App>,
+    id: Option<String>,
+    form: NodeForm,
+) -> CmdResult<Done<String>> {
+    let spec = form.spec(id.is_none())?;
+    let name = spec.name.clone();
+    let (node, error) = state
+        .remote(|c| async move {
+            match id {
+                None => c.create_node(&spec).await,
+                Some(id) => c.update_node(&id, &spec).await,
+            }
+        })
+        .await?;
+    Ok(state.done(node.id, format!("node {name:?} saved"), error))
+}
+
+#[tauri::command]
+async fn forget_host_key(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
+    let (node, error) = state
+        .remote(|c| async move { c.set_host_key(&id, None).await })
+        .await?;
+    Ok(state.done(
+        (),
+        format!("host key of node {:?} forgotten", node.name),
+        error,
+    ))
+}
+
+#[tauri::command]
+async fn check_node(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
+    let name = node_name(&state, &id)?;
+    let (result, error) = state
+        .remote(|c| async move { c.check_node(&id).await })
+        .await?;
+    Ok(state.done((), format!("{name}: connected\n{}", result.info), error))
+}
+
+/// Forget a node on the vpn-server (nothing changes on the node).
+#[tauri::command]
+async fn delete_node(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
+    let name = node_name(&state, &id)?;
+    let ((), error) = state
+        .remote(|c| async move { c.delete_node(&id).await })
+        .await?;
+    Ok(state.done((), format!("node {name:?} deleted"), error))
+}
+
+/// Check the install form; returns the protocol's label.
+#[tauri::command]
+fn check_install(form: InstallForm) -> CmdResult<String> {
+    Ok(form.spec()?.1)
+}
+
+#[tauri::command]
+async fn install(state: State<'_, App>, node: String, form: InstallForm) -> CmdResult<Done<()>> {
+    let (spec, label) = form.spec()?;
+    let name = node_name(&state, &node)?;
+    let (_, error) = state
+        .remote(|c| async move { c.install(&node, &spec).await })
+        .await?;
+    Ok(state.done(
+        (),
+        format!("{label} installed and configured on {name}"),
+        error,
+    ))
+}
+
+#[tauri::command]
+fn check_connector(form: ConnectorForm) -> CmdResult<()> {
+    form.spec()?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn install_connector(state: State<'_, App>, form: ConnectorForm) -> CmdResult<Done<()>> {
+    let spec = form.spec()?;
+    let (result, error) = state
+        .remote(|c| async move { c.install_connector(&spec).await })
+        .await?;
+    Ok(state.done(
+        (),
+        format!(
+            "connector {:?} installed: {}",
+            result.id,
+            result.steps.join(", then ")
+        ),
+        error,
+    ))
+}
+
+// ---- protocol users -----------------------------------------------------------------------
+
+/// The `protocol` of `node`: its backend and `node · protocol`.
+fn protocol_of(state: &App, node: &str, protocol: &str) -> CmdResult<(Protocol, String)> {
+    state
+        .session(|s| {
+            s.protocol(node, protocol)
+                .map(|(n, p)| (p.protocol, format!("{} · {}", n.name, p.label())))
+        })?
+        .ok_or_else(|| "choose a node and a protocol installed on it".into())
+}
+
+/// Add the protocol user `body` to `label` (`node · protocol`); returns its name and config.
+async fn add_protocol_user(
+    state: &App,
+    body: NewProtocolUser,
+    label: &str,
+) -> CmdResult<(String, Shown, Option<String>)> {
+    let (user, error) = state
+        .remote(|c| async move { c.add_user(&body).await })
+        .await?;
+    let shown = Shown::client_config(&view::user_title(&user.name, label), &user.config);
+    Ok((user.name, shown, error))
+}
+
+/// Add a protocol user; shows its config.
+#[tauri::command]
+async fn add_user(state: State<'_, App>, form: AddUserForm) -> CmdResult<Done<Shown>> {
+    let (protocol, label) = protocol_of(&state, &form.node, &form.protocol)?;
+    let body = NewProtocolUser {
+        node: form.node.clone(),
+        protocol: form.protocol.clone(),
+        account: form.account.clone(),
+        request: form.request(protocol)?,
+    };
+    let (name, shown, error) = add_protocol_user(&state, body, &label).await?;
+    Ok(state.done(shown, format!("{name} added to {label}"), error))
+}
+
+/// Subscribe the logged-in account to `protocol` of `node`.
+#[tauri::command]
+async fn subscribe(
+    state: State<'_, App>,
+    node: String,
+    protocol: String,
+) -> CmdResult<Done<Shown>> {
+    let (backend, label) = protocol_of(&state, &node, &protocol)?;
+    let me = state.session(|s| s.snapshot.me.account.clone())?;
+    let body = NewProtocolUser {
+        node,
+        protocol,
+        request: AddUserRequest::new(backend, me.name),
+        account: Some(me.id),
+    };
+    let (_, shown, error) = add_protocol_user(&state, body, &label).await?;
+    Ok(state.done(shown, format!("subscribed to {label}"), error))
+}
+
+/// A protocol user's share link and config.
+#[tauri::command]
+fn user_config(state: State<'_, App>, id: String) -> CmdResult<Shown> {
+    // Titled `user · protocol`, without the node (unlike `add_user` and `connect`).
+    state.user(&id, |s, u| {
+        let label = s.protocol_label(&u.node, &u.protocol);
+        Shown::client_config(&view::user_title(&u.name, &label), &u.config)
+    })
+}
+
+/// Remove a protocol user from its node.
+#[tauri::command]
+async fn delete_user(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
+    let name = state.user(&id, |_, u| u.name.clone())?;
+    let ((), error) = state
+        .remote(|c| async move { c.delete_user(&id).await })
+        .await?;
+    Ok(state.done((), format!("{name} removed"), error))
+}
+
+// ---- accounts, keys and subscription URLs -------------------------------------------------
+
+/// An account's subscription URL, with a QR code.
+#[tauri::command]
+fn subscription(state: State<'_, App>, account: String) -> CmdResult<Shown> {
+    state.account(&account, Shown::subscription)
+}
+
+/// Issue a new subscription URL for `account`; the old one stops working.
+#[tauri::command]
+async fn new_subscription_url(state: State<'_, App>, account: String) -> CmdResult<Done<Shown>> {
+    let (account, error) = state
+        .remote(|c| async move { c.new_subscription_token(&account).await })
+        .await?;
+    let shown = state.session(|s| Shown::subscription(s, &account))?;
+    Ok(state.done(
+        shown,
+        format!("new subscription URL for {}", account.name),
+        error,
+    ))
+}
+
+/// Issue a new API key for `account`. For one's own account the saved login switches to it.
+#[tauri::command]
+async fn new_key(state: State<'_, App>, account: String) -> CmdResult<Done<Shown>> {
+    let (name, mine, url) = state.account(&account, |s, a| {
+        (
+            a.name.clone(),
+            a.id == s.snapshot.me.account.id,
+            s.server.url.clone(),
+        )
+    })?;
+    let (client, id) = state.client()?;
+    let key = client.new_key(&account).await?.key;
+    let save_error = if mine {
+        if let Some(r) = lock(&state.store).remotes.iter_mut().find(|r| r.id == id) {
+            r.key = key.clone();
+        }
+        if let Some(s) = lock(&state.session).as_mut() {
+            if s.server.id == id {
+                s.server.key = key.clone();
+            }
+        }
+        state.save()
+    } else {
+        None
+    };
+    // The old key is gone now: keep the new one even if reloading fails.
+    let client = if mine { client.with_key(&key) } else { client };
+    let error = state
+        .reload(&client, &id, "new key issued")
+        .await
+        .or(save_error);
+    Ok(state.done(
+        Shown::key(&url, &name, &key),
+        format!("new API key for {name}"),
+        error,
+    ))
+}
+
+/// Create an account (`id: None`; shows its key) or change one.
+#[tauri::command]
+async fn save_account(
+    state: State<'_, App>,
+    id: Option<String>,
+    form: AccountForm,
+) -> CmdResult<Done<Option<Shown>>> {
+    let spec = form.spec()?;
+    let name = spec.name.clone();
+    match id {
+        None => {
+            let (created, error) = state
+                .remote(|c| async move { c.create_account(&spec).await })
+                .await?;
+            let url = state.session(|s| s.server.url.clone())?;
+            let shown = Shown::key(&url, &created.account.name, &created.key);
+            Ok(state.done(Some(shown), format!("account {name:?} created"), error))
+        }
+        Some(id) => {
+            let (_, error) = state
+                .remote(|c| async move { c.update_account(&id, &spec).await })
+                .await?;
+            Ok(state.done(None, format!("account {name:?} saved"), error))
+        }
+    }
+}
+
+/// Delete an account and its subscriptions.
+#[tauri::command]
+async fn delete_account(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
+    let name = state.account(&id, |_, a| a.name.clone())?;
+    let ((), error) = state
+        .remote(|c| async move { c.delete_account(&id).await })
+        .await?;
+    Ok(state.done((), format!("account {name:?} deleted"), error))
+}
+
+// ---- this device's VPN connection ---------------------------------------------------------
+
+#[tauri::command]
+fn tunnel_status(tunnel: State<'_, Tunnel>) -> TunnelStatus {
+    tunnel.status()
+}
+
+/// Connect this device through a protocol user: all its traffic goes through the user's
+/// server. Replaces the connection there is.
+#[tauri::command]
+async fn connect(
+    app: AppHandle,
+    state: State<'_, App>,
+    tunnel: State<'_, Tunnel>,
+    id: String,
+) -> CmdResult<TunnelStatus> {
+    let target = state.user(&id, |s, u| Target {
+        user: u.id.clone(),
+        label: view::user_title(&u.name, &s.user_label(u)),
+        config: u.config.clone(),
+    })?;
+    Ok(tunnel.connect(&app, target).await?)
+}
+
+#[tauri::command]
+async fn disconnect(app: AppHandle, tunnel: State<'_, Tunnel>) -> CmdResult<TunnelStatus> {
+    Ok(tunnel.disconnect(&app).await)
+}
+
+/// Desktop: run as the privileged helper that keeps a connection up (see [`tunnel::helper`]),
+/// when the binary was started with [`HELPER_ARG`] first. Returns the exit code.
+#[cfg(desktop)]
+pub fn tunnel_helper(args: &[String]) -> i32 {
+    tunnel::helper::main(args)
+}
+
+#[cfg(desktop)]
+pub use tunnel::helper::HELPER_ARG;
+
+// ---- entry point --------------------------------------------------------------------------
+
+/// Where the app keeps its state: the same place as earlier versions on desktop, the app's
+/// own storage on phones.
+fn data_dir(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    #[cfg(mobile)]
+    {
+        use tauri::Manager;
+        Ok(app.path().app_data_dir()?)
+    }
+    #[cfg(not(mobile))]
+    {
+        let _ = app;
+        Ok(store::default_data_dir())
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_vpn_tunnel::init())
+        .setup(|app| {
+            use tauri::Manager;
+            let dir = data_dir(app)?;
+            app.manage(App::load(dir));
+            app.manage(Tunnel::default());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            init,
+            login,
+            open_remote,
+            log_out,
+            remove_remote,
+            check_deploy,
+            deploy,
+            trust,
+            save_node,
+            forget_host_key,
+            check_node,
+            delete_node,
+            check_install,
+            install,
+            check_connector,
+            install_connector,
+            add_user,
+            subscribe,
+            user_config,
+            delete_user,
+            subscription,
+            new_subscription_url,
+            new_key,
+            save_account,
+            delete_account,
+            tunnel_status,
+            connect,
+            disconnect,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running matswuuu-vpn");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn add_user_form_maps_to_request() {
-        let form = AddUserForm {
-            protocol: 0,
-            user: " alice ".into(),
-            inbound: "main".into(),
-            flow: 2,
-            port: "8443".into(),
-            level: "3".into(),
-            ..Default::default()
-        };
-        let AddUserRequest::Xray { user, options } = Controller::add_user_request(&form).unwrap()
-        else {
-            panic!("expected xray")
-        };
-        assert_eq!(user, "alice");
-        assert_eq!(options.inbound_tag.as_deref(), Some("main"));
-        assert_eq!(options.flow, Some(Flow::Vision));
-        assert_eq!(options.port, Some(8443));
-        assert_eq!(options.level, 3);
-        assert_eq!(options.address, None);
-
-        let sb = AddUserForm {
-            protocol: 1,
-            user: "bob".into(),
-            ..Default::default()
-        };
-        assert!(matches!(
-            Controller::add_user_request(&sb).unwrap(),
-            AddUserRequest::SingBox { .. }
-        ));
-        let bad = AddUserForm {
-            port: "99999".into(),
-            ..form
-        };
-        assert!(Controller::add_user_request(&bad).is_err());
+    fn app() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::load(dir.path().to_path_buf());
+        (dir, app)
     }
 
     #[test]
-    fn connector_templates_by_type() {
-        let socks = connector_templates(ConnectorType::Socks5);
-        assert!(socks.iter().all(|(n, _)| n.starts_with("socks5-")));
-        assert!(!socks.is_empty());
-        let vless = connector_templates(ConnectorType::Vless);
-        assert!(vless.iter().all(|(n, _)| !n.starts_with("vless-kcp-")));
+    fn errors_ask_for_trust() {
+        let e: CmdError = OpError::NodeHostKey {
+            node: "n1".into(),
+            endpoint: "203.0.113.10:22".into(),
+            fingerprint: "SHA256:x".into(),
+        }
+        .into();
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            serde_json::json!({
+                "kind": "trust",
+                "trust": "node",
+                "endpoint": "203.0.113.10:22",
+                "fingerprint": "SHA256:x",
+                "node": "n1",
+            })
+        );
+        let e: CmdError = RemoteError::UnknownCert {
+            endpoint: "h:8443".into(),
+            fingerprint: "SHA256:y".into(),
+        }
+        .into();
+        assert!(matches!(
+            e,
+            CmdError::Trust {
+                trust: TrustKind::Cert,
+                ..
+            }
+        ));
+        let e: CmdError = "nope".into();
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            serde_json::json!({ "kind": "failed", "message": "nope" })
+        );
+    }
+
+    /// Opening a server saves the login; logging out keeps it and empties the session.
+    #[test]
+    fn enter_and_log_out() {
+        let (dir, app) = app();
+        assert!(app.view().session.is_none());
+        let login = RemoteServer {
+            id: "r1".into(),
+            name: String::new(),
+            url: "https://203.0.113.10:8443".into(),
+            key: "vpns_x".into(),
+            account_id: String::new(),
+        };
+        let done = app.enter(login, view::tests::snapshot());
+        assert_eq!(done.error, None);
+        assert_eq!(
+            done.info.as_deref(),
+            Some("logged in to admin@203.0.113.10 as admin (admin)")
+        );
+        let session = done.view.session.unwrap();
+        assert_eq!(session.name, "admin@203.0.113.10");
+        assert!(session.admin);
+        assert!(done.view.remotes[0].active);
+        {
+            let store = lock(&app.store);
+            assert_eq!(store.workspace.as_deref(), Some("r1"));
+            assert_eq!(store.remotes[0].account_id, "a1");
+        }
+        assert_eq!(app.client().unwrap().1, "r1");
+
+        let view = app.log_out();
+        assert!(view.session.is_none());
+        assert!(!view.remotes[0].active);
+        assert!(app.client().is_err());
+        let saved = Store::load(&dir.path().join("state.json")).unwrap();
+        assert_eq!(saved.remotes.len(), 1);
+        assert_eq!(saved.workspace, None);
+    }
+
+    #[test]
+    fn broken_state_is_kept_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("state.json"), "{not json").unwrap();
+        let app = App::load(dir.path().to_path_buf());
+        assert!(lock(&app.load_error).is_some());
+        assert!(dir.path().join("state.json.broken").exists());
+    }
+
+    #[test]
+    fn templates_have_kinds() {
+        let t = templates();
+        assert!(!t.xray.is_empty() && !t.sing_box.is_empty() && !t.amneziawg.is_empty());
+        assert_eq!(t.connectors.len(), templates::CONNECTORS.len());
+        assert!(t
+            .connectors
+            .iter()
+            .filter(|c| c.kind == ConnectorType::Vless)
+            .all(|c| !c.name.starts_with("vless-kcp-")));
+        assert!(t.xray.iter().any(|x| x.name == "vless-reality-vision.json"));
     }
 }

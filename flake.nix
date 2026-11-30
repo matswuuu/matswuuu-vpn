@@ -18,12 +18,21 @@
         lib:
         lib.fileset.toSource {
           root = ./.;
-          fileset = lib.fileset.unions [
+          fileset = lib.fileset.difference (lib.fileset.unions [
             ./Cargo.toml
             ./Cargo.lock
             ./crates
             ./configs
-          ];
+          ]) (lib.fileset.unions [
+            (lib.fileset.maybeMissing ./crates/vpn-app/node_modules)
+            (lib.fileset.maybeMissing ./crates/vpn-app/dist)
+            # Mobile projects and build outputs: not part of desktop builds.
+            (lib.fileset.maybeMissing ./crates/vpn-app/gen)
+            # Cores fetched by scripts/fetch-cores.sh; the app package uses nixpkgs' instead.
+            (lib.fileset.maybeMissing ./crates/vpn-app/binaries)
+            (lib.fileset.maybeMissing ./crates/tauri-plugin-vpn-tunnel/android/src/main/jniLibs)
+            (lib.fileset.maybeMissing ./crates/tauri-plugin-vpn-tunnel/ios/Frameworks)
+          ]);
         };
     in
     {
@@ -31,20 +40,6 @@
         pkgs:
         let
           inherit (pkgs) lib;
-
-          # Libraries Slint/winit dlopen at runtime rather than link against.
-          guiRuntimeLibs = with pkgs; [
-            libGL
-            libxkbcommon
-            wayland
-            fontconfig
-            freetype
-            libX11
-            libXcursor
-            libXi
-            libXrandr
-            libxcb
-          ];
 
           matswuuu-vpn = pkgs.rustPlatform.buildRustPackage {
             pname = "matswuuu-vpn";
@@ -99,53 +94,52 @@
             };
           };
 
+          # The Tauri app: `cargo tauri build` builds the React frontend (crates/vpn-app/ui)
+          # with npm, then the Rust binary, and installs the .deb bundle's contents (binary,
+          # .desktop file, icons).
           matswuuu-vpn-app = pkgs.rustPlatform.buildRustPackage {
             pname = "matswuuu-vpn-app";
             inherit version;
             src = src lib;
             cargoLock.lockFile = ./Cargo.lock;
-
-            cargoBuildFlags = [
-              "-p"
-              "vpn-app"
-              "--bin"
-              "matswuuu-vpn-app"
-            ];
+            buildAndTestSubdir = "crates/vpn-app";
             doCheck = false;
 
-            nativeBuildInputs = with pkgs; [
-              pkg-config
-              makeWrapper
-              rustPlatform.bindgenHook
-            ];
-            buildInputs =
-              guiRuntimeLibs
-              ++ (with pkgs; [
-                udev
-                libinput
-                libgbm
-                libdrm
-                seatd
-              ]);
+            npmRoot = "crates/vpn-app";
+            npmDeps = pkgs.fetchNpmDeps {
+              name = "matswuuu-vpn-app-npm-deps";
+              src = lib.fileset.toSource {
+                root = ./crates/vpn-app;
+                fileset = lib.fileset.unions [
+                  ./crates/vpn-app/package.json
+                  ./crates/vpn-app/package-lock.json
+                ];
+              };
+              # Update with: nix run nixpkgs#prefetch-npm-deps crates/vpn-app/package-lock.json
+              hash = "sha256-57TjZJaWpKGiEtQY8O6DXovb6kEesXHO2dP/8IBtYOc=";
+            };
 
-            postInstall = ''
-              # The cdylib is only for Android packaging.
-              rm -f $out/lib/libvpn_app.so
-              rmdir $out/lib 2>/dev/null || true
-
-              wrapProgram $out/bin/matswuuu-vpn-app \
-                --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath guiRuntimeLibs} \
-                --suffix PATH : ${lib.makeBinPath [ pkgs.openssh ]}
-
-              install -Dm644 /dev/stdin $out/share/applications/matswuuu-vpn.desktop <<EOF
-              [Desktop Entry]
-              Type=Application
-              Name=matswuuu-vpn
-              Exec=$out/bin/matswuuu-vpn-app
-              Categories=Network;Utility;
-              Terminal=false
-              EOF
+            # "Connect" runs xray and sing-box, bundled next to the app's binary (Tauri
+            # sidecars named matswuuu-vpn-<core>-<target>); here, nixpkgs' builds of them.
+            preBuild = ''
+              mkdir -p crates/vpn-app/binaries
+              target=${pkgs.stdenv.hostPlatform.rust.rustcTarget}
+              cp ${lib.getExe pkgs.xray} crates/vpn-app/binaries/matswuuu-vpn-xray-$target
+              cp ${lib.getExe pkgs.sing-box} crates/vpn-app/binaries/matswuuu-vpn-sing-box-$target
+              chmod 755 crates/vpn-app/binaries/*
             '';
+
+            nativeBuildInputs = with pkgs; [
+              cargo-tauri.hook
+              nodejs
+              npmHooks.npmConfigHook
+              pkg-config
+              wrapGAppsHook3
+            ];
+            buildInputs = with pkgs; [
+              glib-networking
+              webkitgtk_4_1
+            ];
 
             meta = {
               description = "GUI for matswuuu-vpn";
@@ -170,42 +164,36 @@
       apps = forAllSystems (pkgs: {
         default = {
           type = "app";
-          program = nixpkgs.lib.getExe self.packages.${pkgs.system}.matswuuu-vpn;
+          program = nixpkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.matswuuu-vpn;
         };
         gui = {
           type = "app";
-          program = nixpkgs.lib.getExe self.packages.${pkgs.system}.matswuuu-vpn-app;
+          program = nixpkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.matswuuu-vpn-app;
         };
       });
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
-          inputsFrom = [ self.packages.${pkgs.system}.matswuuu-vpn-app ];
+          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.matswuuu-vpn-app ];
           packages = with pkgs; [
             cargo
             rustc
             clippy
             rustfmt
             rust-analyzer
+            # `cargo tauri dev` / `cargo tauri build`: the CLI from npm doesn't run on NixOS.
+            cargo-tauri
+            nodejs
           ];
-          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (
-            with pkgs;
-            [
-              libGL
-              libxkbcommon
-              wayland
-              fontconfig
-              libX11
-              libXcursor
-              libXi
-              libXrandr
-            ]
-          );
+          # GTK's settings schemas, which the web view's GTK window looks up.
+          shellHook = ''
+            export XDG_DATA_DIRS="${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}:${pkgs.gtk3}/share/gsettings-schemas/${pkgs.gtk3.name}:$XDG_DATA_DIRS"
+          '';
         };
       });
 
       overlays.default = final: _prev: {
-        inherit (self.packages.${final.system}) matswuuu-vpn matswuuu-vpn-app vpn-server;
+        inherit (self.packages.${final.stdenv.hostPlatform.system}) matswuuu-vpn matswuuu-vpn-app vpn-server;
       };
     };
 }

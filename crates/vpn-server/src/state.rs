@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use vpn_api::SshAuth;
 
@@ -83,17 +84,12 @@ pub struct NodeRecord {
 impl NodeRecord {
     /// Address put into client links.
     pub fn link_host(&self) -> Option<String> {
-        let configured = self
-            .public_host
-            .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty());
-        let host = match (configured, self.kind) {
+        let host = match (trimmed(self.public_host.as_deref()), self.kind) {
             (Some(h), _) => h,
-            (None, NodeKind::Ssh) => self.host.trim(),
+            (None, NodeKind::Ssh) => self.host.as_str(),
             (None, NodeKind::Local) => return None,
         };
-        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let host = vpn_api::bare_host(host);
         (!host.is_empty()).then(|| host.to_string())
     }
 
@@ -121,7 +117,7 @@ impl NodeRecord {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
     pub accounts: Vec<AccountRecord>,
@@ -133,18 +129,11 @@ pub struct State {
 
 impl State {
     pub fn load(path: &Path) -> Result<Self, String> {
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
+        Ok(load_json(path)?.unwrap_or_default())
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let data = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        write_private(path, &data)
+        save_json(path, self)
     }
 
     pub fn account(&self, id: &str) -> Option<&AccountRecord> {
@@ -185,6 +174,11 @@ impl State {
         self.users.iter().find(|u| u.id == id)
     }
 
+    /// The subscriptions of `account`.
+    pub fn users_of<'a>(&'a self, account: &'a str) -> impl Iterator<Item = &'a ProtocolUser> {
+        self.users.iter().filter(move |u| u.owned_by(account))
+    }
+
     pub fn admins(&self) -> usize {
         self.accounts.iter().filter(|a| a.admin).count()
     }
@@ -194,14 +188,17 @@ impl State {
     pub fn user_named(&self, node: &str, protocol: &str, name: &str) -> Option<&ProtocolUser> {
         self.users
             .iter()
-            .find(|u| u.node == node && u.protocol == protocol && u.name == name)
+            .find(|u| is_named(u, node, protocol, name))
+    }
+
+    /// Forget the protocol user called `name` on `protocol` of `node`, if there is one.
+    pub fn forget_user_named(&mut self, node: &str, protocol: &str, name: &str) {
+        self.users.retain(|u| !is_named(u, node, protocol, name));
     }
 
     /// Record `user`, replacing the one with the same name on the same protocol.
     pub fn record_user(&mut self, user: ProtocolUser) {
-        self.users.retain(|u| {
-            !(u.node == user.node && u.protocol == user.protocol && u.name == user.name)
-        });
+        self.forget_user_named(&user.node, &user.protocol, &user.name);
         self.users.push(user);
     }
 
@@ -212,6 +209,32 @@ impl State {
             account.nodes.retain(|n| n != id);
         }
     }
+}
+
+fn is_named(user: &ProtocolUser, node: &str, protocol: &str, name: &str) -> bool {
+    user.node == node && user.protocol == protocol && user.name == name
+}
+
+/// `s` without surrounding whitespace, or `None` if nothing is left.
+pub fn trimmed(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// The JSON file at `path`; `None` if there is none.
+pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Write `value` as JSON with [`write_private`].
+pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let data = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    write_private(path, &data)
 }
 
 /// Write `data` to `path` atomically, readable by the owner only.
@@ -236,6 +259,26 @@ pub fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
         file.sync_all().map_err(err)?;
     }
     std::fs::rename(&tmp, path).map_err(err)
+}
+
+#[cfg(test)]
+impl NodeRecord {
+    /// An SSH node at `host` without credentials, for tests.
+    pub(crate) fn test_ssh(host: &str) -> Self {
+        Self {
+            id: "n".into(),
+            name: "vps".into(),
+            kind: NodeKind::Ssh,
+            host: host.into(),
+            port: 22,
+            user: "root".into(),
+            auth: None,
+            sudo: false,
+            public_host: None,
+            host_key: None,
+            protocols: vec![],
+        }
+    }
 }
 
 #[cfg(test)]
@@ -310,19 +353,10 @@ mod tests {
         assert!(account.can_use("n") && !account.can_use("m"));
 
         let node = NodeRecord {
-            id: "n".into(),
-            name: "vps".into(),
-            kind: NodeKind::Ssh,
-            host: "[2001:db8::1]".into(),
-            port: 22,
-            user: "root".into(),
             auth: Some(SshAuth::Password {
                 password: "secret".into(),
             }),
-            sudo: false,
-            public_host: None,
-            host_key: None,
-            protocols: vec![],
+            ..NodeRecord::test_ssh("[2001:db8::1]")
         };
         assert_eq!(node.link_host().as_deref(), Some("2001:db8::1"));
         assert!(node.view(false).connection.is_none());

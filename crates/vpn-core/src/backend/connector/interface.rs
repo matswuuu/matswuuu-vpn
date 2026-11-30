@@ -3,7 +3,8 @@ use std::any::Any;
 use serde::{Deserialize, Serialize};
 
 use super::Bound;
-use crate::error::BackendError;
+use crate::backend::{is_name, MIN_MTU};
+use crate::error::{config_err, BackendError};
 
 /// A Linux network interface, e.g. `awg0` or `tun0`. As an outbound, traffic is sent out through
 /// the interface; as an inbound, traffic arriving on it is taken in (for xray: a `tun` inbound
@@ -32,22 +33,16 @@ impl Bound for LinuxInterface {
 
     fn validate(&self) -> Result<(), BackendError> {
         // IFNAMSIZ is 16 including the NUL.
-        let ok = !self.name.is_empty()
-            && self.name.len() <= 15
-            && self
-                .name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-        if !ok {
-            return Err(BackendError::Config(format!(
+        if !is_name(&self.name, 15, &['.', '_', '-']) {
+            return Err(config_err(format!(
                 "invalid interface name: {:?}",
                 self.name
             )));
         }
-        if self.mtu.is_some_and(|mtu| mtu < 576) {
-            return Err(BackendError::Config(
-                "interface mtu must be at least 576".into(),
-            ));
+        if self.mtu.is_some_and(|mtu| mtu < MIN_MTU) {
+            return Err(config_err(format!(
+                "interface mtu must be at least {MIN_MTU}"
+            )));
         }
         Ok(())
     }

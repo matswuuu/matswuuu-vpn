@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::api::valid_user_name;
+use crate::api::{valid_user_name, USER_NAME_CHARS};
 use crate::config::{DataDir, ServerConfig, Tls};
 use crate::http::{router, subscription_router, Server};
 use crate::nodes::RealConnector;
 use crate::secrets;
-use crate::state::{AccountRecord, State};
+use crate::state::{trimmed, AccountRecord, State};
 use crate::tls;
 
 #[derive(Debug, Clone, Default)]
@@ -43,7 +43,7 @@ pub struct InitResult {
 pub fn init(data: &DataDir, options: &InitOptions) -> Result<InitResult, String> {
     let admin = options.admin.trim();
     if !valid_user_name(admin) {
-        return Err("the admin name may use letters, digits, '.', '_', '@' and '-'".into());
+        return Err(format!("the admin name may use {USER_NAME_CHARS}"));
     }
     std::fs::create_dir_all(&data.0).map_err(|e| format!("{}: {e}", data.0.display()))?;
     #[cfg(unix)]
@@ -57,7 +57,7 @@ pub fn init(data: &DataDir, options: &InitOptions) -> Result<InitResult, String>
         config.listen = listen;
     }
     if let Some(url) = &options.public_url {
-        config.public_url = Some(url.trim().to_string()).filter(|u| !u.is_empty());
+        config.public_url = trimmed(Some(url.as_str())).map(str::to_string);
     }
     if let Some(addr) = options.subscription_listen {
         config.subscription_listen = Some(addr);
@@ -73,18 +73,15 @@ pub fn init(data: &DataDir, options: &InitOptions) -> Result<InitResult, String>
 
     let mut state = State::load(&data.state())?;
     let key = if state.accounts.is_empty() || options.new_admin_key {
-        let key = match state.accounts.iter_mut().find(|a| a.name == admin) {
-            Some(account) => {
-                let key = secrets::new_key();
-                account.admin = true;
-                account.key_hash = secrets::hash_key(&key);
-                key
-            }
-            None => {
-                let (account, key) = AccountRecord::new(admin, true, Vec::new());
-                state.accounts.push(account);
-                key
-            }
+        let key = if let Some(account) = state.accounts.iter_mut().find(|a| a.name == admin) {
+            let key = secrets::new_key();
+            account.admin = true;
+            account.key_hash = secrets::hash_key(&key);
+            key
+        } else {
+            let (account, key) = AccountRecord::new(admin, true, Vec::new());
+            state.accounts.push(account);
+            key
         };
         state.save(&data.state())?;
         Some(key)
@@ -135,32 +132,29 @@ pub async fn serve(data: DataDir) -> Result<(), String> {
 
     let app = router(server);
     let addr = config.listen;
-    match config.tls_files(&data) {
-        Some((cert, key)) => {
-            let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
-                .await
-                .map_err(|e| format!("loading {} / {}: {e}", cert.display(), key.display()))?;
-            eprintln!(
-                "vpn-server {}: listening on https://{addr}",
-                env!("CARGO_PKG_VERSION")
-            );
-            axum_server::bind_rustls(addr, tls)
-                .serve(app.into_make_service())
-                .await
-                .map_err(|e| format!("serving on {addr}: {e}"))
-        }
-        None => {
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .map_err(|e| format!("listening on {addr}: {e}"))?;
-            eprintln!(
-                "vpn-server {}: listening on http://{addr} (no TLS)",
-                env!("CARGO_PKG_VERSION")
-            );
-            axum::serve(listener, app)
-                .await
-                .map_err(|e| format!("serving on {addr}: {e}"))
-        }
+    if let Some((cert, key)) = config.tls_files(&data) {
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
+            .await
+            .map_err(|e| format!("loading {} / {}: {e}", cert.display(), key.display()))?;
+        eprintln!(
+            "vpn-server {}: listening on https://{addr}",
+            env!("CARGO_PKG_VERSION")
+        );
+        axum_server::bind_rustls(addr, tls)
+            .serve(app.into_make_service())
+            .await
+            .map_err(|e| format!("serving on {addr}: {e}"))
+    } else {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("listening on {addr}: {e}"))?;
+        eprintln!(
+            "vpn-server {}: listening on http://{addr} (no TLS)",
+            env!("CARGO_PKG_VERSION")
+        );
+        axum::serve(listener, app)
+            .await
+            .map_err(|e| format!("serving on {addr}: {e}"))
     }
 }
 

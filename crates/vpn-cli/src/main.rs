@@ -5,12 +5,13 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
-use vpn_api::singbox::{SingBoxClientOptions, SingBoxServerSettings};
+use vpn_api::amneziawg::{interface_config_path, AmneziaWgClientOptions, DEFAULT_INTERFACE};
+use vpn_api::singbox::SingBoxClientOptions;
 use vpn_api::{
-    AddUserRequest, AddUserResponse, ClientConfig, Connector, ConnectorSettings, ConnectorSide,
-    ConnectorType, Flow, InstallRequest, Link, ManagerConfig, Protocol, RemoveUserRequest,
-    SingBoxConfig, SshTarget, Target, VpnManager, XrayClientOptions, XrayConfig,
-    XrayServerSettings, DEFAULT_SINGBOX_CONFIG_PATH,
+    connector_steps, AddUserRequest, AddUserResponse, AmneziaWgConfig, ClientConfig, Connector,
+    ConnectorSettings, ConnectorSide, ConnectorType, Flow, InstallRequest, Link, ManagerConfig,
+    Protocol, RemoveUserRequest, SingBoxConfig, SshTarget, Target, VpnManager, XrayClientOptions,
+    XrayConfig, DEFAULT_SINGBOX_CONFIG_PATH,
 };
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
@@ -70,6 +71,9 @@ enum Backend {
     Xray(XrayArgs),
     /// sing-box (VLESS / VMess / Trojan / Shadowsocks-2022 / Hysteria2 / TUIC)
     SingBox(SingBoxArgs),
+    /// AmneziaWG (WireGuard with DPI obfuscation)
+    #[command(name = "amneziawg")]
+    AmneziaWg(AmneziaWgArgs),
     /// Connectors that chain servers (or instances on one server) together.
     Connector(ConnectorArgs),
 }
@@ -131,10 +135,10 @@ enum ConnectorTypeArg {
 impl From<ConnectorTypeArg> for ConnectorType {
     fn from(arg: ConnectorTypeArg) -> Self {
         match arg {
-            ConnectorTypeArg::Socks5 => ConnectorType::Socks5,
-            ConnectorTypeArg::Interface => ConnectorType::Interface,
-            ConnectorTypeArg::Vless => ConnectorType::Vless,
-            ConnectorTypeArg::VlessKcp => ConnectorType::VlessKcp,
+            ConnectorTypeArg::Socks5 => Self::Socks5,
+            ConnectorTypeArg::Interface => Self::Interface,
+            ConnectorTypeArg::Vless => Self::Vless,
+            ConnectorTypeArg::VlessKcp => Self::VlessKcp,
         }
     }
 }
@@ -148,8 +152,8 @@ enum ProtocolArg {
 impl From<ProtocolArg> for Protocol {
     fn from(arg: ProtocolArg) -> Self {
         match arg {
-            ProtocolArg::Xray => Protocol::Xray,
-            ProtocolArg::SingBox => Protocol::SingBox,
+            ProtocolArg::Xray => Self::Xray,
+            ProtocolArg::SingBox => Self::SingBox,
         }
     }
 }
@@ -199,40 +203,25 @@ fn connector_plan(args: &ConnectorInstallArgs) -> CliResult<ConnectorPlan> {
             return Err(format!("{flag} only applies to xray").into());
         }
     }
-    let link = if a == b {
-        Link::SameServer
-    } else {
-        Link::Remote {
-            b_host: match &b {
-                Target::Ssh(ssh) => ssh.public_host().map(str::to_string),
-                Target::Local => None,
-            },
-        }
-    };
+    let link = Link::new(a == b, || match &b {
+        Target::Ssh(ssh) => ssh.public_host().map(str::to_string),
+        Target::Local => None,
+    });
     let connector = settings.build(&link)?;
-    let steps = if a == b && protocol_a == protocol_b && args.instance_a == args.instance_b {
-        vec![ConnectorStep {
-            target: a,
-            protocol: protocol_a,
-            instance: args.instance_a.clone(),
-            side: ConnectorSide::Both,
-        }]
-    } else {
-        vec![
-            ConnectorStep {
-                target: b,
-                protocol: protocol_b,
-                instance: args.instance_b.clone(),
-                side: ConnectorSide::Inbound,
-            },
-            ConnectorStep {
-                target: a,
-                protocol: protocol_a,
-                instance: args.instance_a.clone(),
-                side: ConnectorSide::Outbound,
-            },
-        ]
-    };
+    let same_instance = a == b && protocol_a == protocol_b && args.instance_a == args.instance_b;
+    let steps = connector_steps(
+        (a, protocol_a, &args.instance_a),
+        (b, protocol_b, &args.instance_b),
+        same_instance,
+    )
+    .into_iter()
+    .map(|((target, protocol, instance), side)| ConnectorStep {
+        target,
+        protocol,
+        instance: instance.clone(),
+        side,
+    })
+    .collect();
     Ok(ConnectorPlan { connector, steps })
 }
 
@@ -322,15 +311,64 @@ enum SingBoxCommand {
 }
 
 #[derive(Debug, Args)]
+struct AmneziaWgArgs {
+    /// Interface to manage: config /etc/amnezia/amneziawg/NAME.conf, service awg-quick@NAME.
+    #[arg(
+        long,
+        global = true,
+        env = "MATSWUUU_VPN_AWG_INTERFACE",
+        value_name = "NAME",
+        default_value = DEFAULT_INTERFACE
+    )]
+    interface: String,
+    /// Public address of the server, used in client configs. Defaults to the --ssh host.
+    #[arg(long, global = true, env = "MATSWUUU_VPN_HOST")]
+    host: Option<String>,
+    #[command(subcommand)]
+    command: AmneziaWgCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum AmneziaWgCommand {
+    /// Install AmneziaWG and write the interface config from a settings file.
+    Install(InstallArgs),
+    /// Add a peer and print their client config.
+    AddUser(AmneziaWgAddUserArgs),
+    /// Remove a peer.
+    RemoveUser { user: String },
+}
+
+#[derive(Debug, Args)]
+struct AmneziaWgAddUserArgs {
+    user: String,
+    /// Server address in the client's Endpoint; defaults to --host.
+    #[arg(long)]
+    address: Option<String>,
+    /// Port in the client's Endpoint; defaults to the server's listen port.
+    #[arg(long)]
+    port: Option<u16>,
+    /// What the client routes through the tunnel, comma-separated [default: 0.0.0.0/0,::/0].
+    #[arg(long, value_delimiter = ',', value_name = "CIDRS")]
+    allowed_ips: Option<Vec<String>>,
+    /// DNS servers for the client, comma-separated; defaults to the server settings' dns.
+    #[arg(long, value_delimiter = ',', value_name = "IPS")]
+    dns: Option<Vec<String>>,
+    #[arg(long, value_enum, default_value_t = Output::Link)]
+    output: Output,
+}
+
+#[derive(Debug, Args)]
 struct InstallArgs {
-    /// Server config.json to install, in the backend's own format. String values such as
-    /// "{{RANDOM_UUID}}" or "{{RANDOM_REALITY_PRIVATE_KEY}}" are replaced with generated values.
+    /// Server settings to install. For xray and sing-box, a config.json in the backend's own
+    /// format, where string values such as "{{RANDOM_UUID}}" or "{{RANDOM_REALITY_PRIVATE_KEY}}"
+    /// are replaced with generated values; for AmneziaWG, a JSON file as in configs/amneziawg.
     #[arg(long, value_name = "FILE")]
     settings: PathBuf,
 }
 
+/// The add-user flags xray and sing-box share.
 #[derive(Debug, Args)]
-struct SingBoxAddUserArgs {
+struct UserArgs {
     user: String,
     /// Tag of the inbound to add the user to; defaults to the first one.
     #[arg(long)]
@@ -346,7 +384,7 @@ struct SingBoxAddUserArgs {
     /// SNI for the client.
     #[arg(long)]
     sni: Option<String>,
-    /// uTLS fingerprint (TCP protocols).
+    /// uTLS fingerprint (for sing-box, TCP protocols only).
     #[arg(long)]
     fingerprint: Option<String>,
     /// REALITY short id to hand out.
@@ -360,35 +398,17 @@ struct SingBoxAddUserArgs {
 }
 
 #[derive(Debug, Args)]
+struct SingBoxAddUserArgs {
+    #[command(flatten)]
+    user: UserArgs,
+}
+
+#[derive(Debug, Args)]
 struct AddUserArgs {
-    user: String,
-    /// Tag of the inbound to add the user to; defaults to the first one.
-    #[arg(long)]
-    inbound: Option<String>,
-    #[arg(long, value_enum, default_value_t = FlowArg::Auto)]
-    flow: FlowArg,
-    /// Address in the client link; defaults to --host.
-    #[arg(long)]
-    address: Option<String>,
-    /// Port in the client link; defaults to the inbound port.
-    #[arg(long)]
-    port: Option<u16>,
-    /// SNI for the client.
-    #[arg(long)]
-    sni: Option<String>,
-    /// uTLS fingerprint.
-    #[arg(long)]
-    fingerprint: Option<String>,
-    /// REALITY short id to hand out.
-    #[arg(long)]
-    short_id: Option<String>,
+    #[command(flatten)]
+    user: UserArgs,
     #[arg(long, default_value_t = 0)]
     level: u32,
-    /// Name shown in client apps; defaults to the user name.
-    #[arg(long)]
-    remark: Option<String>,
-    #[arg(long, value_enum, default_value_t = Output::Link)]
-    output: Output,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -401,72 +421,79 @@ enum FlowArg {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Output {
-    /// Share link (vless://, vmess://, trojan://, ss://, hysteria2://, tuic://).
+    /// Share link (vless://, vmess://, trojan://, ss://, hysteria2://, tuic://), or for
+    /// AmneziaWG the client .conf.
     Link,
     /// Share link as a QR code drawn in the terminal.
     Qr,
-    /// Full client config.json for the backend's own client (xray or sing-box).
+    /// Full client config for the backend's own client (xray or sing-box config.json,
+    /// AmneziaWG .conf).
     ClientConfig,
     /// Everything as JSON.
     Json,
 }
 
-fn read_settings(args: &InstallArgs) -> CliResult<Vec<u8>> {
+/// The request installing `protocol` with the settings file of `args`.
+fn install_request(protocol: Protocol, args: &InstallArgs) -> CliResult<InstallRequest> {
     let path = &args.settings;
-    std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()).into())
-}
-
-fn install_request(args: &InstallArgs) -> CliResult<InstallRequest> {
-    let config = XrayServerSettings::from_json(&read_settings(args)?)
-        .map_err(|e| format!("{}: {e}", args.settings.display()))?;
-    Ok(InstallRequest::Xray { config })
-}
-
-fn singbox_install_request(args: &InstallArgs) -> CliResult<InstallRequest> {
-    let config = SingBoxServerSettings::from_json(&read_settings(args)?)
-        .map_err(|e| format!("{}: {e}", args.settings.display()))?;
-    Ok(InstallRequest::SingBox { config })
+    let bytes = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    Ok(InstallRequest::from_json(protocol, &bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?)
 }
 
 impl FlowArg {
     fn flow(self) -> Option<Flow> {
         match self {
-            FlowArg::Auto => None,
-            FlowArg::None => Some(Flow::None),
-            FlowArg::Vision => Some(Flow::Vision),
+            Self::Auto => None,
+            Self::None => Some(Flow::None),
+            Self::Vision => Some(Flow::Vision),
         }
     }
 }
 
-fn singbox_add_user_request(args: &SingBoxAddUserArgs) -> AddUserRequest {
-    AddUserRequest::SingBox {
+fn amneziawg_add_user_request(args: &AmneziaWgAddUserArgs) -> AddUserRequest {
+    AddUserRequest::AmneziaWg {
         user: args.user.clone(),
-        options: SingBoxClientOptions {
-            inbound_tag: args.inbound.clone(),
-            flow: args.flow.flow(),
+        options: AmneziaWgClientOptions {
             address: args.address.clone(),
             port: args.port,
-            server_name: args.sni.clone(),
-            fingerprint: args.fingerprint.clone(),
-            short_id: args.short_id.clone(),
-            remark: args.remark.clone(),
+            allowed_ips: args.allowed_ips.clone(),
+            dns: args.dns.clone(),
+        },
+    }
+}
+
+fn singbox_add_user_request(args: &SingBoxAddUserArgs) -> AddUserRequest {
+    let u = &args.user;
+    AddUserRequest::SingBox {
+        user: u.user.clone(),
+        options: SingBoxClientOptions {
+            inbound_tag: u.inbound.clone(),
+            flow: u.flow.flow(),
+            address: u.address.clone(),
+            port: u.port,
+            server_name: u.sni.clone(),
+            fingerprint: u.fingerprint.clone(),
+            short_id: u.short_id.clone(),
+            remark: u.remark.clone(),
         },
     }
 }
 
 fn add_user_request(args: &AddUserArgs) -> AddUserRequest {
+    let u = &args.user;
     AddUserRequest::Xray {
-        user: args.user.clone(),
+        user: u.user.clone(),
         options: XrayClientOptions {
-            inbound_tag: args.inbound.clone(),
-            flow: args.flow.flow(),
-            address: args.address.clone(),
-            port: args.port,
-            server_name: args.sni.clone(),
-            fingerprint: args.fingerprint.clone(),
-            short_id: args.short_id.clone(),
+            inbound_tag: u.inbound.clone(),
+            flow: u.flow.flow(),
+            address: u.address.clone(),
+            port: u.port,
+            server_name: u.sni.clone(),
+            fingerprint: u.fingerprint.clone(),
+            short_id: u.short_id.clone(),
             level: args.level,
-            remark: args.remark.clone(),
+            remark: u.remark.clone(),
         },
     }
 }
@@ -475,10 +502,7 @@ fn render(cfg: &AddUserResponse, output: Output) -> CliResult<String> {
     Ok(match output {
         Output::Link => cfg.share_string(),
         Output::Qr => qr(&cfg.share_string())?,
-        Output::ClientConfig => match cfg {
-            AddUserResponse::Xray(xray) => serde_json::to_string_pretty(&xray.client_json())?,
-            AddUserResponse::SingBox(sb) => serde_json::to_string_pretty(&sb.client_json())?,
-        },
+        Output::ClientConfig => cfg.client_config_text()?,
         Output::Json => serde_json::to_string_pretty(cfg)?,
     })
 }
@@ -492,6 +516,72 @@ fn qr(data: &str) -> CliResult<String> {
         .build())
 }
 
+/// What to do with a backend, whichever one it is.
+enum Action {
+    Install(InstallArgs),
+    AddUser(AddUserRequest, Output),
+    RemoveUser(String),
+}
+
+impl XrayCommand {
+    fn action(self) -> Action {
+        match self {
+            Self::Install(install) => Action::Install(install),
+            Self::AddUser(add) => Action::AddUser(add_user_request(&add), add.user.output),
+            Self::RemoveUser { user } => Action::RemoveUser(user),
+        }
+    }
+}
+
+impl SingBoxCommand {
+    fn action(self) -> Action {
+        match self {
+            Self::Install(install) => Action::Install(install),
+            Self::AddUser(add) => Action::AddUser(singbox_add_user_request(&add), add.user.output),
+            Self::RemoveUser { user } => Action::RemoveUser(user),
+        }
+    }
+}
+
+impl AmneziaWgCommand {
+    fn action(self) -> Action {
+        match self {
+            Self::Install(install) => Action::Install(install),
+            Self::AddUser(add) => Action::AddUser(amneziawg_add_user_request(&add), add.output),
+            Self::RemoveUser { user } => Action::RemoveUser(user),
+        }
+    }
+}
+
+/// Do `action` with the `protocol` backend of `config`; `installed` is what to report after
+/// an install.
+async fn execute(
+    config: ManagerConfig,
+    protocol: Protocol,
+    action: Action,
+    installed: &str,
+) -> CliResult<()> {
+    let manager = VpnManager::new(config)?;
+    match action {
+        Action::Install(install) => {
+            manager
+                .install(&install_request(protocol, &install)?)
+                .await?;
+            eprintln!("{installed}");
+        }
+        Action::AddUser(request, output) => {
+            let cfg = manager.add_user(&request).await?;
+            println!("{}", render(&cfg, output)?);
+        }
+        Action::RemoveUser(user) => {
+            manager
+                .remove_user(&RemoveUserRequest { protocol, user })
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn run(cli: Cli) -> CliResult<()> {
     let target = cli.target.target();
     match cli.backend {
@@ -502,11 +592,11 @@ async fn run(cli: Cli) -> CliResult<()> {
                 );
             }
             match args.command {
-                ConnectorCommand::Install(install) => install_connector(&install).await?,
+                ConnectorCommand::Install(install) => install_connector(&install).await,
             }
         }
         Backend::Xray(args) => {
-            let manager = VpnManager::new(ManagerConfig {
+            let config = ManagerConfig {
                 target,
                 xray: XrayConfig {
                     config_path: args.config,
@@ -514,56 +604,41 @@ async fn run(cli: Cli) -> CliResult<()> {
                     server_host: args.host,
                 },
                 ..Default::default()
-            })?;
-            match args.command {
-                XrayCommand::Install(install) => {
-                    manager.install(&install_request(&install)?).await?;
-                    eprintln!("xray installed and configured");
-                }
-                XrayCommand::AddUser(add) => {
-                    let cfg = manager.add_user(&add_user_request(&add)).await?;
-                    println!("{}", render(&cfg, add.output)?);
-                }
-                XrayCommand::RemoveUser { user } => {
-                    manager
-                        .remove_user(&RemoveUserRequest {
-                            protocol: Protocol::Xray,
-                            user,
-                        })
-                        .await?;
-                }
-            }
+            };
+            let installed = "xray installed and configured";
+            execute(config, Protocol::Xray, args.command.action(), installed).await
         }
         Backend::SingBox(args) => {
-            let manager = VpnManager::new(ManagerConfig {
+            let config = ManagerConfig {
                 target,
                 singbox: SingBoxConfig {
                     config_path: args.config,
                     server_host: args.host,
                 },
                 ..Default::default()
-            })?;
-            match args.command {
-                SingBoxCommand::Install(install) => {
-                    manager.install(&singbox_install_request(&install)?).await?;
-                    eprintln!("sing-box installed and configured");
-                }
-                SingBoxCommand::AddUser(add) => {
-                    let cfg = manager.add_user(&singbox_add_user_request(&add)).await?;
-                    println!("{}", render(&cfg, add.output)?);
-                }
-                SingBoxCommand::RemoveUser { user } => {
-                    manager
-                        .remove_user(&RemoveUserRequest {
-                            protocol: Protocol::SingBox,
-                            user,
-                        })
-                        .await?;
-                }
-            }
+            };
+            let installed = "sing-box installed and configured";
+            execute(config, Protocol::SingBox, args.command.action(), installed).await
+        }
+        Backend::AmneziaWg(args) => {
+            let config = ManagerConfig {
+                target,
+                amneziawg: AmneziaWgConfig {
+                    config_path: interface_config_path(&args.interface),
+                    server_host: args.host,
+                },
+                ..Default::default()
+            };
+            let installed = format!("amneziawg installed and {} configured", args.interface);
+            execute(
+                config,
+                Protocol::AmneziaWg,
+                args.command.action(),
+                &installed,
+            )
+            .await
         }
     }
-    Ok(())
 }
 
 #[tokio::main]
@@ -611,13 +686,13 @@ mod tests {
             panic!("expected install");
         };
         assert_eq!(config, None);
-        let Ok(InstallRequest::Xray { config }) = install_request(&args) else {
+        let Ok(InstallRequest::Xray { config }) = install_request(Protocol::Xray, &args) else {
             panic!("expected xray install");
         };
         assert_eq!(config.config()["inbounds"][0]["port"], 443);
 
         std::fs::write(&file, "not json").unwrap();
-        assert!(install_request(&args).is_err());
+        assert!(install_request(Protocol::Xray, &args).is_err());
     }
 
     #[test]
@@ -695,7 +770,7 @@ mod tests {
             panic!("expected add-user");
         };
         assert_eq!(host.as_deref(), Some("vpn.example.com"));
-        assert_eq!(args.output, Output::ClientConfig);
+        assert_eq!(args.user.output, Output::ClientConfig);
         let AddUserRequest::Xray { user, options } = add_user_request(&args) else {
             panic!("expected xray request");
         };
@@ -753,10 +828,65 @@ mod tests {
         else {
             panic!("expected sing-box install");
         };
-        let Ok(InstallRequest::SingBox { config }) = singbox_install_request(&install) else {
+        let Ok(InstallRequest::SingBox { config }) = install_request(Protocol::SingBox, &install)
+        else {
             panic!("expected sing-box install request");
         };
         assert_eq!(config.config()["inbounds"][0]["type"], "vless");
+    }
+
+    #[test]
+    fn amneziawg_commands() {
+        let Backend::AmneziaWg(AmneziaWgArgs {
+            command: AmneziaWgCommand::AddUser(args),
+            interface,
+            ..
+        }) = parse(&[
+            "amneziawg",
+            "add-user",
+            "alice",
+            "--interface",
+            "awg1",
+            "--allowed-ips",
+            "10.8.0.0/24,192.168.0.0/16",
+            "--dns",
+            "9.9.9.9",
+        ])
+        .backend
+        else {
+            panic!("expected amneziawg add-user");
+        };
+        assert_eq!(interface, "awg1");
+        let AddUserRequest::AmneziaWg { user, options } = amneziawg_add_user_request(&args) else {
+            panic!("expected amneziawg request");
+        };
+        assert_eq!(user, "alice");
+        assert_eq!(
+            options.allowed_ips,
+            Some(vec!["10.8.0.0/24".into(), "192.168.0.0/16".into()])
+        );
+        assert_eq!(options.dns, Some(vec!["9.9.9.9".into()]));
+        assert_eq!(options.port, None);
+
+        let example = format!(
+            "{}/../../configs/amneziawg/awg2-ranges.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let Backend::AmneziaWg(AmneziaWgArgs {
+            command: AmneziaWgCommand::Install(install),
+            interface,
+            ..
+        }) = parse(&["amneziawg", "install", "--settings", &example]).backend
+        else {
+            panic!("expected amneziawg install");
+        };
+        assert_eq!(interface, DEFAULT_INTERFACE);
+        let Ok(InstallRequest::AmneziaWg { config }) =
+            install_request(Protocol::AmneziaWg, &install)
+        else {
+            panic!("expected amneziawg install request");
+        };
+        assert_eq!(config.listen_port, 44333);
     }
 
     fn connector_args(args: &[&str]) -> ConnectorInstallArgs {

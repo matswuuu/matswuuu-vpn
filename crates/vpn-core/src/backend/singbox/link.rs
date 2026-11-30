@@ -1,10 +1,59 @@
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
 use serde_json::{json, Map, Value};
 
 use super::client::{ClientSecurity, Credentials, SingBoxClientConfig};
 use super::settings::Transport;
-use crate::backend::uri::{pct, query, url_host};
+use crate::backend::uri::{
+    self, pct, push_stream_params, query, url_host, LinkSecurity, LinkTransport, Query,
+    TransportParams,
+};
+
+impl ClientSecurity {
+    fn link(&self) -> LinkSecurity<'_> {
+        match self {
+            Self::None => LinkSecurity::None,
+            Self::Tls {
+                server_name,
+                fingerprint,
+                alpn,
+            } => LinkSecurity::Tls {
+                server_name,
+                fingerprint: fingerprint.as_deref(),
+                alpn,
+            },
+            Self::Reality {
+                server_name,
+                fingerprint,
+                public_key,
+                short_id,
+            } => LinkSecurity::Reality {
+                server_name,
+                fingerprint,
+                public_key,
+                short_id: short_id.as_deref(),
+            },
+        }
+    }
+}
+
+impl Transport {
+    fn link(&self) -> LinkTransport<'_> {
+        let params = match self {
+            Self::Tcp => TransportParams::Tcp,
+            Self::WebSocket { path, host } | Self::HttpUpgrade { path, host } => {
+                TransportParams::Http {
+                    path,
+                    host: host.as_deref(),
+                    mode: None,
+                }
+            }
+            Self::Grpc { service_name } => TransportParams::Grpc { service_name },
+        };
+        LinkTransport {
+            network: self.network(),
+            params,
+        }
+    }
+}
 
 pub(crate) fn share_link(p: &SingBoxClientConfig) -> String {
     let host = format!("{}:{}", url_host(&p.address), p.port);
@@ -15,15 +64,22 @@ pub(crate) fn share_link(p: &SingBoxClientConfig) -> String {
             if let Some(flow) = flow {
                 q.push(("flow", flow.clone()));
             }
-            v2ray_query(p, &mut q);
+            push_stream_params(&mut q, &p.security.link(), &p.transport.link());
             format!("vless://{}@{host}?{}#{remark}", pct(uuid), query(&q))
         }
         Credentials::Trojan { password } => {
-            let mut q = Vec::new();
-            v2ray_query(p, &mut q);
+            let mut q = Query::new();
+            push_stream_params(&mut q, &p.security.link(), &p.transport.link());
             format!("trojan://{}@{host}?{}#{remark}", pct(password), query(&q))
         }
-        Credentials::Vmess { uuid } => vmess_link(p, uuid),
+        Credentials::Vmess { uuid } => uri::vmess_link(
+            &p.remark,
+            &p.address,
+            p.port,
+            uuid,
+            &p.security.link(),
+            &p.transport.link(),
+        ),
         // SIP022: 2022 methods use a percent-encoded `method:password`, not base64.
         Credentials::Shadowsocks { method, password } => {
             format!("ss://{}:{}@{host}#{remark}", pct(method), pct(password))
@@ -62,58 +118,9 @@ pub(crate) fn share_link(p: &SingBoxClientConfig) -> String {
     }
 }
 
-/// Security and transport parameters of vless:// and trojan:// links.
-fn v2ray_query(p: &SingBoxClientConfig, q: &mut Vec<(&'static str, String)>) {
-    match &p.security {
-        ClientSecurity::None => q.push(("security", "none".into())),
-        ClientSecurity::Tls {
-            server_name,
-            fingerprint,
-            alpn,
-        } => {
-            q.push(("security", "tls".into()));
-            q.push(("sni", server_name.clone()));
-            if let Some(fp) = fingerprint {
-                q.push(("fp", fp.clone()));
-            }
-            if !alpn.is_empty() {
-                q.push(("alpn", alpn.join(",")));
-            }
-        }
-        ClientSecurity::Reality {
-            server_name,
-            fingerprint,
-            public_key,
-            short_id,
-        } => {
-            q.push(("security", "reality".into()));
-            q.push(("sni", server_name.clone()));
-            q.push(("fp", fingerprint.clone()));
-            q.push(("pbk", public_key.clone()));
-            if let Some(sid) = short_id.as_ref().filter(|s| !s.is_empty()) {
-                q.push(("sid", sid.clone()));
-            }
-        }
-    }
-    q.push(("type", p.transport.network().into()));
-    match &p.transport {
-        Transport::Tcp => q.push(("headerType", "none".into())),
-        Transport::WebSocket { path, host } | Transport::HttpUpgrade { path, host } => {
-            q.push(("path", path.clone()));
-            if let Some(host) = host {
-                q.push(("host", host.clone()));
-            }
-        }
-        Transport::Grpc { service_name } => {
-            q.push(("serviceName", service_name.clone()));
-            q.push(("mode", "gun".into()));
-        }
-    }
-}
-
 /// `sni` and `alpn` of hysteria2:// and tuic:// links.
-fn quic_query(p: &SingBoxClientConfig) -> Vec<(&'static str, String)> {
-    let mut q = Vec::new();
+fn quic_query(p: &SingBoxClientConfig) -> Query {
+    let mut q = Query::new();
     if let ClientSecurity::Tls {
         server_name, alpn, ..
     } = &p.security
@@ -126,47 +133,6 @@ fn quic_query(p: &SingBoxClientConfig) -> Vec<(&'static str, String)> {
         }
     }
     q
-}
-
-fn vmess_link(p: &SingBoxClientConfig, uuid: &str) -> String {
-    let (host, path) = match &p.transport {
-        Transport::Tcp => (None, String::new()),
-        Transport::WebSocket { path, host } | Transport::HttpUpgrade { path, host } => {
-            (host.clone(), path.clone())
-        }
-        Transport::Grpc { service_name } => (None, service_name.clone()),
-    };
-    let (tls, sni, alpn, fp) = match &p.security {
-        ClientSecurity::Tls {
-            server_name,
-            fingerprint,
-            alpn,
-        } => (
-            "tls",
-            server_name.clone(),
-            alpn.join(","),
-            fingerprint.clone().unwrap_or_default(),
-        ),
-        _ => ("", String::new(), String::new(), String::new()),
-    };
-    let obj = json!({
-        "v": "2",
-        "ps": p.remark,
-        "add": p.address,
-        "port": p.port.to_string(),
-        "id": uuid,
-        "aid": "0",
-        "scy": "auto",
-        "net": p.transport.network(),
-        "type": "none",
-        "host": host.unwrap_or_default(),
-        "path": path,
-        "tls": tls,
-        "sni": sni,
-        "alpn": alpn,
-        "fp": fp,
-    });
-    format!("vmess://{}", STANDARD.encode(obj.to_string()))
 }
 
 fn tls_json(security: &ClientSecurity) -> Option<Value> {
@@ -310,6 +276,9 @@ pub(crate) fn client_json(p: &SingBoxClientConfig) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
     use super::*;
 
     fn config(

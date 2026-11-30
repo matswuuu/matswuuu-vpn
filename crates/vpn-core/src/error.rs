@@ -17,3 +17,8 @@ pub enum BackendError {
     #[error("config error: {0}")]
     Config(String),
 }
+
+/// A [`BackendError::Config`] with `msg`.
+pub(crate) fn config_err(msg: impl Into<String>) -> BackendError {
+    BackendError::Config(msg.into())
+}

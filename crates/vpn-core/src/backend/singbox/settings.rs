@@ -1,13 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::backend::json::{str_at, strings_at};
+use crate::backend::validate_client_options;
 use crate::backend::xray::Flow;
-use crate::backend::{validate_host, validate_short_id, validate_tag};
-use crate::error::BackendError;
-
-fn config_err(msg: impl Into<String>) -> BackendError {
-    BackendError::Config(msg.into())
-}
+use crate::error::{config_err, BackendError};
 
 /// Inbound `type`s whose `users` this backend manages.
 pub(crate) const USER_TYPES: [&str; 6] = [
@@ -181,41 +178,13 @@ pub struct SingBoxClientOptions {
 
 impl SingBoxClientOptions {
     pub fn validate(&self) -> Result<(), BackendError> {
-        if let Some(tag) = &self.inbound_tag {
-            validate_tag(tag)?;
-        }
-        if let Some(address) = &self.address {
-            validate_host(address)?;
-        }
-        if self.port == Some(0) {
-            return Err(config_err("client port must be non-zero"));
-        }
-        if let Some(fp) = &self.fingerprint {
-            if fp.is_empty() || !fp.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                return Err(config_err(format!("invalid fingerprint: {fp:?}")));
-            }
-        }
-        if let Some(id) = &self.short_id {
-            validate_short_id(id)?;
-        }
-        Ok(())
-    }
-}
-
-fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
-    v.pointer(pointer).and_then(Value::as_str)
-}
-
-/// A string, or the strings of an array (sing-box accepts both for many list fields).
-fn strings_at(v: &Value, pointer: &str) -> Vec<String> {
-    match v.pointer(pointer) {
-        Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
+        validate_client_options(
+            self.inbound_tag.as_deref(),
+            self.address.as_deref(),
+            self.port,
+            self.fingerprint.as_deref(),
+            self.short_id.as_deref(),
+        )
     }
 }
 

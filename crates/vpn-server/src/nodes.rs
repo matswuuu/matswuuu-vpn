@@ -7,27 +7,20 @@ use async_trait::async_trait;
 use vpn_api::runner::ssh_client::{ConnectError, SshLogin, SshSession};
 use vpn_api::runner::{CommandRunner, RemoteRunner, SystemRunner};
 use vpn_api::{
-    AddUserRequest, AddUserResponse, Connector as VpnConnector, ConnectorSide, InstallRequest,
-    ManagerConfig, Protocol, RemoveUserRequest, SingBoxConfig, SshTarget, Target, VpnManager,
-    XrayConfig, DEFAULT_SINGBOX_CONFIG_PATH,
+    AddUserRequest, AddUserResponse, AmneziaWgConfig, Connector as VpnConnector, ConnectorSide,
+    InstallRequest, ManagerConfig, Protocol, RemoveUserRequest, SingBoxConfig, SshTarget, Target,
+    VpnManager, XrayConfig, DEFAULT_AMNEZIAWG_CONFIG_PATH, DEFAULT_SINGBOX_CONFIG_PATH,
 };
 
 use crate::api::{NodeKind, NodeProtocol};
 use crate::state::NodeRecord;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NodeError {
+    #[error(transparent)]
     Connect(ConnectError),
+    #[error("{0}")]
     Failed(String),
-}
-
-impl std::fmt::Display for NodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Connect(e) => e.fmt(f),
-            Self::Failed(msg) => f.write_str(msg),
-        }
-    }
 }
 
 impl From<vpn_api::ApiError> for NodeError {
@@ -109,18 +102,29 @@ pub fn manager_config(node: &NodeRecord, protocol: &NodeProtocol) -> ManagerConf
         NodeKind::Local => Target::Local,
         NodeKind::Ssh => Target::Ssh(SshTarget::new(format!("{}@{}", node.user, node.host))),
     };
-    let path = protocol.config_path.as_ref().map(PathBuf::from);
+    // The configured path is only for this protocol's backend.
+    let path_for = |backend: Protocol| {
+        protocol
+            .config_path
+            .as_deref()
+            .filter(|_| protocol.protocol == backend)
+            .map(PathBuf::from)
+    };
     ManagerConfig {
         target,
         xray: XrayConfig {
-            config_path: path.clone().filter(|_| protocol.protocol == Protocol::Xray),
+            config_path: path_for(Protocol::Xray),
             instance: protocol.instance.clone(),
             server_host: server_host.clone(),
         },
         singbox: SingBoxConfig {
-            config_path: path
-                .filter(|_| protocol.protocol == Protocol::SingBox)
+            config_path: path_for(Protocol::SingBox)
                 .unwrap_or_else(|| DEFAULT_SINGBOX_CONFIG_PATH.into()),
+            server_host: server_host.clone(),
+        },
+        amneziawg: AmneziaWgConfig {
+            config_path: path_for(Protocol::AmneziaWg)
+                .unwrap_or_else(|| DEFAULT_AMNEZIAWG_CONFIG_PATH.into()),
             server_host,
         },
     }
@@ -140,7 +144,7 @@ fn manager(
 /// OS, installed backends and the remote user.
 pub async fn check(conn: &NodeConn) -> Result<String, NodeError> {
     let script = r#"uname -srm
-for b in xray sing-box; do
+for b in xray sing-box awg; do
   if command -v "$b" >/dev/null 2>&1; then echo "$b: $("$b" version 2>/dev/null | head -n 1)"; else echo "$b: not installed"; fi
 done
 id -un"#;
@@ -202,17 +206,8 @@ mod tests {
     #[test]
     fn config_per_protocol() {
         let node = NodeRecord {
-            id: "n".into(),
-            name: "n".into(),
-            kind: NodeKind::Ssh,
-            host: "203.0.113.10".into(),
-            port: 22,
-            user: "root".into(),
-            auth: None,
-            sudo: false,
             public_host: Some("vpn.example.com".into()),
-            host_key: None,
-            protocols: vec![],
+            ..NodeRecord::test_ssh("203.0.113.10")
         };
         let xray = NodeProtocol {
             id: "p".into(),
@@ -235,5 +230,24 @@ mod tests {
         let c = manager_config(&node, &sb);
         assert_eq!(c.singbox.config_path, PathBuf::from("/etc/sb.json"));
         assert_eq!(c.xray.config_path, None);
+        assert_eq!(
+            c.amneziawg.config_path,
+            PathBuf::from(DEFAULT_AMNEZIAWG_CONFIG_PATH)
+        );
+        let awg = NodeProtocol {
+            protocol: Protocol::AmneziaWg,
+            config_path: Some("/etc/amnezia/amneziawg/awg1.conf".into()),
+            ..sb
+        };
+        let c = manager_config(&node, &awg);
+        assert_eq!(
+            c.amneziawg.config_path,
+            PathBuf::from("/etc/amnezia/amneziawg/awg1.conf")
+        );
+        assert_eq!(c.amneziawg.server_host.as_deref(), Some("vpn.example.com"));
+        assert_eq!(
+            c.singbox.config_path,
+            PathBuf::from(DEFAULT_SINGBOX_CONFIG_PATH)
+        );
     }
 }

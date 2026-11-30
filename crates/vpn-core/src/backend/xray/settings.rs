@@ -3,18 +3,11 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::backend::{validate_host, validate_short_id, validate_tag};
-use crate::error::BackendError;
+use crate::backend::json::{str_at, strings_at};
+use crate::backend::{default_true, validate_client_options};
+use crate::error::{config_err, BackendError};
 
 pub const VISION_FLOW: &str = "xtls-rprx-vision";
-
-fn default_true() -> bool {
-    true
-}
-
-fn config_err(msg: impl Into<String>) -> BackendError {
-    BackendError::Config(msg.into())
-}
 
 /// An inbound as read from the server config, reduced to what client configs need.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,24 +186,13 @@ pub struct XrayClientOptions {
 
 impl XrayClientOptions {
     pub fn validate(&self) -> Result<(), BackendError> {
-        if let Some(tag) = &self.inbound_tag {
-            validate_tag(tag)?;
-        }
-        if let Some(address) = &self.address {
-            validate_host(address)?;
-        }
-        if self.port == Some(0) {
-            return Err(config_err("client port must be non-zero"));
-        }
-        if let Some(fp) = &self.fingerprint {
-            if fp.is_empty() || !fp.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                return Err(config_err(format!("invalid fingerprint: {fp:?}")));
-            }
-        }
-        if let Some(id) = &self.short_id {
-            validate_short_id(id)?;
-        }
-        Ok(())
+        validate_client_options(
+            self.inbound_tag.as_deref(),
+            self.address.as_deref(),
+            self.port,
+            self.fingerprint.as_deref(),
+            self.short_id.as_deref(),
+        )
     }
 }
 
@@ -223,7 +205,7 @@ pub enum Flow {
 
 /// `network` plus the transport-specific settings block; identical on server and client.
 pub(crate) fn transport_stream(transport: &Transport) -> Map<String, Value> {
-    fn path_host(path: &str, host: &Option<String>) -> Value {
+    fn path_host(path: &str, host: Option<&String>) -> Value {
         let mut obj = json!({ "path": path });
         if let Some(host) = host {
             obj["host"] = json!(host);
@@ -236,10 +218,10 @@ pub(crate) fn transport_stream(transport: &Transport) -> Map<String, Value> {
     match transport {
         Transport::Tcp => {}
         Transport::WebSocket { path, host } => {
-            stream.insert("wsSettings".into(), path_host(path, host));
+            stream.insert("wsSettings".into(), path_host(path, host.as_ref()));
         }
         Transport::HttpUpgrade { path, host } => {
-            stream.insert("httpupgradeSettings".into(), path_host(path, host));
+            stream.insert("httpupgradeSettings".into(), path_host(path, host.as_ref()));
         }
         Transport::Grpc { service_name } => {
             stream.insert(
@@ -248,28 +230,12 @@ pub(crate) fn transport_stream(transport: &Transport) -> Map<String, Value> {
             );
         }
         Transport::XHttp { path, host, mode } => {
-            let mut obj = path_host(path, host);
+            let mut obj = path_host(path, host.as_ref());
             obj["mode"] = json!(mode.as_str());
             stream.insert("xhttpSettings".into(), obj);
         }
     }
     stream
-}
-
-fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
-    v.pointer(pointer).and_then(Value::as_str)
-}
-
-fn strings_at(v: &Value, pointer: &str) -> Vec<String> {
-    v.pointer(pointer)
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Read an inbound from an existing server config (ours or a compatible hand-written one).

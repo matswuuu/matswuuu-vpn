@@ -1,0 +1,18 @@
+[package]
+name = "tauri-plugin-vpn-tunnel"
+version.workspace = true
+edition.workspace = true
+description = "The system VPN of Android (VpnService) and iOS (a Network Extension) for matswuuu-vpn"
+# Lets tauri-build find the Android and iOS projects of the plugin.
+links = "tauri-plugin-vpn-tunnel"
+
+[dependencies]
+tauri = { version = "2.13", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+tauri-plugin = { version = "2.8", features = ["build"] }
+
+[lints]
+workspace = true

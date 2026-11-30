@@ -1,63 +1,31 @@
 //! Xray server config templates: a real xray `config.json` in which string values can be
 //! placeholders (see [`PLACEHOLDERS`]) that `install` replaces with fresh random values.
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-use crate::backend::template::{self, UserLayout};
-use crate::error::BackendError;
+use crate::backend::template::{json_server_settings, UserLayout};
 
 pub use crate::backend::template::{
     resolve_placeholder, PLACEHOLDERS, RANDOM_BASE64_16, RANDOM_BASE64_32, RANDOM_HEX,
     RANDOM_PASSWORD, RANDOM_PATH, RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID, RANDOM_UUID,
 };
 
-const USERS: UserLayout = UserLayout {
+/// Clients are matched by email.
+pub(super) const USERS: UserLayout = UserLayout {
     users: "/settings/clients",
     names: &["email"],
 };
 
-/// Server settings for `XrayBackend::install`: a complete xray server `config.json`,
-/// optionally containing placeholders (see [`PLACEHOLDERS`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct XrayServerSettings {
-    config: Value,
-}
-
-impl XrayServerSettings {
-    pub fn from_value(config: Value) -> Self {
-        Self { config }
-    }
-
-    pub fn from_json(bytes: &[u8]) -> Result<Self, BackendError> {
-        serde_json::from_slice(bytes)
-            .map(Self::from_value)
-            .map_err(|e| BackendError::Config(format!("xray settings: {e}")))
-    }
-
-    pub fn config(&self) -> &Value {
-        &self.config
-    }
-
-    /// Structural checks that don't need the server; xray itself validates the rest
-    /// (`xray run -test`) before the config goes live.
-    pub fn validate(&self) -> Result<(), BackendError> {
-        template::validate(&self.config, "xray")
-    }
-
-    /// The config with every placeholder replaced. A placeholder inside an inbound reuses the
-    /// value found at the same place in `previous`'s inbound with the same tag, so reinstalling
-    /// keeps REALITY keys, short ids, paths and so on (and with them existing client links).
-    /// Clients are matched by email.
-    pub(crate) fn resolve(&self, previous: Option<&Value>) -> Result<Value, BackendError> {
-        template::resolve(&self.config, previous, USERS)
-    }
-}
+json_server_settings!(
+    /// Server settings for `XrayBackend::install`: a complete xray server `config.json`,
+    /// optionally containing placeholders (see [`PLACEHOLDERS`]). xray itself checks the
+    /// config (`xray run -test`) before it goes live.
+    XrayServerSettings,
+    "xray",
+    USERS
+);
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     use super::*;
     use crate::backend::keys;

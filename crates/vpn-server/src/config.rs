@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::api::DEFAULT_PORT;
+use crate::state::{load_json, save_json};
 
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/vpn-server";
 
@@ -74,18 +75,11 @@ impl Default for ServerConfig {
 
 impl ServerConfig {
     pub fn load(path: &Path) -> Result<Option<Self>, String> {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| format!("{}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
+        load_json(path)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let data = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        crate::state::write_private(path, &data)
+        save_json(path, self)
     }
 
     /// Certificate and key files, if TLS is on.

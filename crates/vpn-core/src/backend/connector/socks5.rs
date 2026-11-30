@@ -3,12 +3,8 @@ use std::any::Any;
 use serde::{Deserialize, Serialize};
 
 use super::Bound;
-use crate::backend::validate_host;
+use crate::backend::{default_true, validate_host};
 use crate::error::BackendError;
-
-fn default_true() -> bool {
-    true
-}
 
 /// A socks5 endpoint. As an inbound, `address` is where to listen (e.g. `0.0.0.0`, or
 /// `127.0.0.1` between instances on one server); as an outbound, the server to connect to.

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Installs the APK built by scripts/build-apk.sh on the first connected adb device and starts it.
 set -euo pipefail
+# shellcheck source=scripts/lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 package=dev.matswuuu.vpn
 
@@ -8,8 +10,8 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [options] [APK]
 
-APK: path to the APK (default: target/release/apk/matswuuu-vpn.apk, or
-     target/debug/apk/matswuuu-vpn.apk with --debug)
+APK: path to the APK (default: the newest one scripts/build-apk.sh built, or the
+     newest debug one with --debug)
 
 Options:
   --debug        install the debug build
@@ -21,8 +23,6 @@ Environment:
   ANDROID_SERIAL device to use instead of the first one
 EOF
 }
-
-die() { echo "error: $*" >&2; exit 1; }
 
 profile=release
 launch=1
@@ -38,14 +38,15 @@ while (($#)); do
   shift
 done
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-apk="${apk:-${CARGO_TARGET_DIR:-$root/target}/$profile/apk/matswuuu-vpn.apk}"
-[[ -f "$apk" ]] || die "APK not found: $apk (build it with scripts/build-apk.sh)"
+if [[ -z "$apk" ]]; then
+  apk="$(newest_apk "$profile")"
+fi
+[[ -n "$apk" && -f "$apk" ]] || die "APK not found (build it with scripts/build-apk.sh$([[ $profile == debug ]] && echo " --debug"))"
 
 if command -v adb >/dev/null; then
   adb=adb
 else
-  adb="${ANDROID_HOME:-$HOME/Android/Sdk}/platform-tools/adb"
+  adb="$(android_sdk)/platform-tools/adb"
   [[ -x "$adb" ]] || die "adb not found in PATH or the Android SDK"
 fi
 
@@ -70,6 +71,6 @@ fi
 echo "$out"
 
 if ((launch)); then
-  "$adb" -s "$serial" shell am start -n "$package/android.app.NativeActivity" >/dev/null
+  "$adb" -s "$serial" shell am start -n "$package/.MainActivity" >/dev/null
   echo "Started $package"
 fi

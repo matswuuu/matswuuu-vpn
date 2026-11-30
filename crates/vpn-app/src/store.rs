@@ -39,11 +39,7 @@ impl SshMachine {
 
     /// The host without IPv6 brackets: its public address.
     pub fn link_host(&self) -> Option<String> {
-        let host = self
-            .host
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']');
+        let host = vpn_api::bare_host(&self.host);
         (!host.is_empty()).then(|| host.to_string())
     }
 
@@ -84,7 +80,20 @@ pub struct RemoteServer {
     pub account_id: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+impl RemoteServer {
+    /// A new login, with a new id; its account is set when it is opened.
+    pub fn new(name: impl Into<String>, url: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.into(),
+            url: url.into(),
+            key: key.into(),
+            account_id: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
     pub remotes: Vec<RemoteServer>,
@@ -118,14 +127,7 @@ impl Store {
         let _ = std::fs::remove_file(&tmp);
         {
             use std::io::Write;
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&tmp).map_err(err)?;
+            let mut file = create_private(&tmp).map_err(err)?;
             file.write_all(&data).map_err(err)?;
             file.sync_all().map_err(err)?;
         }
@@ -145,20 +147,17 @@ impl Store {
                     && r.account_id == remote.account_id
                     && r.url == remote.url)
         };
-        match self.remotes.iter_mut().find(|r| same(r)) {
-            Some(existing) => {
-                let id = existing.id.clone();
-                *existing = RemoteServer {
-                    id: id.clone(),
-                    ..remote
-                };
-                id
-            }
-            None => {
-                let id = remote.id.clone();
-                self.remotes.push(remote);
-                id
-            }
+        if let Some(existing) = self.remotes.iter_mut().find(|r| same(r)) {
+            let id = existing.id.clone();
+            *existing = RemoteServer {
+                id: id.clone(),
+                ..remote
+            };
+            id
+        } else {
+            let id = remote.id.clone();
+            self.remotes.push(remote);
+            id
         }
     }
 
@@ -179,6 +178,16 @@ impl Store {
     }
 }
 
+/// Create the new file `path`, readable and writable by its owner only. Fails if anything is
+/// there already, symlinks included.
+pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 /// Where the app keeps its state on this platform.
 pub fn default_data_dir() -> PathBuf {
     let env = |k: &str| {
@@ -190,9 +199,10 @@ pub fn default_data_dir() -> PathBuf {
         env("APPDATA").unwrap_or_else(|| PathBuf::from("."))
     } else if cfg!(any(target_os = "ios", target_os = "macos")) {
         // On iOS, HOME is the app's sandbox container.
-        env("HOME")
-            .map(|h| h.join("Library/Application Support"))
-            .unwrap_or_else(|| PathBuf::from("."))
+        env("HOME").map_or_else(
+            || PathBuf::from("."),
+            |h| h.join("Library/Application Support"),
+        )
     } else {
         env("XDG_DATA_HOME")
             .or_else(|| env("HOME").map(|h| h.join(".local/share")))

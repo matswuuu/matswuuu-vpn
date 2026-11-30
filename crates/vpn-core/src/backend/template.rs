@@ -2,12 +2,13 @@
 //! placeholders (e.g. `"{{RANDOM_UUID}}"`) that `install` replaces with fresh random values.
 
 use std::collections::HashSet;
+use std::fmt::Write;
 
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::keys;
-use crate::error::BackendError;
+use crate::error::{config_err, BackendError};
 
 /// x25519 private key for a REALITY private key (base64url, like `xray x25519`).
 pub const RANDOM_REALITY_PRIVATE_KEY: &str = "{{RANDOM_REALITY_PRIVATE_KEY}}";
@@ -37,20 +38,73 @@ pub const PLACEHOLDERS: [&str; 8] = [
     RANDOM_BASE64_32,
 ];
 
-fn config_err(msg: impl Into<String>) -> BackendError {
-    BackendError::Config(msg.into())
-}
-
-fn is_placeholder_like(s: &str) -> bool {
+/// Whether `s` looks like a placeholder, known or not.
+pub(crate) fn is_placeholder_like(s: &str) -> bool {
     s.starts_with("{{") && s.ends_with("}}")
 }
+
+fn unknown_placeholder(s: &str) -> BackendError {
+    config_err(format!(
+        "unknown placeholder {s:?}; known: {}",
+        PLACEHOLDERS.join(", ")
+    ))
+}
+
+/// Defines the server settings type of a JSON-configured backend: a complete server
+/// `config.json`, optionally containing placeholders, that `install` resolves.
+///
+/// `$backend` names the backend in messages and `$users` is its [`UserLayout`].
+macro_rules! json_server_settings {
+    ($(#[$meta:meta])* $name:ident, $backend:literal, $users:expr) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        #[serde(transparent)]
+        pub struct $name {
+            config: serde_json::Value,
+        }
+
+        impl $name {
+            pub fn from_value(config: serde_json::Value) -> Self {
+                Self { config }
+            }
+
+            pub fn from_json(bytes: &[u8]) -> Result<Self, $crate::error::BackendError> {
+                serde_json::from_slice(bytes)
+                    .map(Self::from_value)
+                    .map_err(|e| $crate::error::config_err(format!(concat!($backend, " settings: {}"), e)))
+            }
+
+            pub fn config(&self) -> &serde_json::Value {
+                &self.config
+            }
+
+            /// Structural checks that don't need the server; the backend itself validates the
+            /// rest before the config goes live.
+            pub fn validate(&self) -> Result<(), $crate::error::BackendError> {
+                $crate::backend::template::validate(&self.config, $backend)
+            }
+
+            /// The config with every placeholder replaced. A placeholder inside an inbound
+            /// reuses the value found at the same place in `previous`'s inbound with the same
+            /// tag, so reinstalling keeps REALITY keys, short ids, paths and so on (and with
+            /// them existing client links). Users are matched by name.
+            pub(crate) fn resolve(
+                &self,
+                previous: Option<&serde_json::Value>,
+            ) -> Result<serde_json::Value, $crate::error::BackendError> {
+                $crate::backend::template::resolve(&self.config, previous, $users)
+            }
+        }
+    };
+}
+pub(crate) use json_server_settings;
 
 fn generate(placeholder: &str) -> Result<String, BackendError> {
     Ok(match placeholder {
         RANDOM_REALITY_PRIVATE_KEY => keys::generate_reality_private_key()?,
         RANDOM_SHORT_ID | RANDOM_HEX => keys::random_hex::<8>()?,
         RANDOM_UUID => Uuid::new_v4().to_string(),
-        RANDOM_PASSWORD => keys::random_hex::<16>()?,
+        RANDOM_PASSWORD => keys::random_password()?,
         RANDOM_PATH => format!("/{}", keys::random_hex::<8>()?),
         RANDOM_BASE64_16 => keys::random_base64::<16>()?,
         RANDOM_BASE64_32 => keys::random_base64::<32>()?,
@@ -64,10 +118,7 @@ pub fn resolve_placeholder(value: &str) -> Result<String, BackendError> {
     if PLACEHOLDERS.contains(&value) {
         generate(value)
     } else if is_placeholder_like(value) {
-        Err(config_err(format!(
-            "unknown placeholder {value:?}; known: {}",
-            PLACEHOLDERS.join(", ")
-        )))
+        Err(unknown_placeholder(value))
     } else {
         Ok(value.to_string())
     }
@@ -125,11 +176,10 @@ pub(crate) fn resolve(
         .and_then(Value::as_array);
     if let Some(inbounds) = config.get_mut("inbounds").and_then(Value::as_array_mut) {
         for inbound in inbounds {
-            let old = inbound.get("tag").and_then(Value::as_str).and_then(|tag| {
-                old_inbounds?
-                    .iter()
-                    .find(|o| o.get("tag").and_then(Value::as_str) == Some(tag))
-            });
+            let old = inbound
+                .get("tag")
+                .and_then(Value::as_str)
+                .and_then(|tag| super::inbound::find_tagged(old_inbounds?, tag));
             if let Some(users) = inbound
                 .pointer_mut(layout.users)
                 .and_then(Value::as_array_mut)
@@ -165,10 +215,7 @@ fn old_user<'a>(
 fn check_placeholders(v: &Value) -> Result<(), BackendError> {
     match v {
         Value::String(s) if is_placeholder_like(s) && !PLACEHOLDERS.contains(&s.as_str()) => {
-            Err(config_err(format!(
-                "unknown placeholder {s:?}; known: {}",
-                PLACEHOLDERS.join(", ")
-            )))
+            Err(unknown_placeholder(s))
         }
         Value::Array(items) => items.iter().try_for_each(check_placeholders),
         Value::Object(map) => map.values().try_for_each(check_placeholders),
@@ -196,7 +243,7 @@ fn substitute(
         Value::Array(items) => {
             for (i, item) in items.iter_mut().enumerate() {
                 let len = pointer.len();
-                pointer.push_str(&format!("/{i}"));
+                let _ = write!(pointer, "/{i}");
                 substitute(item, old, pointer)?;
                 pointer.truncate(len);
             }

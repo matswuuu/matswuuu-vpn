@@ -1,5 +1,7 @@
 //! API keys, subscription tokens and ids.
 
+use std::fmt::Write;
+
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use sha2::{Digest, Sha256};
@@ -22,8 +24,10 @@ pub fn new_key() -> String {
 pub fn hash_key(key: &str) -> String {
     Sha256::digest(key.trim().as_bytes())
         .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+        .fold(String::with_capacity(64), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        })
 }
 
 /// A new subscription token: the secret part of a subscription URL.

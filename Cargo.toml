@@ -6,6 +6,7 @@ members = [
     "crates/vpn-cli",
     "crates/vpn-app",
     "crates/vpn-server",
+    "crates/tauri-plugin-vpn-tunnel",
 ]
 
 [workspace.package]
@@ -21,12 +22,42 @@ async-trait = "0.1"
 base64 = "0.23.1"
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.4"
+http-body-util = "0.1"
 qrcode = { version = "0.15.0", default-features = false }
 russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
+# `ring` everywhere, like russh: no aws-lc-rs build requirements.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
 tokio = "1"
 uuid = { version = "1", features = ["v4"] }
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+
+# Conventions every crate follows (`[lints] workspace = true`); CI denies warnings. On top of
+# clippy's defaults: a few pedantic lints that keep code idiomatic without being noisy.
+[workspace.lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+cloned_instead_of_copied = "warn"
+derive_partial_eq_without_eq = "warn"
+explicit_iter_loop = "warn"
+format_collect = "warn"
+format_push_string = "warn"
+implicit_clone = "warn"
+manual_let_else = "warn"
+manual_string_new = "warn"
+map_unwrap_or = "warn"
+match_wildcard_for_single_variants = "warn"
+redundant_clone = "warn"
+redundant_closure_for_method_calls = "warn"
+redundant_else = "warn"
+ref_option = "warn"
+semicolon_if_nothing_returned = "warn"
+single_match_else = "warn"
+uninlined_format_args = "warn"
+unnested_or_patterns = "warn"
+use_self = "warn"

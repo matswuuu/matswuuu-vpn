@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Source of icons/ (`npm run tauri icon app-icon.svg`). M3 baseline primary colors. -->
+  <rect x="64" y="64" width="896" height="896" rx="224" fill="#6750a4"/>
+  <path d="M512 200 288 288v200c0 146 96 270 224 320 128-50 224-174 224-320V288z" fill="#eaddff"/>
+  <path d="M512 270 352 334v156c0 106 66 199 160 240 94-41 160-134 160-240V334z" fill="#6750a4"/>
+  <circle cx="512" cy="470" r="56" fill="#eaddff"/>
+  <path d="M484 500h56l20 140h-96z" fill="#eaddff"/>
+</svg>

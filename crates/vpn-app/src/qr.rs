@@ -1,35 +1,27 @@
-//! QR codes for share links, rendered into a Slint image.
+//! QR codes for share links, rendered as SVG for the web view.
 
-use qrcode::{Color, QrCode};
-use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+use qrcode::render::svg;
+use qrcode::QrCode;
 
-/// Pixels per QR module; the UI scales the image down with pixelated filtering.
-const SCALE: usize = 8;
-/// Light border, in modules, that scanners need around the code.
-const QUIET_ZONE: usize = 4;
-
-/// Black-on-white QR code of `data`, or `None` if it is too long to encode.
-pub fn image(data: &str) -> Option<Image> {
+/// Black-on-white QR code of `data` (with the quiet zone scanners need), or `None` if it is
+/// too long to encode.
+pub fn svg(data: &str) -> Option<String> {
     let code = QrCode::new(data.as_bytes()).ok()?;
-    let modules = code.width();
-    let colors = code.to_colors();
-    let side = (modules + 2 * QUIET_ZONE) * SCALE;
-    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(side as u32, side as u32);
-    let pixels = buffer.make_mut_slice();
-    for (y, row) in pixels.chunks_mut(side).enumerate() {
-        for (x, px) in row.iter_mut().enumerate() {
-            let (mx, my) = (x / SCALE, y / SCALE);
-            let dark = (QUIET_ZONE..QUIET_ZONE + modules).contains(&mx)
-                && (QUIET_ZONE..QUIET_ZONE + modules).contains(&my)
-                && colors[(my - QUIET_ZONE) * modules + (mx - QUIET_ZONE)] == Color::Dark;
-            let v = if dark { 0 } else { 255 };
-            *px = Rgba8Pixel {
-                r: v,
-                g: v,
-                b: v,
-                a: 255,
-            };
-        }
+    Some(
+        code.render::<svg::Color<'_>>()
+            .min_dimensions(256, 256)
+            .dark_color(svg::Color("#000000"))
+            .light_color(svg::Color("#ffffff"))
+            .build(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn renders_svg() {
+        let svg = super::svg("vless://id@203.0.113.10:443").unwrap();
+        assert!(svg.starts_with("<?xml") && svg.contains("<svg"));
+        assert!(super::svg(&"x".repeat(8000)).is_none());
     }
-    Some(Image::from_rgba8(buffer))
 }

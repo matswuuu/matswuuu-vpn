@@ -1,77 +1,88 @@
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
 use serde_json::{json, Value};
 
 use super::client::{ClientSecurity, XrayClientConfig};
 use super::settings::{transport_stream, InboundProtocol, Transport};
-use crate::backend::uri::{pct, query, url_host};
+use crate::backend::uri::{
+    self, pct, push_stream_params, query, url_host, LinkSecurity, LinkTransport, Query,
+    TransportParams,
+};
+
+impl ClientSecurity {
+    fn link(&self) -> LinkSecurity<'_> {
+        match self {
+            Self::None => LinkSecurity::None,
+            Self::Tls {
+                server_name,
+                fingerprint,
+                alpn,
+            } => LinkSecurity::Tls {
+                server_name,
+                fingerprint: Some(fingerprint),
+                alpn,
+            },
+            Self::Reality {
+                server_name,
+                fingerprint,
+                public_key,
+                short_id,
+            } => LinkSecurity::Reality {
+                server_name,
+                fingerprint,
+                public_key,
+                short_id: short_id.as_deref(),
+            },
+        }
+    }
+}
+
+impl Transport {
+    fn link(&self) -> LinkTransport<'_> {
+        let params = match self {
+            Self::Tcp => TransportParams::Tcp,
+            Self::WebSocket { path, host } | Self::HttpUpgrade { path, host } => {
+                TransportParams::Http {
+                    path,
+                    host: host.as_deref(),
+                    mode: None,
+                }
+            }
+            Self::XHttp { path, host, mode } => TransportParams::Http {
+                path,
+                host: host.as_deref(),
+                mode: Some(mode.as_str()),
+            },
+            Self::Grpc { service_name } => TransportParams::Grpc { service_name },
+        };
+        LinkTransport {
+            network: self.network(),
+            params,
+        }
+    }
+}
 
 pub(crate) fn share_link(p: &XrayClientConfig) -> String {
     match p.inbound_protocol {
-        InboundProtocol::Vmess => vmess_link(p),
+        InboundProtocol::Vmess => uri::vmess_link(
+            &p.remark,
+            &p.address,
+            p.port,
+            &p.secret,
+            &p.security.link(),
+            &p.transport.link(),
+        ),
         InboundProtocol::Vless | InboundProtocol::Trojan => url_link(p),
     }
 }
 
 fn url_link(p: &XrayClientConfig) -> String {
-    let mut q: Vec<(&str, String)> = Vec::new();
+    let mut q = Query::new();
     if p.inbound_protocol == InboundProtocol::Vless {
         q.push(("encryption", "none".into()));
     }
     if let Some(flow) = &p.flow {
         q.push(("flow", flow.clone()));
     }
-    match &p.security {
-        ClientSecurity::None => q.push(("security", "none".into())),
-        ClientSecurity::Tls {
-            server_name,
-            fingerprint,
-            alpn,
-        } => {
-            q.push(("security", "tls".into()));
-            q.push(("sni", server_name.clone()));
-            q.push(("fp", fingerprint.clone()));
-            if !alpn.is_empty() {
-                q.push(("alpn", alpn.join(",")));
-            }
-        }
-        ClientSecurity::Reality {
-            server_name,
-            fingerprint,
-            public_key,
-            short_id,
-        } => {
-            q.push(("security", "reality".into()));
-            q.push(("sni", server_name.clone()));
-            q.push(("fp", fingerprint.clone()));
-            q.push(("pbk", public_key.clone()));
-            if let Some(sid) = short_id.as_ref().filter(|s| !s.is_empty()) {
-                q.push(("sid", sid.clone()));
-            }
-        }
-    }
-    q.push(("type", p.transport.network().into()));
-    match &p.transport {
-        Transport::Tcp => q.push(("headerType", "none".into())),
-        Transport::WebSocket { path, host } | Transport::HttpUpgrade { path, host } => {
-            q.push(("path", path.clone()));
-            if let Some(host) = host {
-                q.push(("host", host.clone()));
-            }
-        }
-        Transport::Grpc { service_name } => {
-            q.push(("serviceName", service_name.clone()));
-            q.push(("mode", "gun".into()));
-        }
-        Transport::XHttp { path, host, mode } => {
-            q.push(("path", path.clone()));
-            if let Some(host) = host {
-                q.push(("host", host.clone()));
-            }
-            q.push(("mode", mode.as_str().into()));
-        }
-    }
-
+    push_stream_params(&mut q, &p.security.link(), &p.transport.link());
     format!(
         "{}://{}@{}:{}?{}#{}",
         p.inbound_protocol.as_str(),
@@ -81,47 +92,6 @@ fn url_link(p: &XrayClientConfig) -> String {
         query(&q),
         pct(&p.remark)
     )
-}
-
-fn vmess_link(p: &XrayClientConfig) -> String {
-    let (host, path) = match &p.transport {
-        Transport::Tcp => (None, String::new()),
-        Transport::WebSocket { path, host }
-        | Transport::HttpUpgrade { path, host }
-        | Transport::XHttp { path, host, .. } => (host.clone(), path.clone()),
-        Transport::Grpc { service_name } => (None, service_name.clone()),
-    };
-    let (tls, sni, alpn, fp) = match &p.security {
-        ClientSecurity::Tls {
-            server_name,
-            fingerprint,
-            alpn,
-        } => (
-            "tls",
-            server_name.clone(),
-            alpn.join(","),
-            fingerprint.clone(),
-        ),
-        _ => ("", String::new(), String::new(), String::new()),
-    };
-    let obj = json!({
-        "v": "2",
-        "ps": p.remark,
-        "add": p.address,
-        "port": p.port.to_string(),
-        "id": p.secret,
-        "aid": "0",
-        "scy": "auto",
-        "net": p.transport.network(),
-        "type": "none",
-        "host": host.unwrap_or_default(),
-        "path": path,
-        "tls": tls,
-        "sni": sni,
-        "alpn": alpn,
-        "fp": fp,
-    });
-    format!("vmess://{}", STANDARD.encode(obj.to_string()))
 }
 
 /// A complete client `config.json`: local SOCKS (10808) and HTTP (10809) proxies routed to the server.
@@ -215,6 +185,9 @@ pub(crate) fn client_json(p: &XrayClientConfig) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
     use super::*;
 
     fn reality() -> ClientSecurity {

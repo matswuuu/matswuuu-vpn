@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use vpn_server::api::{
     codes, Account, AccountSpec, CheckResult, ConnectorResult, ConnectorSpec, ErrorBody, HostKey,
     InstallSpec, Me, NewAccount, NewKey, NewProtocolUser, Node, NodeProtocol, NodeSpec,
-    ProtocolUser, RemoveByName, API_PREFIX,
+    ProtocolUser, API_PREFIX,
 };
 
 use crate::ops::OpError;
@@ -76,11 +76,7 @@ impl ServerUrl {
             }
         };
         let port = match port {
-            Some(p) => p
-                .parse::<u16>()
-                .ok()
-                .filter(|p| *p != 0)
-                .ok_or_else(|| format!("invalid port {p:?}"))?,
+            Some(p) => crate::parse_port(p).ok_or_else(|| format!("invalid port {p:?}"))?,
             None => default_port,
         };
         if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c == '@') {
@@ -96,7 +92,7 @@ impl ServerUrl {
 
     /// `host:port`: trusted certificates are stored under it.
     pub fn endpoint(&self) -> String {
-        vpn_api::runner::ssh_client::endpoint(&self.host, self.port)
+        vpn_api::endpoint(&self.host, self.port)
     }
 
     /// Normalized URL, without a trailing `/`.
@@ -118,47 +114,35 @@ pub fn fingerprint(der: &[u8]) -> String {
     format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(der)))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RemoteError {
+    #[error("{}", crate::ops::unknown_cert(endpoint, fingerprint))]
     UnknownCert {
         endpoint: String,
         fingerprint: String,
     },
+    #[error(
+        "{endpoint}: CERTIFICATE CHANGED (trusted {expected}, server sent {actual}). \
+         This can mean someone is intercepting the connection. If the server got a new \
+         certificate, remove the connection on the Workspace page and log in again."
+    )]
     CertChanged {
         endpoint: String,
         expected: String,
         actual: String,
     },
-    Api {
-        status: u16,
-        body: ErrorBody,
-    },
+    #[error("{}", api_message(*status, body))]
+    Api { status: u16, body: ErrorBody },
+    #[error("{0}")]
     Other(String),
 }
 
-impl std::fmt::Display for RemoteError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownCert {
-                endpoint,
-                fingerprint,
-            } => write!(f, "{endpoint}: unknown certificate {fingerprint}"),
-            Self::CertChanged {
-                endpoint,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "{endpoint}: CERTIFICATE CHANGED (trusted {expected}, server sent {actual}). \
-                 This can mean someone is intercepting the connection. If the server got a new \
-                 certificate, remove the connection on the Workspace page and log in again."
-            ),
-            Self::Api { status, body } if *status == 401 => {
-                write!(f, "the server rejected the key: {}", body.message)
-            }
-            Self::Api { body, .. } => f.write_str(&body.message),
-            Self::Other(msg) => f.write_str(msg),
-        }
+/// What an API error response says; a 401 means the key was rejected.
+fn api_message(status: u16, body: &ErrorBody) -> String {
+    if status == 401 {
+        format!("the server rejected the key: {}", body.message)
+    } else {
+        body.message.clone()
     }
 }
 
@@ -168,21 +152,21 @@ impl From<RemoteError> for OpError {
             RemoteError::UnknownCert {
                 endpoint,
                 fingerprint,
-            } => OpError::UnknownCert {
+            } => Self::UnknownCert {
                 endpoint,
                 fingerprint,
             },
             RemoteError::Api { body, .. } if body.error == codes::UNKNOWN_HOST_KEY => {
                 match (body.node, body.endpoint, body.fingerprint) {
-                    (Some(node), Some(endpoint), Some(fingerprint)) => OpError::NodeHostKey {
+                    (Some(node), Some(endpoint), Some(fingerprint)) => Self::NodeHostKey {
                         node,
                         endpoint,
                         fingerprint,
                     },
-                    _ => OpError::Failed(body.message),
+                    _ => Self::Failed(body.message),
                 }
             }
-            other => OpError::Failed(other.to_string()),
+            other => Self::Failed(other.to_string()),
         }
     }
 }
@@ -251,7 +235,7 @@ impl ServerCertVerifier for Verifier {
 }
 
 /// All the server tells the app about itself, fetched after each change.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub me: Me,
     pub nodes: Vec<Node>,
@@ -294,10 +278,6 @@ impl Client {
         Ok(Self { url, key, pin })
     }
 
-    pub fn url(&self) -> &ServerUrl {
-        &self.url
-    }
-
     /// The same server with another key.
     pub fn with_key(&self, key: &str) -> Self {
         Self {
@@ -337,7 +317,7 @@ impl Client {
         request: Request<Full<Bytes>>,
     ) -> Result<(StatusCode, Bytes), RemoteError> {
         let endpoint = self.url.endpoint();
-        let host = vpn_api::runner::ssh_client::bare_host(&self.url.host).to_string();
+        let host = vpn_api::bare_host(&self.url.host).to_string();
         let tcp = tokio::time::timeout(
             CONNECT_TIMEOUT,
             tokio::net::TcpStream::connect((host.as_str(), self.url.port)),
@@ -493,19 +473,6 @@ impl Client {
         spec: &InstallSpec,
     ) -> Result<NodeProtocol, RemoteError> {
         self.post(&format!("/nodes/{node}/protocols"), spec).await
-    }
-
-    pub async fn remove_by_name(
-        &self,
-        node: &str,
-        protocol: &str,
-        name: &str,
-    ) -> Result<(), RemoteError> {
-        self.post(
-            &format!("/nodes/{node}/protocols/{protocol}/remove-user"),
-            &RemoveByName { name: name.into() },
-        )
-        .await
     }
 
     pub async fn install_connector(

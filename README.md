@@ -12,6 +12,8 @@ Supported protocols:
 - **sing-box**: VLESS, VMess, Trojan over TCP, WebSocket, gRPC or HTTPUpgrade
   (REALITY, TLS or nothing), plus Shadowsocks-2022, Hysteria2 and TUIC. See
   [sing-box](#sing-box).
+- **AmneziaWG**: WireGuard with DPI obfuscation (junk packets, padded and
+  relabeled handshakes). See [AmneziaWG](#amneziawg).
 
 ## Build
 
@@ -25,8 +27,9 @@ cargo build --release -p vpn-server       # binary: target/release/vpn-server
 ### Releases (GitHub Actions)
 
 `.github/workflows/release.yml` builds vpn-server (static musl, x86_64 and aarch64)
-and the GUI app (Linux x86_64/aarch64, Windows x86_64, macOS universal, Android APK,
-unsigned iOS `.ipa`), then publishes them with `SHA256SUMS.txt` as a GitHub release:
+and the GUI app (Linux x86_64/aarch64 `.deb` and `.AppImage`, Windows x86_64 installer and
+`.zip`, macOS universal, Android APK, unsigned iOS `.ipa`), then publishes them with
+`SHA256SUMS.txt` as a GitHub release:
 
 ```sh
 git tag v0.1.0 && git push origin v0.1.0   # or Actions → Release → Run workflow with an existing tag
@@ -35,7 +38,8 @@ git tag v0.1.0 && git push origin v0.1.0   # or Actions → Release → Run work
 Tags with a `-` (`v1.0.0-rc.1`) become pre-releases. Set the repository secrets
 `ANDROID_KEYSTORE_BASE64` (`base64 -w0 ~/.android/matswuuu-vpn-release.jks`) and
 `ANDROID_KEYSTORE_PASSWORD` to sign the APK with your release key; otherwise it is
-signed with a throwaway key. `ci.yml` builds and tests every push and pull request.
+signed with a throwaway key. `ci.yml` builds and tests every push and pull request, and
+type-checks and builds the app's frontend.
 
 ### Nix (Linux)
 
@@ -44,11 +48,12 @@ nix run .                      # CLI (matswuuu-vpn)
 nix run .#gui                  # desktop app (matswuuu-vpn-app)
 nix profile install .          # both, plus a .desktop entry
 nix build .#matswuuu-vpn        # CLI only; .#matswuuu-vpn-app for the GUI, .#vpn-server for the server
-nix develop                    # shell with cargo, rust-analyzer and the GUI's native libs
+nix develop                    # shell with cargo, rust-analyzer, cargo-tauri, Node.js and WebKitGTK
 ```
 
 On NixOS, add the flake as an input and use `inputs.matswuuu-vpn.packages.${system}.default`
-or `overlays.default`. Both binaries are wrapped with `openssh` on `PATH`.
+or `overlays.default`. The CLI is wrapped with `openssh` on `PATH`; the app has its own
+SSH client.
 
 ## Quick start: a new server
 
@@ -528,6 +533,79 @@ an outbound to A; the `server-b` outbound already does that job.
 client config made for each user; `cargo test -p vpn-api -- --ignored` checks
 every example connector on sing-box too.
 
+## AmneziaWG
+
+```sh
+matswuuu-vpn --ssh root@203.0.113.10 amneziawg install --settings configs/amneziawg/basic.json
+matswuuu-vpn --ssh root@203.0.113.10 amneziawg add-user alice --output qr
+matswuuu-vpn --ssh root@203.0.113.10 amneziawg add-user bob --allowed-ips 10.8.0.0/24 > bob.conf
+matswuuu-vpn --ssh root@203.0.113.10 amneziawg remove-user alice
+```
+
+| Flag               | Env                          | Default              |
+|--------------------|------------------------------|----------------------|
+| `--interface NAME` | `MATSWUUU_VPN_AWG_INTERFACE` | `awg0`               |
+| `--host HOST`      | `MATSWUUU_VPN_HOST`          | host part of `--ssh` |
+
+The interface's config is `/etc/amnezia/amneziawg/NAME.conf`, run by the
+`awg-quick@NAME` systemd unit; use another `--interface` for a second server
+on the same machine.
+
+`install` installs AmneziaWG from Amnezia's packages if `awg` is missing (the
+Launchpad PPA on Ubuntu and Debian, Copr on Fedora/RHEL; the kernel module is
+built with DKMS, so the running kernel's headers must be available and APT
+source repositories get enabled), plus iptables. Then it writes the interface
+config, and enables and restarts `awg-quick@NAME`. The settings file is JSON,
+and every field is optional, so `{}` works:
+
+| Field          | Default             | |
+|----------------|---------------------|-|
+| `listen_port`  | `51820`             | UDP port |
+| `address`      | `10.8.0.1/24`       | server's tunnel address; clients get the free addresses of the subnet |
+| `private_key`  | kept, or generated  | server key (base64) |
+| `mtu`          | awg-quick's choice  | server and client MTU |
+| `dns`          | `1.1.1.1`, `1.0.0.1`| DNS servers put into client configs |
+| `nat`          | `true`              | masquerade client traffic and turn on IPv4 forwarding while the interface is up |
+| `obfuscation`  | kept, or generated  | AmneziaWG parameters, copied into the server and every client config as given |
+
+Without `obfuscation`, the first install generates random `Jc`, `Jmin`,
+`Jmax`, `S1`, `S2` and `H1`-`H4` in the ranges Amnezia recommends. Every
+AmneziaWG version understands these. Newer parameters (`S3`/`S4`, `H1`-`H4`
+ranges, `I1`-`I5` signature packets, and the 3.x ones) can be set in
+`obfuscation`, but only clients of a version that knows them can connect.
+String values there may be placeholders, e.g. `"{{RANDOM_BASE64_32}}"` for
+3.x's `HeaderProtectionKey`.
+
+Reinstalling keeps the peers. When the settings leave out `private_key` or
+`obfuscation`, it also keeps the server key and the parameters, so existing
+client configs keep working.
+
+`add-user` adds a `[Peer]` named by a `# Name = USER` comment, with the next
+free address and a preshared key. The client's keys are generated locally, and
+the server keeps only the public one. Its `.conf` (the `link` / `client-config`
+output, also as a QR code) can only be had from `add-user`: adding the same
+name again replaces the peer and issues new keys. Peer changes are applied with
+`awg syncconf`, without dropping other clients. If applying a config fails, the
+previous file is restored and applied again.
+
+| Flag                 | Default                          |
+|----------------------|----------------------------------|
+| `--address HOST`     | `--host`                         |
+| `--port PORT`        | the server's `listen_port`       |
+| `--allowed-ips CIDRS`| `0.0.0.0/0,::/0` (full tunnel)   |
+| `--dns IPS`          | the settings' `dns`              |
+
+AmneziaWG can't be a connector end. To send xray or sing-box traffic through an
+AmneziaWG tunnel, apply an `interface` connector with outbound `awg0` to that
+instance.
+
+Examples in `configs/amneziawg/`:
+
+| File                | |
+|---------------------|-|
+| `basic.json`        | the defaults written out, with generated parameters |
+| `awg2-ranges.json`  | AmneziaWG 2.0 parameters: `S3`/`S4` and `H1`-`H4` ranges, MTU 1280. Change the values before using it, since a published set is easier to fingerprint. |
+
 ## vpn-server (several people, one place)
 
 `vpn-server` (`crates/vpn-server`) is a daemon that manages VPN nodes for
@@ -552,7 +630,7 @@ changes when they refresh it.
 ### Set it up
 
 The easiest way is the GUI: *Workspace → Create a new server* installs it on a
-machine over SSH (see [below](#gui-app-android-ios-windows-linux)). By hand, on
+machine over SSH (see [below](#gui-app-android-ios-windows-macos-linux)). By hand, on
 a Linux machine with systemd, as root:
 
 ```sh
@@ -643,16 +721,21 @@ curl --cacert /var/lib/vpn-server/tls/cert.pem https://localhost:8443/api/v1/me 
   -H "Authorization: Bearer $KEY"
 ```
 
-## GUI app (Android, iOS, Windows, Linux)
+## GUI app (Android, iOS, Windows, macOS, Linux)
 
-`crates/vpn-app` is a [Slint](https://slint.dev) client of
-[vpn-server](#vpn-server-several-people-one-place). It needs a vpn-server, and
+`crates/vpn-app` is a [Tauri](https://tauri.app) app: a React frontend
+(`crates/vpn-app/ui`, Material Design 3) over a Rust backend (`crates/vpn-app/src`).
+It is a client of
+[vpn-server](#vpn-server-several-people-one-place), and can also [connect this device](#connect-use-a-vpn-user-on-this-device)
+through any VPN user. It needs a vpn-server, and
 the server is the only place where nodes, protocols, VPN users and accounts are
 stored. The app keeps only its logins. Through the server it offers what the
 CLI does: nodes, `install` (xray or sing-box, starting from any example in
 `configs/`), `add-user` (all options, with the share link, a QR code, the
 client `config.json` and the full JSON), `remove-user`, and `connector install`
-between nodes.
+between nodes. Everything that talks to the network (the vpn-server API with
+certificate pinning, SSH for setting up a server) runs in Rust; the web view
+only renders and calls the backend's commands.
 
 ### Workspace
 
@@ -677,6 +760,63 @@ Nothing works until a vpn-server is open. The *Workspace* page offers:
   SSH, so the app doesn't ask about it. Running it again on the same machine
   updates the binary, keeps the data and issues a new admin key.
 
+### Connect (use a VPN user on this device)
+
+Every VPN user in the app (on *Accounts* for admins, *Subscriptions* for others) has a power
+button: **Connect** sends all of this device's traffic through that user's server, as a
+full-system VPN (a TUN, IPv4 and IPv6, DNS included). One connection at a time; connecting
+through another user replaces it, after asking. The connection belongs to the device, not to
+the open server: logging out keeps it. A card at the top of the pages shows it and has
+*Disconnect*.
+
+| Platform | xray users | sing-box users | AmneziaWG users |
+|----------|------------|----------------|-----------------|
+| Linux, macOS | bundled xray behind a sing-box TUN | bundled sing-box TUN | `awg-quick`, if installed (amneziawg-tools; on macOS also amneziawg-go) |
+| Windows | as above (sing-box brings Wintun) | as above | the AmneziaWG app for Windows (`amneziawg.exe /installtunnelservice`), if installed |
+| Android | bundled xray, in the system VPN (VpnService) | bundled sing-box, likewise | not yet: import the config into AmneziaVPN |
+| iOS | xray (LibXray) in a Packet Tunnel extension | VLESS, VMess and Trojan users, converted to xray | not yet |
+
+How it works:
+
+- **Desktop**: changing routes needs administrator rights, so the app starts a copy of itself
+  as a helper (`matswuuu-vpn-app --tunnel-helper`) through pkexec (Linux; polkit asks for the
+  password), an administrator prompt (macOS) or UAC (Windows). The helper connects back to
+  the app over loopback, proves itself with a one-time token, and runs the cores: for xray
+  users, xray serves a password-protected SOCKS port on `127.0.0.1` and sing-box owns the TUN
+  and sends everything there; sing-box users need only sing-box. The server's address is
+  resolved before connecting and routed around the TUN. The helper builds the core configs
+  itself from the user's client config and runs only the cores bundled next to it (or
+  `awg-quick` from a system directory), and it stops everything when the app closes or quits.
+- **Android**: the app asks once to be allowed to set up a VPN. The core runs as a child
+  process with a password-protected SOCKS port on loopback, the VpnService's TUN takes all
+  traffic except the app's own, and [tun2proxy](https://crates.io/crates/tun2proxy) turns its
+  packets into connections through that port (DNS over TCP). A notification shows while it's
+  on.
+- **iOS**: the Packet Tunnel extension gets the xray config from the app and runs xray on the
+  tunnel itself.
+
+The cores are pinned (xray 26.11.9, sing-box 1.14.6, LibXray 26.11.9) and checked against
+SHA-256 sums by `scripts/fetch-cores.sh`, which downloads them from their GitHub releases:
+
+```sh
+scripts/fetch-cores.sh                       # desktop cores for this machine, into crates/vpn-app/binaries
+scripts/fetch-cores.sh --target x86_64-pc-windows-msvc   # or another target; universal-apple-darwin on macOS
+scripts/fetch-cores.sh --android             # arm64-v8a and x86_64, into the plugin's jniLibs (build-apk.sh does this)
+scripts/fetch-cores.sh --ios                 # LibXray.xcframework (scripts/ios-tunnel.sh does this)
+```
+
+Release builds refuse to build without the desktop cores (`MATSWUUU_VPN_NO_CORES=1` builds
+without them; connecting then says they're missing). Debug builds get empty placeholders and
+fall back to the `xray` and `sing-box` in `PATH`. The Nix package bundles nixpkgs' xray and
+sing-box. On Android the cores are packaged as `libxray.so` / `libsingbox.so` (Android only
+runs executables from the native library directory), which makes the APK about 45 MB bigger
+per ABI; they are packaged for arm64-v8a and x86_64.
+
+Some combinations can't connect: xray users whose inbound sing-box can't reach are fine (xray
+does the connecting), but on iOS sing-box users with Shadowsocks, Hysteria2 or TUIC can't, as
+the extension only has xray. VLESS without TLS or REALITY to a public address is refused by
+xray itself.
+
 Logins are saved, and the last one opens on start. *Log out* closes it and
 keeps the login. The app only sends API keys over `https://` (plain `http://`
 only to `localhost`).
@@ -699,68 +839,96 @@ instead. The file lives in:
 | Linux    | `$XDG_DATA_HOME/matswuuu-vpn` (default `~/.local/share/matswuuu-vpn`) |
 | Windows  | `%APPDATA%\matswuuu-vpn`                                            |
 | Android  | the app's internal storage                                         |
-| iOS      | the app container's `Library/Application Support/matswuuu-vpn`      |
+| macOS    | `~/Library/Application Support/matswuuu-vpn`                         |
+| iOS      | the app's data directory                                           |
 
-### Desktop (Linux, Windows)
+### Development
+
+You need Rust, Node.js 20.19+ (or 22.12+), and on Linux the WebKitGTK 4.1, GTK 3,
+librsvg and libsoup 3 development packages (Debian/Ubuntu:
+`libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev libxdo-dev`).
+`nix develop` provides all of it, including `cargo tauri`; on NixOS use that
+CLI, as the one from npm doesn't run there.
 
 ```sh
-cargo run --release -p vpn-app            # binary: target/release/matswuuu-vpn-app
+cd crates/vpn-app
+npm ci
+npm run tauri dev       # or `cargo tauri dev`: the app with hot reload of the UI
+npm run tauri build     # release build and installers, in target/release/bundle
+npm run build           # just type-check and build the frontend (into dist/)
 ```
 
-On Linux, Slint needs the fontconfig, freetype, xkbcommon, Wayland/X11 and
-OpenGL development packages. Release builds on Windows have no console window.
+The frontend lives in `ui/`: `app.tsx` (window, navigation, shared dialogs),
+`pages/`, `dialogs/`, `api.ts` (the backend's commands and their types) and
+`m3/` (the Material 3 theme and components; its colors are the M3 baseline
+scheme and follow the system's light or dark mode). Plain `cargo build -p
+vpn-app` builds a debug binary that loads the UI from the dev server
+(`npm run dev`); release builds through the Tauri CLI embed it. The app icons
+in `icons/` are generated from `app-icon.svg` with `npm run tauri icon
+app-icon.svg`.
+
+Release builds on Windows have no console window. The installer needs
+WebView2, which Windows 10 and 11 include.
 
 ### Android
 
-Install the Android SDK and an NDK (r25 or newer), set `ANDROID_HOME` and
-`ANDROID_NDK_ROOT`, and add the Rust targets you need
-(`rustup target add aarch64-linux-android x86_64-linux-android`). Then use
-[cargo-apk2](https://crates.io/crates/cargo-apk2) (or `cargo-apk`), which takes
-the manifest from `[package.metadata.android]` in `crates/vpn-app/Cargo.toml`:
+Install the Android SDK, an NDK, Java 17 and the Rust targets
+(`rustup target add aarch64-linux-android armv7-linux-androideabi
+i686-linux-android x86_64-linux-android`), and set `ANDROID_HOME` and
+`NDK_HOME`. The Gradle project is in `crates/vpn-app/gen/android`:
 
 ```sh
-cargo install cargo-apk2
 cd crates/vpn-app
-cargo apk2 run --lib --target aarch64-linux-android            # on a connected device
-cargo apk2 build --lib --target aarch64-linux-android --release
+npm run tauri android dev                 # on a connected device or emulator
+npm run tauri android build -- --apk      # release APK
 ```
 
 Or use the scripts, which find the SDK (default `~/Android/Sdk`) and the newest
-NDK r25+ themselves:
+NDK themselves:
 
 ```sh
 scripts/build-apk.sh      # release APK for aarch64; --debug, --target, --all-targets
 scripts/install-apk.sh    # install on the first adb device and start it; --debug, --no-launch
 ```
 
-`build-apk.sh` signs release builds with `CARGO_APK_RELEASE_KEYSTORE` and
-`CARGO_APK_RELEASE_KEYSTORE_PASSWORD`, by default
-`~/.android/matswuuu-vpn-release.jks` with its password in
-`~/.android/matswuuu-vpn-release.pass`. Keep that keystore: Android refuses
-updates signed with a different key. On systems without `/bin/bash` (NixOS),
-cargo-apk2 can't run the SDK's `apksigner`, so the script signs the APK itself.
+`build-apk.sh` signs release builds with `ANDROID_KEYSTORE` and
+`ANDROID_KEYSTORE_PASSWORD` (alias `ANDROID_KEY_ALIAS`, default `matswuuu-vpn`),
+by default `~/.android/matswuuu-vpn-release.jks` with its password in
+`~/.android/matswuuu-vpn-release.pass`. It hands them to Gradle in a temporary
+`gen/android/keystore.properties`. Keep that keystore: Android refuses updates
+signed with a different key. Without `keystore.properties`, Gradle leaves
+release APKs unsigned.
 
 The app needs Android 8.0 (API 26) or newer.
 
 ### iOS
 
-This needs macOS, Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and
-the targets from `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`:
+This needs macOS, Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and the targets
+from `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`:
 
 ```sh
-cd crates/vpn-app/ios
-xcodegen                     # creates "matswuuu-vpn.xcodeproj"
-open "matswuuu-vpn.xcodeproj" # set your signing team, then build and run
+cd crates/vpn-app
+npm run tauri ios init        # creates the Xcode project in gen/apple
+../../scripts/ios-tunnel.sh   # adds the Packet Tunnel extension (for Connect) and LibXray
+npm run tauri ios dev         # simulator or device; set your team in Xcode first
+npm run tauri ios build
 ```
 
-Xcode builds the Rust binary through `build-with-cargo.sh`. On iOS the app uses
-the Skia renderer.
+Connect needs the Network Extensions capability on both App IDs, the app's
+(`dev.matswuuu.vpn`) and the extension's (`dev.matswuuu.vpn.PacketTunnel`), so a paid Apple
+developer account; `DEVELOPMENT_TEAM=... scripts/ios-tunnel.sh` sets the team. The iOS part
+(`crates/tauri-plugin-vpn-tunnel/ios`, the extension and the script) was written without a
+Mac to build it on: expect to fix things the first time.
 
 ### Tests
 
-`cargo test -p vpn-app` covers the saved logins, the pages filled from a
-vpn-server, the node editor and the bundled examples. It also runs the vpn-server client against
-a real `vpn-server` on localhost: certificate pinning, keys and permissions.
+`cargo test -p vpn-app` covers the saved logins, the views built from a
+vpn-server snapshot, the forms, the errors that ask the user to trust a key,
+the QR codes, the bundled examples and the configs Connect builds. It also runs the
+vpn-server client against a real `vpn-server` on localhost: certificate pinning, keys and
+permissions. `cargo test -p vpn-app -- --ignored`, with `xray` and `sing-box` in `PATH`,
+checks every config Connect builds with both cores, and runs the desktop helper as far as it
+gets without root (xray starts, then sing-box can't open the TUN and that is reported).
 `cargo test -p vpn-server` tests the API end to end with faked nodes.
 `cargo test -p vpn-core --features russh -- --ignored`, with OpenSSH's `sshd`
 and `ssh-keygen` in `PATH`, also starts a throwaway `sshd` as the current user.
@@ -789,10 +957,11 @@ quoting, exit codes, large stdin, and the remote file operations.
 
 | Crate              | Role                                                                         |
 |--------------------|------------------------------------------------------------------------------|
-| `crates/vpn-core`  | backends (`VpnBackend` trait, Xray, sing-box), local and SSH command runners, and the in-process SSH client (`russh` feature) |
+| `crates/vpn-core`  | backends (`VpnBackend` trait, Xray, sing-box, AmneziaWG), local and SSH command runners, and the in-process SSH client (`russh` feature) |
 | `crates/vpn-api`   | `VpnManager` facade plus serializable request and response types for clients |
 | `crates/vpn-cli`   | the `matswuuu-vpn` binary                                                     |
 | `crates/vpn-server`| the `vpn-server` daemon; without default features, just its API types       |
-| `crates/vpn-app`   | the Slint GUI for Android, iOS, Windows and Linux                            |
+| `crates/vpn-app`   | the GUI for Android, iOS, Windows, macOS and Linux: Tauri, with a React frontend in `ui/` |
+| `crates/tauri-plugin-vpn-tunnel` | the system VPN for Connect on Android (VpnService, Kotlin) and iOS (Network Extension, Swift) |
 
 Run the tests with `cargo test --workspace`.

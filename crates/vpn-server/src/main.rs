@@ -90,7 +90,7 @@ fn main() -> ExitCode {
                 match &r.key {
                     Some(key) => println!("admin {:?} key: {key}\n(shown once; keep it)", r.admin),
                     None => {
-                        println!("already initialized; pass --new-admin-key for a new admin key")
+                        println!("already initialized; pass --new-admin-key for a new admin key");
                     }
                 }
             })

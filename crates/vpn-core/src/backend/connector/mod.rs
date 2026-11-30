@@ -14,7 +14,10 @@ mod vless;
 use std::any::Any;
 use std::fmt;
 
-use crate::error::BackendError;
+use serde_json::Value;
+
+use super::is_name;
+use crate::error::{config_err, BackendError};
 
 pub use interface::LinuxInterface;
 pub use socks5::{Socks5, Socks5Auth};
@@ -32,6 +35,7 @@ pub trait Bound: fmt::Debug + Send + Sync {
     fn as_any(&self) -> &dyn Any;
 }
 
+#[derive(Debug)]
 pub struct Connector {
     /// Names what a backend adds for this connector, so applying it again replaces that.
     pub id: String,
@@ -41,17 +45,42 @@ pub struct Connector {
     pub outbound: Box<dyn Bound>,
 }
 
-impl fmt::Debug for Connector {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Connector")
-            .field("id", &self.id)
-            .field("inbound", &self.inbound)
-            .field("outbound", &self.outbound)
-            .finish()
+/// The error for a bound `backend` can't play as `direction` (`inbound` or `outbound`).
+pub(crate) fn unsupported(backend: &str, bound: &dyn Bound, direction: &str) -> BackendError {
+    BackendError::Unsupported(format!(
+        "{backend} has no {} {direction} connector",
+        bound.kind()
+    ))
+}
+
+/// Tag of the outbound that is the default route (the first one) before a connector outbound
+/// takes its place: where a connector with both sides sends its own inbound's traffic.
+pub(crate) fn default_outbound_tag(outbounds: &[Value]) -> Result<String, BackendError> {
+    match outbounds.first() {
+        Some(first) => first
+            .get("tag")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                config_err("the first outbound needs a tag to route the connector's inbound to it")
+            }),
+        None => Err(config_err(
+            "connector with both sides needs another outbound for its inbound traffic",
+        )),
     }
 }
 
 impl Connector {
+    /// Tag of the inbound a backend adds for this connector.
+    pub(crate) fn inbound_tag(&self) -> String {
+        format!("connector-{}-in", self.id)
+    }
+
+    /// Tag of the outbound a backend adds for this connector.
+    pub(crate) fn outbound_tag(&self) -> String {
+        format!("connector-{}-out", self.id)
+    }
+
     pub fn new(
         id: impl Into<String>,
         inbound: impl Bound + 'static,
@@ -65,17 +94,8 @@ impl Connector {
     }
 
     pub fn validate(&self) -> Result<(), BackendError> {
-        let ok = !self.id.is_empty()
-            && self.id.len() <= 48
-            && self
-                .id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-        if !ok {
-            return Err(BackendError::Config(format!(
-                "invalid connector id: {:?}",
-                self.id
-            )));
+        if !is_name(&self.id, 48, &['.', '_', '-']) {
+            return Err(config_err(format!("invalid connector id: {:?}", self.id)));
         }
         self.inbound.validate()?;
         self.outbound.validate()

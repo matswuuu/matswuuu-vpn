@@ -1,0 +1,674 @@
+//! AmneziaWG: WireGuard with traffic obfuscation, run by `awg-quick@<interface>` from
+//! `/etc/amnezia/amneziawg/<interface>.conf`.
+//!
+//! Users are `[Peer]`s named by a `# Name = <user>` comment. Their keys are generated here;
+//! the server config only keeps a user's public and preshared keys, so the client config
+//! (with the private key) is only available from `add_user`.
+
+mod client;
+mod conf;
+mod settings;
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+
+use crate::backend::connector::LinuxInterface;
+use crate::backend::service::{self, Package};
+use crate::backend::{
+    check_running, keys, validate_user, Bound, Connector, ConnectorSide, Protocol, VpnBackend,
+};
+use crate::error::{config_err, BackendError};
+use crate::runner::{CommandOutput, CommandRunner, SystemRunner};
+
+pub use client::{AmneziaWgClientConfig, PERSISTENT_KEEPALIVE};
+pub use settings::{
+    AmneziaWgClientOptions, AmneziaWgServerSettings, ParamValue, DEFAULT_ADDRESS,
+    DEFAULT_ALLOWED_IPS, DEFAULT_LISTEN_PORT,
+};
+
+use conf::{split_list, Conf, Section};
+use settings::{broadcast, ipv4_net, obfuscation_of, parse_cidr, META_CLIENT_DNS};
+
+/// Where `awg-quick` (and so the `awg-quick@` service) looks for `<interface>.conf`.
+pub const CONFIG_DIR: &str = "/etc/amnezia/amneziawg";
+pub const DEFAULT_INTERFACE: &str = "awg0";
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/amnezia/amneziawg/awg0.conf";
+const NAME: &str = Protocol::AmneziaWg.name();
+/// Peer metadata naming the user.
+const META_NAME: &str = "Name";
+const HEADER: &str =
+    "Managed by matswuuu-vpn: install, add-user and remove-user rewrite this file.";
+const PACKAGE: Package = Package {
+    name: NAME,
+    check: "command -v awg >/dev/null && command -v awg-quick >/dev/null",
+    install_script: include_str!("../../../resources/amneziawg/install.sh"),
+};
+/// Applies peer changes without dropping other peers' sessions: `awg syncconf` when the
+/// interface is up, otherwise (re)start it. `$1` interface, `$2` config file, `$3` service.
+const RELOAD_SCRIPT: &str = r#"if systemctl is-active --quiet -- "$3"; then
+  awg syncconf "$1" <(awg-quick strip "$2")
+else
+  systemctl restart -- "$3"
+fi"#;
+
+/// Config file of `interface`: `/etc/amnezia/amneziawg/<interface>.conf`.
+pub fn interface_config_path(interface: &str) -> PathBuf {
+    PathBuf::from(CONFIG_DIR).join(format!("{interface}.conf"))
+}
+
+pub struct AmneziaWgBackend<R: CommandRunner> {
+    runner: R,
+    config_path: PathBuf,
+    server_host: String,
+    lock: tokio::sync::Mutex<()>,
+}
+
+impl AmneziaWgBackend<SystemRunner> {
+    pub fn new(server_host: impl Into<String>) -> Self {
+        Self::with_runner(SystemRunner, DEFAULT_CONFIG_PATH, server_host)
+    }
+}
+
+impl<R: CommandRunner> AmneziaWgBackend<R> {
+    /// `config_path` names the interface: `.../awg1.conf` is interface `awg1`, run as
+    /// `awg-quick@awg1`, which reads `/etc/amnezia/amneziawg/awg1.conf`.
+    pub fn with_runner(
+        runner: R,
+        config_path: impl Into<PathBuf>,
+        server_host: impl Into<String>,
+    ) -> Self {
+        Self {
+            runner,
+            config_path: config_path.into(),
+            server_host: server_host.into(),
+            lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// The interface name: the config file name without `.conf`.
+    fn interface(&self) -> Result<String, BackendError> {
+        let name = self
+            .config_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".conf"))
+            .ok_or_else(|| {
+                config_err(format!(
+                    "amneziawg config {} must be named <interface>.conf",
+                    self.config_path.display()
+                ))
+            })?;
+        LinuxInterface::new(name).validate()?;
+        Ok(name.to_string())
+    }
+
+    fn service(interface: &str) -> String {
+        format!("awg-quick@{interface}")
+    }
+
+    /// The config file's bytes and contents, if it exists.
+    async fn read_conf_if_exists(&self) -> Result<Option<(Vec<u8>, Conf)>, BackendError> {
+        let Some(bytes) = self.runner.read_file(&self.config_path).await? else {
+            return Ok(None);
+        };
+        let text =
+            std::str::from_utf8(&bytes).map_err(|_| config_err("amneziawg config is not UTF-8"))?;
+        let conf = conf::parse(text)?;
+        Ok(Some((bytes, conf)))
+    }
+
+    async fn read_conf(&self) -> Result<(Vec<u8>, Conf), BackendError> {
+        self.read_conf_if_exists()
+            .await?
+            .ok_or_else(|| service::config_not_found(NAME, &self.config_path))
+    }
+
+    /// Write `data` to the config file through a temp file next to it.
+    async fn write(&self, data: &[u8]) -> Result<(), BackendError> {
+        let target = self.runner.canonicalize(&self.config_path).await;
+        // Not `.conf`: awg-quick only reads `<interface>.conf`, but keep the directory tidy.
+        let tmp = target.with_extension("conf.tmp");
+        service::replace_file(&self.runner, &target, &tmp, data, &target, None).await
+    }
+
+    /// Write `conf` and make the interface use it: a restart for interface changes, a reload
+    /// for peer changes. If that fails, `previous` (the file as it was) is put back and applied
+    /// again, so a bad config doesn't stay live.
+    async fn apply(
+        &self,
+        conf: &Conf,
+        previous: Option<&[u8]>,
+        restart: bool,
+    ) -> Result<(), BackendError> {
+        let interface = self.interface()?;
+        self.write(conf::render(conf, HEADER).as_bytes()).await?;
+        let result = self.activate(&interface, restart).await;
+        if result.is_err() {
+            if let Some(previous) = previous {
+                if self.write(previous).await.is_ok() {
+                    let _ = self.activate(&interface, true).await;
+                }
+            }
+        }
+        result
+    }
+
+    async fn activate(&self, interface: &str, restart: bool) -> Result<(), BackendError> {
+        let service = Self::service(interface);
+        if restart {
+            let out = self
+                .runner
+                .run("systemctl", &["restart".to_string(), service.clone()])
+                .await?;
+            if !out.success() {
+                return Err(self
+                    .service_failed(&service, "systemctl restart", out)
+                    .await);
+            }
+            return check_running(&self.runner, &service).await;
+        }
+        let path = self.runner.canonicalize(&self.config_path).await;
+        let args = [
+            "-c".to_string(),
+            RELOAD_SCRIPT.to_string(),
+            "bash".to_string(),
+            interface.to_string(),
+            path.to_string_lossy().into_owned(),
+            service.clone(),
+        ];
+        let out = self.runner.run("bash", &args).await?;
+        if out.success() {
+            Ok(())
+        } else {
+            Err(self.service_failed(&service, "awg syncconf", out).await)
+        }
+    }
+
+    /// A failed command's error, with the service's last log lines when it printed nothing.
+    async fn service_failed(
+        &self,
+        service: &str,
+        program: &str,
+        out: CommandOutput,
+    ) -> BackendError {
+        let code = out.status;
+        let mut stderr = out.error_text();
+        if stderr.trim().is_empty() {
+            let args = ["-u", service, "-n", "20", "--no-pager", "-o", "cat"].map(str::to_string);
+            if let Ok(log) = self.runner.run("journalctl", &args).await {
+                stderr = log.stdout;
+            }
+        }
+        BackendError::CommandFailed {
+            program: program.to_string(),
+            code: Some(code),
+            stderr,
+        }
+    }
+}
+
+fn is_user(peer: &Section, user: &str) -> bool {
+    peer.meta(META_NAME) == Some(user)
+}
+
+/// The lowest address of the server's IPv4 subnet that is neither the server's nor a peer's.
+fn free_address(conf: &Conf) -> Result<Ipv4Addr, BackendError> {
+    let (server, net, len) = conf
+        .interface
+        .list("Address")
+        .into_iter()
+        .find_map(ipv4_net)
+        .ok_or_else(|| config_err("amneziawg config has no IPv4 Address"))?;
+    let taken: Vec<Ipv4Addr> = conf
+        .peers
+        .iter()
+        .flat_map(|p| p.list("AllowedIPs"))
+        .filter_map(parse_cidr)
+        .filter_map(|(ip, _)| match ip {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(_) => None,
+        })
+        .chain([server])
+        .collect();
+    let first = u32::from(net) + 1;
+    (first..u32::from(broadcast(net, len)))
+        .map(Ipv4Addr::from)
+        .find(|ip| !taken.contains(ip))
+        .ok_or_else(|| config_err(format!("no free address left in {net}/{len}")))
+}
+
+#[async_trait]
+impl<R: CommandRunner + 'static> VpnBackend for AmneziaWgBackend<R> {
+    type ServerSettings = AmneziaWgServerSettings;
+    type ClientOptions = AmneziaWgClientOptions;
+    type ClientConfig = AmneziaWgClientConfig;
+
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    /// Install AmneziaWG if needed and write the interface config from `settings`, keeping
+    /// the peers (and, unless the settings set them, the server key and obfuscation
+    /// parameters, so existing client configs keep working). Then (re)start the interface.
+    async fn install(&self, settings: &AmneziaWgServerSettings) -> Result<(), BackendError> {
+        settings.validate()?;
+        let interface = self.interface()?;
+        PACKAGE.install(&self.runner).await?;
+        let _guard = self.lock.lock().await;
+
+        let existing = self.read_conf_if_exists().await?;
+        let conf = settings.resolve(existing.as_ref().map(|(_, c)| c))?;
+        service::systemctl(&self.runner, "enable", &Self::service(&interface)).await?;
+        self.apply(&conf, existing.as_ref().map(|(b, _)| b.as_slice()), true)
+            .await
+    }
+
+    /// Add a peer with the first free address of the server's subnet. A user with the same
+    /// name is replaced (and their old client config stops working).
+    async fn add_user(
+        &self,
+        user: &str,
+        options: &AmneziaWgClientOptions,
+    ) -> Result<AmneziaWgClientConfig, BackendError> {
+        validate_user(user)?;
+        options.validate()?;
+        self.interface()?;
+        PACKAGE.ensure_installed(&self.runner).await?;
+        let _guard = self.lock.lock().await;
+
+        let (bytes, mut conf) = self.read_conf().await?;
+        let interface = &conf.interface;
+        let server_private = interface
+            .get("PrivateKey")
+            .ok_or_else(|| config_err("amneziawg config has no PrivateKey"))?;
+        let server_public_key = keys::wg_public_key(server_private)?;
+        let port = match options.port {
+            Some(port) => port,
+            None => interface
+                .get("ListenPort")
+                .and_then(|p| p.parse().ok())
+                .ok_or_else(|| config_err("amneziawg config has no valid ListenPort"))?,
+        };
+        let mtu = interface.get("MTU").and_then(|m| m.parse().ok());
+        let obfuscation = obfuscation_of(interface).into_iter().collect();
+        let dns = match &options.dns {
+            Some(dns) => dns.clone(),
+            None => interface
+                .meta(META_CLIENT_DNS)
+                .map(|v| split_list(v).map(str::to_string).collect())
+                .unwrap_or_default(),
+        };
+
+        conf.peers.retain(|p| !is_user(p, user));
+        let ip = free_address(&conf)?;
+        let private_key = keys::generate_wg_private_key()?;
+        let preshared_key = keys::random_base64::<32>()?;
+        let mut peer = Section::default();
+        peer.push_meta(META_NAME, user);
+        peer.push("PublicKey", keys::wg_public_key(&private_key)?);
+        peer.push("PresharedKey", &preshared_key);
+        peer.push("AllowedIPs", format!("{ip}/32"));
+        conf.peers.push(peer);
+
+        let config = AmneziaWgClientConfig {
+            name: user.to_string(),
+            private_key,
+            tunnel_address: format!("{ip}/32"),
+            dns,
+            mtu,
+            obfuscation,
+            server_public_key,
+            preshared_key,
+            allowed_ips: options
+                .allowed_ips
+                .clone()
+                .unwrap_or_else(|| DEFAULT_ALLOWED_IPS.map(String::from).to_vec()),
+            address: options
+                .address
+                .clone()
+                .unwrap_or_else(|| self.server_host.clone()),
+            port,
+        };
+        self.apply(&conf, Some(&bytes), false).await?;
+        Ok(config)
+    }
+
+    async fn remove_user(&self, user: &str) -> Result<(), BackendError> {
+        validate_user(user)?;
+        self.interface()?;
+        PACKAGE.ensure_installed(&self.runner).await?;
+        let _guard = self.lock.lock().await;
+        let (bytes, mut conf) = self.read_conf().await?;
+        let before = conf.peers.len();
+        conf.peers.retain(|p| !is_user(p, user));
+        if conf.peers.len() == before {
+            return Ok(());
+        }
+        self.apply(&conf, Some(&bytes), false).await
+    }
+
+    /// AmneziaWG has no inbounds or outbounds to add. To send xray or sing-box traffic
+    /// through an AmneziaWG tunnel, apply an interface connector with outbound `awg0` to
+    /// that instance instead.
+    async fn apply_connector(
+        &self,
+        connector: &Connector,
+        _side: ConnectorSide,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(format!(
+            "amneziawg can't take a {} / {} connector; apply interface connectors to the xray or sing-box instance",
+            connector.inbound.kind(),
+            connector.outbound.kind()
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::backend::{ClientConfig, Protocol, Socks5};
+    use crate::runner::CommandOutput;
+    use crate::test_support::FakeRunner;
+
+    fn temp_path() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("awg0.conf");
+        (dir, path)
+    }
+
+    fn backend(runner: FakeRunner, path: &Path) -> AmneziaWgBackend<FakeRunner> {
+        AmneziaWgBackend::with_runner(runner, path, "vpn.example.com")
+    }
+
+    fn read(path: &Path) -> Conf {
+        conf::parse(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    async fn installed(settings: serde_json::Value) -> (tempfile::TempDir, PathBuf) {
+        let (dir, path) = temp_path();
+        let settings = AmneziaWgServerSettings::from_json(settings.to_string().as_bytes()).unwrap();
+        backend(FakeRunner::new(vec![]), &path)
+            .install(&settings)
+            .await
+            .unwrap();
+        (dir, path)
+    }
+
+    fn programs(runner: &FakeRunner) -> Vec<String> {
+        runner.calls().into_iter().map(|(p, _)| p).collect()
+    }
+
+    #[tokio::test]
+    async fn install_writes_config_and_restarts() {
+        let runner = FakeRunner::new(vec![CommandOutput::ok("")]);
+        let handle = runner.clone();
+        let (_d, path) = temp_path();
+        backend(runner, &path)
+            .install(&AmneziaWgServerSettings::default())
+            .await
+            .unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# Managed by matswuuu-vpn"));
+        let conf = read(&path);
+        assert!(keys::wg_key_bytes(conf.interface.get("PrivateKey").unwrap()).is_some());
+        assert_eq!(conf.interface.get("ListenPort"), Some("51820"));
+        assert_eq!(conf.interface.get("Address"), Some("10.8.0.1/24"));
+        assert!(conf.interface.get("H4").is_some());
+
+        let calls = handle.calls();
+        assert_eq!(programs(&handle), ["sh", "systemctl", "systemctl", "sh"]);
+        assert_eq!(calls[1].1, ["enable", "awg-quick@awg0"]);
+        assert_eq!(calls[2].1, ["restart", "awg-quick@awg0"]);
+        assert_eq!(calls[3].1[3], "awg-quick@awg0");
+        assert!(!path.with_extension("conf.tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn install_runs_script_when_missing() {
+        let runner = FakeRunner::new(vec![CommandOutput::fail(1, "")]);
+        let handle = runner.clone();
+        let (_d, path) = temp_path();
+        backend(runner, &path)
+            .install(&AmneziaWgServerSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(handle.calls()[1].0, "bash");
+        assert!(handle.calls()[1].1[1].contains("ppa:amnezia/ppa"));
+    }
+
+    #[tokio::test]
+    async fn install_rejects_bad_path_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = backend(FakeRunner::new(vec![]), &dir.path().join("awg0.json"));
+        let err = b.install(&AmneziaWgServerSettings::default()).await;
+        assert!(matches!(err, Err(BackendError::Config(_))));
+        let (_d, path) = temp_path();
+        let bad = AmneziaWgServerSettings {
+            listen_port: 0,
+            ..Default::default()
+        };
+        assert!(backend(FakeRunner::new(vec![]), &path)
+            .install(&bad)
+            .await
+            .is_err());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn reinstall_keeps_keys_parameters_and_peers() {
+        let (_d, path) = installed(json!({})).await;
+        let b = backend(FakeRunner::new(vec![]), &path);
+        b.add_user("alice", &Default::default()).await.unwrap();
+        let before = read(&path);
+
+        let settings = AmneziaWgServerSettings {
+            listen_port: 443,
+            ..Default::default()
+        };
+        b.install(&settings).await.unwrap();
+        let after = read(&path);
+        assert_eq!(after.peers, before.peers);
+        assert_eq!(
+            after.interface.get("PrivateKey"),
+            before.interface.get("PrivateKey")
+        );
+        assert_eq!(
+            obfuscation_of(&after.interface),
+            obfuscation_of(&before.interface)
+        );
+        assert_eq!(after.interface.get("ListenPort"), Some("443"));
+    }
+
+    #[tokio::test]
+    async fn add_user_allocates_addresses_and_builds_client_config() {
+        let (_d, path) = installed(json!({ "mtu": 1280, "dns": ["9.9.9.9"] })).await;
+        let runner = FakeRunner::new(vec![]);
+        let handle = runner.clone();
+        let b = backend(runner, &path);
+        let alice = b.add_user("alice", &Default::default()).await.unwrap();
+        let bob = b.add_user("bob", &Default::default()).await.unwrap();
+        assert_eq!(alice.tunnel_address, "10.8.0.2/32");
+        assert_eq!(bob.tunnel_address, "10.8.0.3/32");
+        assert_eq!(alice.protocol(), Protocol::AmneziaWg);
+
+        let conf = read(&path);
+        assert_eq!(conf.peers.len(), 2);
+        let peer = &conf.peers[0];
+        assert_eq!(peer.meta("Name"), Some("alice"));
+        assert_eq!(
+            peer.get("PublicKey").unwrap(),
+            keys::wg_public_key(&alice.private_key).unwrap()
+        );
+        assert_eq!(peer.get("PresharedKey"), Some(alice.preshared_key.as_str()));
+        assert_eq!(peer.get("AllowedIPs"), Some("10.8.0.2/32"));
+        assert_eq!(
+            alice.server_public_key,
+            keys::wg_public_key(conf.interface.get("PrivateKey").unwrap()).unwrap()
+        );
+        assert_eq!(alice.dns, ["9.9.9.9"]);
+        assert_eq!(alice.mtu, Some(1280));
+        assert_eq!(alice.obfuscation.len(), 9);
+        assert_eq!(alice.obfuscation["Jc"], conf.interface.get("Jc").unwrap());
+
+        let text = alice.share_string();
+        assert!(text.contains("Endpoint = vpn.example.com:51820\n"));
+        assert!(text.contains("AllowedIPs = 0.0.0.0/0, ::/0\n"));
+        assert!(text.contains(&format!("H1 = {}\n", conf.interface.get("H1").unwrap())));
+
+        // Peer changes are reloaded, not restarted.
+        let calls = handle.calls();
+        let reload = calls.iter().find(|(p, _)| p == "bash").unwrap();
+        assert_eq!(reload.1[1], RELOAD_SCRIPT);
+        assert_eq!(reload.1[3], "awg0");
+        assert!(reload.1[4].ends_with("awg0.conf"));
+        assert!(!calls
+            .iter()
+            .any(|(p, a)| p == "systemctl" && a[0] == "restart"));
+    }
+
+    #[tokio::test]
+    async fn add_user_options_replace_and_reuse() {
+        let (_d, path) = installed(json!({})).await;
+        let b = backend(FakeRunner::new(vec![]), &path);
+        b.add_user("alice", &Default::default()).await.unwrap();
+        b.add_user("bob", &Default::default()).await.unwrap();
+        b.remove_user("alice").await.unwrap();
+        // The freed address is handed out again.
+        let options = AmneziaWgClientOptions {
+            address: Some("203.0.113.5".into()),
+            port: Some(443),
+            allowed_ips: Some(vec!["10.8.0.0/24".into()]),
+            dns: Some(vec![]),
+        };
+        let carol = b.add_user("carol", &options).await.unwrap();
+        assert_eq!(carol.tunnel_address, "10.8.0.2/32");
+        let text = carol.share_string();
+        assert!(text.contains("Endpoint = 203.0.113.5:443\n"));
+        assert!(text.contains("AllowedIPs = 10.8.0.0/24\n"));
+        assert!(!text.contains("DNS"));
+
+        // Same name again: replaced, not duplicated.
+        b.add_user("carol", &Default::default()).await.unwrap();
+        let names: Vec<_> = read(&path)
+            .peers
+            .iter()
+            .map(|p| p.meta("Name").unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["bob", "carol"]);
+    }
+
+    #[tokio::test]
+    async fn add_user_fails_when_subnet_is_full() {
+        let (_d, path) = installed(json!({ "address": "10.8.0.1/30" })).await;
+        let b = backend(FakeRunner::new(vec![]), &path);
+        b.add_user("a", &Default::default()).await.unwrap();
+        let err = b.add_user("b", &Default::default()).await.unwrap_err();
+        assert!(err.to_string().contains("no free address"), "{err}");
+        assert!(b.add_user("bad name", &Default::default()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_reload_restores_previous_config() {
+        let (_d, path) = installed(json!({})).await;
+        let before = std::fs::read_to_string(&path).unwrap();
+        let runner = FakeRunner::new(vec![
+            CommandOutput::ok(""),
+            CommandOutput::fail(1, "Line unrecognized"),
+        ]);
+        let handle = runner.clone();
+        let err = backend(runner, &path)
+            .add_user("alice", &Default::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Line unrecognized"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // The old config is applied again with a restart.
+        assert!(handle
+            .calls()
+            .iter()
+            .any(|(p, a)| p == "systemctl" && a == &["restart", "awg-quick@awg0"]));
+    }
+
+    #[tokio::test]
+    async fn remove_user_only_reloads_on_change() {
+        let (_d, path) = installed(json!({})).await;
+        backend(FakeRunner::new(vec![]), &path)
+            .add_user("alice", &Default::default())
+            .await
+            .unwrap();
+        let runner = FakeRunner::new(vec![]);
+        let handle = runner.clone();
+        let b = backend(runner, &path);
+        b.remove_user("alice").await.unwrap();
+        assert!(read(&path).peers.is_empty());
+        assert_eq!(programs(&handle), ["sh", "bash"]);
+        b.remove_user("alice").await.unwrap();
+        assert_eq!(programs(&handle), ["sh", "bash", "sh"]);
+    }
+
+    #[tokio::test]
+    async fn not_installed_and_no_connectors() {
+        let (_d, path) = installed(json!({})).await;
+        let b = backend(FakeRunner::new(vec![CommandOutput::fail(1, "")]), &path);
+        let err = b.add_user("alice", &Default::default()).await.unwrap_err();
+        assert!(matches!(
+            err,
+            BackendError::NotInstalled {
+                backend: "amneziawg"
+            }
+        ));
+        let connector = Connector::new(
+            "a-b",
+            Socks5::new("0.0.0.0", 1080),
+            Socks5::new("10.0.0.2", 1080),
+        );
+        let err = b
+            .apply_connector(&connector, ConnectorSide::Both)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)));
+    }
+
+    #[test]
+    fn interface_paths() {
+        assert_eq!(
+            interface_config_path("awg1"),
+            PathBuf::from("/etc/amnezia/amneziawg/awg1.conf")
+        );
+        assert_eq!(
+            interface_config_path(DEFAULT_INTERFACE),
+            PathBuf::from(DEFAULT_CONFIG_PATH)
+        );
+    }
+
+    fn example_settings() -> Vec<(PathBuf, AmneziaWgServerSettings)> {
+        crate::test_support::example_configs("amneziawg", 1, AmneziaWgServerSettings::from_json)
+    }
+
+    /// Every example installs, takes users, and reinstalling it changes nothing.
+    #[tokio::test]
+    async fn example_configs_install_and_accept_users() {
+        for (file, settings) in example_settings() {
+            let name = file.display();
+            settings
+                .validate()
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (_d, path) = temp_path();
+            let b = backend(FakeRunner::new(vec![]), &path);
+            b.install(&settings).await.unwrap();
+            let cfg = b.add_user("tester", &Default::default()).await.unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("{{"), "{name}");
+            assert!(!cfg.share_string().contains("{{"), "{name}");
+            b.install(&settings).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{name}");
+        }
+    }
+}

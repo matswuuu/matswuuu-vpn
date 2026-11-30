@@ -2,76 +2,66 @@
 name = "vpn-app"
 version.workspace = true
 edition.workspace = true
-description = "Cross-platform (Android, iOS, Windows, Linux) GUI for matswuuu-vpn"
+description = "Cross-platform (Android, iOS, Windows, macOS, Linux) GUI for matswuuu-vpn"
+default-run = "matswuuu-vpn-app"
 
 [lib]
 name = "vpn_app"
-# `cdylib` is what Android loads (`libvpn_app.so`); the `lib` feeds the desktop/iOS binary.
-crate-type = ["lib", "cdylib"]
+# `staticlib` is what iOS links, `cdylib` what Android loads; `rlib` feeds the desktop binary.
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bin]]
 name = "matswuuu-vpn-app"
 path = "src/main.rs"
 
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
 [dependencies]
+tauri = { version = "2.13", features = [] }
+tauri-plugin-clipboard-manager = "2"
+# The system VPN on Android and iOS (does nothing on desktop).
+tauri-plugin-vpn-tunnel = { path = "../tauri-plugin-vpn-tunnel" }
 vpn-api = { workspace = true, features = ["russh"] }
 vpn-server.workspace = true
-qrcode.workspace = true
+qrcode = { workspace = true, features = ["svg"] }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util"] }
 uuid.workspace = true
 base64.workspace = true
-sha2 = "0.11"
+sha2.workspace = true
 # HTTPS client for vpn-server. rustls with `ring`, like russh: builds for every target with
 # just a C compiler.
-http-body-util = "0.1"
+http-body-util.workspace = true
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
-# The Android backend is inert on other targets, so it is safe to enable unconditionally.
-slint = { version = "1.19", features = ["backend-android-activity-06"] }
 
-# Slint's iOS support goes through winit + the Skia renderer.
-[target.'cfg(target_os = "ios")'.dependencies]
-slint = { version = "1.19", features = ["renderer-skia"] }
+# Stopping cores gracefully (SIGTERM), so they take their routes down.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
-[build-dependencies]
-slint-build = "1.19"
+# Starting the VPN helper with administrator rights (UAC).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Android: the VpnService TUN's packets to the core's SOCKS inbound.
+[target.'cfg(target_os = "android")'.dependencies]
+tun2proxy = { version = "0.8.7", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true
-# Headless Slint backend for UI tests; must match slint's version.
-i-slint-backend-testing = "=1.19.1"
 vpn-server = { workspace = true, features = ["server"] }
 
-# Android packaging with `cargo apk2` / `cargo apk` (see README).
-[package.metadata.android]
-package = "dev.matswuuu.vpn"
-apk_name = "matswuuu-vpn"
-build_targets = ["aarch64-linux-android", "x86_64-linux-android"]
-
-[package.metadata.android.sdk]
-min_sdk_version = 26
-target_sdk_version = 35
-
-[[package.metadata.android.uses_permission]]
-name = "android.permission.INTERNET"
-
-[package.metadata.android.application]
-label = "matswuuu-vpn"
-
-[[package.metadata.android.application.activity]]
-name = "android.app.NativeActivity"
-config_changes = "orientation|screenSize|screenLayout|keyboardHidden"
-window_soft_input_mode = "adjustResize"
-
-[[package.metadata.android.application.activity.meta_data]]
-name = "android.app.lib_name"
-value = "vpn_app"
-
-[[package.metadata.android.application.activity.intent_filter]]
-actions = ["android.intent.action.MAIN"]
-categories = ["android.intent.category.LAUNCHER"]
+[lints]
+workspace = true

@@ -8,6 +8,8 @@
 # paths out of Russia often freeze TCP connections after a few KB. See "Example: split
 # tunneling through a relay chain" in README.md.
 set -euo pipefail
+# shellcheck source=scripts/lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 usage() {
   cat <<EOF
@@ -26,6 +28,7 @@ Environment:
 EOF
 }
 
+# Every error here is a usage error: unlike lib.sh's die, points to --help and exits 2.
 die() {
   echo "error: $*" >&2
   echo "run with --help for usage" >&2
@@ -48,7 +51,7 @@ a=${servers[0]} b=${servers[1]}
 [[ $a != "$b" ]] || die "SERVER_A and SERVER_B must be different servers"
 
 vm=${MATSWUUU_VPN:-matswuuu-vpn}
-configs="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/configs"
+configs="$root/configs"
 remote_sudo=()
 ((${#sudo[@]})) && remote_sudo=(--remote-sudo)
 

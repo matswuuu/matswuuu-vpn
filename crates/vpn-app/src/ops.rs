@@ -6,45 +6,39 @@ use std::collections::BTreeMap;
 
 use vpn_api::runner::ssh_client::{ConnectError, SshSession};
 use vpn_api::runner::{CommandRunner, RemoteRunner};
-use vpn_api::singbox::SingBoxServerSettings;
-use vpn_api::{
-    ApiError, BackendError, ConnectorType, InstallRequest, Protocol, XrayServerSettings,
-};
+use vpn_api::{ApiError, BackendError};
 
 use crate::store::SshMachine;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OpError {
+    #[error(transparent)]
     Connect(ConnectError),
     /// A vpn-server node's SSH host key is not trusted yet.
+    #[error("{endpoint}: unknown host key {fingerprint}")]
     NodeHostKey {
         node: String,
         endpoint: String,
         fingerprint: String,
     },
     /// First connection to a vpn-server with a self-signed certificate.
+    #[error("{}", unknown_cert(endpoint, fingerprint))]
     UnknownCert {
         endpoint: String,
         fingerprint: String,
     },
+    #[error("{0}")]
     Failed(String),
 }
 
-impl std::fmt::Display for OpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Connect(e) => e.fmt(f),
-            Self::NodeHostKey {
-                endpoint,
-                fingerprint,
-                ..
-            } => write!(f, "{endpoint}: unknown host key {fingerprint}"),
-            Self::UnknownCert {
-                endpoint,
-                fingerprint,
-            } => write!(f, "{endpoint}: unknown certificate {fingerprint}"),
-            Self::Failed(msg) => f.write_str(msg),
-        }
+/// How an untrusted certificate is reported, by [`OpError`] and `RemoteError` alike.
+pub fn unknown_cert(endpoint: &str, fingerprint: &str) -> String {
+    format!("{endpoint}: unknown certificate {fingerprint}")
+}
+
+impl From<String> for OpError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
     }
 }
 
@@ -84,33 +78,6 @@ pub async fn connect(
     Ok(RemoteRunner::new(session, machine.sudo))
 }
 
-/// Parse a server settings file of `protocol` (before connecting, so typos fail fast).
-pub fn install_request(protocol: Protocol, json: &str) -> OpResult<InstallRequest> {
-    let bytes = json.as_bytes();
-    Ok(match protocol {
-        Protocol::Xray => InstallRequest::Xray {
-            config: XrayServerSettings::from_json(bytes)?,
-        },
-        Protocol::SingBox => InstallRequest::SingBox {
-            config: SingBoxServerSettings::from_json(bytes)?,
-        },
-        other => return Err(ApiError::UnsupportedProtocol(other).into()),
-    })
-}
-
-/// The connector type a settings file name is for: its prefix, as in `configs/connectors`.
-pub fn connector_type_of(file_name: &str) -> Option<ConnectorType> {
-    [
-        ("socks5-", ConnectorType::Socks5),
-        ("interface-", ConnectorType::Interface),
-        ("vless-kcp-", ConnectorType::VlessKcp),
-        ("vless-", ConnectorType::Vless),
-    ]
-    .into_iter()
-    .find(|(prefix, _)| file_name.starts_with(prefix))
-    .map(|(_, kind)| kind)
-}
-
 /// Where `deploy_server` puts things on the machine.
 pub const SERVER_BINARY: &str = "/usr/local/bin/vpn-server";
 pub const SERVER_DATA_DIR: &str = "/var/lib/vpn-server";
@@ -127,6 +94,30 @@ pub struct DeployOptions {
     pub admin: String,
 }
 
+/// What account and protocol user names may use.
+pub const NAME_RULE: &str = "letters, digits, '.', '_', '@' and '-'";
+
+impl DeployOptions {
+    /// Problems that make the options unusable: checked by the form, and again before
+    /// deploying.
+    pub fn validate(&self) -> Result<(), String> {
+        if !vpn_api::is_valid_user_name(self.admin.trim()) {
+            return Err(format!("the admin name may use {NAME_RULE}"));
+        }
+        if self.port == 0 {
+            return Err("port must be 1-65535".into());
+        }
+        if self.binary.trim().is_empty() {
+            return Err(
+                "give a download URL for vpn-server or the path of a vpn-server binary on this \
+                 device"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// A freshly set up server: how to log in to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deployed {
@@ -136,9 +127,12 @@ pub struct Deployed {
     pub fingerprint: Option<String>,
 }
 
-fn is_url(s: &str) -> bool {
+/// `https` or `http` when `s` is a download URL.
+fn url_scheme(s: &str) -> Option<&'static str> {
     let s = s.trim().to_ascii_lowercase();
-    s.starts_with("https://") || s.starts_with("http://")
+    ["https", "http"]
+        .into_iter()
+        .find(|scheme| s.strip_prefix(scheme).is_some_and(|r| r.starts_with("://")))
 }
 
 fn systemd_unit() -> String {
@@ -153,7 +147,7 @@ fn systemd_unit() -> String {
 /// `sh -c script` with `args` as `$1`...; fails with the script's error output.
 async fn script(runner: &Runner, script: &str, args: &[&str]) -> OpResult<String> {
     let mut all = vec!["-c".to_string(), script.to_string(), "sh".to_string()];
-    all.extend(args.iter().map(|a| a.to_string()));
+    all.extend(args.iter().map(std::string::ToString::to_string));
     let out = runner.run("sh", &all).await?;
     if !out.success() {
         return Err(failed(out.error_text()));
@@ -169,34 +163,18 @@ pub async fn deploy_server(
     options: &DeployOptions,
     progress: impl Fn(String),
 ) -> OpResult<Deployed> {
-    if !vpn_server::api::valid_user_name(options.admin.trim()) {
-        return Err(failed(
-            "the admin name may use letters, digits, '.', '_', '@' and '-'",
-        ));
-    }
-    if options.port == 0 {
-        return Err(failed("port must be 1-65535"));
-    }
-    let upload = if is_url(&options.binary) {
-        if !options
-            .binary
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("https://")
-        {
+    options.validate()?;
+    let upload = match url_scheme(&options.binary) {
+        Some("https") => None,
+        Some(_) => {
             return Err(failed(
                 "download vpn-server over https://: it runs as root on the machine",
-            ));
+            ))
         }
-        None
-    } else {
-        let path = options.binary.trim();
-        if path.is_empty() {
-            return Err(failed(
-                "give a download URL for vpn-server or the path of a vpn-server binary on this device",
-            ));
+        None => {
+            let path = options.binary.trim();
+            Some(std::fs::read(path).map_err(|e| failed(format!("reading {path}: {e}")))?)
         }
-        Some(std::fs::read(path).map_err(|e| failed(format!("reading {path}: {e}")))?)
     };
     let runner = connect(machine, known_hosts).await?;
     let result = deploy_steps(&runner, machine, options, upload, &progress).await;
@@ -218,40 +196,37 @@ async fn deploy_steps(
         &[],
     )
     .await?;
-    match upload {
-        Some(bytes) => {
-            progress(format!("uploading vpn-server ({} KiB)", bytes.len() / 1024));
-            let out = runner
-                .run_with_stdin(
-                    "sh",
-                    &[
-                        "-c".into(),
-                        r#"set -e; mkdir -p "$(dirname "$1")"; cat > "$1""#.into(),
-                        "sh".into(),
-                        new.clone(),
-                    ],
-                    &bytes,
-                )
-                .await?;
-            if !out.success() {
-                return Err(failed(out.error_text()));
-            }
-        }
-        None => {
-            let arch = script(runner, "uname -m", &[]).await?.trim().to_string();
-            let url = options.binary.trim().replace("{arch}", &arch);
-            progress(format!("downloading {url}"));
-            script(
-                runner,
-                r#"set -e
-mkdir -p "$(dirname "$1")"
-if command -v curl >/dev/null 2>&1; then curl -fsSL -o "$1" "$2"
-elif command -v wget >/dev/null 2>&1; then wget -q -O "$1" "$2"
-else echo "neither curl nor wget is installed" >&2; exit 1; fi"#,
-                &[&new, &url],
+    if let Some(bytes) = upload {
+        progress(format!("uploading vpn-server ({} KiB)", bytes.len() / 1024));
+        let out = runner
+            .run_with_stdin(
+                "sh",
+                &[
+                    "-c".into(),
+                    r#"set -e; mkdir -p "$(dirname "$1")"; cat > "$1""#.into(),
+                    "sh".into(),
+                    new.clone(),
+                ],
+                &bytes,
             )
             .await?;
+        if !out.success() {
+            return Err(failed(out.error_text()));
         }
+    } else {
+        let arch = script(runner, "uname -m", &[]).await?.trim().to_string();
+        let url = options.binary.trim().replace("{arch}", &arch);
+        progress(format!("downloading {url}"));
+        script(
+            runner,
+            r#"set -e
+    mkdir -p "$(dirname "$1")"
+    if command -v curl >/dev/null 2>&1; then curl -fsSL -o "$1" "$2"
+    elif command -v wget >/dev/null 2>&1; then wget -q -O "$1" "$2"
+    else echo "neither curl nor wget is installed" >&2; exit 1; fi"#,
+            &[&new, &url],
+        )
+        .await?;
     }
     script(
         runner,
@@ -323,13 +298,8 @@ systemctl is-active --quiet vpn-server || { journalctl -u vpn-server -n 20 --no-
     )
     .await?;
     let host = host.unwrap_or_else(|| "127.0.0.1".into());
-    let host = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host
-    };
     Ok(Deployed {
-        url: format!("{scheme}://{host}:{}", options.port),
+        url: format!("{scheme}://{}", vpn_api::endpoint(&host, options.port)),
         key,
         fingerprint,
     })
@@ -340,30 +310,54 @@ mod tests {
     use super::*;
     use crate::store::Auth;
     use crate::templates;
-    use vpn_api::ConnectorSettings;
+    use vpn_api::{ConnectorSettings, ConnectorType, InstallRequest, Protocol};
 
     #[test]
     fn templates_parse() {
+        let parse = |protocol, json: &str| InstallRequest::from_json(protocol, json.as_bytes());
         for (name, json) in templates::XRAY {
-            install_request(Protocol::Xray, json).unwrap_or_else(|e| panic!("{name}: {e}"));
+            parse(Protocol::Xray, json).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
         for (name, json) in templates::SINGBOX {
-            install_request(Protocol::SingBox, json).unwrap_or_else(|e| panic!("{name}: {e}"));
+            parse(Protocol::SingBox, json).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        for (name, json) in templates::AMNEZIAWG {
+            parse(Protocol::AmneziaWg, json).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
         for (name, json) in templates::CONNECTORS {
-            let kind = connector_type_of(name).unwrap();
+            let kind = ConnectorType::from_file_name(name).unwrap();
             ConnectorSettings::from_json(kind, json.as_bytes())
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
         }
-        assert!(install_request(Protocol::Xray, "not json").is_err());
-        assert!(install_request(Protocol::AmneziaWg, "{}").is_err());
+        assert!(parse(Protocol::Xray, "not json").is_err());
+        assert!(parse(Protocol::AmneziaWg, r#"{"port": 1}"#).is_err());
     }
 
     #[test]
     fn deploy_helpers() {
-        assert!(is_url("https://example.com/vpn-server-{arch}"));
-        assert!(is_url(" HTTP://x"));
-        assert!(!is_url("/home/me/vpn-server"));
+        assert_eq!(
+            url_scheme("https://example.com/vpn-server-{arch}"),
+            Some("https")
+        );
+        assert_eq!(url_scheme(" HTTP://x"), Some("http"));
+        assert_eq!(url_scheme("/home/me/vpn-server"), None);
+        assert_eq!(url_scheme("httpsx://x"), None);
+        let options = DeployOptions {
+            binary: "https://example.com/vpn-server".into(),
+            port: 8443,
+            admin: "admin".into(),
+        };
+        assert!(options.validate().is_ok());
+        let bad_port = DeployOptions {
+            port: 0,
+            ..options.clone()
+        };
+        assert!(bad_port.validate().is_err());
+        let no_binary = DeployOptions {
+            binary: " ".into(),
+            ..options
+        };
+        assert!(no_binary.validate().is_err());
         let unit = systemd_unit();
         assert!(unit
             .contains("ExecStart=/usr/local/bin/vpn-server --data-dir /var/lib/vpn-server serve"));

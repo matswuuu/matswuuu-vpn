@@ -13,12 +13,7 @@ use crate::state::write_private;
 pub fn generate_self_signed(hosts: &[String], cert: &Path, key: &Path) -> Result<(), String> {
     let mut names: Vec<String> = hosts
         .iter()
-        .map(|h| {
-            h.trim()
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_string()
-        })
+        .map(|h| vpn_api::bare_host(h).to_string())
         .filter(|h| !h.is_empty())
         .collect();
     names.push("localhost".into());

@@ -1,0 +1,79 @@
+import { createContext, useContext } from "react";
+import type {
+  AccountItem,
+  AppView,
+  Done,
+  InitData,
+  NodeItem,
+  SessionView,
+  Shown,
+  TunnelStatus,
+  UserItem,
+} from "./api";
+
+export type PageName = "workspace" | "nodes" | "accounts" | "subscriptions";
+
+export type RunResult<T> = { ok: true; value: T } | { ok: false; error?: string };
+
+export interface RunOptions {
+  /** Don't show a failure as a snackbar: the caller shows it (e.g. in its form). */
+  quiet?: boolean;
+  /** After a login: go to the Workspace page, the main screen. */
+  enter?: boolean;
+}
+
+/** A question before an action: its dialog's title, text and confirming button. */
+export interface Ask {
+  title: string;
+  text: string;
+  ok: string;
+}
+
+export interface AppContext {
+  init: InitData;
+  view: AppView;
+  busy: boolean;
+  /**
+   * Run a command with the busy overlay up, apply the view it returns, and say how it went.
+   * An unknown host key or certificate asks the user and, if trusted, runs it again.
+   */
+  run<T>(busy: string, command: () => Promise<Done<T>>, options?: RunOptions): Promise<RunResult<T>>;
+  /** Ask, then `run` the command; `onDone` gets its value if it succeeds. */
+  confirmRun<T>(
+    ask: Ask,
+    busy: string,
+    command: () => Promise<Done<T>>,
+    options?: RunOptions & { onDone?: (value: T) => void },
+  ): void;
+  /** Call a command that changes nothing (e.g. a check); a failure becomes a snackbar. */
+  attempt<T>(command: () => Promise<T>): Promise<RunResult<T>>;
+  /** Show a link, config or key to copy and scan. */
+  show(shown: Shown): void;
+  /** Fetch and show something; failures become a snackbar. */
+  showFrom(fetch: () => Promise<Shown>): void;
+  copy(text: string): void;
+  setView(view: AppView): void;
+  editNode(node: NodeItem | null): void;
+  editAccount(account: AccountItem | null): void;
+  /** This device's VPN connection. */
+  tunnel: TunnelStatus;
+  /** Connect this device through a protocol user (after asking, when it replaces another). */
+  connect(user: UserItem): void;
+  disconnect(): void;
+}
+
+export const Ctx = createContext<AppContext | null>(null);
+
+export function useApp(): AppContext {
+  const ctx = useContext(Ctx);
+  if (!ctx) throw new Error("useApp outside the app");
+  return ctx;
+}
+
+/** The open server; pages only render with one. */
+export function useSession(): SessionView | null {
+  return useApp().view.session;
+}
+
+/** `"name"`, as the messages quote names. */
+export const q = (s: string) => JSON.stringify(s);

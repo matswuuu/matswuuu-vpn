@@ -1,0 +1,623 @@
+//! What the web UI's forms send, and turning it into vpn-server requests. Mistakes are
+//! reported before anything is sent.
+
+use serde::{Deserialize, Serialize};
+use vpn_api::amneziawg::AmneziaWgClientOptions;
+use vpn_api::singbox::SingBoxClientOptions;
+use vpn_api::{
+    AddUserRequest, ConnectorSettings, ConnectorType, Flow, InstallRequest, Protocol,
+    XrayClientOptions,
+};
+use vpn_server::api::{
+    default_ssh_port, default_ssh_user, ConnectorEndSpec, ConnectorSpec, InstallSpec, NodeKind,
+    NodeProtocol, NodeSpec,
+};
+
+use crate::ops::{DeployOptions, NAME_RULE};
+use crate::store::{Auth, SshMachine};
+
+fn opt(s: &str) -> Option<String> {
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Backend {
+    #[default]
+    Xray,
+    SingBox,
+    #[serde(rename = "amneziawg")]
+    AmneziaWg,
+}
+
+impl Backend {
+    pub fn protocol(self) -> Protocol {
+        match self {
+            Self::Xray => Protocol::Xray,
+            Self::SingBox => Protocol::SingBox,
+            Self::AmneziaWg => Protocol::AmneziaWg,
+        }
+    }
+}
+
+/// `a, b,c` as a list; `None` when empty (the backend's default).
+fn opt_list(s: &str) -> Option<Vec<String>> {
+    let items: Vec<String> = s
+        .split(',')
+        .map(str::trim)
+        .filter(|i| !i.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!items.is_empty()).then_some(items)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthKind {
+    #[default]
+    Key,
+    Password,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlowChoice {
+    /// xtls-rprx-vision when the inbound supports it.
+    #[default]
+    Auto,
+    None,
+    Vision,
+}
+
+fn auth_of(kind: AuthKind, private_key: &str, passphrase: &str, password: &str) -> Auth {
+    match kind {
+        AuthKind::Key => Auth::Key {
+            private_key: private_key.to_string(),
+            passphrase: passphrase.to_string(),
+        },
+        AuthKind::Password => Auth::Password {
+            password: password.to_string(),
+        },
+    }
+}
+
+/// An optional port field; `None` when empty.
+fn opt_port(port: &str, what: &str) -> Result<Option<u16>, String> {
+    opt(port)
+        .map(|p| crate::parse_port(&p).ok_or_else(|| format!("{what} must be 1-65535")))
+        .transpose()
+}
+
+/// The SSH login fields both forms have; empty ones take vpn-server's defaults.
+fn ssh_machine(
+    host: &str,
+    port: &str,
+    user: &str,
+    auth: Auth,
+    sudo: bool,
+) -> Result<SshMachine, String> {
+    Ok(SshMachine {
+        host: host.trim().to_string(),
+        port: opt_port(port, "SSH port")?.unwrap_or_else(default_ssh_port),
+        user: opt(user).unwrap_or_else(default_ssh_user),
+        auth,
+        sudo,
+    })
+}
+
+/// Set up vpn-server on a machine over SSH. The SSH login is only used for that, not saved.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DeployForm {
+    pub host: String,
+    pub ssh_port: String,
+    pub user: String,
+    pub auth: AuthKind,
+    pub private_key: String,
+    pub passphrase: String,
+    pub password: String,
+    pub sudo: bool,
+    pub binary: String,
+    pub port: String,
+    pub admin: String,
+    pub add_node: bool,
+}
+
+/// What a deploy will do, for the confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployPlan {
+    pub user: String,
+    pub endpoint: String,
+    pub port: u16,
+    pub admin: String,
+}
+
+impl DeployForm {
+    pub fn parse(&self) -> Result<(SshMachine, DeployOptions), String> {
+        let auth = auth_of(
+            self.auth,
+            &self.private_key,
+            &self.passphrase,
+            &self.password,
+        );
+        let machine = ssh_machine(&self.host, &self.ssh_port, &self.user, auth, self.sudo)?;
+        machine.validate()?;
+        let options = DeployOptions {
+            binary: self.binary.trim().to_string(),
+            port: opt_port(&self.port, "port")?.unwrap_or(vpn_server::api::DEFAULT_PORT),
+            admin: opt(&self.admin).unwrap_or_else(|| "admin".into()),
+        };
+        options.validate()?;
+        Ok((machine, options))
+    }
+
+    pub fn plan(&self) -> Result<DeployPlan, String> {
+        let (machine, options) = self.parse()?;
+        Ok(DeployPlan {
+            user: machine.user.clone(),
+            endpoint: machine.endpoint(),
+            port: options.port,
+            admin: options.admin,
+        })
+    }
+}
+
+/// A vpn-server node, as filled in the node editor.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NodeForm {
+    pub name: String,
+    /// The machine vpn-server runs on, managed without SSH.
+    pub local: bool,
+    pub host: String,
+    pub port: String,
+    pub user: String,
+    pub auth: AuthKind,
+    pub private_key: String,
+    pub passphrase: String,
+    pub password: String,
+    pub sudo: bool,
+    pub public_host: String,
+}
+
+impl NodeForm {
+    /// The node spec; for an existing node (`!is_new`) empty credentials keep the stored ones.
+    pub fn spec(&self, is_new: bool) -> Result<NodeSpec, String> {
+        let name = self.name.trim().to_string();
+        if name.is_empty() {
+            return Err("name is required".into());
+        }
+        let auth = auth_of(
+            self.auth,
+            &self.private_key,
+            &self.passphrase,
+            &self.password,
+        );
+        let keep_auth = !is_new && auth.is_empty();
+        let checked_auth = if keep_auth {
+            Auth::Password {
+                password: "kept".into(),
+            }
+        } else {
+            auth.clone()
+        };
+        let machine = ssh_machine(&self.host, &self.port, &self.user, checked_auth, self.sudo)?;
+        if !self.local {
+            machine.validate()?;
+        }
+        Ok(NodeSpec {
+            name,
+            kind: if self.local {
+                NodeKind::Local
+            } else {
+                NodeKind::Ssh
+            },
+            host: machine.host,
+            port: machine.port,
+            user: machine.user,
+            auth: (!self.local && !keep_auth).then_some(auth),
+            sudo: machine.sudo,
+            public_host: opt(&self.public_host),
+        })
+    }
+}
+
+/// Install a backend on a node.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct InstallForm {
+    pub backend: Backend,
+    /// The server config, JSON in the backend's own format.
+    pub settings: String,
+    /// Named xray instance (`xray@NAME`).
+    pub instance: String,
+    pub config_path: String,
+}
+
+impl InstallForm {
+    /// The install spec and the protocol's label (`xray@relay`).
+    pub fn spec(&self) -> Result<(InstallSpec, String), String> {
+        let protocol = self.backend.protocol();
+        let install = InstallRequest::from_json(protocol, self.settings.as_bytes())
+            .map_err(|e| format!("server config: {e}"))?;
+        let instance = match self.backend {
+            Backend::Xray => opt(&self.instance),
+            Backend::SingBox | Backend::AmneziaWg => None,
+        };
+        if let Some(instance) = &instance {
+            vpn_api::validate_xray_instance(instance).map_err(|e| e.to_string())?;
+        }
+        let label = NodeProtocol {
+            id: String::new(),
+            protocol,
+            instance: instance.clone(),
+            config_path: None,
+        }
+        .label();
+        let spec = InstallSpec {
+            instance,
+            config_path: opt(&self.config_path),
+            install,
+        };
+        Ok((spec, label))
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EndForm {
+    pub node: String,
+    pub protocol: String,
+}
+
+/// Chain protocol A to protocol B: traffic leaving A goes on to B.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorForm {
+    pub kind: ConnectorType,
+    pub settings: String,
+    pub a: EndForm,
+    pub b: EndForm,
+}
+
+impl ConnectorForm {
+    pub fn spec(&self) -> Result<ConnectorSpec, String> {
+        let settings: serde_json::Value =
+            serde_json::from_str(&self.settings).map_err(|e| format!("connector settings: {e}"))?;
+        ConnectorSettings::from_json(self.kind, self.settings.as_bytes())
+            .map_err(|e| e.to_string())?;
+        for (end, name) in [(&self.a, "A"), (&self.b, "B")] {
+            if end.node.is_empty() {
+                return Err(format!("choose node {name}"));
+            }
+            if end.protocol.is_empty() {
+                return Err(format!("node {name}: install a backend on it first"));
+            }
+        }
+        Ok(ConnectorSpec {
+            kind: self.kind,
+            settings,
+            a: ConnectorEndSpec {
+                node: self.a.node.clone(),
+                protocol: self.a.protocol.clone(),
+            },
+            b: ConnectorEndSpec {
+                node: self.b.node.clone(),
+                protocol: self.b.protocol.clone(),
+            },
+        })
+    }
+}
+
+/// A protocol user on `protocol` of `node`, owned by `account`. Empty fields use the
+/// backend's defaults.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AddUserForm {
+    pub node: String,
+    pub protocol: String,
+    pub account: Option<String>,
+    pub user: String,
+    pub inbound: String,
+    pub flow: FlowChoice,
+    pub address: String,
+    pub port: String,
+    pub sni: String,
+    pub fingerprint: String,
+    pub short_id: String,
+    pub level: String,
+    pub remark: String,
+    /// AmneziaWG: what the client routes through the tunnel, comma-separated.
+    pub allowed_ips: String,
+    /// AmneziaWG: the client's DNS servers, comma-separated.
+    pub dns: String,
+}
+
+impl AddUserForm {
+    /// The request for a protocol of `protocol`'s backend.
+    pub fn request(&self, protocol: Protocol) -> Result<AddUserRequest, String> {
+        let user = self.user.trim().to_string();
+        let port = opt_port(&self.port, "port")?;
+        let flow = match self.flow {
+            FlowChoice::Auto => None,
+            FlowChoice::None => Some(Flow::None),
+            FlowChoice::Vision => Some(Flow::Vision),
+        };
+        Ok(match protocol {
+            Protocol::AmneziaWg => AddUserRequest::AmneziaWg {
+                user,
+                options: AmneziaWgClientOptions {
+                    address: opt(&self.address),
+                    port,
+                    allowed_ips: opt_list(&self.allowed_ips),
+                    dns: opt_list(&self.dns),
+                },
+            },
+            Protocol::SingBox => AddUserRequest::SingBox {
+                user,
+                options: SingBoxClientOptions {
+                    inbound_tag: opt(&self.inbound),
+                    flow,
+                    address: opt(&self.address),
+                    port,
+                    server_name: opt(&self.sni),
+                    fingerprint: opt(&self.fingerprint),
+                    short_id: opt(&self.short_id),
+                    remark: opt(&self.remark),
+                },
+            },
+            Protocol::Xray => AddUserRequest::Xray {
+                user,
+                options: XrayClientOptions {
+                    inbound_tag: opt(&self.inbound),
+                    flow,
+                    address: opt(&self.address),
+                    port,
+                    server_name: opt(&self.sni),
+                    fingerprint: opt(&self.fingerprint),
+                    short_id: opt(&self.short_id),
+                    level: opt(&self.level)
+                        .map(|l| l.parse::<u32>().map_err(|_| "level must be a number"))
+                        .transpose()?
+                        .unwrap_or(0),
+                    remark: opt(&self.remark),
+                },
+            },
+        })
+    }
+}
+
+/// A vpn-server account.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AccountForm {
+    pub name: String,
+    pub admin: bool,
+    /// Ids of the nodes it may use; ignored for admins.
+    pub nodes: Vec<String>,
+}
+
+impl AccountForm {
+    pub fn spec(&self) -> Result<vpn_server::api::AccountSpec, String> {
+        let name = self.name.trim().to_string();
+        if !vpn_api::is_valid_user_name(&name) {
+            return Err(format!("names use {NAME_RULE}"));
+        }
+        Ok(vpn_server::api::AccountSpec {
+            name,
+            admin: self.admin,
+            nodes: if self.admin {
+                Vec::new()
+            } else {
+                self.nodes.clone()
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::templates;
+
+    #[test]
+    fn add_user_form_maps_to_request() {
+        let form = AddUserForm {
+            user: " alice ".into(),
+            inbound: "main".into(),
+            flow: FlowChoice::Vision,
+            port: "8443".into(),
+            level: "3".into(),
+            ..Default::default()
+        };
+        let AddUserRequest::Xray { user, options } = form.request(Protocol::Xray).unwrap() else {
+            panic!("expected xray")
+        };
+        assert_eq!(user, "alice");
+        assert_eq!(options.inbound_tag.as_deref(), Some("main"));
+        assert_eq!(options.flow, Some(Flow::Vision));
+        assert_eq!(options.port, Some(8443));
+        assert_eq!(options.level, 3);
+        assert_eq!(options.address, None);
+
+        assert!(matches!(
+            form.request(Protocol::SingBox).unwrap(),
+            AddUserRequest::SingBox { .. }
+        ));
+        let bad = AddUserForm {
+            port: "99999".into(),
+            ..form
+        };
+        assert!(bad.request(Protocol::Xray).is_err());
+    }
+
+    #[test]
+    fn forms_deserialize_from_the_ui() {
+        let form: AddUserForm =
+            serde_json::from_str(r#"{"node":"n1","protocol":"p1","flow":"none","shortId":"ab"}"#)
+                .unwrap();
+        assert_eq!(
+            (form.flow, form.short_id.as_str()),
+            (FlowChoice::None, "ab")
+        );
+        let install: InstallForm =
+            serde_json::from_str(r#"{"backend":"sing-box","settings":"{}"}"#).unwrap();
+        assert_eq!(install.backend, Backend::SingBox);
+        let install: InstallForm =
+            serde_json::from_str(r#"{"backend":"amneziawg","settings":"{}","instance":"x"}"#)
+                .unwrap();
+        let (spec, label) = install.spec().unwrap();
+        assert_eq!((spec.instance, label.as_str()), (None, "amneziawg"));
+        let form: AddUserForm = serde_json::from_str(
+            r#"{"user":"a","allowedIps":"10.0.0.0/8, 192.168.0.0/16","dns":" "}"#,
+        )
+        .unwrap();
+        let AddUserRequest::AmneziaWg { options, .. } = form.request(Protocol::AmneziaWg).unwrap()
+        else {
+            panic!("expected amneziawg request");
+        };
+        assert_eq!(
+            options.allowed_ips,
+            Some(vec!["10.0.0.0/8".into(), "192.168.0.0/16".into()])
+        );
+        assert_eq!(options.dns, None);
+        let c: ConnectorForm = serde_json::from_str(
+            r#"{"kind":"vless-kcp","settings":"{}","a":{"node":"n","protocol":"p"},"b":{"node":"n","protocol":"q"}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.kind, ConnectorType::VlessKcp);
+    }
+
+    #[test]
+    fn node_form() {
+        let form = NodeForm {
+            name: "vps".into(),
+            host: "203.0.113.10".into(),
+            ..Default::default()
+        };
+        // A new node needs credentials; an existing one keeps the stored ones.
+        assert!(form.spec(true).is_err());
+        let spec = form.spec(false).unwrap();
+        assert_eq!(
+            (spec.kind, spec.auth, spec.port, spec.user.as_str()),
+            (NodeKind::Ssh, None, 22, "root")
+        );
+        let local = NodeForm {
+            name: "here".into(),
+            local: true,
+            public_host: " vpn.example.com ".into(),
+            ..Default::default()
+        };
+        let spec = local.spec(true).unwrap();
+        assert_eq!(spec.kind, NodeKind::Local);
+        assert_eq!(spec.public_host.as_deref(), Some("vpn.example.com"));
+        assert!(NodeForm {
+            host: String::new(),
+            ..form.clone()
+        }
+        .spec(false)
+        .is_err());
+        assert!(NodeForm {
+            port: "0".into(),
+            ..form
+        }
+        .spec(false)
+        .is_err());
+    }
+
+    #[test]
+    fn deploy_form() {
+        let form = DeployForm {
+            host: "203.0.113.10".into(),
+            password: "pw".into(),
+            auth: AuthKind::Password,
+            binary: "https://example.com/vpn-server-{arch}".into(),
+            ..Default::default()
+        };
+        let plan = form.plan().unwrap();
+        assert_eq!(plan.user, "root");
+        assert_eq!(plan.endpoint, "203.0.113.10:22");
+        assert_eq!(plan.port, vpn_server::api::DEFAULT_PORT);
+        assert_eq!(plan.admin, "admin");
+        assert!(DeployForm {
+            binary: String::new(),
+            ..form.clone()
+        }
+        .plan()
+        .is_err());
+        assert!(DeployForm {
+            admin: "a b".into(),
+            ..form.clone()
+        }
+        .plan()
+        .is_err());
+        assert!(DeployForm {
+            ssh_port: "x".into(),
+            ..form
+        }
+        .plan()
+        .is_err());
+    }
+
+    #[test]
+    fn install_and_connector_forms() {
+        let (_, json) = templates::XRAY[0];
+        let form = InstallForm {
+            backend: Backend::Xray,
+            settings: json.into(),
+            instance: "relay".into(),
+            ..Default::default()
+        };
+        let (spec, label) = form.spec().unwrap();
+        assert_eq!(label, "xray@relay");
+        assert_eq!(spec.instance.as_deref(), Some("relay"));
+        assert!(InstallForm {
+            settings: "nope".into(),
+            ..form
+        }
+        .spec()
+        .is_err());
+
+        let (name, json) = templates::CONNECTORS[0];
+        let kind = ConnectorType::from_file_name(name).unwrap();
+        let end = |p: &str| EndForm {
+            node: "n1".into(),
+            protocol: p.into(),
+        };
+        let form = ConnectorForm {
+            kind,
+            settings: json.into(),
+            a: end("p1"),
+            b: end("p2"),
+        };
+        assert!(form.spec().is_ok());
+        assert!(ConnectorForm {
+            b: end(""),
+            ..form.clone()
+        }
+        .spec()
+        .is_err());
+        assert!(ConnectorForm {
+            settings: "{".into(),
+            ..form
+        }
+        .spec()
+        .is_err());
+    }
+
+    #[test]
+    fn account_form() {
+        let spec = AccountForm {
+            name: "boss".into(),
+            admin: true,
+            nodes: vec!["n1".into()],
+        }
+        .spec()
+        .unwrap();
+        // Admins may use every node anyway.
+        assert!(spec.nodes.is_empty());
+        assert!(AccountForm::default().spec().is_err());
+    }
+}

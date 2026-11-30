@@ -3,10 +3,9 @@ use std::process::Stdio;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
 
 use crate::error::BackendError;
-use crate::runner::{CommandOutput, CommandRunner};
+use crate::runner::{output_with_stdin, CommandOutput, CommandRunner};
 
 /// Exit code the remote read script uses for "file does not exist".
 const MISSING_EXIT: i32 = 44;
@@ -315,23 +314,7 @@ fn script_args(script: &str, paths: &[&Path]) -> Vec<String> {
 }
 
 fn check(out: CommandOutput, what: &str) -> Result<CommandOutput, BackendError> {
-    if out.success() {
-        Ok(out)
-    } else {
-        Err(BackendError::CommandFailed {
-            program: format!("ssh: {what}"),
-            code: Some(out.status),
-            stderr: out.stderr,
-        })
-    }
-}
-
-fn to_output(output: std::process::Output) -> CommandOutput {
-    CommandOutput {
-        status: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    }
+    out.check(format!("ssh: {what}"))
 }
 
 #[async_trait]
@@ -344,21 +327,9 @@ impl RemoteShell for SshRunner {
         let output = match stdin {
             // stdin stays closed so ssh never eats ours; password/host-key prompts use the tty.
             None => self.command(command).stdin(Stdio::null()).output().await?,
-            Some(data) => {
-                let mut child = self
-                    .command(command)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()?;
-                if let Some(mut si) = child.stdin.take() {
-                    si.write_all(data).await?;
-                    si.shutdown().await?;
-                }
-                child.wait_with_output().await?
-            }
+            Some(data) => output_with_stdin(&mut self.command(command), data).await?,
         };
-        self.connected(to_output(output))
+        self.connected(output.into())
     }
 }
 

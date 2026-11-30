@@ -1,0 +1,1210 @@
+/* Material Design 3: design tokens (color roles, type scale, shape, elevation, state layers,
+   motion) and the components the app uses. Colors are the M3 baseline scheme (seed #6750A4);
+   the scheme follows the system's light/dark preference. */
+
+:root {
+  color-scheme: light dark;
+
+  /* Color roles (https://m3.material.io/styles/color/roles). */
+  --md-primary: #6750a4;
+  --md-on-primary: #ffffff;
+  --md-primary-container: #eaddff;
+  --md-on-primary-container: #21005d;
+  --md-secondary: #625b71;
+  --md-on-secondary: #ffffff;
+  --md-secondary-container: #e8def8;
+  --md-on-secondary-container: #1d192b;
+  --md-tertiary: #7d5260;
+  --md-on-tertiary: #ffffff;
+  --md-tertiary-container: #ffd8e4;
+  --md-on-tertiary-container: #31111d;
+  --md-error: #b3261e;
+  --md-on-error: #ffffff;
+  --md-error-container: #f9dedc;
+  --md-on-error-container: #410e0b;
+  --md-surface: #fef7ff;
+  --md-on-surface: #1d1b20;
+  --md-surface-variant: #e7e0ec;
+  --md-on-surface-variant: #49454f;
+  --md-surface-container-lowest: #ffffff;
+  --md-surface-container-low: #f7f2fa;
+  --md-surface-container: #f3edf7;
+  --md-surface-container-high: #ece6f0;
+  --md-surface-container-highest: #e6e0e9;
+  --md-outline: #79747e;
+  --md-outline-variant: #cac4d0;
+  --md-inverse-surface: #322f35;
+  --md-inverse-on-surface: #f5eff7;
+  --md-inverse-primary: #d0bcff;
+  /* Error on the inverse surface (the error tone of the opposite scheme). */
+  --md-inverse-error: #f2b8b5;
+  --md-scrim: rgb(0 0 0 / 0.32);
+  --md-shadow: rgb(0 0 0 / 0.25);
+
+  /* State layer opacities. */
+  --md-hover: 0.08;
+  --md-focus: 0.1;
+  --md-pressed: 0.1;
+  /* Disabled content and containers (and outlines); the opacity is for whole disabled parts. */
+  --md-disabled-content: color-mix(in srgb, var(--md-on-surface) 38%, transparent);
+  --md-disabled-container: color-mix(in srgb, var(--md-on-surface) 12%, transparent);
+  --md-disabled-opacity: 0.38;
+
+  /* Shape scale. */
+  --md-shape-xs: 4px;
+  --md-shape-sm: 8px;
+  --md-shape-md: 12px;
+  --md-shape-lg: 16px;
+  --md-shape-xl: 28px;
+  --md-shape-full: 9999px;
+
+  /* Elevation (key shadow). */
+  --md-elevation-1: 0 1px 3px var(--md-shadow);
+  --md-elevation-2: 0 2px 6px var(--md-shadow);
+  --md-elevation-3: 0 4px 8px var(--md-shadow);
+
+  /* Motion. */
+  --md-short: 150ms;
+  --md-medium: 250ms;
+  --md-easing: cubic-bezier(0.2, 0, 0, 1);
+
+  --md-font: "Roboto Variable", Roboto, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --md-mono: ui-monospace, "Roboto Mono", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* Keeps content out of notches and system bars (with viewport-fit=cover). */
+  --safe-area: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --md-primary: #d0bcff;
+    --md-on-primary: #381e72;
+    --md-primary-container: #4f378b;
+    --md-on-primary-container: #eaddff;
+    --md-secondary: #ccc2dc;
+    --md-on-secondary: #332d41;
+    --md-secondary-container: #4a4458;
+    --md-on-secondary-container: #e8def8;
+    --md-tertiary: #efb8c8;
+    --md-on-tertiary: #492532;
+    --md-tertiary-container: #633b48;
+    --md-on-tertiary-container: #ffd8e4;
+    --md-error: #f2b8b5;
+    --md-on-error: #601410;
+    --md-error-container: #8c1d18;
+    --md-on-error-container: #f9dedc;
+    --md-surface: #141218;
+    --md-on-surface: #e6e0e9;
+    --md-surface-variant: #49454f;
+    --md-on-surface-variant: #cac4d0;
+    --md-surface-container-lowest: #0f0d13;
+    --md-surface-container-low: #1d1b20;
+    --md-surface-container: #211f26;
+    --md-surface-container-high: #2b2930;
+    --md-surface-container-highest: #36343b;
+    --md-outline: #938f99;
+    --md-outline-variant: #49454f;
+    --md-inverse-surface: #e6e0e9;
+    --md-inverse-on-surface: #322f35;
+    --md-inverse-primary: #6750a4;
+    --md-inverse-error: #b3261e;
+    --md-shadow: rgb(0 0 0 / 0.5);
+  }
+}
+
+/* ---- base ------------------------------------------------------------------------------ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--md-surface);
+  color: var(--md-on-surface);
+  font-family: var(--md-font);
+  font-size: 14px;
+  line-height: 20px;
+  letter-spacing: 0.25px;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+input,
+textarea,
+select,
+button {
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+}
+
+input,
+textarea,
+.selectable {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+button {
+  margin: 0;
+}
+
+:focus-visible {
+  outline: 3px solid var(--md-secondary);
+  outline-offset: 2px;
+}
+
+/* ---- typography (https://m3.material.io/styles/typography/type-scale-tokens) ----------- */
+
+.headline-small {
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 400;
+  letter-spacing: 0;
+  margin: 0;
+}
+.title-large {
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 400;
+  letter-spacing: 0;
+  margin: 0;
+}
+.title-medium {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 500;
+  letter-spacing: 0.15px;
+  margin: 0;
+}
+.body-large {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 400;
+  letter-spacing: 0.5px;
+}
+.body-medium {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 400;
+  letter-spacing: 0.25px;
+  color: var(--md-on-surface-variant);
+  margin: 0;
+}
+.body-small {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  letter-spacing: 0.4px;
+  color: var(--md-on-surface-variant);
+}
+/* Buttons' labels are label-large too. */
+.label-large,
+.btn,
+.fab,
+.segment {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  letter-spacing: 0.1px;
+}
+.label-medium {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.5px;
+}
+.pre-line {
+  white-space: pre-line;
+}
+.center {
+  text-align: center;
+}
+/* The textarea's own selector outranks the field's type. */
+.mono,
+.field-box > textarea.mono {
+  font-family: var(--md-mono);
+  font-size: 13px;
+  line-height: 18px;
+  letter-spacing: 0;
+  overflow-wrap: anywhere;
+}
+/* One line, cut off with an ellipsis. */
+.list-headline .title-medium,
+.nav-item .label-medium,
+.top-app-bar .title-large,
+.dialog-fs-header .title-large,
+.field-box > fieldset > legend {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* A label over a group of fields or a value. */
+.field-label {
+  color: var(--md-on-surface-variant);
+}
+
+/* ---- icons ------------------------------------------------------------------------------- */
+
+/* Material Symbols as masks, so they take the current text color. */
+.icon {
+  display: inline-block;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  background-color: currentColor;
+  mask: var(--icon) center / contain no-repeat;
+  -webkit-mask: var(--icon) center / contain no-repeat;
+}
+.icon.small {
+  width: 18px;
+  height: 18px;
+}
+
+/* ---- state layers ------------------------------------------------------------------------ */
+
+.state-layer {
+  position: relative;
+  isolation: isolate;
+  cursor: pointer;
+}
+.state-layer::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: currentColor;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--md-short) linear;
+  z-index: -1;
+}
+.state-layer:hover::before {
+  opacity: var(--md-hover);
+}
+.state-layer:focus-visible::before {
+  opacity: var(--md-focus);
+}
+.state-layer:active::before {
+  opacity: var(--md-pressed);
+}
+.state-layer:disabled,
+.state-layer[aria-disabled="true"] {
+  cursor: default;
+}
+.state-layer:disabled::before {
+  opacity: 0;
+}
+
+/* ---- buttons (https://m3.material.io/components/buttons) --------------------------------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: none;
+  min-width: 48px;
+  height: 40px;
+  padding: 0 24px;
+  border: none;
+  border-radius: var(--md-shape-full);
+  background: transparent;
+  color: var(--md-primary);
+  white-space: nowrap;
+  transition:
+    background-color var(--md-short) linear,
+    box-shadow var(--md-short) linear;
+}
+.btn.with-icon {
+  padding-left: 16px;
+}
+.btn > span:not(.icon) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.btn:disabled {
+  color: var(--md-disabled-content);
+}
+
+.btn-filled {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+}
+.btn-filled:hover:not(:disabled) {
+  box-shadow: var(--md-elevation-1);
+}
+.btn-tonal {
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+}
+.btn-filled:disabled,
+.btn-tonal:disabled {
+  background: var(--md-disabled-container);
+}
+.btn-outlined {
+  border: 1px solid var(--md-outline);
+}
+.btn-outlined:disabled {
+  border-color: var(--md-disabled-container);
+}
+.btn-text {
+  padding: 0 12px;
+}
+.btn-text.with-icon {
+  padding: 0 16px 0 12px;
+}
+.btn-text.destructive {
+  color: var(--md-error);
+}
+
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: none;
+  border-radius: var(--md-shape-full);
+  background: transparent;
+  color: var(--md-on-surface-variant);
+}
+.icon-btn.destructive {
+  color: var(--md-error);
+}
+.icon-btn:disabled {
+  color: var(--md-disabled-content);
+}
+
+/* Extended floating action button (https://m3.material.io/components/extended-fab). */
+.fab {
+  position: absolute;
+  right: var(--page-margin);
+  bottom: 16px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  height: 56px;
+  padding: 0 20px 0 16px;
+  border: none;
+  border-radius: var(--md-shape-lg);
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  box-shadow: var(--md-elevation-3);
+}
+
+/* Single-select segmented button (https://m3.material.io/components/segmented-buttons). */
+.segmented {
+  display: flex;
+  height: 40px;
+  border: 1px solid var(--md-outline);
+  border-radius: var(--md-shape-full);
+  overflow: hidden;
+}
+.segment {
+  flex: 1 1 0;
+  min-width: 48px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 12px;
+  border: none;
+  background: transparent;
+  color: var(--md-on-surface);
+  white-space: nowrap;
+  transition: background-color var(--md-medium) var(--md-easing);
+}
+.segment + .segment {
+  border-left: 1px solid var(--md-outline);
+}
+.segment[aria-checked="true"] {
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+}
+
+/* ---- containers -------------------------------------------------------------------------- */
+
+/* https://m3.material.io/components/cards */
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: var(--md-shape-md);
+  background: var(--md-surface);
+  border: 1px solid var(--md-outline-variant);
+  transition: background-color var(--md-medium) var(--md-easing);
+}
+.card.roomy {
+  gap: 16px;
+}
+.card.filled {
+  background: var(--md-surface-container-highest);
+  border-color: transparent;
+}
+.card.selected {
+  background: var(--md-secondary-container);
+  border-color: transparent;
+}
+
+.divider {
+  height: 1px;
+  margin: 0;
+  border: none;
+  background: var(--md-outline-variant);
+  flex: none;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.stack.tight {
+  gap: 8px;
+}
+.row {
+  display: flex;
+  gap: 16px;
+  min-width: 0;
+}
+.row > * {
+  min-width: 0;
+}
+.row.tight {
+  gap: 8px;
+}
+.row.middle {
+  align-items: center;
+}
+/* A short field and a long one, side by side. */
+.row.split > * {
+  flex: 2;
+}
+.row.split > :first-child {
+  flex: 1;
+}
+.grow {
+  flex: 1;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
+}
+.actions.start {
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+/* The content of a list item (https://m3.material.io/components/lists). */
+.list-item {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+}
+.list-item.clickable {
+  margin: -8px;
+  padding: 8px;
+  border-radius: var(--md-shape-sm);
+}
+.avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+.avatar.secondary {
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+}
+.avatar.tertiary {
+  background: var(--md-tertiary-container);
+  color: var(--md-on-tertiary-container);
+}
+.list-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.list-headline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.list-supporting {
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+/* A small non-interactive label, styled like a selected filter chip. */
+.tag {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--md-shape-sm);
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+}
+.selected .avatar,
+.selected .tag {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+}
+
+.empty-state {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  color: var(--md-on-surface-variant);
+}
+
+.code-box {
+  padding: 12px;
+  border-radius: var(--md-shape-sm);
+  background: var(--md-surface-container-highest);
+  color: var(--md-on-surface);
+}
+
+.form-error {
+  padding: 12px;
+  border-radius: var(--md-shape-sm);
+  background: var(--md-error-container);
+  color: var(--md-on-error-container);
+  white-space: pre-line;
+}
+
+/* ---- text fields and menus (outlined: https://m3.material.io/components/text-fields) ------ */
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.field-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 56px;
+  border-radius: var(--md-shape-xs);
+}
+.field-box > input,
+.field-box > textarea,
+.field-box > select {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--md-on-surface);
+  font-size: 16px;
+  line-height: 24px;
+  letter-spacing: 0.5px;
+  caret-color: var(--md-primary);
+}
+.field-box > input {
+  height: 56px;
+  padding: 0 16px;
+}
+.field-box > textarea {
+  display: block;
+  padding: 16px;
+  resize: vertical;
+}
+.field-box > textarea.no-wrap {
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
+}
+.field-box > select {
+  height: 56px;
+  padding: 0 48px 0 16px;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+.field-box > select:disabled {
+  cursor: default;
+}
+.field-box option {
+  background: var(--md-surface-container);
+  color: var(--md-on-surface);
+}
+.field-box .trailing {
+  position: absolute;
+  right: 12px;
+  pointer-events: none;
+  color: var(--md-on-surface-variant);
+}
+::placeholder {
+  color: var(--md-on-surface-variant);
+  opacity: 0.7;
+}
+
+/* The outline, with a notch for the label (the legend). */
+.field-box > fieldset {
+  position: absolute;
+  inset: -6px 0 0;
+  margin: 0;
+  padding: 0 12px;
+  border: 1px solid var(--md-outline);
+  border-radius: inherit;
+  pointer-events: none;
+  min-width: 0;
+  transition: border-color var(--md-short) linear;
+}
+.field-box > fieldset.no-label {
+  inset: 0;
+}
+.field-box > fieldset > legend {
+  padding: 0 4px;
+  font-size: 12px;
+  line-height: 12px;
+  font-weight: 400;
+  letter-spacing: 0.4px;
+  color: var(--md-on-surface-variant);
+  max-width: calc(100% - 8px);
+}
+.field-box:hover > fieldset {
+  border-color: var(--md-on-surface);
+}
+.field-box:focus-within > fieldset {
+  border: 2px solid var(--md-primary);
+  padding: 0 11px;
+}
+.field-box:focus-within > fieldset > legend {
+  color: var(--md-primary);
+}
+.field.disabled .field-box > fieldset {
+  border-color: var(--md-disabled-container);
+}
+.field.disabled .field-box > * {
+  opacity: var(--md-disabled-opacity);
+}
+.field-support {
+  padding: 0 16px;
+}
+
+/* ---- selection controls ------------------------------------------------------------------ */
+
+/* https://m3.material.io/components/switch */
+.switch {
+  position: relative;
+  flex: none;
+  width: 52px;
+  height: 32px;
+  padding: 0;
+  border: 2px solid var(--md-outline);
+  border-radius: 16px;
+  background: var(--md-surface-container-highest);
+  cursor: pointer;
+  transition:
+    background-color var(--md-medium) var(--md-easing),
+    border-color var(--md-medium) var(--md-easing);
+}
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 6px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--md-outline);
+  transform: translateY(-50%);
+  transition:
+    left var(--md-medium) var(--md-easing),
+    width var(--md-medium) var(--md-easing),
+    height var(--md-medium) var(--md-easing),
+    background-color var(--md-medium) var(--md-easing);
+}
+.switch[aria-checked="true"] {
+  border-color: var(--md-primary);
+  background: var(--md-primary);
+}
+.switch[aria-checked="true"]::after {
+  left: 22px;
+  width: 24px;
+  height: 24px;
+  background: var(--md-on-primary);
+}
+.switch:active::after {
+  width: 28px;
+  height: 28px;
+}
+.switch[aria-checked="true"]:active::after {
+  left: 20px;
+}
+.switch:active:not([aria-checked="true"])::after {
+  left: 2px;
+}
+
+.switch-item {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 56px;
+  cursor: pointer;
+}
+
+.check-item {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 48px;
+  cursor: pointer;
+}
+.check-item input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0 3px;
+  accent-color: var(--md-primary);
+  cursor: pointer;
+}
+
+/* ---- navigation (https://m3.material.io/components/navigation-rail, /navigation-bar) ------ */
+
+.nav-rail {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 80px;
+  padding-top: 44px;
+  background: var(--md-surface);
+}
+.nav-bar {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  height: 80px;
+  padding: 12px 0 16px;
+  background: var(--md-surface-container);
+}
+.nav-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  height: 56px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--md-on-surface-variant);
+  cursor: pointer;
+}
+.nav-bar .nav-item {
+  flex: 1 1 0;
+}
+.nav-indicator {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 32px;
+  border-radius: 16px;
+  transition: background-color var(--md-medium) var(--md-easing);
+}
+.nav-bar .nav-indicator {
+  width: 64px;
+}
+.nav-indicator::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: currentColor;
+  opacity: 0;
+  transition: opacity var(--md-short) linear;
+}
+.nav-item:hover .nav-indicator::before {
+  opacity: var(--md-hover);
+}
+.nav-item:active .nav-indicator::before {
+  opacity: var(--md-pressed);
+}
+.nav-item[aria-selected="true"] {
+  color: var(--md-on-surface);
+}
+.nav-item[aria-selected="true"] .nav-indicator {
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+}
+.nav-item[aria-selected="true"] .label-medium {
+  font-weight: 700;
+}
+.nav-item .label-medium {
+  max-width: 100%;
+}
+
+/* ---- app layout -------------------------------------------------------------------------- */
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: var(--safe-area);
+}
+.app-main {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+/* A screen: top app bar over a scrolling, width-capped column, and an optional extended FAB
+   for the screen's main action. */
+.page {
+  --page-margin: 24px;
+  --content-width: 840px;
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--md-surface);
+}
+.page[hidden] {
+  display: none;
+}
+@media (max-width: 599px) {
+  .page {
+    --page-margin: 16px;
+  }
+}
+/* Small top app bar (https://m3.material.io/components/top-app-bar). On scroll it takes the
+   surface container color. */
+.top-app-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  height: 64px;
+  padding: 0 max(var(--page-margin), calc((100% - var(--content-width)) / 2 + var(--page-margin)));
+  background: var(--md-surface);
+  transition: background-color var(--md-medium) var(--md-easing);
+}
+.top-app-bar.scrolled {
+  background: var(--md-surface-container);
+}
+.page-scroll {
+  flex: 1;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.page-content {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: var(--content-width);
+  margin: 0 auto;
+  padding: 8px var(--page-margin) 24px;
+}
+.page.has-fab .page-content {
+  /* Room for the FAB, so it never covers the last item. */
+  padding-bottom: 96px;
+}
+
+/* ---- feedback ---------------------------------------------------------------------------- */
+
+/* https://m3.material.io/components/snackbar */
+.snackbar {
+  position: fixed;
+  z-index: 20;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: min(560px, calc(100% - 32px));
+  min-height: 48px;
+  padding: 0 4px 0 16px;
+  border-radius: var(--md-shape-xs);
+  background: var(--md-inverse-surface);
+  color: var(--md-inverse-on-surface);
+  box-shadow: var(--md-elevation-3);
+  animation: snackbar-in var(--md-medium) var(--md-easing);
+}
+.snackbar .text {
+  flex: 1;
+  padding: 14px 0;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.snackbar .error-icon {
+  color: var(--md-inverse-error);
+}
+.snackbar .icon-btn {
+  color: var(--md-inverse-on-surface);
+}
+@keyframes snackbar-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px);
+  }
+}
+
+/* https://m3.material.io/components/progress-indicators */
+.spinner {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  animation: spinner-rotate 1.4s linear infinite;
+  color: var(--md-primary);
+}
+.spinner circle {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 4;
+  stroke-linecap: round;
+  stroke-dasharray: 1 200;
+  stroke-dashoffset: 0;
+  animation: spinner-dash 1.4s ease-in-out infinite;
+}
+@keyframes spinner-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes spinner-dash {
+  0% {
+    stroke-dasharray: 1 200;
+    stroke-dashoffset: 0;
+  }
+  50% {
+    stroke-dasharray: 90 200;
+    stroke-dashoffset: -35;
+  }
+  100% {
+    stroke-dasharray: 90 200;
+    stroke-dashoffset: -124;
+  }
+}
+
+/* ---- dialogs (https://m3.material.io/components/dialogs) --------------------------------- */
+
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--md-scrim);
+  animation: fade-in var(--md-short) linear;
+}
+.dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(560px, 100%);
+  min-width: min(280px, 100%);
+  max-height: 100%;
+  border-radius: var(--md-shape-xl);
+  background: var(--md-surface-container-high);
+  color: var(--md-on-surface);
+  box-shadow: var(--md-elevation-3);
+  overflow: hidden;
+  animation: dialog-in var(--md-medium) var(--md-easing);
+}
+.dialog-header {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  /* 16px to the content, which starts 6px down. */
+  padding: 24px 24px 10px;
+}
+.dialog-header.centered {
+  align-items: center;
+  text-align: center;
+}
+.dialog-header > .icon {
+  color: var(--md-secondary);
+}
+.dialog-fs-header {
+  display: none;
+}
+.dialog-body {
+  flex: 1;
+  min-height: 48px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  /* Room for the notched label of a field at the top, which the scrolling would clip. */
+  padding: 6px 24px 0;
+}
+.dialog-body:last-child {
+  padding-bottom: 24px;
+}
+/* A QR code: it needs a light quiet zone in either scheme. */
+.qr-frame {
+  display: flex;
+  justify-content: center;
+}
+.qr {
+  width: min(276px, 100%);
+  aspect-ratio: 1;
+  padding: 8px;
+  border-radius: var(--md-shape-md);
+  background: #fff;
+  image-rendering: pixelated;
+}
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 24px;
+}
+/* Full-screen dialog on phones: a top bar with close, title and the confirming action. */
+@media (max-width: 599px) {
+  .scrim.fullscreen-compact {
+    padding: 0;
+  }
+  .fullscreen-compact .dialog {
+    width: 100%;
+    height: 100%;
+    max-height: none;
+    border-radius: 0;
+    background: var(--md-surface);
+    box-shadow: none;
+    padding: var(--safe-area);
+  }
+  .fullscreen-compact .dialog-header,
+  .fullscreen-compact .dialog-actions {
+    display: none;
+  }
+  .fullscreen-compact .dialog-fs-header {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    height: 56px;
+    padding: 0 12px 0 4px;
+    flex: none;
+  }
+  .fullscreen-compact .dialog-fs-header .title-large {
+    flex: 1;
+    min-width: 0;
+  }
+  .fullscreen-compact .dialog-fs-header .icon-btn {
+    color: var(--md-on-surface);
+  }
+  .fullscreen-compact .dialog-body {
+    padding-top: 8px;
+    padding-bottom: 24px;
+  }
+}
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* ---- the main screen's connect button ---------------------------------------------------- */
+
+.connect-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 24px 0 8px;
+}
+.connect-button {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: min(200px, 55vw);
+  aspect-ratio: 1;
+  padding: 0;
+  border: none;
+  border-radius: var(--md-shape-full);
+  background: var(--md-surface-container-highest);
+  color: var(--md-primary);
+  box-shadow: var(--md-elevation-2);
+  transition:
+    background-color var(--md-medium) var(--md-easing),
+    color var(--md-medium) var(--md-easing);
+}
+.connect-button.on {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  box-shadow: var(--md-elevation-3);
+}
+.connect-button.connecting {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+.connect-button > .icon {
+  width: 45%;
+  height: 45%;
+}
+.connect-button > .spinner {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: var(--md-primary);
+}
+/* Disabled raised buttons: an opaque container, over what they float above. */
+.fab:disabled,
+.connect-button:disabled {
+  color: var(--md-disabled-content);
+  background: color-mix(in srgb, var(--md-on-surface) 12%, var(--md-surface));
+  box-shadow: none;
+}
+.connect-select {
+  align-self: stretch;
+  max-width: 420px;
+  width: 100%;
+  margin: 8px auto 0;
+}
+.connect-button > .spinner circle {
+  stroke-width: 2;
+}

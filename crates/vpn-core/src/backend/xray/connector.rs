@@ -3,30 +3,18 @@
 //! Everything added for connector `id` is tagged `connector-<id>-in` / `-out` (and the routing
 //! rule `connector-<id>-loop`), so applying the connector again replaces it.
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::backend::connector::{
-    Bound, Connector, ConnectorSide, LinuxInterface, Socks5, VlessKcp, VlessReality,
+    default_outbound_tag, Bound, Connector, ConnectorSide, LinuxInterface, Socks5, VlessKcp,
+    VlessReality,
 };
-use crate::error::BackendError;
-
-fn config_err(msg: impl Into<String>) -> BackendError {
-    BackendError::Config(msg.into())
-}
+use crate::backend::json::{array_mut, has_str, object_mut};
+use crate::error::{config_err, BackendError};
+use crate::ssh::bare_host;
 
 fn unsupported(bound: &dyn Bound, direction: &str) -> BackendError {
-    BackendError::Unsupported(format!(
-        "xray has no {} {direction} connector",
-        bound.kind()
-    ))
-}
-
-pub(crate) fn inbound_tag(id: &str) -> String {
-    format!("connector-{id}-in")
-}
-
-pub(crate) fn outbound_tag(id: &str) -> String {
-    format!("connector-{id}-out")
+    crate::backend::connector::unsupported(super::NAME, bound, direction)
 }
 
 fn loop_rule_tag(id: &str) -> String {
@@ -42,7 +30,7 @@ fn kcp_stream(kcp: &VlessKcp) -> Value {
     })
 }
 
-fn inbound(bound: &dyn Bound, tag: String) -> Result<Value, BackendError> {
+fn inbound(bound: &dyn Bound, tag: &str) -> Result<Value, BackendError> {
     if let Some(socks) = bound.as_any().downcast_ref::<Socks5>() {
         let mut settings = json!({ "auth": "noauth", "udp": socks.udp });
         if let Some(auth) = &socks.auth {
@@ -51,7 +39,7 @@ fn inbound(bound: &dyn Bound, tag: String) -> Result<Value, BackendError> {
         }
         return Ok(json!({
             "tag": tag,
-            "listen": socks.address.trim_start_matches('[').trim_end_matches(']'),
+            "listen": bare_host(&socks.address),
             "port": socks.port,
             "protocol": "socks",
             "settings": settings,
@@ -67,7 +55,7 @@ fn inbound(bound: &dyn Bound, tag: String) -> Result<Value, BackendError> {
     if let Some(vless) = bound.as_any().downcast_ref::<VlessReality>() {
         return Ok(json!({
             "tag": tag,
-            "listen": vless.address.trim_start_matches('[').trim_end_matches(']'),
+            "listen": bare_host(&vless.address),
             "port": vless.port,
             "protocol": "vless",
             "settings": {
@@ -90,7 +78,7 @@ fn inbound(bound: &dyn Bound, tag: String) -> Result<Value, BackendError> {
     if let Some(kcp) = bound.as_any().downcast_ref::<VlessKcp>() {
         return Ok(json!({
             "tag": tag,
-            "listen": kcp.address.trim_start_matches('[').trim_end_matches(']'),
+            "listen": bare_host(&kcp.address),
             "port": kcp.port,
             "protocol": "vless",
             "settings": {
@@ -103,10 +91,10 @@ fn inbound(bound: &dyn Bound, tag: String) -> Result<Value, BackendError> {
     Err(unsupported(bound, "inbound"))
 }
 
-fn outbound(bound: &dyn Bound, tag: String) -> Result<Value, BackendError> {
+fn outbound(bound: &dyn Bound, tag: &str) -> Result<Value, BackendError> {
     if let Some(socks) = bound.as_any().downcast_ref::<Socks5>() {
         let mut server = json!({
-            "address": socks.address.trim_start_matches('[').trim_end_matches(']'),
+            "address": bare_host(&socks.address),
             "port": socks.port,
         });
         if let Some(auth) = &socks.auth {
@@ -131,7 +119,7 @@ fn outbound(bound: &dyn Bound, tag: String) -> Result<Value, BackendError> {
             "protocol": "vless",
             "settings": {
                 "vnext": [{
-                    "address": vless.address.trim_start_matches('[').trim_end_matches(']'),
+                    "address": bare_host(&vless.address),
                     "port": vless.port,
                     "users": [{ "id": vless.uuid, "encryption": "none" }],
                 }],
@@ -156,7 +144,7 @@ fn outbound(bound: &dyn Bound, tag: String) -> Result<Value, BackendError> {
             "protocol": "vless",
             "settings": {
                 "vnext": [{
-                    "address": kcp.address.trim_start_matches('[').trim_end_matches(']'),
+                    "address": bare_host(&kcp.address),
                     "port": kcp.port,
                     "users": [{ "id": kcp.uuid, "encryption": kcp.encryption()? }],
                 }],
@@ -165,20 +153,6 @@ fn outbound(bound: &dyn Bound, tag: String) -> Result<Value, BackendError> {
         }));
     }
     Err(unsupported(bound, "outbound"))
-}
-
-fn array_mut<'a>(
-    obj: &'a mut Map<String, Value>,
-    key: &str,
-) -> Result<&'a mut Vec<Value>, BackendError> {
-    obj.entry(key)
-        .or_insert_with(|| json!([]))
-        .as_array_mut()
-        .ok_or_else(|| config_err(format!("config {key} must be an array")))
-}
-
-fn has_tag(v: &Value, key: &str, tag: &str) -> bool {
-    v.get(key).and_then(Value::as_str) == Some(tag)
 }
 
 /// Edit `config` so this instance plays `side` of `connector`.
@@ -193,54 +167,37 @@ pub(crate) fn apply(
     connector: &Connector,
     side: ConnectorSide,
 ) -> Result<(), BackendError> {
-    let id = &connector.id;
-    let (in_tag, out_tag, rule_tag) = (inbound_tag(id), outbound_tag(id), loop_rule_tag(id));
+    let (in_tag, out_tag) = (connector.inbound_tag(), connector.outbound_tag());
+    let rule_tag = loop_rule_tag(&connector.id);
     let root = config
         .as_object_mut()
         .ok_or_else(|| config_err("xray config must be a JSON object"))?;
 
     // Drop what an earlier apply of this connector added.
-    array_mut(root, "inbounds")?.retain(|i| !has_tag(i, "tag", &in_tag));
-    array_mut(root, "outbounds")?.retain(|o| !has_tag(o, "tag", &out_tag));
+    array_mut(root, "inbounds")?.retain(|i| !has_str(i, "tag", &in_tag));
+    array_mut(root, "outbounds")?.retain(|o| !has_str(o, "tag", &out_tag));
     if let Some(rules) = root
         .get_mut("routing")
         .and_then(|r| r.get_mut("rules"))
         .and_then(Value::as_array_mut)
     {
-        rules.retain(|r| !has_tag(r, "ruleTag", &rule_tag));
+        rules.retain(|r| !has_str(r, "ruleTag", &rule_tag));
     }
 
     if side.has_inbound() {
-        let inbound = inbound(connector.inbound.as_ref(), in_tag.clone())?;
+        let inbound = inbound(connector.inbound.as_ref(), &in_tag)?;
         array_mut(root, "inbounds")?.push(inbound);
     }
     if side.has_outbound() {
-        let outbound = outbound(connector.outbound.as_ref(), out_tag)?;
+        let outbound = outbound(connector.outbound.as_ref(), &out_tag)?;
         let outbounds = array_mut(root, "outbounds")?;
-        let previous_default = outbounds
-            .first()
-            .map(|o| o.get("tag").and_then(Value::as_str).map(str::to_string));
+        let target = (side == ConnectorSide::Both)
+            .then(|| default_outbound_tag(outbounds))
+            .transpose()?;
         outbounds.insert(0, outbound);
 
-        if side == ConnectorSide::Both {
-            let target =
-                match previous_default {
-                    Some(Some(tag)) => tag,
-                    Some(None) => {
-                        return Err(config_err(
-                            "the first outbound needs a tag to route the connector's inbound to it",
-                        ))
-                    }
-                    None => return Err(config_err(
-                        "connector with both sides needs another outbound for its inbound traffic",
-                    )),
-                };
-            let routing = root
-                .entry("routing")
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .ok_or_else(|| config_err("config routing must be an object"))?;
-            array_mut(routing, "rules")?.insert(
+        if let Some(target) = target {
+            array_mut(object_mut(root, "routing")?, "rules")?.insert(
                 0,
                 json!({ "ruleTag": rule_tag, "inboundTag": [in_tag], "outboundTag": target }),
             );
