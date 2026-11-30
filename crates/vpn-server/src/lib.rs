@@ -1,0 +1,28 @@
+//! `vpn-server`: one place that manages VPN nodes for several people.
+//!
+//! The server keeps a list of **nodes** (machines it reaches over SSH, or itself), the
+//! **protocols** installed on each (xray, named xray instances, sing-box) and the
+//! **protocol users** of each protocol. It has its own **accounts**, which log in with an API
+//! key: admins manage everything, other accounts may use the nodes they were given access to.
+//! A protocol user owned by an account is one of its **subscriptions**, and each account has
+//! a subscription URL that VPN client apps import.
+//!
+//! Without the default `server` feature this crate only has [`api`], the HTTP API's types,
+//! for clients such as the GUI.
+
+pub mod api;
+
+#[cfg(feature = "server")]
+pub mod config;
+#[cfg(feature = "server")]
+pub mod daemon;
+#[cfg(feature = "server")]
+pub mod http;
+#[cfg(feature = "server")]
+pub mod nodes;
+#[cfg(feature = "server")]
+pub mod secrets;
+#[cfg(feature = "server")]
+pub mod state;
+#[cfg(feature = "server")]
+pub mod tls;

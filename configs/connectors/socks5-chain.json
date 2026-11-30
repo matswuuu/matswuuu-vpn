@@ -1,0 +1,9 @@
+{
+  "id": "a-to-b",
+  "port": 10800,
+  "auth": {
+    "user": "chain",
+    "pass": "{{RANDOM_PASSWORD}}"
+  },
+  "udp": true
+}

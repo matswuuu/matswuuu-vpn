@@ -1,0 +1,430 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::backend::xray::Flow;
+use crate::backend::{validate_host, validate_short_id, validate_tag};
+use crate::error::BackendError;
+
+fn config_err(msg: impl Into<String>) -> BackendError {
+    BackendError::Config(msg.into())
+}
+
+/// Inbound `type`s whose `users` this backend manages.
+pub(crate) const USER_TYPES: [&str; 6] = [
+    "vless",
+    "vmess",
+    "trojan",
+    "shadowsocks",
+    "hysteria2",
+    "tuic",
+];
+
+pub(crate) fn is_user_type(inbound: &Value) -> bool {
+    inbound
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| USER_TYPES.contains(&t))
+}
+
+/// An inbound as read from the server config, reduced to what client configs need.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundSettings {
+    pub tag: String,
+    pub port: u16,
+    pub protocol: InboundProtocol,
+    #[serde(default)]
+    pub transport: Transport,
+    pub security: Security,
+}
+
+impl InboundSettings {
+    /// Whether clients of this inbound can use the `xtls-rprx-vision` flow.
+    pub fn supports_vision(&self) -> bool {
+        self.protocol == InboundProtocol::Vless
+            && self.transport == Transport::Tcp
+            && !matches!(self.security, Security::None)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum InboundProtocol {
+    Vless,
+    Vmess,
+    Trojan,
+    /// Multi-user shadowsocks; only the `2022-*` methods support users.
+    Shadowsocks {
+        method: String,
+        /// Server key; a client's password is `<server key>:<user key>`.
+        password: String,
+    },
+    Hysteria2 {
+        /// Salamander obfuscation password, when enabled.
+        #[serde(default)]
+        obfs_password: Option<String>,
+    },
+    Tuic {
+        #[serde(default)]
+        congestion_control: Option<String>,
+    },
+}
+
+impl InboundProtocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Vless => "vless",
+            Self::Vmess => "vmess",
+            Self::Trojan => "trojan",
+            Self::Shadowsocks { .. } => "shadowsocks",
+            Self::Hysteria2 { .. } => "hysteria2",
+            Self::Tuic { .. } => "tuic",
+        }
+    }
+
+    /// Runs over QUIC, so needs TLS and has no uTLS fingerprint or v2ray transport.
+    pub fn is_quic(&self) -> bool {
+        matches!(self, Self::Hysteria2 { .. } | Self::Tuic { .. })
+    }
+}
+
+/// Length in bytes of a user key for a shadowsocks-2022 method; `None` for other methods.
+pub(crate) fn shadowsocks_key_len(method: &str) -> Option<usize> {
+    match method {
+        "2022-blake3-aes-128-gcm" => Some(16),
+        "2022-blake3-aes-256-gcm" | "2022-blake3-chacha20-poly1305" => Some(32),
+        _ => None,
+    }
+}
+
+/// sing-box v2ray transport (`transport.type`); `Tcp` when there is none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Transport {
+    #[default]
+    Tcp,
+    #[serde(rename = "ws")]
+    WebSocket {
+        path: String,
+        #[serde(default)]
+        host: Option<String>,
+    },
+    Grpc {
+        service_name: String,
+    },
+    HttpUpgrade {
+        path: String,
+        #[serde(default)]
+        host: Option<String>,
+    },
+}
+
+impl Transport {
+    /// Name used in share links.
+    pub fn network(&self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::WebSocket { .. } => "ws",
+            Self::Grpc { .. } => "grpc",
+            Self::HttpUpgrade { .. } => "httpupgrade",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Security {
+    None,
+    Tls(TlsSettings),
+    Reality(RealitySettings),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsSettings {
+    pub server_name: String,
+    #[serde(default)]
+    pub alpn: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealitySettings {
+    /// The one SNI the REALITY server accepts (`tls.server_name`).
+    pub server_name: String,
+    /// x25519 private key (base64url).
+    #[serde(default)]
+    pub private_key: Option<String>,
+    #[serde(default)]
+    pub short_ids: Vec<String>,
+}
+
+/// Per-user options for `SingBoxBackend::add_user`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SingBoxClientOptions {
+    /// Tag of the inbound to add the user to; the first supported inbound when `None`.
+    pub inbound_tag: Option<String>,
+    /// VLESS flow; `None` picks vision automatically when the inbound supports it.
+    pub flow: Option<Flow>,
+    /// Address put in the client link; defaults to the backend's server host.
+    pub address: Option<String>,
+    /// Port put in the client link; defaults to the inbound port.
+    pub port: Option<u16>,
+    /// SNI for the client; defaults to the inbound's server name. With REALITY it must be
+    /// the inbound's server name.
+    pub server_name: Option<String>,
+    /// uTLS fingerprint for TCP protocols; defaults to `chrome`.
+    pub fingerprint: Option<String>,
+    /// REALITY short id to hand out; must be one of the inbound's ids. Defaults to the first.
+    pub short_id: Option<String>,
+    /// Name shown in client apps; defaults to the user name.
+    pub remark: Option<String>,
+}
+
+impl SingBoxClientOptions {
+    pub fn validate(&self) -> Result<(), BackendError> {
+        if let Some(tag) = &self.inbound_tag {
+            validate_tag(tag)?;
+        }
+        if let Some(address) = &self.address {
+            validate_host(address)?;
+        }
+        if self.port == Some(0) {
+            return Err(config_err("client port must be non-zero"));
+        }
+        if let Some(fp) = &self.fingerprint {
+            if fp.is_empty() || !fp.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(config_err(format!("invalid fingerprint: {fp:?}")));
+            }
+        }
+        if let Some(id) = &self.short_id {
+            validate_short_id(id)?;
+        }
+        Ok(())
+    }
+}
+
+fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
+    v.pointer(pointer).and_then(Value::as_str)
+}
+
+/// A string, or the strings of an array (sing-box accepts both for many list fields).
+fn strings_at(v: &Value, pointer: &str) -> Vec<String> {
+    match v.pointer(pointer) {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Read an inbound from an existing sing-box server config.
+pub(crate) fn parse_inbound(v: &Value) -> Result<InboundSettings, BackendError> {
+    let tag = str_at(v, "/tag").unwrap_or_default().to_string();
+    let kind = str_at(v, "/type").unwrap_or_default();
+    let protocol = match kind {
+        "vless" => InboundProtocol::Vless,
+        "vmess" => InboundProtocol::Vmess,
+        "trojan" => InboundProtocol::Trojan,
+        "shadowsocks" => InboundProtocol::Shadowsocks {
+            method: str_at(v, "/method").unwrap_or_default().to_string(),
+            password: str_at(v, "/password").unwrap_or_default().to_string(),
+        },
+        "hysteria2" => InboundProtocol::Hysteria2 {
+            obfs_password: (str_at(v, "/obfs/type") == Some("salamander"))
+                .then(|| str_at(v, "/obfs/password").map(str::to_string))
+                .flatten(),
+        },
+        "tuic" => InboundProtocol::Tuic {
+            congestion_control: str_at(v, "/congestion_control").map(str::to_string),
+        },
+        other => {
+            return Err(config_err(format!(
+                "inbound {tag:?}: unsupported type {other:?}"
+            )))
+        }
+    };
+    let port = v
+        .get("listen_port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p != 0)
+        .ok_or_else(|| config_err(format!("inbound {tag:?}: listen_port is required")))?;
+
+    let host = |t: &Value| {
+        str_at(t, "/host")
+            .map(str::to_string)
+            .or_else(|| strings_at(t, "/headers/Host").into_iter().next())
+    };
+    let transport = match v.get("transport") {
+        None | Some(Value::Null) => Transport::Tcp,
+        Some(t) => match str_at(t, "/type").unwrap_or_default() {
+            "ws" => Transport::WebSocket {
+                path: str_at(t, "/path").unwrap_or("/").to_string(),
+                host: host(t),
+            },
+            "httpupgrade" => Transport::HttpUpgrade {
+                path: str_at(t, "/path").unwrap_or("/").to_string(),
+                host: host(t),
+            },
+            "grpc" => Transport::Grpc {
+                service_name: str_at(t, "/service_name").unwrap_or_default().to_string(),
+            },
+            other => {
+                return Err(config_err(format!(
+                    "inbound {tag:?}: unsupported transport {other:?}"
+                )))
+            }
+        },
+    };
+
+    let tls_on = v.pointer("/tls/enabled").and_then(Value::as_bool) == Some(true);
+    let reality_on = v.pointer("/tls/reality/enabled").and_then(Value::as_bool) == Some(true);
+    let server_name = str_at(v, "/tls/server_name")
+        .unwrap_or_default()
+        .to_string();
+    let security = match (tls_on, reality_on) {
+        (false, _) => Security::None,
+        (true, true) => Security::Reality(RealitySettings {
+            server_name,
+            private_key: str_at(v, "/tls/reality/private_key").map(str::to_string),
+            short_ids: strings_at(v, "/tls/reality/short_id"),
+        }),
+        (true, false) => Security::Tls(TlsSettings {
+            server_name,
+            alpn: strings_at(v, "/tls/alpn"),
+        }),
+    };
+
+    Ok(InboundSettings {
+        tag,
+        port,
+        protocol,
+        transport,
+        security,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn parse_reads_transports_and_security() {
+        let v = json!({
+            "type": "trojan",
+            "tag": "trojan-grpc",
+            "listen_port": 8443,
+            "transport": { "type": "grpc", "service_name": "tun" },
+            "tls": {
+                "enabled": true,
+                "server_name": "vpn.example.com",
+                "alpn": ["h2"],
+                "certificate_path": "/c.pem",
+                "key_path": "/k.pem"
+            }
+        });
+        assert_eq!(
+            parse_inbound(&v).unwrap(),
+            InboundSettings {
+                tag: "trojan-grpc".into(),
+                port: 8443,
+                protocol: InboundProtocol::Trojan,
+                transport: Transport::Grpc {
+                    service_name: "tun".into()
+                },
+                security: Security::Tls(TlsSettings {
+                    server_name: "vpn.example.com".into(),
+                    alpn: vec!["h2".into()],
+                }),
+            }
+        );
+
+        let ws = json!({
+            "type": "vmess",
+            "listen_port": 80,
+            "transport": { "type": "ws", "path": "/ws", "headers": { "Host": ["cdn"] } }
+        });
+        assert_eq!(
+            parse_inbound(&ws).unwrap().transport,
+            Transport::WebSocket {
+                path: "/ws".into(),
+                host: Some("cdn".into())
+            }
+        );
+    }
+
+    #[test]
+    fn parse_reads_reality_and_protocol_fields() {
+        let v = json!({
+            "type": "vless",
+            "listen_port": 443,
+            "tls": {
+                "enabled": true,
+                "server_name": "example.com",
+                "reality": {
+                    "enabled": true,
+                    "handshake": { "server": "example.com", "server_port": 443 },
+                    "private_key": "k",
+                    "short_id": ["ab", "cd"]
+                }
+            }
+        });
+        let parsed = parse_inbound(&v).unwrap();
+        assert!(parsed.supports_vision());
+        assert_eq!(
+            parsed.security,
+            Security::Reality(RealitySettings {
+                server_name: "example.com".into(),
+                private_key: Some("k".into()),
+                short_ids: vec!["ab".into(), "cd".into()],
+            })
+        );
+
+        let ss = json!({
+            "type": "shadowsocks",
+            "listen_port": 8388,
+            "method": "2022-blake3-aes-128-gcm",
+            "password": "srv"
+        });
+        assert_eq!(
+            parse_inbound(&ss).unwrap().protocol,
+            InboundProtocol::Shadowsocks {
+                method: "2022-blake3-aes-128-gcm".into(),
+                password: "srv".into()
+            }
+        );
+        let hy = json!({
+            "type": "hysteria2",
+            "listen_port": 443,
+            "obfs": { "type": "salamander", "password": "o" }
+        });
+        assert_eq!(
+            parse_inbound(&hy).unwrap().protocol,
+            InboundProtocol::Hysteria2 {
+                obfs_password: Some("o".into())
+            }
+        );
+    }
+
+    #[test]
+    fn parse_rejects_unsupported() {
+        assert!(parse_inbound(&json!({ "type": "socks", "listen_port": 1 })).is_err());
+        assert!(parse_inbound(&json!({ "type": "vless" })).is_err());
+        let quic = json!({ "type": "vless", "listen_port": 1, "transport": { "type": "quic" } });
+        assert!(parse_inbound(&quic).is_err());
+    }
+
+    #[test]
+    fn shadowsocks_key_lengths() {
+        assert_eq!(shadowsocks_key_len("2022-blake3-aes-128-gcm"), Some(16));
+        assert_eq!(
+            shadowsocks_key_len("2022-blake3-chacha20-poly1305"),
+            Some(32)
+        );
+        assert_eq!(shadowsocks_key_len("aes-128-gcm"), None);
+    }
+}

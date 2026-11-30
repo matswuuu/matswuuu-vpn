@@ -1,0 +1,5 @@
+{
+  "id": "split-to-relay",
+  "port": 10802,
+  "udp": true
+}

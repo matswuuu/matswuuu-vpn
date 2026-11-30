@@ -1,0 +1,248 @@
+// State the Rust side pushes in, and actions it handles.
+
+export struct ServerItem {
+    id: string,
+    name: string,
+    subtitle: string,
+    local: bool,
+}
+
+export struct UserItem {
+    protocol: string,
+    user: string,
+    subtitle: string,
+}
+
+export struct LogItem {
+    time: string,
+    text: string,
+    error: bool,
+}
+
+// A vpn-server login.
+export struct RemoteItem {
+    name: string,
+    subtitle: string,
+    active: bool,
+}
+
+// An account of the vpn-server.
+export struct AccountItem {
+    name: string,
+    subtitle: string,
+    admin: bool,
+    me: bool,
+}
+
+// A node in the account editor's access list.
+export struct NodeCheck {
+    name: string,
+    checked: bool,
+}
+
+// Set up vpn-server on a machine over SSH. The SSH login is only used for that, not saved.
+// auth: 0 = private key, 1 = password.
+export struct DeployForm {
+    host: string,
+    ssh-port: string,
+    user: string,
+    auth: int,
+    private-key: string,
+    passphrase: string,
+    password: string,
+    sudo: bool,
+    binary: string,
+    port: string,
+    admin: string,
+    add-node: bool,
+}
+
+// protocol: index into AppState.user-protocols. flow: 0 = auto, 1 = none, 2 = vision.
+// account: index into AppState.account-names (0 = no owner).
+export struct AddUserForm {
+    protocol: int,
+    account: int,
+    user: string,
+    inbound: string,
+    flow: int,
+    address: string,
+    port: string,
+    sni: string,
+    fingerprint: string,
+    short-id: string,
+    level: string,
+    remark: string,
+}
+
+// kind: 0 = socks5, 1 = interface, 2 = vless, 3 = vless-kcp. server-*: index into
+// AppState.servers (the nodes); protocol-*: index into that node's protocols.
+export struct ConnectorForm {
+    kind: int,
+    settings: string,
+    server-a: int,
+    protocol-a: int,
+    server-b: int,
+    protocol-b: int,
+}
+
+export global AppState {
+    // Whether a vpn-server is open. It keeps everything (nodes, users, accounts): without
+    // one only the Workspace and Activity pages work.
+    in property <bool> remote;
+    in property <bool> remote-admin;
+    in property <string> workspace-name;
+    in property <[RemoteItem]> remotes;
+    // Backends users can be added to on the current node.
+    in property <[string]> user-protocols;
+    in property <[bool]> user-protocol-xray;
+    // vpn-server: "(no owner)" and the accounts, for the owner of a new protocol user.
+    in property <[string]> account-names;
+    in property <[AccountItem]> accounts;
+    // vpn-server: this account.
+    in property <string> account-name;
+    in property <string> subscription-url;
+    in property <[UserItem]> subscriptions;
+    // Nodes this account may subscribe to.
+    in property <[string]> subscription-nodes;
+    // Bumped whenever the vpn-server data changes.
+    in property <int> revision;
+    in property <[ServerItem]> servers;
+    in property <[string]> server-names;
+    // The vpn-server's nodes. Index into `servers` of the node the Install and Users pages
+    // act on.
+    in property <int> current-server: -1;
+    in property <[UserItem]> users;
+    in property <[LogItem]> log;
+    in property <bool> busy;
+    in property <string> busy-text;
+    in property <string> toast;
+    in property <bool> toast-error;
+    in property <[string]> xray-templates;
+    in property <[string]> singbox-templates;
+    in property <[string]> connector-templates;
+    in property <string> placeholders-help;
+    in-out property <int> page: 0;
+}
+
+// Text of the editors that the Rust side fills from templates.
+export global Forms {
+    in-out property <string> install-settings;
+    in-out property <int> install-protocol: 0;
+    in-out property <int> install-template: 0;
+    // Where the backend is installed on the node. The vpn-server remembers it with the
+    // protocol, so later operations use the same config.
+    in-out property <string> install-xray-instance;
+    in-out property <string> install-xray-config;
+    in-out property <string> install-singbox-config;
+    in-out property <string> connector-settings;
+    in-out property <int> connector-kind: 0;
+}
+
+export global HostKeyDialog {
+    in-out property <bool> visible;
+    // 0 = SSH host key of a machine vpn-server is being set up on, 1 = SSH host key of a
+    // vpn-server node, 2 = TLS certificate of a vpn-server.
+    in property <int> kind;
+    in property <string> endpoint;
+    in property <string> fingerprint;
+    callback trust();
+    callback reject();
+}
+
+export global ConfirmDialog {
+    in-out property <bool> visible;
+    in property <string> title;
+    in property <string> text;
+    in property <string> ok-text: "OK";
+    callback ok();
+    callback cancel();
+}
+
+export global ResultView {
+    in-out property <bool> visible;
+    in property <string> title;
+    in property <string> hint;
+    in property <string> link-label: "Share link";
+    in property <string> link;
+    in property <image> qr;
+    in property <bool> has-qr;
+    in property <string> client-config;
+    in property <string> json;
+}
+
+// Editor of a vpn-server node.
+export global ServerEditor {
+    in-out property <bool> visible;
+    in-out property <bool> is-new;
+    // The machine vpn-server runs on, managed without SSH.
+    in-out property <bool> local;
+    in-out property <string> name;
+    in-out property <string> host;
+    in-out property <string> port: "22";
+    in-out property <string> user: "root";
+    // 0 = private key, 1 = password
+    in-out property <int> auth: 0;
+    in-out property <string> private-key;
+    in-out property <string> passphrase;
+    in-out property <string> password;
+    in-out property <bool> sudo;
+    in-out property <string> public-host;
+    in property <string> known-key;
+    in property <string> error;
+    callback save();
+    callback cancel();
+    callback forget-host-key();
+}
+
+export global AccountEditor {
+    in-out property <bool> visible;
+    in-out property <bool> is-new;
+    in-out property <string> name;
+    in-out property <bool> admin;
+    in property <[NodeCheck]> nodes;
+    in property <string> error;
+    callback toggle-node(int);
+    callback new-subscription-url();
+    callback save();
+    callback cancel();
+}
+
+export global Actions {
+    // Workspace.
+    callback log-out();
+    callback open-remote(int);
+    callback remove-remote(int);
+    callback login(string, string);
+    callback deploy(DeployForm);
+    // vpn-server accounts (admin).
+    callback new-account();
+    callback edit-account(int);
+    callback delete-account(int);
+    callback account-key(int);
+    callback account-subscription(int);
+    // vpn-server: this account's subscriptions. Node: index into subscription-nodes.
+    callback subscribe(int, int);
+    callback show-subscription(int);
+    callback remove-subscription(int);
+    callback show-subscription-url();
+    callback new-subscription-url();
+    callback new-own-key();
+    // Node index, AppState.revision (so the binding re-runs when the data changes).
+    pure callback protocols-for-node(int, int) -> [string];
+    callback new-server();
+    callback edit-server(int);
+    callback delete-server(int);
+    callback check-server(int);
+    callback select-server(int);
+    // kind: 0 = xray, 1 = sing-box, 2 = connector
+    callback load-template(int, string);
+    callback install();
+    callback add-user(AddUserForm);
+    callback remove-user(int, string);
+    callback show-user(int);
+    callback remove-issued-user(int);
+    callback install-connector(ConnectorForm);
+    pure callback connector-templates-for(int) -> [string];
+    callback clear-log();
+    callback dismiss-toast();
+}

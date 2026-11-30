@@ -1,0 +1,1088 @@
+use std::error::Error;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use qrcode::render::unicode::Dense1x2;
+use qrcode::QrCode;
+use vpn_api::singbox::{SingBoxClientOptions, SingBoxServerSettings};
+use vpn_api::{
+    AddUserRequest, AddUserResponse, ClientConfig, Connector, ConnectorSettings, ConnectorSide,
+    ConnectorType, Flow, InstallRequest, Link, ManagerConfig, Protocol, RemoveUserRequest,
+    SingBoxConfig, SshTarget, Target, VpnManager, XrayClientOptions, XrayConfig,
+    XrayServerSettings, DEFAULT_SINGBOX_CONFIG_PATH,
+};
+
+type CliResult<T> = Result<T, Box<dyn Error>>;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "matswuuu-vpn",
+    version,
+    about = "Install VPN servers and manage their users"
+)]
+struct Cli {
+    #[command(flatten)]
+    target: TargetArgs,
+    #[command(subcommand)]
+    backend: Backend,
+}
+
+#[derive(Debug, Args)]
+struct TargetArgs {
+    /// Manage a remote server over SSH (`user@host` or an ssh config alias)
+    /// instead of this machine.
+    #[arg(
+        long,
+        global = true,
+        env = "MATSWUUU_VPN_SSH",
+        value_name = "DESTINATION"
+    )]
+    ssh: Option<String>,
+    /// SSH port.
+    #[arg(long, global = true, requires = "ssh")]
+    ssh_port: Option<u16>,
+    /// SSH private key.
+    #[arg(long, global = true, requires = "ssh", value_name = "FILE")]
+    identity: Option<PathBuf>,
+    /// Run remote commands with `sudo -n` (for non-root SSH users with passwordless sudo).
+    #[arg(long, global = true, requires = "ssh")]
+    sudo: bool,
+}
+
+impl TargetArgs {
+    fn target(&self) -> Target {
+        match &self.ssh {
+            None => Target::Local,
+            Some(destination) => Target::Ssh(SshTarget {
+                destination: destination.clone(),
+                port: self.ssh_port,
+                identity_file: self.identity.clone(),
+                sudo: self.sudo,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum Backend {
+    /// Xray (VLESS / VMess / Trojan)
+    Xray(XrayArgs),
+    /// sing-box (VLESS / VMess / Trojan / Shadowsocks-2022 / Hysteria2 / TUIC)
+    SingBox(SingBoxArgs),
+    /// Connectors that chain servers (or instances on one server) together.
+    Connector(ConnectorArgs),
+}
+
+#[derive(Debug, Args)]
+struct ConnectorArgs {
+    #[command(subcommand)]
+    command: ConnectorCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ConnectorCommand {
+    /// Connect server A to server B from a settings file: traffic leaving A goes on to B.
+    Install(ConnectorInstallArgs),
+}
+
+#[derive(Debug, Args)]
+struct ConnectorInstallArgs {
+    /// Kind of connector, which decides the settings file's format.
+    #[arg(long = "type", value_enum)]
+    kind: ConnectorTypeArg,
+    /// Connector settings (JSON).
+    #[arg(long, value_name = "FILE")]
+    settings: PathBuf,
+    /// Server that sends traffic on: `local` or an SSH destination (`user@host` or an alias).
+    #[arg(long, value_name = "SERVER")]
+    server_a: String,
+    /// Server that receives it: `local` or an SSH destination; may be the same as A.
+    #[arg(long, value_name = "SERVER")]
+    server_b: String,
+    #[arg(long, value_enum, default_value_t = ProtocolArg::Xray)]
+    protocol_a: ProtocolArg,
+    #[arg(long, value_enum, default_value_t = ProtocolArg::Xray)]
+    protocol_b: ProtocolArg,
+    /// Named xray instance on A (`xray@NAME`, config `/usr/local/etc/xray/NAME.json`).
+    #[arg(long, value_name = "NAME")]
+    instance_a: Option<String>,
+    /// Named xray instance on B.
+    #[arg(long, value_name = "NAME")]
+    instance_b: Option<String>,
+    /// Run remote commands with `sudo -n` on both servers.
+    #[arg(long = "remote-sudo")]
+    sudo: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ConnectorTypeArg {
+    /// socks5 inbound on B, socks5 outbound on A.
+    Socks5,
+    /// Linux network interfaces: tun inbound on B, outbound bound to an interface on A.
+    Interface,
+    /// VLESS + REALITY + XHTTP inbound on B, matching outbound on A (xray only).
+    Vless,
+    /// VLESS over mKCP (UDP) inbound on B, matching outbound on A (xray only). For paths that
+    /// stall TCP connections.
+    VlessKcp,
+}
+
+impl From<ConnectorTypeArg> for ConnectorType {
+    fn from(arg: ConnectorTypeArg) -> Self {
+        match arg {
+            ConnectorTypeArg::Socks5 => ConnectorType::Socks5,
+            ConnectorTypeArg::Interface => ConnectorType::Interface,
+            ConnectorTypeArg::Vless => ConnectorType::Vless,
+            ConnectorTypeArg::VlessKcp => ConnectorType::VlessKcp,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ProtocolArg {
+    Xray,
+    SingBox,
+}
+
+impl From<ProtocolArg> for Protocol {
+    fn from(arg: ProtocolArg) -> Self {
+        match arg {
+            ProtocolArg::Xray => Protocol::Xray,
+            ProtocolArg::SingBox => Protocol::SingBox,
+        }
+    }
+}
+
+/// One server's part of a connector install.
+#[derive(Debug, PartialEq, Eq)]
+struct ConnectorStep {
+    target: Target,
+    protocol: Protocol,
+    /// Named xray instance, if any.
+    instance: Option<String>,
+    side: ConnectorSide,
+}
+
+#[derive(Debug)]
+struct ConnectorPlan {
+    connector: Connector,
+    /// B's inbound first, so A only routes traffic to B once B accepts it.
+    steps: Vec<ConnectorStep>,
+}
+
+fn server_target(server: &str, sudo: bool) -> Target {
+    if server == "local" {
+        Target::Local
+    } else {
+        Target::Ssh(SshTarget {
+            sudo,
+            ..SshTarget::new(server)
+        })
+    }
+}
+
+fn connector_plan(args: &ConnectorInstallArgs) -> CliResult<ConnectorPlan> {
+    let path = &args.settings;
+    let bytes = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let settings = ConnectorSettings::from_json(args.kind.into(), &bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+
+    let a = server_target(&args.server_a, args.sudo);
+    let b = server_target(&args.server_b, args.sudo);
+    let (protocol_a, protocol_b) = (args.protocol_a.into(), args.protocol_b.into());
+    for (protocol, instance, flag) in [
+        (protocol_a, &args.instance_a, "--instance-a"),
+        (protocol_b, &args.instance_b, "--instance-b"),
+    ] {
+        if instance.is_some() && protocol != Protocol::Xray {
+            return Err(format!("{flag} only applies to xray").into());
+        }
+    }
+    let link = if a == b {
+        Link::SameServer
+    } else {
+        Link::Remote {
+            b_host: match &b {
+                Target::Ssh(ssh) => ssh.public_host().map(str::to_string),
+                Target::Local => None,
+            },
+        }
+    };
+    let connector = settings.build(&link)?;
+    let steps = if a == b && protocol_a == protocol_b && args.instance_a == args.instance_b {
+        vec![ConnectorStep {
+            target: a,
+            protocol: protocol_a,
+            instance: args.instance_a.clone(),
+            side: ConnectorSide::Both,
+        }]
+    } else {
+        vec![
+            ConnectorStep {
+                target: b,
+                protocol: protocol_b,
+                instance: args.instance_b.clone(),
+                side: ConnectorSide::Inbound,
+            },
+            ConnectorStep {
+                target: a,
+                protocol: protocol_a,
+                instance: args.instance_a.clone(),
+                side: ConnectorSide::Outbound,
+            },
+        ]
+    };
+    Ok(ConnectorPlan { connector, steps })
+}
+
+async fn install_connector(args: &ConnectorInstallArgs) -> CliResult<()> {
+    let plan = connector_plan(args)?;
+    for step in &plan.steps {
+        let manager = VpnManager::new(ManagerConfig {
+            target: step.target.clone(),
+            xray: XrayConfig {
+                instance: step.instance.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })?;
+        manager
+            .apply_connector(step.protocol, &plan.connector, step.side)
+            .await?;
+        let server = match &step.target {
+            Target::Local => "local",
+            Target::Ssh(ssh) => ssh.destination.as_str(),
+        };
+        let instance = step
+            .instance
+            .as_ref()
+            .map(|i| format!(" (instance {i})"))
+            .unwrap_or_default();
+        eprintln!(
+            "connector {:?}: {:?} side applied on {server}{instance}",
+            plan.connector.id, step.side
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Args)]
+struct XrayArgs {
+    /// Path of the xray server config [default: /usr/local/etc/xray/config.json, or
+    /// /usr/local/etc/xray/NAME.json with --instance].
+    #[arg(long, global = true, env = "MATSWUUU_VPN_XRAY_CONFIG")]
+    config: Option<PathBuf>,
+    /// Manage a named xray instance, run as the `xray@NAME` systemd service, instead of the
+    /// main `xray` one; lets several xray configs run on one server.
+    #[arg(
+        long,
+        global = true,
+        env = "MATSWUUU_VPN_XRAY_INSTANCE",
+        value_name = "NAME"
+    )]
+    instance: Option<String>,
+    /// Public address of the server, used in client links. Defaults to the --ssh host.
+    #[arg(long, global = true, env = "MATSWUUU_VPN_HOST")]
+    host: Option<String>,
+    #[command(subcommand)]
+    command: XrayCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum XrayCommand {
+    /// Install xray and write the server config from a settings file.
+    Install(InstallArgs),
+    /// Add a user and print their client config.
+    AddUser(AddUserArgs),
+    /// Remove a user from every inbound.
+    RemoveUser { user: String },
+}
+
+#[derive(Debug, Args)]
+struct SingBoxArgs {
+    /// Path of the sing-box server config.
+    #[arg(long, global = true, env = "MATSWUUU_VPN_SINGBOX_CONFIG", default_value = DEFAULT_SINGBOX_CONFIG_PATH)]
+    config: PathBuf,
+    /// Public address of the server, used in client links. Defaults to the --ssh host.
+    #[arg(long, global = true, env = "MATSWUUU_VPN_HOST")]
+    host: Option<String>,
+    #[command(subcommand)]
+    command: SingBoxCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum SingBoxCommand {
+    /// Install sing-box and write the server config from a settings file.
+    Install(InstallArgs),
+    /// Add a user and print their client config.
+    AddUser(SingBoxAddUserArgs),
+    /// Remove a user from every inbound.
+    RemoveUser { user: String },
+}
+
+#[derive(Debug, Args)]
+struct InstallArgs {
+    /// Server config.json to install, in the backend's own format. String values such as
+    /// "{{RANDOM_UUID}}" or "{{RANDOM_REALITY_PRIVATE_KEY}}" are replaced with generated values.
+    #[arg(long, value_name = "FILE")]
+    settings: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct SingBoxAddUserArgs {
+    user: String,
+    /// Tag of the inbound to add the user to; defaults to the first one.
+    #[arg(long)]
+    inbound: Option<String>,
+    #[arg(long, value_enum, default_value_t = FlowArg::Auto)]
+    flow: FlowArg,
+    /// Address in the client link; defaults to --host.
+    #[arg(long)]
+    address: Option<String>,
+    /// Port in the client link; defaults to the inbound port.
+    #[arg(long)]
+    port: Option<u16>,
+    /// SNI for the client.
+    #[arg(long)]
+    sni: Option<String>,
+    /// uTLS fingerprint (TCP protocols).
+    #[arg(long)]
+    fingerprint: Option<String>,
+    /// REALITY short id to hand out.
+    #[arg(long)]
+    short_id: Option<String>,
+    /// Name shown in client apps; defaults to the user name.
+    #[arg(long)]
+    remark: Option<String>,
+    #[arg(long, value_enum, default_value_t = Output::Link)]
+    output: Output,
+}
+
+#[derive(Debug, Args)]
+struct AddUserArgs {
+    user: String,
+    /// Tag of the inbound to add the user to; defaults to the first one.
+    #[arg(long)]
+    inbound: Option<String>,
+    #[arg(long, value_enum, default_value_t = FlowArg::Auto)]
+    flow: FlowArg,
+    /// Address in the client link; defaults to --host.
+    #[arg(long)]
+    address: Option<String>,
+    /// Port in the client link; defaults to the inbound port.
+    #[arg(long)]
+    port: Option<u16>,
+    /// SNI for the client.
+    #[arg(long)]
+    sni: Option<String>,
+    /// uTLS fingerprint.
+    #[arg(long)]
+    fingerprint: Option<String>,
+    /// REALITY short id to hand out.
+    #[arg(long)]
+    short_id: Option<String>,
+    #[arg(long, default_value_t = 0)]
+    level: u32,
+    /// Name shown in client apps; defaults to the user name.
+    #[arg(long)]
+    remark: Option<String>,
+    #[arg(long, value_enum, default_value_t = Output::Link)]
+    output: Output,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum FlowArg {
+    /// Vision when the inbound supports it.
+    Auto,
+    None,
+    Vision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Output {
+    /// Share link (vless://, vmess://, trojan://, ss://, hysteria2://, tuic://).
+    Link,
+    /// Share link as a QR code drawn in the terminal.
+    Qr,
+    /// Full client config.json for the backend's own client (xray or sing-box).
+    ClientConfig,
+    /// Everything as JSON.
+    Json,
+}
+
+fn read_settings(args: &InstallArgs) -> CliResult<Vec<u8>> {
+    let path = &args.settings;
+    std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()).into())
+}
+
+fn install_request(args: &InstallArgs) -> CliResult<InstallRequest> {
+    let config = XrayServerSettings::from_json(&read_settings(args)?)
+        .map_err(|e| format!("{}: {e}", args.settings.display()))?;
+    Ok(InstallRequest::Xray { config })
+}
+
+fn singbox_install_request(args: &InstallArgs) -> CliResult<InstallRequest> {
+    let config = SingBoxServerSettings::from_json(&read_settings(args)?)
+        .map_err(|e| format!("{}: {e}", args.settings.display()))?;
+    Ok(InstallRequest::SingBox { config })
+}
+
+impl FlowArg {
+    fn flow(self) -> Option<Flow> {
+        match self {
+            FlowArg::Auto => None,
+            FlowArg::None => Some(Flow::None),
+            FlowArg::Vision => Some(Flow::Vision),
+        }
+    }
+}
+
+fn singbox_add_user_request(args: &SingBoxAddUserArgs) -> AddUserRequest {
+    AddUserRequest::SingBox {
+        user: args.user.clone(),
+        options: SingBoxClientOptions {
+            inbound_tag: args.inbound.clone(),
+            flow: args.flow.flow(),
+            address: args.address.clone(),
+            port: args.port,
+            server_name: args.sni.clone(),
+            fingerprint: args.fingerprint.clone(),
+            short_id: args.short_id.clone(),
+            remark: args.remark.clone(),
+        },
+    }
+}
+
+fn add_user_request(args: &AddUserArgs) -> AddUserRequest {
+    AddUserRequest::Xray {
+        user: args.user.clone(),
+        options: XrayClientOptions {
+            inbound_tag: args.inbound.clone(),
+            flow: args.flow.flow(),
+            address: args.address.clone(),
+            port: args.port,
+            server_name: args.sni.clone(),
+            fingerprint: args.fingerprint.clone(),
+            short_id: args.short_id.clone(),
+            level: args.level,
+            remark: args.remark.clone(),
+        },
+    }
+}
+
+fn render(cfg: &AddUserResponse, output: Output) -> CliResult<String> {
+    Ok(match output {
+        Output::Link => cfg.share_string(),
+        Output::Qr => qr(&cfg.share_string())?,
+        Output::ClientConfig => match cfg {
+            AddUserResponse::Xray(xray) => serde_json::to_string_pretty(&xray.client_json())?,
+            AddUserResponse::SingBox(sb) => serde_json::to_string_pretty(&sb.client_json())?,
+        },
+        Output::Json => serde_json::to_string_pretty(cfg)?,
+    })
+}
+
+/// Text QR code for terminals with a dark background: light modules are drawn as blocks.
+fn qr(data: &str) -> CliResult<String> {
+    Ok(QrCode::new(data)?
+        .render::<Dense1x2>()
+        .dark_color(Dense1x2::Light)
+        .light_color(Dense1x2::Dark)
+        .build())
+}
+
+async fn run(cli: Cli) -> CliResult<()> {
+    let target = cli.target.target();
+    match cli.backend {
+        Backend::Connector(args) => {
+            if cli.target.ssh.is_some() {
+                return Err(
+                    "connector commands take --server-a/--server-b instead of --ssh".into(),
+                );
+            }
+            match args.command {
+                ConnectorCommand::Install(install) => install_connector(&install).await?,
+            }
+        }
+        Backend::Xray(args) => {
+            let manager = VpnManager::new(ManagerConfig {
+                target,
+                xray: XrayConfig {
+                    config_path: args.config,
+                    instance: args.instance,
+                    server_host: args.host,
+                },
+                ..Default::default()
+            })?;
+            match args.command {
+                XrayCommand::Install(install) => {
+                    manager.install(&install_request(&install)?).await?;
+                    eprintln!("xray installed and configured");
+                }
+                XrayCommand::AddUser(add) => {
+                    let cfg = manager.add_user(&add_user_request(&add)).await?;
+                    println!("{}", render(&cfg, add.output)?);
+                }
+                XrayCommand::RemoveUser { user } => {
+                    manager
+                        .remove_user(&RemoveUserRequest {
+                            protocol: Protocol::Xray,
+                            user,
+                        })
+                        .await?;
+                }
+            }
+        }
+        Backend::SingBox(args) => {
+            let manager = VpnManager::new(ManagerConfig {
+                target,
+                singbox: SingBoxConfig {
+                    config_path: args.config,
+                    server_host: args.host,
+                },
+                ..Default::default()
+            })?;
+            match args.command {
+                SingBoxCommand::Install(install) => {
+                    manager.install(&singbox_install_request(&install)?).await?;
+                    eprintln!("sing-box installed and configured");
+                }
+                SingBoxCommand::AddUser(add) => {
+                    let cfg = manager.add_user(&singbox_add_user_request(&add)).await?;
+                    println!("{}", render(&cfg, add.output)?);
+                }
+                SingBoxCommand::RemoveUser { user } => {
+                    manager
+                        .remove_user(&RemoveUserRequest {
+                            protocol: Protocol::SingBox,
+                            user,
+                        })
+                        .await?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+    use vpn_api::{ClientSecurity, InboundProtocol, Transport, XrayClientConfig};
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("matswuuu-vpn").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn install_reads_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server.json");
+        std::fs::write(
+            &file,
+            r#"{"inbounds":[{"tag":"main","port":443,"protocol":"vless"}]}"#,
+        )
+        .unwrap();
+        let Backend::Xray(XrayArgs {
+            command: XrayCommand::Install(args),
+            config,
+            ..
+        }) = parse(&["xray", "install", "--settings", file.to_str().unwrap()]).backend
+        else {
+            panic!("expected install");
+        };
+        assert_eq!(config, None);
+        let Ok(InstallRequest::Xray { config }) = install_request(&args) else {
+            panic!("expected xray install");
+        };
+        assert_eq!(config.config()["inbounds"][0]["port"], 443);
+
+        std::fs::write(&file, "not json").unwrap();
+        assert!(install_request(&args).is_err());
+    }
+
+    #[test]
+    fn install_requires_settings_only() {
+        assert!(Cli::try_parse_from(["matswuuu-vpn", "xray", "install"]).is_err());
+        let res = Cli::try_parse_from([
+            "matswuuu-vpn",
+            "xray",
+            "install",
+            "--settings",
+            "s.json",
+            "--port",
+            "8443",
+        ]);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn ssh_flags_build_target() {
+        let cli = parse(&[
+            "xray",
+            "install",
+            "--settings",
+            "s.json",
+            "--ssh",
+            "admin@1.2.3.4",
+            "--ssh-port",
+            "2222",
+            "--sudo",
+        ]);
+        assert_eq!(
+            cli.target.target(),
+            Target::Ssh(SshTarget {
+                destination: "admin@1.2.3.4".into(),
+                port: Some(2222),
+                identity_file: None,
+                sudo: true,
+            })
+        );
+        assert_eq!(
+            parse(&["xray", "remove-user", "bob"]).target.target(),
+            Target::Local
+        );
+    }
+
+    #[test]
+    fn ssh_options_require_ssh() {
+        let res = Cli::try_parse_from(["matswuuu-vpn", "--sudo", "xray", "remove-user", "bob"]);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn add_user_maps_flags_to_options() {
+        let Backend::Xray(XrayArgs {
+            command: XrayCommand::AddUser(args),
+            host,
+            ..
+        }) = parse(&[
+            "xray",
+            "add-user",
+            "alice",
+            "--host",
+            "vpn.example.com",
+            "--inbound",
+            "main",
+            "--flow",
+            "none",
+            "--port",
+            "8443",
+            "--output",
+            "client-config",
+        ])
+        .backend
+        else {
+            panic!("expected add-user");
+        };
+        assert_eq!(host.as_deref(), Some("vpn.example.com"));
+        assert_eq!(args.output, Output::ClientConfig);
+        let AddUserRequest::Xray { user, options } = add_user_request(&args) else {
+            panic!("expected xray request");
+        };
+        assert_eq!(user, "alice");
+        assert_eq!(options.inbound_tag.as_deref(), Some("main"));
+        assert_eq!(options.flow, Some(Flow::None));
+        assert_eq!(options.port, Some(8443));
+    }
+
+    #[test]
+    fn singbox_commands() {
+        let Backend::SingBox(SingBoxArgs {
+            command: SingBoxCommand::AddUser(args),
+            config,
+            host,
+        }) = parse(&[
+            "sing-box",
+            "add-user",
+            "alice",
+            "--host",
+            "vpn.example.com",
+            "--inbound",
+            "ss-2022",
+            "--flow",
+            "vision",
+            "--output",
+            "client-config",
+        ])
+        .backend
+        else {
+            panic!("expected sing-box add-user");
+        };
+        assert_eq!(config, PathBuf::from(DEFAULT_SINGBOX_CONFIG_PATH));
+        assert_eq!(host.as_deref(), Some("vpn.example.com"));
+        let AddUserRequest::SingBox { user, options } = singbox_add_user_request(&args) else {
+            panic!("expected sing-box request");
+        };
+        assert_eq!(user, "alice");
+        assert_eq!(options.inbound_tag.as_deref(), Some("ss-2022"));
+        assert_eq!(options.flow, Some(Flow::Vision));
+        // xray-only flags are rejected.
+        assert!(
+            Cli::try_parse_from(["matswuuu-vpn", "sing-box", "add-user", "a", "--level", "1"])
+                .is_err()
+        );
+
+        let example = format!(
+            "{}/../../configs/sing-box/multi-inbound.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let Backend::SingBox(SingBoxArgs {
+            command: SingBoxCommand::Install(install),
+            ..
+        }) = parse(&["sing-box", "install", "--settings", &example]).backend
+        else {
+            panic!("expected sing-box install");
+        };
+        let Ok(InstallRequest::SingBox { config }) = singbox_install_request(&install) else {
+            panic!("expected sing-box install request");
+        };
+        assert_eq!(config.config()["inbounds"][0]["type"], "vless");
+    }
+
+    fn connector_args(args: &[&str]) -> ConnectorInstallArgs {
+        let Backend::Connector(ConnectorArgs {
+            command: ConnectorCommand::Install(install),
+        }) = parse(args).backend
+        else {
+            panic!("expected connector install");
+        };
+        install
+    }
+
+    fn example(name: &str) -> String {
+        format!(
+            "{}/../../configs/connectors/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    #[test]
+    fn connector_across_servers_applies_b_then_a() {
+        let settings = example("socks5-chain.json");
+        let args = connector_args(&[
+            "connector",
+            "install",
+            "--type",
+            "socks5",
+            "--settings",
+            &settings,
+            "--server-a",
+            "root@203.0.113.10",
+            "--server-b",
+            "root@203.0.113.20",
+            "--remote-sudo",
+        ]);
+        let plan = connector_plan(&args).unwrap();
+        assert_eq!(plan.connector.id, "a-to-b");
+        let sides: Vec<_> = plan.steps.iter().map(|s| (s.side, s.protocol)).collect();
+        assert_eq!(
+            sides,
+            [
+                (ConnectorSide::Inbound, Protocol::Xray),
+                (ConnectorSide::Outbound, Protocol::Xray)
+            ]
+        );
+        let Target::Ssh(b) = &plan.steps[0].target else {
+            panic!("expected ssh")
+        };
+        assert_eq!(b.destination, "root@203.0.113.20");
+        assert!(b.sudo);
+        let out = plan
+            .connector
+            .outbound
+            .as_any()
+            .downcast_ref::<vpn_api::Socks5>();
+        assert_eq!(out.unwrap().address, "203.0.113.20");
+    }
+
+    #[test]
+    fn connector_on_one_server_uses_both_sides() {
+        let settings = example("socks5-local.json");
+        let args = connector_args(&[
+            "connector",
+            "install",
+            "--type",
+            "socks5",
+            "--settings",
+            &settings,
+            "--server-a",
+            "local",
+            "--server-b",
+            "local",
+        ]);
+        let plan = connector_plan(&args).unwrap();
+        assert_eq!(
+            plan.steps,
+            [ConnectorStep {
+                target: Target::Local,
+                protocol: Protocol::Xray,
+                instance: None,
+                side: ConnectorSide::Both
+            }]
+        );
+    }
+
+    #[test]
+    fn connector_between_protocols_on_one_server_uses_two_steps() {
+        let settings = example("socks5-local.json");
+        let args = connector_args(&[
+            "connector",
+            "install",
+            "--type",
+            "socks5",
+            "--settings",
+            &settings,
+            "--server-a",
+            "local",
+            "--server-b",
+            "local",
+            "--protocol-b",
+            "sing-box",
+        ]);
+        let plan = connector_plan(&args).unwrap();
+        let sides: Vec<_> = plan.steps.iter().map(|s| (s.side, s.protocol)).collect();
+        assert_eq!(
+            sides,
+            [
+                (ConnectorSide::Inbound, Protocol::SingBox),
+                (ConnectorSide::Outbound, Protocol::Xray)
+            ]
+        );
+    }
+
+    /// The chain from the README: xray-in -> sing-box -> xray@relay on A -> xray on B.
+    #[test]
+    fn connector_chain_with_instances() {
+        let a = "root@203.0.113.10";
+        let plan = |args: &[&str]| connector_plan(&connector_args(args)).unwrap();
+        let step = |target: &str, protocol, instance: Option<&str>, side| ConnectorStep {
+            target: server_target(target, false),
+            protocol,
+            instance: instance.map(str::to_string),
+            side,
+        };
+
+        let socks = example("socks5-relay.json");
+        let p = plan(&[
+            "connector",
+            "install",
+            "--type",
+            "socks5",
+            "--settings",
+            &socks,
+            "--server-a",
+            a,
+            "--protocol-a",
+            "sing-box",
+            "--server-b",
+            a,
+            "--instance-b",
+            "relay",
+        ]);
+        assert_eq!(
+            p.steps,
+            [
+                step(a, Protocol::Xray, Some("relay"), ConnectorSide::Inbound),
+                step(a, Protocol::SingBox, None, ConnectorSide::Outbound),
+            ]
+        );
+
+        let vless = example("vless-chain.json");
+        let p = plan(&[
+            "connector",
+            "install",
+            "--type",
+            "vless",
+            "--settings",
+            &vless,
+            "--server-a",
+            a,
+            "--instance-a",
+            "relay",
+            "--server-b",
+            "root@203.0.113.20",
+        ]);
+        assert_eq!(
+            p.steps,
+            [
+                step(
+                    "root@203.0.113.20",
+                    Protocol::Xray,
+                    None,
+                    ConnectorSide::Inbound
+                ),
+                step(a, Protocol::Xray, Some("relay"), ConnectorSide::Outbound),
+            ]
+        );
+        let out = p
+            .connector
+            .outbound
+            .as_any()
+            .downcast_ref::<vpn_api::VlessReality>();
+        assert_eq!(out.unwrap().address, "203.0.113.20");
+
+        let kcp = example("vless-kcp-chain.json");
+        let p = plan(&[
+            "connector",
+            "install",
+            "--type",
+            "vless-kcp",
+            "--settings",
+            &kcp,
+            "--server-a",
+            a,
+            "--instance-a",
+            "relay",
+            "--server-b",
+            "root@203.0.113.20",
+        ]);
+        assert_eq!(
+            p.steps[1],
+            step(a, Protocol::Xray, Some("relay"), ConnectorSide::Outbound)
+        );
+        let out = p
+            .connector
+            .outbound
+            .as_any()
+            .downcast_ref::<vpn_api::VlessKcp>();
+        assert_eq!(out.unwrap().address, "203.0.113.20");
+
+        // Two instances of xray on one server are two ends, not one.
+        let p = plan(&[
+            "connector",
+            "install",
+            "--type",
+            "socks5",
+            "--settings",
+            &socks,
+            "--server-a",
+            a,
+            "--server-b",
+            a,
+            "--instance-b",
+            "relay",
+        ]);
+        assert_eq!(p.steps.len(), 2);
+
+        let args = connector_args(&[
+            "connector",
+            "install",
+            "--type",
+            "socks5",
+            "--settings",
+            &socks,
+            "--server-a",
+            a,
+            "--protocol-a",
+            "sing-box",
+            "--instance-a",
+            "x",
+            "--server-b",
+            a,
+        ]);
+        assert!(connector_plan(&args).is_err());
+    }
+
+    #[test]
+    fn xray_instance_flag() {
+        let Backend::Xray(XrayArgs {
+            instance, config, ..
+        }) = parse(&["xray", "--instance", "relay", "remove-user", "bob"]).backend
+        else {
+            panic!("expected xray");
+        };
+        assert_eq!(instance.as_deref(), Some("relay"));
+        assert_eq!(config, None);
+    }
+
+    #[test]
+    fn connector_errors() {
+        // B is an alias, so A can't know its address.
+        let settings = example("socks5-chain.json");
+        let args = connector_args(&[
+            "connector",
+            "install",
+            "--type",
+            "socks5",
+            "--settings",
+            &settings,
+            "--server-a",
+            "local",
+            "--server-b",
+            "myvps",
+        ]);
+        assert!(connector_plan(&args).is_err());
+        // Settings of another type.
+        let args = connector_args(&[
+            "connector",
+            "install",
+            "--type",
+            "interface",
+            "--settings",
+            &settings,
+            "--server-a",
+            "local",
+            "--server-b",
+            "local",
+        ]);
+        assert!(connector_plan(&args).is_err());
+        assert!(Cli::try_parse_from([
+            "matswuuu-vpn",
+            "connector",
+            "install",
+            "--type",
+            "socks5",
+            "--settings",
+            "s.json",
+            "--server-a",
+            "local",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn render_outputs() {
+        let cfg = AddUserResponse::Xray(XrayClientConfig {
+            name: "alice".into(),
+            inbound: "main".into(),
+            inbound_protocol: InboundProtocol::Vless,
+            transport: Transport::Tcp,
+            security: ClientSecurity::None,
+            address: "1.2.3.4".into(),
+            port: 443,
+            secret: "id".into(),
+            flow: None,
+            remark: "alice".into(),
+        });
+        assert!(render(&cfg, Output::Link)
+            .unwrap()
+            .starts_with("vless://id@1.2.3.4:443?"));
+        assert!(render(&cfg, Output::ClientConfig)
+            .unwrap()
+            .contains("\"outbounds\""));
+        assert!(render(&cfg, Output::Json).unwrap().contains("\"secret\""));
+        let qr = render(&cfg, Output::Qr).unwrap();
+        assert!(qr.lines().count() > 10);
+        assert!(qr.contains('█'));
+    }
+}

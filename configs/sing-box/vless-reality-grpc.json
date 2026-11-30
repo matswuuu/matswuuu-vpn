@@ -1,0 +1,50 @@
+{
+  "log": {
+    "level": "warn"
+  },
+  "inbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-grpc",
+      "listen": "::",
+      "listen_port": 443,
+      "users": [],
+      "transport": {
+        "type": "grpc",
+        "service_name": "{{RANDOM_HEX}}"
+      },
+      "tls": {
+        "enabled": true,
+        "server_name": "dl.google.com",
+        "reality": {
+          "enabled": true,
+          "handshake": {
+            "server": "dl.google.com",
+            "server_port": 443
+          },
+          "private_key": "{{RANDOM_REALITY_PRIVATE_KEY}}",
+          "short_id": [
+            "{{RANDOM_SHORT_ID}}"
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "ip_is_private": true,
+        "action": "reject"
+      }
+    ]
+  }
+}

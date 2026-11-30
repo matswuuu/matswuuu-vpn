@@ -1,0 +1,118 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use vpn_server::config::{DataDir, ServerConfig, DEFAULT_DATA_DIR};
+use vpn_server::daemon::{self, InitOptions};
+use vpn_server::tls;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "vpn-server",
+    version,
+    about = "Manage VPN nodes, their protocols and users for several accounts"
+)]
+struct Cli {
+    /// Where the config, state and TLS certificate live.
+    #[arg(long, global = true, env = "VPN_SERVER_DATA_DIR", default_value = DEFAULT_DATA_DIR)]
+    data_dir: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Create the config, a self-signed certificate and the first admin account, and print
+    /// the admin's API key. Safe to run again; stop the service first.
+    Init {
+        /// Address to listen on [default: 0.0.0.0:8443].
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+        /// The server's address, for the self-signed certificate (repeatable).
+        #[arg(long = "host")]
+        hosts: Vec<String>,
+        /// Base URL clients reach the server at; used in subscription URLs.
+        #[arg(long)]
+        public_url: Option<String>,
+        /// Also serve subscriptions over plain HTTP here (VPN apps reject self-signed
+        /// certificates).
+        #[arg(long)]
+        subscription_listen: Option<SocketAddr>,
+        /// Name of the admin account.
+        #[arg(long, default_value = "admin")]
+        admin: String,
+        /// Issue a new key for the admin account on an initialized server (the old key
+        /// stops working). Also creates the account if missing.
+        #[arg(long)]
+        new_admin_key: bool,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the server.
+    Serve,
+    /// Print the TLS certificate's fingerprint, to compare with what a client shows.
+    Fingerprint,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let data = DataDir(cli.data_dir);
+    let result = match cli.command {
+        Command::Init {
+            listen,
+            hosts,
+            public_url,
+            subscription_listen,
+            admin,
+            new_admin_key,
+            json,
+        } => {
+            let options = InitOptions {
+                listen,
+                hosts,
+                public_url,
+                subscription_listen,
+                admin,
+                new_admin_key,
+            };
+            daemon::init(&data, &options).map(|r| {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&r).unwrap());
+                    return;
+                }
+                let scheme = if r.tls { "https" } else { "http" };
+                println!("listening on: {scheme}://{}", r.listen);
+                if let Some(fp) = &r.fingerprint {
+                    println!("certificate:  {fp}");
+                }
+                match &r.key {
+                    Some(key) => println!("admin {:?} key: {key}\n(shown once; keep it)", r.admin),
+                    None => {
+                        println!("already initialized; pass --new-admin-key for a new admin key")
+                    }
+                }
+            })
+        }
+        Command::Serve => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+            .and_then(|rt| rt.block_on(daemon::serve(data))),
+        Command::Fingerprint => ServerConfig::load(&data.config())
+            .and_then(|c| c.ok_or_else(|| "not initialized: run `vpn-server init`".to_string()))
+            .and_then(|c| {
+                let (cert, _) = c.tls_files(&data).ok_or_else(|| "TLS is off".to_string())?;
+                tls::fingerprint_of(&cert)
+            })
+            .map(|fp| println!("{fp}")),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("vpn-server: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

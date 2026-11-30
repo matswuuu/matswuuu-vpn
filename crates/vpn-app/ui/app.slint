@@ -1,0 +1,162 @@
+import { Palette } from "std-widgets.slint";
+import { AppState, Actions, AccountEditor, ConfirmDialog, Forms, HostKeyDialog, ResultView, ServerEditor, AddUserForm, ConnectorForm, DeployForm, ServerItem, UserItem, LogItem, RemoteItem, AccountItem, NodeCheck } from "globals.slint";
+import { NavButton } from "common.slint";
+import { ServersPage } from "servers.slint";
+import { InstallPage } from "install.slint";
+import { UsersPage } from "users.slint";
+import { ConnectorsPage } from "connectors.slint";
+import { LogPage } from "log.slint";
+import { WorkspacePage } from "workspace.slint";
+import { AccountsPage } from "accounts.slint";
+import { SubscriptionsPage } from "subscriptions.slint";
+import { AccountEditorModal, BusyOverlay, ConfirmModal, HostKeyModal, ResultModal, ServerEditorModal } from "dialogs.slint";
+
+export { AppState, Actions, AccountEditor, ConfirmDialog, Forms, HostKeyDialog, ResultView, ServerEditor, AddUserForm, ConnectorForm, DeployForm, ServerItem, UserItem, LogItem, RemoteItem, AccountItem, NodeCheck }
+
+// Pages: 0 nodes, 1 install, 2 users, 3 connectors, 4 activity, 5 accounts,
+// 6 subscriptions, 7 workspace.
+struct NavEntry {
+    label: string,
+    page: int,
+}
+
+component Nav inherits Rectangle {
+    in property <bool> vertical;
+    property <[NavEntry]> entries: !AppState.remote ? [
+        { label: "Workspace", page: 7 },
+        { label: "Activity", page: 4 },
+    ] : AppState.remote-admin ? [
+        { label: "Workspace", page: 7 },
+        { label: "Nodes", page: 0 },
+        { label: "Install", page: 1 },
+        { label: "Users", page: 2 },
+        { label: "Connectors", page: 3 },
+        { label: "Accounts", page: 5 },
+        { label: "Activity", page: 4 },
+    ] : [
+        { label: "Workspace", page: 7 },
+        { label: "Subscriptions", page: 6 },
+        { label: "Activity", page: 4 },
+    ];
+    background: Palette.alternate-background;
+    if root.vertical: VerticalLayout {
+        padding: 8px;
+        spacing: 4px;
+        alignment: start;
+        for entry in root.entries: NavButton {
+            text: entry.label;
+            active: AppState.page == entry.page;
+            clicked => {
+                AppState.page = entry.page;
+            }
+        }
+    }
+    if !root.vertical: HorizontalLayout {
+        padding: 4px;
+        spacing: 2px;
+        for entry in root.entries: NavButton {
+            text: entry.label;
+            compact: true;
+            active: AppState.page == entry.page;
+            clicked => {
+                AppState.page = entry.page;
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "matswuuu-vpn";
+    preferred-width: 1000px;
+    preferred-height: 760px;
+    min-width: 320px;
+    min-height: 480px;
+    background: Palette.background;
+    property <bool> wide: root.width >= 720px;
+    // Room for notches/system bars, and for the on-screen keyboard while it is shown.
+    property <length> keyboard: root.virtual-keyboard-size.height;
+    property <length> bottom-inset: max(root.safe-area-insets.bottom, root.keyboard);
+
+    // Placed explicitly so the window's size doesn't depend on its content (`wide` reads it).
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        padding-top: root.safe-area-insets.top;
+        padding-left: root.safe-area-insets.left;
+        padding-right: root.safe-area-insets.right;
+        padding-bottom: root.bottom-inset;
+        HorizontalLayout {
+            vertical-stretch: 1;
+            if root.wide: Nav {
+                vertical: true;
+                width: 150px;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                ServersPage {
+                    visible: AppState.page == 0;
+                }
+
+                InstallPage {
+                    visible: AppState.page == 1;
+                }
+
+                UsersPage {
+                    visible: AppState.page == 2;
+                }
+
+                ConnectorsPage {
+                    visible: AppState.page == 3;
+                }
+
+                LogPage {
+                    visible: AppState.page == 4;
+                }
+
+                AccountsPage {
+                    visible: AppState.page == 5;
+                }
+
+                SubscriptionsPage {
+                    visible: AppState.page == 6;
+                }
+
+                WorkspacePage {
+                    visible: AppState.page == 7;
+                }
+            }
+        }
+
+        if AppState.toast != "": Rectangle {
+            background: AppState.toast-error ? #d13438 : Palette.accent-background;
+            height: toast-text.preferred-height + 20px;
+            toast-text := Text {
+                x: 12px;
+                width: parent.width - 24px;
+                text: AppState.toast;
+                wrap: word-wrap;
+                color: AppState.toast-error ? #ffffff : Palette.accent-foreground;
+                vertical-alignment: center;
+            }
+
+            TouchArea {
+                clicked => {
+                    Actions.dismiss-toast();
+                }
+            }
+        }
+        if !root.wide: Nav {
+            vertical: false;
+            height: 56px;
+        }
+    }
+
+    if ServerEditor.visible: ServerEditorModal { }
+    if AccountEditor.visible: AccountEditorModal { }
+    if ResultView.visible: ResultModal { }
+    if ConfirmDialog.visible: ConfirmModal { }
+    if HostKeyDialog.visible: HostKeyModal { }
+    if AppState.busy: BusyOverlay { }
+}

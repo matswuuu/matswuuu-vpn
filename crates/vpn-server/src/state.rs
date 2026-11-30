@@ -1,0 +1,337 @@
+//! What the server remembers: accounts, nodes with their protocols, and protocol users.
+//! Kept in one JSON file, written atomically and readable by root only (it holds SSH
+//! credentials).
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use vpn_api::SshAuth;
+
+use crate::api::{self, NodeConnection, NodeKind, NodeProtocol, ProtocolUser};
+use crate::secrets;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub admin: bool,
+    #[serde(default)]
+    pub nodes: Vec<String>,
+    /// [`secrets::hash_key`] of the account's API key.
+    pub key_hash: String,
+    pub subscription_token: String,
+}
+
+impl AccountRecord {
+    /// A new account and its API key.
+    pub fn new(name: &str, admin: bool, nodes: Vec<String>) -> (Self, String) {
+        let key = secrets::new_key();
+        let record = Self {
+            id: secrets::new_id(),
+            name: name.to_string(),
+            admin,
+            nodes,
+            key_hash: secrets::hash_key(&key),
+            subscription_token: secrets::new_token(),
+        };
+        (record, key)
+    }
+
+    pub fn can_use(&self, node: &str) -> bool {
+        self.admin || self.nodes.iter().any(|n| n == node)
+    }
+
+    /// `public_url` is the server's configured public URL, if any.
+    pub fn view(&self, public_url: Option<&str>) -> api::Account {
+        let path = format!("{}/{}", api::SUBSCRIPTION_PREFIX, self.subscription_token);
+        api::Account {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            admin: self.admin,
+            nodes: self.nodes.clone(),
+            subscription_url: public_url.map(|u| format!("{}{path}", u.trim_end_matches('/'))),
+            subscription_path: path,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: NodeKind,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "api::default_ssh_port")]
+    pub port: u16,
+    #[serde(default = "api::default_ssh_user")]
+    pub user: String,
+    /// SSH credentials; `None` for the local node.
+    #[serde(default)]
+    pub auth: Option<SshAuth>,
+    #[serde(default)]
+    pub sudo: bool,
+    #[serde(default)]
+    pub public_host: Option<String>,
+    #[serde(default)]
+    pub host_key: Option<String>,
+    #[serde(default)]
+    pub protocols: Vec<NodeProtocol>,
+}
+
+impl NodeRecord {
+    /// Address put into client links.
+    pub fn link_host(&self) -> Option<String> {
+        let configured = self
+            .public_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty());
+        let host = match (configured, self.kind) {
+            (Some(h), _) => h,
+            (None, NodeKind::Ssh) => self.host.trim(),
+            (None, NodeKind::Local) => return None,
+        };
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        (!host.is_empty()).then(|| host.to_string())
+    }
+
+    pub fn protocol(&self, id: &str) -> Option<&NodeProtocol> {
+        self.protocols.iter().find(|p| p.id == id)
+    }
+
+    /// Everyone sees the name and protocols; admins also how it is reached.
+    pub fn view(&self, admin: bool) -> api::Node {
+        api::Node {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            protocols: self.protocols.clone(),
+            connection: admin.then(|| NodeConnection {
+                kind: self.kind,
+                host: self.host.clone(),
+                port: self.port,
+                user: self.user.clone(),
+                auth: self.auth.as_ref().map_or("none", SshAuth::kind).to_string(),
+                sudo: self.sudo,
+                public_host: self.public_host.clone(),
+                host_key: self.host_key.clone(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct State {
+    #[serde(default)]
+    pub accounts: Vec<AccountRecord>,
+    #[serde(default)]
+    pub nodes: Vec<NodeRecord>,
+    #[serde(default)]
+    pub users: Vec<ProtocolUser>,
+}
+
+impl State {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let data = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        write_private(path, &data)
+    }
+
+    pub fn account(&self, id: &str) -> Option<&AccountRecord> {
+        self.accounts.iter().find(|a| a.id == id)
+    }
+
+    pub fn account_mut(&mut self, id: &str) -> Option<&mut AccountRecord> {
+        self.accounts.iter_mut().find(|a| a.id == id)
+    }
+
+    pub fn account_by_name(&self, name: &str) -> Option<&AccountRecord> {
+        self.accounts.iter().find(|a| a.name == name)
+    }
+
+    /// The account `key` belongs to.
+    pub fn account_by_key(&self, key: &str) -> Option<&AccountRecord> {
+        let hash = secrets::hash_key(key);
+        self.accounts
+            .iter()
+            .find(|a| secrets::constant_time_eq(a.key_hash.as_bytes(), hash.as_bytes()))
+    }
+
+    pub fn account_by_token(&self, token: &str) -> Option<&AccountRecord> {
+        self.accounts
+            .iter()
+            .find(|a| secrets::constant_time_eq(a.subscription_token.as_bytes(), token.as_bytes()))
+    }
+
+    pub fn node(&self, id: &str) -> Option<&NodeRecord> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub fn node_mut(&mut self, id: &str) -> Option<&mut NodeRecord> {
+        self.nodes.iter_mut().find(|n| n.id == id)
+    }
+
+    pub fn user(&self, id: &str) -> Option<&ProtocolUser> {
+        self.users.iter().find(|u| u.id == id)
+    }
+
+    pub fn admins(&self) -> usize {
+        self.accounts.iter().filter(|a| a.admin).count()
+    }
+
+    /// The protocol user called `name` on `protocol` of `node`: backends identify users by
+    /// name, so there is at most one.
+    pub fn user_named(&self, node: &str, protocol: &str, name: &str) -> Option<&ProtocolUser> {
+        self.users
+            .iter()
+            .find(|u| u.node == node && u.protocol == protocol && u.name == name)
+    }
+
+    /// Record `user`, replacing the one with the same name on the same protocol.
+    pub fn record_user(&mut self, user: ProtocolUser) {
+        self.users.retain(|u| {
+            !(u.node == user.node && u.protocol == user.protocol && u.name == user.name)
+        });
+        self.users.push(user);
+    }
+
+    pub fn remove_node(&mut self, id: &str) {
+        self.nodes.retain(|n| n.id != id);
+        self.users.retain(|u| u.node != id);
+        for account in &mut self.accounts {
+            account.nodes.retain(|n| n != id);
+        }
+    }
+}
+
+/// Write `data` to `path` atomically, readable by the owner only.
+pub fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("writing {}: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(err)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).map_err(err)?;
+        file.write_all(data).map_err(err)?;
+        file.sync_all().map_err(err)?;
+    }
+    std::fs::rename(&tmp, path).map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use vpn_api::{AddUserResponse, ClientSecurity, InboundProtocol, Transport, XrayClientConfig};
+
+    use super::*;
+
+    fn user(node: &str, name: &str) -> ProtocolUser {
+        ProtocolUser {
+            id: secrets::new_id(),
+            node: node.into(),
+            protocol: "p".into(),
+            name: name.into(),
+            account: None,
+            config: AddUserResponse::Xray(XrayClientConfig {
+                name: name.into(),
+                inbound: "main".into(),
+                inbound_protocol: InboundProtocol::Vless,
+                transport: Transport::Tcp,
+                security: ClientSecurity::None,
+                address: "203.0.113.10".into(),
+                port: 443,
+                secret: "id".into(),
+                flow: None,
+                remark: name.into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn roundtrip_and_lookups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        assert_eq!(State::load(&path).unwrap(), State::default());
+
+        let mut state = State::default();
+        let (admin, key) = AccountRecord::new("admin", true, vec![]);
+        let token = admin.subscription_token.clone();
+        state.accounts.push(admin);
+        state.record_user(user("n1", "alice"));
+        state.record_user(user("n1", "alice"));
+        state.record_user(user("n2", "alice"));
+        assert_eq!(state.users.len(), 2);
+        state.save(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let loaded = State::load(&path).unwrap();
+        assert_eq!(loaded, state);
+        assert_eq!(loaded.account_by_key(&key).unwrap().name, "admin");
+        assert!(loaded.account_by_key("vpns_wrong").is_none());
+        assert!(loaded.account_by_token(&token).is_some());
+
+        state.accounts[0].nodes = vec!["n1".into()];
+        state.remove_node("n1");
+        assert_eq!(state.users.len(), 1);
+        assert!(state.accounts[0].nodes.is_empty());
+    }
+
+    #[test]
+    fn views() {
+        let (account, _) = AccountRecord::new("alice", false, vec!["n".into()]);
+        let view = account.view(Some("https://vpn.example.com/"));
+        assert_eq!(
+            view.subscription_url.unwrap(),
+            format!("https://vpn.example.com/sub/{}", account.subscription_token)
+        );
+        assert!(account.can_use("n") && !account.can_use("m"));
+
+        let node = NodeRecord {
+            id: "n".into(),
+            name: "vps".into(),
+            kind: NodeKind::Ssh,
+            host: "[2001:db8::1]".into(),
+            port: 22,
+            user: "root".into(),
+            auth: Some(SshAuth::Password {
+                password: "secret".into(),
+            }),
+            sudo: false,
+            public_host: None,
+            host_key: None,
+            protocols: vec![],
+        };
+        assert_eq!(node.link_host().as_deref(), Some("2001:db8::1"));
+        assert!(node.view(false).connection.is_none());
+        let admin_view = serde_json::to_string(&node.view(true)).unwrap();
+        assert!(admin_view.contains("password") && !admin_view.contains("secret"));
+        let local = NodeRecord {
+            kind: NodeKind::Local,
+            ..node
+        };
+        assert_eq!(local.link_host(), None);
+    }
+}

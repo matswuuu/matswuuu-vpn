@@ -1,0 +1,123 @@
+import { Button, ComboBox, LineEdit, TextEdit, Palette } from "std-widgets.slint";
+import { AppState, Actions, Forms } from "globals.slint";
+import { Card, Field, Hint, Page, SectionTitle } from "common.slint";
+
+export component NoServer inherits Card {
+    Text {
+        text: "Select a node on the Nodes page first.";
+        wrap: word-wrap;
+        color: Palette.foreground;
+    }
+
+    HorizontalLayout {
+        alignment: start;
+        Button {
+            text: "Go to Nodes";
+            clicked => {
+                AppState.page = 0;
+            }
+        }
+    }
+}
+
+export component CurrentServer inherits Hint {
+    text: "Node: " + AppState.servers[AppState.current-server].name + " (" + AppState.servers[AppState.current-server].subtitle + ")";
+}
+
+export component InstallPage inherits Page {
+    title: "Install";
+    if AppState.current-server < 0: NoServer { }
+    if AppState.current-server >= 0: CurrentServer { }
+
+    Hint {
+        text: "Installs the backend on the node (curl, the official installer, systemd service) and writes this server config. Running it again keeps generated keys and existing users of unchanged inbounds.";
+    }
+
+    Field {
+        label: "Backend";
+        ComboBox {
+            model: ["xray", "sing-box"];
+            current-index <=> Forms.install-protocol;
+            selected => {
+                Forms.install-template = 0;
+                Actions.load-template(Forms.install-protocol, (Forms.install-protocol == 0 ? AppState.xray-templates : AppState.singbox-templates)[0]);
+            }
+        }
+    }
+
+    Card {
+        SectionTitle {
+            text: "Install location";
+        }
+
+        Hint {
+            text: "The vpn-server remembers it with the protocol; adding and removing users then uses the same config.";
+        }
+
+        if Forms.install-protocol == 0: Field {
+            label: "xray instance";
+            hint: "Install a named instance (xray@NAME, /usr/local/etc/xray/NAME.json) next to the main xray. Empty for the main xray service.";
+            LineEdit {
+                text <=> Forms.install-xray-instance;
+            }
+        }
+        if Forms.install-protocol == 0: Field {
+            label: "xray config path";
+            hint: "Default: /usr/local/etc/xray/config.json (or the instance's file).";
+            LineEdit {
+                text <=> Forms.install-xray-config;
+            }
+        }
+        if Forms.install-protocol == 1: Field {
+            label: "sing-box config path";
+            hint: "Default: /etc/sing-box/config.json.";
+            LineEdit {
+                text <=> Forms.install-singbox-config;
+            }
+        }
+    }
+
+    Field {
+        label: "Start from example";
+        ComboBox {
+            model: Forms.install-protocol == 0 ? AppState.xray-templates : AppState.singbox-templates;
+            current-index <=> Forms.install-template;
+            selected(value) => {
+                Actions.load-template(Forms.install-protocol, value);
+            }
+        }
+    }
+
+    Field {
+        label: "Server config (JSON)";
+        hint: "A complete config.json in the backend's own format. Placeholders are replaced with generated values on install.";
+        TextEdit {
+            text <=> Forms.install-settings;
+            font-family: "monospace";
+            wrap: no-wrap;
+            min-height: 320px;
+        }
+    }
+
+    Card {
+        SectionTitle {
+            text: "Placeholders";
+        }
+
+        Hint {
+            text: AppState.placeholders-help;
+        }
+    }
+
+    HorizontalLayout {
+        alignment: start;
+        Button {
+            text: "Install";
+            primary: true;
+            enabled: AppState.current-server >= 0 && !AppState.busy;
+            clicked => {
+                Actions.install();
+            }
+        }
+    }
+}

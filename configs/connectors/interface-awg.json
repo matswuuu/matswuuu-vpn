@@ -1,0 +1,10 @@
+{
+  "id": "via-awg",
+  "inbound": {
+    "name": "xray-tun0",
+    "mtu": 1420
+  },
+  "outbound": {
+    "name": "awg0"
+  }
+}

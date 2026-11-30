@@ -1,0 +1,415 @@
+import { Button, CheckBox, ComboBox, LineEdit, ScrollView, Spinner, Switch, TextEdit, Palette } from "std-widgets.slint";
+import { AppState, AccountEditor, ConfirmDialog, HostKeyDialog, ResultView, ServerEditor } from "globals.slint";
+import { CopyArea, Field, Hint, Modal, SectionTitle } from "common.slint";
+
+export component BusyOverlay inherits Rectangle {
+    background: #00000080;
+    TouchArea { }
+
+    Rectangle {
+        width: min(root.width - 48px, 360px);
+        height: inner.preferred-height;
+        background: Palette.background;
+        border-radius: 12px;
+        inner := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Spinner {
+                    indeterminate: true;
+                    width: 40px;
+                    height: 40px;
+                }
+            }
+
+            Text {
+                text: AppState.busy-text;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                color: Palette.foreground;
+            }
+
+            Hint {
+                text: "Installing can take a few minutes.";
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
+export component HostKeyModal inherits Modal {
+    title: HostKeyDialog.kind == 2 ? "Trust this vpn-server?" : "Trust this server?";
+    closable: false;
+    Text {
+        text: HostKeyDialog.kind == 2 ? "First connection to " + HostKeyDialog.endpoint + ", which has a self-signed certificate. Check that its fingerprint matches before trusting it (on the server: vpn-server fingerprint)." : (HostKeyDialog.kind == 1 ? "The vpn-server connects to the node " + HostKeyDialog.endpoint + " for the first time. Check that the node's host key fingerprint matches before trusting it (on the node: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub)." : "First connection to " + HostKeyDialog.endpoint + ", to set up vpn-server there. Check that the machine's host key fingerprint matches before trusting it (on the machine: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub).");
+        wrap: word-wrap;
+        color: Palette.foreground;
+    }
+
+    Rectangle {
+        background: Palette.alternate-background;
+        border-radius: 6px;
+        height: fp.preferred-height + 16px;
+        fp := Text {
+            x: 8px;
+            width: parent.width - 16px;
+            text: HostKeyDialog.fingerprint;
+            font-family: "monospace";
+            wrap: char-wrap;
+            color: Palette.foreground;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        Button {
+            text: "Cancel";
+            clicked => {
+                HostKeyDialog.reject();
+            }
+        }
+
+        Button {
+            text: "Trust and continue";
+            primary: true;
+            clicked => {
+                HostKeyDialog.trust();
+            }
+        }
+    }
+}
+
+export component ConfirmModal inherits Modal {
+    title: ConfirmDialog.title;
+    closable: false;
+    Text {
+        text: ConfirmDialog.text;
+        wrap: word-wrap;
+        color: Palette.foreground;
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        Button {
+            text: "Cancel";
+            clicked => {
+                ConfirmDialog.cancel();
+            }
+        }
+
+        Button {
+            text: ConfirmDialog.ok-text;
+            primary: true;
+            clicked => {
+                ConfirmDialog.ok();
+            }
+        }
+    }
+}
+
+export component ResultModal inherits Modal {
+    title: ResultView.title;
+    full-height: true;
+    close => {
+        ResultView.visible = false;
+    }
+    result-scroll := ScrollView {
+        horizontal-scrollbar-policy: always-off;
+        vertical-stretch: 1;
+        VerticalLayout {
+            width: result-scroll.visible-width;
+            spacing: 14px;
+            padding-right: 8px;
+            if ResultView.has-qr: HorizontalLayout {
+                alignment: center;
+                Image {
+                    source: ResultView.qr;
+                    width: min(260px, result-scroll.visible-width - 16px);
+                    height: self.width;
+                    image-rendering: pixelated;
+                    accessible-role: image;
+                    accessible-label: "QR code of the share link";
+                }
+            }
+
+            Hint {
+                text: ResultView.hint;
+                horizontal-alignment: center;
+            }
+
+            CopyArea {
+                label: ResultView.link-label;
+                text: ResultView.link;
+                area-height: 96px;
+            }
+
+            if ResultView.client-config != "": CopyArea {
+                label: "Client config.json";
+                text: ResultView.client-config;
+                area-height: 220px;
+            }
+
+            if ResultView.json != "": CopyArea {
+                label: "Everything (JSON)";
+                text: ResultView.json;
+                area-height: 220px;
+            }
+        }
+    }
+}
+
+export component ServerEditorModal inherits Modal {
+    title: ServerEditor.is-new ? "Add node" : "Edit node";
+    full-height: true;
+    close => {
+        ServerEditor.cancel();
+    }
+    editor-scroll := ScrollView {
+        horizontal-scrollbar-policy: always-off;
+        vertical-stretch: 1;
+        VerticalLayout {
+            width: editor-scroll.visible-width;
+            spacing: 12px;
+            padding-right: 8px;
+            Field {
+                label: "Name";
+                LineEdit {
+                    text <=> ServerEditor.name;
+                    placeholder-text: "my-vps";
+                }
+            }
+
+            Field {
+                hint: "The machine vpn-server runs on; it manages it directly.";
+                Switch {
+                    text: "The vpn-server machine itself";
+                    checked <=> ServerEditor.local;
+                }
+            }
+
+            Field {
+                label: "Public address";
+                hint: ServerEditor.local ? "Address clients connect to, put into their links." : "Address put into client links, if not the host (e.g. a domain).";
+                LineEdit {
+                    text <=> ServerEditor.public-host;
+                    placeholder-text: ServerEditor.local ? "vpn.example.com" : "optional";
+                }
+            }
+
+            if !ServerEditor.is-new && !ServerEditor.local: Hint {
+                text: "The server doesn't send stored keys and passwords back: leave them empty to keep them.";
+            }
+
+            if !ServerEditor.local: VerticalLayout {
+                spacing: 12px;
+                Field {
+                    label: "Host";
+                    hint: "IP address or domain name of the node, as the vpn-server reaches it. Client links use it too, unless a public address is set.";
+                    LineEdit {
+                        text <=> ServerEditor.host;
+                        placeholder-text: "203.0.113.10";
+                        input-type: text;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Field {
+                        label: "SSH port";
+                        horizontal-stretch: 1;
+                        LineEdit {
+                            text <=> ServerEditor.port;
+                            input-type: number;
+                        }
+                    }
+
+                    Field {
+                        label: "User";
+                        horizontal-stretch: 2;
+                        LineEdit {
+                            text <=> ServerEditor.user;
+                        }
+                    }
+                }
+
+                Field {
+                    label: "Authentication";
+                    ComboBox {
+                        model: ["Private key", "Password"];
+                        current-index <=> ServerEditor.auth;
+                    }
+                }
+
+                if ServerEditor.auth == 0: Field {
+                    label: "Private key";
+                    hint: "Paste the key file's contents (OpenSSH or PEM; ed25519, ECDSA or RSA).";
+                    TextEdit {
+                        text <=> ServerEditor.private-key;
+                        font-family: "monospace";
+                        wrap: char-wrap;
+                        height: 140px;
+                        placeholder-text: "-----BEGIN OPENSSH PRIVATE KEY-----";
+                    }
+                }
+                if ServerEditor.auth == 0: Field {
+                    label: "Key passphrase";
+                    hint: "Only if the key is encrypted.";
+                    LineEdit {
+                        text <=> ServerEditor.passphrase;
+                        input-type: password;
+                    }
+                }
+                if ServerEditor.auth == 1: Field {
+                    label: "Password";
+                    LineEdit {
+                        text <=> ServerEditor.password;
+                        input-type: password;
+                    }
+                }
+
+                Field {
+                    hint: "Run commands with sudo -n, for a non-root user with passwordless sudo.";
+                    Switch {
+                        text: "Use sudo";
+                        checked <=> ServerEditor.sudo;
+                    }
+                }
+
+                if ServerEditor.known-key != "": VerticalLayout {
+                    spacing: 6px;
+                    Field {
+                        label: "Trusted host key";
+                        Text {
+                            text: ServerEditor.known-key;
+                            font-family: "monospace";
+                            wrap: char-wrap;
+                            color: Palette.foreground;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            text: "Forget host key";
+                            clicked => {
+                                ServerEditor.forget-host-key();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if ServerEditor.error != "": Text {
+        text: ServerEditor.error;
+        color: #d13438;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        Button {
+            text: "Cancel";
+            clicked => {
+                ServerEditor.cancel();
+            }
+        }
+
+        Button {
+            text: "Save";
+            primary: true;
+            clicked => {
+                ServerEditor.save();
+            }
+        }
+    }
+}
+
+export component AccountEditorModal inherits Modal {
+    title: AccountEditor.is-new ? "New account" : "Edit account";
+    full-height: true;
+    close => {
+        AccountEditor.cancel();
+    }
+    account-scroll := ScrollView {
+        horizontal-scrollbar-policy: always-off;
+        vertical-stretch: 1;
+        VerticalLayout {
+            width: account-scroll.visible-width;
+            spacing: 12px;
+            padding-right: 8px;
+            Field {
+                label: "Name";
+                hint: "Letters, digits, '.', '_', '@' and '-'. Also the name of the account's VPN users.";
+                LineEdit {
+                    text <=> AccountEditor.name;
+                    placeholder-text: "alice";
+                }
+            }
+
+            Field {
+                hint: "Admins manage nodes, protocols, every user and the accounts.";
+                Switch {
+                    text: "Admin";
+                    checked <=> AccountEditor.admin;
+                }
+            }
+
+            if !AccountEditor.admin: Field {
+                label: "Access to nodes";
+                hint: AccountEditor.is-new ? "The account may subscribe to protocols of these nodes." : "Taking access away removes the account's subscriptions on that node from it.";
+                if AccountEditor.nodes.length == 0: Hint {
+                    text: "No nodes yet.";
+                }
+                for node[i] in AccountEditor.nodes: CheckBox {
+                    text: node.name;
+                    checked: node.checked;
+                    toggled => {
+                        AccountEditor.toggle-node(i);
+                    }
+                }
+            }
+
+            if !AccountEditor.is-new: HorizontalLayout {
+                alignment: start;
+                Button {
+                    text: "New subscription URL";
+                    clicked => {
+                        AccountEditor.new-subscription-url();
+                    }
+                }
+            }
+        }
+    }
+
+    if AccountEditor.error != "": Text {
+        text: AccountEditor.error;
+        color: #d13438;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        Button {
+            text: "Cancel";
+            clicked => {
+                AccountEditor.cancel();
+            }
+        }
+
+        Button {
+            text: AccountEditor.is-new ? "Create" : "Save";
+            primary: true;
+            clicked => {
+                AccountEditor.save();
+            }
+        }
+    }
+}

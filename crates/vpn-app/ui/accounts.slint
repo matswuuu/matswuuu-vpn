@@ -1,0 +1,73 @@
+import { Button, Palette } from "std-widgets.slint";
+import { AppState, Actions } from "globals.slint";
+import { Card, Hint, Page } from "common.slint";
+
+// vpn-server accounts (admins only).
+export component AccountsPage inherits Page {
+    title: "Accounts";
+    Hint {
+        text: "People who log in to this server with their own key. Each one may use the nodes you give them access to, and gets a subscription URL listing their protocol users (their subscriptions). Admins manage everything.";
+    }
+
+    HorizontalLayout {
+        alignment: start;
+        Button {
+            text: "New account";
+            primary: true;
+            enabled: !AppState.busy;
+            clicked => {
+                Actions.new-account();
+            }
+        }
+    }
+
+    for account[i] in AppState.accounts: Card {
+        highlighted: account.me;
+        Text {
+            text: account.name + (account.admin ? "  (admin)" : "") + (account.me ? "  (you)" : "");
+            font-size: 1.05rem;
+            font-weight: 600;
+            color: Palette.foreground;
+            overflow: elide;
+        }
+
+        Hint {
+            text: account.subtitle;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: "Edit";
+                enabled: !AppState.busy;
+                clicked => {
+                    Actions.edit-account(i);
+                }
+            }
+
+            Button {
+                text: "Subscription";
+                clicked => {
+                    Actions.account-subscription(i);
+                }
+            }
+
+            Button {
+                text: "New key";
+                enabled: !AppState.busy;
+                clicked => {
+                    Actions.account-key(i);
+                }
+            }
+
+            Button {
+                text: "Delete";
+                enabled: !AppState.busy && !account.me;
+                clicked => {
+                    Actions.delete-account(i);
+                }
+            }
+        }
+    }
+}

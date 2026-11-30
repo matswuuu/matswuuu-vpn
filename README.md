@@ -1,1 +1,798 @@
 # matswuuu-vpn
+
+Install a VPN server and manage its users from the command line, either on the
+machine itself or on a remote server over SSH. There is also a GUI app for
+phones and desktops, and `vpn-server`, which manages nodes, their users and
+subscriptions for several people (see [vpn-server](#vpn-server-several-people-one-place)).
+
+Supported protocols:
+
+- **Xray**: VLESS, VMess, Trojan over TCP, WebSocket, gRPC, HTTPUpgrade or
+  XHTTP, secured with REALITY, TLS or nothing.
+- **sing-box**: VLESS, VMess, Trojan over TCP, WebSocket, gRPC or HTTPUpgrade
+  (REALITY, TLS or nothing), plus Shadowsocks-2022, Hysteria2 and TUIC. See
+  [sing-box](#sing-box).
+
+## Build
+
+```sh
+cargo build --release -p vpn-cli          # binary: target/release/matswuuu-vpn
+# or install it into ~/.cargo/bin
+cargo install --path crates/vpn-cli
+cargo build --release -p vpn-server       # binary: target/release/vpn-server
+```
+
+### Releases (GitHub Actions)
+
+`.github/workflows/release.yml` builds vpn-server (static musl, x86_64 and aarch64)
+and the GUI app (Linux x86_64/aarch64, Windows x86_64, macOS universal, Android APK,
+unsigned iOS `.ipa`), then publishes them with `SHA256SUMS.txt` as a GitHub release:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0   # or Actions → Release → Run workflow with an existing tag
+```
+
+Tags with a `-` (`v1.0.0-rc.1`) become pre-releases. Set the repository secrets
+`ANDROID_KEYSTORE_BASE64` (`base64 -w0 ~/.android/matswuuu-vpn-release.jks`) and
+`ANDROID_KEYSTORE_PASSWORD` to sign the APK with your release key; otherwise it is
+signed with a throwaway key. `ci.yml` builds and tests every push and pull request.
+
+### Nix (Linux)
+
+```sh
+nix run .                      # CLI (matswuuu-vpn)
+nix run .#gui                  # desktop app (matswuuu-vpn-app)
+nix profile install .          # both, plus a .desktop entry
+nix build .#matswuuu-vpn        # CLI only; .#matswuuu-vpn-app for the GUI, .#vpn-server for the server
+nix develop                    # shell with cargo, rust-analyzer and the GUI's native libs
+```
+
+On NixOS, add the flake as an input and use `inputs.matswuuu-vpn.packages.${system}.default`
+or `overlays.default`. Both binaries are wrapped with `openssh` on `PATH`.
+
+## Quick start: a new server
+
+All you need is SSH access as root (or as a user with passwordless sudo) to a
+Linux server with systemd.
+
+```sh
+# 1. Install xray with a VLESS + REALITY inbound on port 443
+matswuuu-vpn --ssh root@203.0.113.10 xray install --settings configs/xray/vless-reality-vision.json
+
+# 2. Add a user: prints a vless:// link to import into a client app
+matswuuu-vpn --ssh root@203.0.113.10 xray add-user alice
+
+# 3. Remove the user again
+matswuuu-vpn --ssh root@203.0.113.10 xray remove-user alice
+```
+
+`install` does the following on the server:
+
+1. Installs curl if it is missing (apt, dnf or yum).
+2. Installs xray with the official
+   [XTLS installer](https://github.com/XTLS/Xray-install).
+3. Replaces the placeholders in the settings file with generated values, such as
+   the REALITY private key and short id.
+4. Writes the result to `/usr/local/etc/xray/config.json`.
+5. Validates the config with `xray run -test`.
+6. Enables and restarts the `xray` systemd service.
+
+Open the inbound's port (443 here) in the server's firewall yourself.
+
+## Where it runs
+
+| Mode   | How                    | Notes                                                              |
+|--------|------------------------|--------------------------------------------------------------------|
+| Local  | omit `--ssh`           | Run on the server itself, as root.                                 |
+| Remote | `--ssh user@host`      | Uses your system `ssh`, so `~/.ssh/config`, keys and the agent apply. |
+
+SSH options (they can go before or after the subcommand):
+
+| Flag                | Env               | Meaning                                                   |
+|---------------------|-------------------|-----------------------------------------------------------|
+| `--ssh DESTINATION` | `MATSWUUU_VPN_SSH` | `user@host`, `host`, or an ssh config alias               |
+| `--ssh-port PORT`   |                   | SSH port                                                  |
+| `--identity FILE`   |                   | Private key (only this key is offered)                    |
+| `--sudo`            |                   | Prefix remote commands with `sudo -n` (needs passwordless sudo) |
+
+A single command opens one SSH connection and reuses it, so you authenticate
+once per command.
+
+## Commands
+
+Every command lives under a protocol subcommand: `matswuuu-vpn xray <command>`.
+
+Options shared by all xray commands:
+
+| Flag            | Env                       | Default                           |
+|-----------------|---------------------------|-----------------------------------|
+| `--config PATH` | `MATSWUUU_VPN_XRAY_CONFIG` | `/usr/local/etc/xray/config.json` (`/usr/local/etc/xray/NAME.json` with `--instance`) |
+| `--instance NAME` | `MATSWUUU_VPN_XRAY_INSTANCE` | none: the main `xray` service |
+| `--host HOST`   | `MATSWUUU_VPN_HOST`        | host part of `--ssh`, if it is an IP or domain |
+
+`--instance NAME` manages a second (third, ...) xray on the same server. It
+runs as the `xray@NAME` systemd service, which the official installer ships,
+and its config is `/usr/local/etc/xray/NAME.json`. Instance names use letters,
+digits, `_` and `-`; `config` is reserved. Every command (`install`,
+`add-user`, `remove-user`) then restarts only `xray@NAME`. A new instance
+config gets the same permissions as `config.json`, so the service user can
+read it.
+
+`--host` is the public address that goes into client links. You must set it
+when running locally, or when `--ssh` is an alias such as `myvps`.
+
+### `xray install --settings FILE`
+
+`FILE` is a complete xray server `config.json`, in xray's own format (see the
+[xray docs](https://xtls.github.io/en/config/)). It is installed as is, except
+for the placeholders described in [Server settings file](#server-settings-file).
+`--settings` is required and is the only install option.
+
+```sh
+matswuuu-vpn --ssh root@203.0.113.10 xray install --settings configs/xray/multi-inbound.json
+```
+
+Running `install` again is safe:
+
+- A placeholder reuses the value it got last time, as long as the inbound keeps
+  its tag. REALITY keys, short ids and random paths stay the same, so existing
+  client links keep working.
+- Users of any inbound whose tag and protocol stay the same are kept.
+- An inbound whose protocol changed starts with no users.
+
+### `xray add-user USER`
+
+Adds `USER` and prints their client config. User names may contain letters,
+digits, `.`, `_`, `@` and `-`. Adding an existing user to the same inbound
+replaces them, which issues new credentials.
+
+| Flag                         | Default                          |                                                       |
+|------------------------------|----------------------------------|-------------------------------------------------------|
+| `--inbound TAG`              | first VLESS/VMess/Trojan inbound | which inbound to add the user to                     |
+| `--flow auto\|none\|vision`  | `auto`                           | `auto` uses `xtls-rprx-vision` when the inbound supports it (VLESS over TCP with TLS/REALITY) |
+| `--address HOST`             | `--host`                         | address in the link, e.g. a CDN domain               |
+| `--port PORT`                | inbound port                     | port in the link, e.g. when behind a proxy           |
+| `--sni NAME`                 | inbound's (first) server name    | must be one of the REALITY server names              |
+| `--fingerprint FP`           | `chrome`                         | uTLS fingerprint                                      |
+| `--short-id ID`              | first short id                   | must be one of the inbound's short ids               |
+| `--level N`                  | `0`                              | xray user level                                       |
+| `--remark TEXT`              | user name                        | name shown in client apps                            |
+| `--output link\|client-config\|json` | `link`                   | what to print (see below)                            |
+
+Outputs:
+
+- `link` is a share link (`vless://`, `vmess://` or `trojan://`) that v2rayN,
+  v2rayNG, Nekobox, Hiddify, Streisand and similar apps can import.
+- `client-config` is a complete xray client `config.json`. It opens a SOCKS
+  proxy on `127.0.0.1:10808` and an HTTP proxy on `127.0.0.1:10809`.
+- `json` gives everything as JSON: the link, the credentials (uuid or password,
+  endpoint, inbound) and the client config.
+
+```sh
+matswuuu-vpn --ssh root@203.0.113.10 xray add-user bob --inbound vless-xhttp --remark "bob's phone"
+matswuuu-vpn --ssh root@203.0.113.10 xray add-user carol --output client-config > carol.json
+xray run -config carol.json      # on carol's machine
+```
+
+### `xray remove-user USER`
+
+Removes `USER` from every inbound and restarts xray. Removing a user that does
+not exist does nothing.
+
+### `connector install`
+
+Chains server A to server B: traffic leaving A goes on to B and exits there.
+Use it to build multi-hop setups (client → A → B → internet), or to link
+instances on one server.
+
+```sh
+matswuuu-vpn connector install --type socks5 --settings configs/connectors/socks5-chain.json \
+  --server-a root@203.0.113.10 --server-b root@203.0.113.20
+```
+
+| Flag                          | Default |                                                            |
+|-------------------------------|---------|------------------------------------------------------------|
+| `--type socks5\|interface\|vless\|vless-kcp` | | connector kind; decides the settings file format |
+| `--settings FILE`             |         | connector settings (see below)                             |
+| `--server-a SERVER`           |         | sends traffic on: `local` or an SSH destination           |
+| `--server-b SERVER`           |         | receives it: `local` or an SSH destination; may equal A   |
+| `--protocol-a xray\|sing-box` | `xray`  | protocol instance on A                                     |
+| `--protocol-b xray\|sing-box` | `xray`  | protocol instance on B                                     |
+| `--instance-a NAME`           |         | named xray instance on A (see `xray --instance`)          |
+| `--instance-b NAME`           |         | named xray instance on B                                   |
+| `--remote-sudo`               |         | `sudo -n` on both servers                                  |
+
+B is set up first (it gets the inbound), then A (it gets the outbound). The
+outbound becomes A's first outbound and so its default route: all of A's
+traffic that no routing rule sends elsewhere goes to B. When A and B are the
+same server and protocol, that one instance gets both ends, plus a routing rule
+that sends the connector's incoming traffic to the previous default outbound
+(so it can't loop).
+
+Everything a connector adds is tagged `connector-<id>-in` / `-out`, so
+installing the same `id` again replaces it. `xray install` drops connectors;
+install them again afterwards (the same goes for `sing-box install`). When A
+and B are the same server but different protocols (e.g. xray sends on to a
+local sing-box), each instance gets its own end. For other SSH options (port, key) use an alias
+from `~/.ssh/config`.
+
+**`socks5` settings**: a socks5 inbound on B and a socks5 outbound on A.
+
+| Field     | Default                                                          |
+|-----------|------------------------------------------------------------------|
+| `id`      | required; letters, digits, `.`, `_`, `-`                        |
+| `port`    | required                                                         |
+| `listen`  | `127.0.0.1` on one server, `0.0.0.0` across servers (B listens)  |
+| `address` | `127.0.0.1` on one server, otherwise B's SSH host (A connects)   |
+| `auth`    | none; `{ "user": ..., "pass": ... }`, placeholders allowed       |
+| `udp`     | `true`                                                           |
+
+socks5 is not encrypted. Across servers, set `auth` and allow the port in B's
+firewall only from A.
+
+**`interface` settings**: `{ "id", "inbound": { "name", "mtu" }, "outbound": { "name" } }`.
+B gets an xray `tun` inbound that creates interface `inbound.name` (needs a
+recent xray). A gets a `freedom` outbound that sends traffic through the
+existing interface `outbound.name`, e.g. an AmneziaWG/WireGuard tunnel `awg0`.
+
+Examples in `configs/connectors/` (the file name starts with the type):
+
+| File                   | What it does                                                          |
+|------------------------|-----------------------------------------------------------------------|
+| `socks5-chain.json`    | A → B across servers on port 10800, password generated on each install |
+| `socks5-local.json`    | two instances (or one) on the same server over `127.0.0.1:10801`      |
+| `interface-awg.json`   | A sends traffic out through `awg0`; B gets a `xray-tun0` tun inbound  |
+| `socks5-relay.json`    | sing-box → a local xray relay instance over `127.0.0.1:10802`        |
+| `vless-chain.json`     | A → B over VLESS + REALITY + XHTTP on port 8443, all secrets generated |
+| `vless-kcp-chain.json` | A → B over VLESS + mKCP on UDP port 8444, all secrets generated       |
+
+**`vless` settings**: a VLESS + REALITY + XHTTP inbound on B and the matching
+outbound on A (xray only; sing-box has no XHTTP).
+
+| Field         | Default                                                          |
+|---------------|------------------------------------------------------------------|
+| `id`, `port`  | required                                                         |
+| `server_name` | required; the SNI A sends, e.g. `dl.google.com`                 |
+| `target`      | `<server_name>:443`; the site B's REALITY borrows its handshake from |
+| `listen`, `address` | as for `socks5`                                            |
+| `path`        | `{{RANDOM_PATH}}`                                                |
+| `uuid`        | `{{RANDOM_UUID}}`                                                |
+| `private_key` | `{{RANDOM_REALITY_PRIVATE_KEY}}`; A gets the matching public key |
+| `short_id`    | `{{RANDOM_SHORT_ID}}`                                            |
+| `fingerprint` | `chrome`                                                         |
+
+**`vless-kcp` settings**: a VLESS inbound on B over mKCP (UDP) and the
+matching outbound on A (xray 26 or newer; sing-box has no mKCP). Use it where
+the path from A to B stalls TCP connections: some Russian networks freeze TCP
+connections to foreign hosts after about 13–16 KB, which breaks the `vless`
+connector while UDP still gets through. REALITY needs TCP, so this link uses
+VLESS Encryption (`mlkem768x25519plus`, X25519 authentication) for the stream
+and encrypts each mKCP packet (`mkcp-aes128gcm` finalmask), so the packets
+have no recognizable header.
+
+| Field         | Default                                                          |
+|---------------|------------------------------------------------------------------|
+| `id`, `port`  | required; `port` is UDP                                          |
+| `listen`, `address` | as for `socks5`                                            |
+| `uuid`        | `{{RANDOM_UUID}}`                                                |
+| `private_key` | `{{RANDOM_REALITY_PRIVATE_KEY}}`; B's VLESS Encryption key, A gets the public key |
+| `password`    | `{{RANDOM_PASSWORD}}`; the mKCP packet key, at least 16 characters |
+
+Placeholders are generated once per `connector install`, so both ends match.
+Installing again issues new secrets to both. B's inbound has one client,
+`connector-<id>-in`. Open the port in B's firewall (UDP for `vless-kcp`).
+
+### Example: split tunneling through a relay chain
+
+Clients connect to xray on A. sing-box on A sends Russian sites out directly
+and everything else to a second xray on A (`relay`), which forwards it to xray
+on B over VLESS + mKCP (UDP), because TCP from Russian servers to foreign
+hosts often stalls (see `vless-kcp` above). Where TCP works, the `vless`
+connector (`vless-chain.json`, TCP port 8443) works here too:
+
+```
+client ─vless─▶ A: xray ─socks─▶ A: sing-box ─┬─▶ direct (Russian sites)
+                                               └─socks─▶ A: xray@relay ─vless─▶ B: xray ─▶ internet
+```
+
+```sh
+A=root@203.0.113.10
+B=root@203.0.113.20
+
+# xray on server B: no public inbound of its own, only the connector's (UDP 8444)
+matswuuu-vpn --ssh $B xray install --settings configs/xray/relay.json
+# server A: inbound xray (clients, port 443), outbound xray instance, sing-box
+matswuuu-vpn --ssh $A xray install --settings configs/xray/vless-reality-xhttp.json
+matswuuu-vpn --ssh $A xray --instance relay install --settings configs/xray/relay.json
+matswuuu-vpn --ssh $A sing-box install --settings configs/sing-box/split-ru.json
+# inbound xray -> sing-box (socks5, 127.0.0.1:10801)
+matswuuu-vpn connector install --type socks5 --settings configs/connectors/socks5-local.json \
+  --server-a $A --server-b $A --protocol-b sing-box
+# sing-box -> outbound xray (socks5, 127.0.0.1:10802)
+matswuuu-vpn connector install --type socks5 --settings configs/connectors/socks5-relay.json \
+  --server-a $A --protocol-a sing-box --server-b $A --instance-b relay
+# outbound xray on A -> xray on B (VLESS over mKCP, UDP port 8444 on B)
+matswuuu-vpn connector install --type vless-kcp --settings configs/connectors/vless-kcp-chain.json \
+  --server-a $A --instance-a relay --server-b $B
+# client links
+matswuuu-vpn --ssh $A xray add-user alice
+```
+
+`scripts/chain-split-ru.sh` runs all of the above:
+
+```sh
+scripts/chain-split-ru.sh root@203.0.113.10 root@203.0.113.20
+scripts/chain-split-ru.sh -n root@203.0.113.10 root@203.0.113.20   # print the commands only
+scripts/chain-split-ru.sh --skip-install A B                       # only re-apply the connectors
+```
+
+It only installs; add clients with `xray add-user` as above. It takes `--sudo`
+for non-root SSH users. Set `MATSWUUU_VPN` to use a binary that is not in
+`PATH`.
+
+Only TCP port 443 on A and UDP port 8444 on B need to be open. B uses
+`relay.json` too: it serves no clients itself, so it leaves 443 to anything
+else running there. Everything else on
+A stays on loopback. Reinstalling any of these drops the connectors it
+had, so apply them again afterwards. To test A → B without a client, run
+`curl -x socks5h://127.0.0.1:10810 https://example.com` on A. That goes
+through the relay's `local-test` inbound.
+
+## Server settings file
+
+The settings file is a real xray server config. Wherever a string value should
+be random, write one of these placeholders as the whole string:
+
+| Placeholder                       | Replaced with                                   | Typical use                     |
+|-----------------------------------|-------------------------------------------------|---------------------------------|
+| `{{RANDOM_REALITY_PRIVATE_KEY}}`  | x25519 private key (base64url, like `xray x25519`) | `realitySettings.privateKey` |
+| `{{RANDOM_SHORT_ID}}`             | 16 hex chars                                    | `realitySettings.shortIds[]`    |
+| `{{RANDOM_UUID}}`                 | UUIDv4                                          | vless/vmess client `id`         |
+| `{{RANDOM_PASSWORD}}`             | 32 hex chars                                    | trojan client `password`        |
+| `{{RANDOM_PATH}}`                 | `/` and 16 hex chars                            | ws/httpupgrade/xhttp `path`     |
+| `{{RANDOM_HEX}}`                  | 16 hex chars                                    | grpc `serviceName`              |
+| `{{RANDOM_BASE64_16}}`            | 16 random bytes, base64                         | `2022-blake3-aes-128-gcm` key   |
+| `{{RANDOM_BASE64_32}}`            | 32 random bytes, base64                         | `2022-blake3-aes-256-gcm` / `chacha20-poly1305` key |
+
+Each occurrence gets its own value. Any other `{{...}}` string is rejected, so a
+typo cannot reach the server.
+
+On reinstall, a placeholder takes the value at the same place in the old
+inbound with the same tag. Clients are matched by `email` instead of by their
+position in the list. Values written out literally are always used as written.
+
+```json
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "tag": "vless-reality",
+      "port": 443,
+      "protocol": "vless",
+      "settings": { "clients": [], "decryption": "none" },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {
+          "target": "www.example.com:443",
+          "serverNames": ["www.example.com"],
+          "privateKey": "{{RANDOM_REALITY_PRIVATE_KEY}}",
+          "shortIds": ["{{RANDOM_SHORT_ID}}"]
+        }
+      }
+    }
+  ],
+  "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
+}
+```
+
+Before anything runs on the server, `install` checks that the file is a JSON
+object with a non-empty `inbounds` array, that inbound tags are unique and that
+every placeholder is known. On the server, xray checks the rest with
+`xray run -test`. A config that fails this check never replaces the live one.
+
+`add-user` and `remove-user` work with `vless`, `vmess` and `trojan` inbounds
+over `raw`/`tcp`, `ws`, `httpupgrade`, `grpc` or `xhttp`, secured with
+`reality`, `tls` or `none`. Users are identified by their `email`. Other
+inbounds and outbounds are kept as they are.
+
+### Example configs
+
+`configs/xray/` has ready-to-use configs. Each one works on a fresh server
+without certificates or a domain:
+
+| File                        | Inbounds                                                        |
+|-----------------------------|-----------------------------------------------------------------|
+| `vless-reality-vision.json` | VLESS + REALITY over raw TCP with `xtls-rprx-vision`, port 443  |
+| `vless-reality-xhttp.json`  | VLESS + REALITY over XHTTP, port 443                            |
+| `vless-reality-grpc.json`   | VLESS + REALITY over gRPC, port 443                             |
+| `trojan-reality.json`       | Trojan + REALITY over raw TCP, port 443                         |
+| `vmess-ws.json`             | VMess over WebSocket without TLS, port 8080                     |
+| `multi-inbound.json`        | vision on 443, XHTTP on 8443, Trojan on 2053 and VMess-WS on 8080, with an `admin` user preset on the first and third |
+| `relay.json`                | no client inbounds: a base for a relay or exit server that connectors fill in, with a test socks on `127.0.0.1:10810` |
+
+Change `target`/`serverNames` to a TLS 1.3 site that is reachable from your
+server and not too popular (xray warns about well-known ones).
+
+The test suite installs every example and adds a user to each inbound. To also
+check them with a real xray binary, put `xray` in `PATH` and run
+`cargo test -p vpn-core -- --ignored`. `cargo test -p vpn-api -- --ignored`
+does the same for every example connector on every side.
+
+## sing-box
+
+`matswuuu-vpn sing-box install|add-user|remove-user` work like the xray
+commands, with a [sing-box](https://sing-box.sagernet.org/configuration/)
+server config as the settings file and the same placeholders.
+
+```sh
+matswuuu-vpn --ssh root@203.0.113.10 sing-box install --settings configs/sing-box/vless-reality-vision.json
+matswuuu-vpn --ssh root@203.0.113.10 sing-box add-user alice
+matswuuu-vpn --ssh root@203.0.113.10 sing-box add-user bob --inbound ss-2022 --output qr
+```
+
+| Flag            | Env                          | Default                     |
+|-----------------|------------------------------|-----------------------------|
+| `--config PATH` | `MATSWUUU_VPN_SINGBOX_CONFIG` | `/etc/sing-box/config.json` |
+| `--host HOST`   | `MATSWUUU_VPN_HOST`           | host part of `--ssh`        |
+
+`install` installs curl if needed, then sing-box with the official
+installer (`https://sing-box.app/install.sh`, which installs the distro
+package and its `sing-box` systemd unit). It writes the config, checks it with
+`sing-box check`, and enables and restarts `sing-box`. The packaged unit loads
+every `.json` file in `/etc/sing-box`, so keep other `.json` files out of that
+directory.
+
+`add-user` takes the same flags as xray's, except `--level`. Users are the
+`users` entries of an inbound and are identified by `name`. Per inbound type:
+
+| `type`        | User entry                         | Link          | Notes |
+|---------------|------------------------------------|---------------|-------|
+| `vless`       | `uuid`, `flow` (vision when possible) | `vless://` | vision needs no `transport` and TLS/REALITY |
+| `vmess`       | `uuid`                             | `vmess://`    | |
+| `trojan`      | `password`                         | `trojan://`   | |
+| `shadowsocks` | `password` (user key)              | `ss://`       | `2022-blake3-*` methods only; the client password is `<server key>:<user key>` |
+| `hysteria2`   | `password`                         | `hysteria2://`| needs `tls` with a certificate; salamander `obfs` is passed on |
+| `tuic`        | `uuid`, `password`                 | `tuic://`     | needs `tls` with a certificate |
+
+With REALITY, sing-box accepts one SNI, `tls.server_name`; `--sni` must match
+it. `--output client-config` prints a sing-box client config with a mixed
+(SOCKS + HTTP) proxy on `127.0.0.1:2080`.
+
+Unlike xray, a sing-box settings file may have no inbounds, e.g. when its
+input comes from a connector. sing-box has no XHTTP transport, so chain it to
+xray with vision, gRPC, WebSocket or HTTPUpgrade instead.
+
+On reinstall, users of an inbound are kept when its tag and `type` stay the
+same (for shadowsocks, also the `method`, since user keys are sized for it).
+
+As a connector end, sing-box gets a `socks` inbound / outbound or, for
+`interface`, a `tun` inbound and a `direct` outbound with `bind_interface`.
+The outbound side makes the connector the first outbound, which is only the
+default route when `route.final` is unset, so it refuses configs that set it.
+
+Examples in `configs/sing-box/` (no certificates or domain needed):
+
+| File                        | Inbounds                                                   |
+|-----------------------------|------------------------------------------------------------|
+| `vless-reality-vision.json` | VLESS + REALITY with `xtls-rprx-vision`, port 443          |
+| `vless-reality-grpc.json`   | VLESS + REALITY over gRPC, port 443                        |
+| `trojan-reality.json`       | Trojan + REALITY, port 443                                 |
+| `vmess-ws.json`             | VMess over WebSocket without TLS, port 8080                |
+| `shadowsocks-2022.json`     | Shadowsocks `2022-blake3-aes-128-gcm`, port 8388           |
+| `multi-inbound.json`        | all of the above on 443, 8443, 2053, 8080 and 8388, with an `admin` user on the first and third |
+| `split-ru-socks5.json`      | split tunneling on server A: socks5 in on 1080, Russian sites direct, the rest to server B over socks5 |
+| `socks5-exit.json`          | server B for the above: socks5 in on 10800, everything out directly |
+| `split-ru.json`             | the same split rules for use with connectors: socks5 on `127.0.0.1:1080`, the rest to whichever outbound a connector adds (see [the relay chain](#example-split-tunneling-through-a-relay-chain)) |
+| `socks5-to-vless-reality.json` | no inbounds (add one with a connector), everything out to an xray VLESS + REALITY vision server; fill the outbound from that server's `xray add-user --output json` |
+
+### Split tunneling (Russian sites direct, the rest through server B)
+
+`split-ru-socks5.json` goes on server A and `socks5-exit.json` on server B:
+
+```sh
+matswuuu-vpn --ssh root@203.0.113.20 sing-box install --settings configs/sing-box/socks5-exit.json
+matswuuu-vpn --ssh root@203.0.113.10 sing-box install --settings configs/sing-box/split-ru-socks5.json
+```
+
+Clients connect to A's socks5 proxy on port 1080 as user `admin`. The password
+is generated on the first install and kept on reinstall; read it from
+`/etc/sing-box/config.json` on A. A sends traffic **directly** when:
+
+- the destination is a private address,
+- the domain ends in `.ru`, `.su`, `.рф`, `.рус`, `.москва`, `.дети`,
+  `.moscow` or `.tatar`,
+- the domain is in [`geosite-category-ru`](https://github.com/SagerNet/sing-geosite)
+  (Russian sites on other TLDs, e.g. `vk.com`), or
+- the destination IP is in [`geoip-ru`](https://github.com/SagerNet/sing-geoip).
+
+Everything else goes to B (`route.final`), which sends it out directly. A
+downloads both rule sets from GitHub when it starts, and refreshes them later.
+
+Before installing, edit both files:
+
+- In A, set `server` of the `server-b` outbound to B's address.
+- Replace `REPLACE_WITH_SHARED_SECRET` with the same long random password in
+  both files. A placeholder would not work here, because each server would
+  generate a different value.
+
+The geoip rule only applies when a client sends an IP address. When a client
+sends a domain (socks5h, which most apps do), A routes by domain and does not
+resolve it, so DNS for foreign sites happens on B. socks5 is not encrypted:
+restrict B's port 10800 to A's address in B's firewall, and A's port 1080 to
+your clients. Because `route.final` is set, `connector install` refuses to add
+an outbound to A; the `server-b` outbound already does that job.
+
+`cargo test -p vpn-core -- --ignored` with `sing-box` in `PATH` runs
+`sing-box check` on every example (with a user in each inbound) and on the
+client config made for each user; `cargo test -p vpn-api -- --ignored` checks
+every example connector on sing-box too.
+
+## vpn-server (several people, one place)
+
+`vpn-server` (`crates/vpn-server`) is a daemon that manages VPN nodes for
+several people. It keeps:
+
+- **nodes**: machines it reaches over SSH (key or password; host keys are
+  pinned), or the machine it runs on;
+- the **protocols** installed on each node through it: xray, named xray
+  instances, sing-box;
+- the **protocol users** of each protocol (VPN users, with their client
+  configs);
+- its own **accounts**, which log in with an API key. Admins manage everything.
+  Other accounts can only use the nodes an admin gave them access to. On those
+  nodes they add their own **subscriptions**: protocol users that belong to the
+  account and are named after it.
+
+Each account has a **subscription URL** (`/sub/<token>`) that v2rayNG, Hiddify,
+Nekobox, Streisand and similar apps import. It returns the links of all the
+account's subscriptions, base64-encoded one per line, and client apps pick up
+changes when they refresh it.
+
+### Set it up
+
+The easiest way is the GUI: *Workspace → Create a new server* installs it on a
+machine over SSH (see [below](#gui-app-android-ios-windows-linux)). By hand, on
+a Linux machine with systemd, as root:
+
+```sh
+cargo build --release -p vpn-server --target x86_64-unknown-linux-musl   # a static binary
+install -m 755 target/x86_64-unknown-linux-musl/release/vpn-server /usr/local/bin/
+vpn-server init --host 203.0.113.10        # prints the admin key and the certificate fingerprint
+vpn-server serve                           # or as a systemd service, see below
+```
+
+```ini
+# /etc/systemd/system/vpn-server.service
+[Unit]
+Description=matswuuu-vpn server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/vpn-server --data-dir /var/lib/vpn-server serve
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+| Command                   | What it does |
+|---------------------------|--------------|
+| `vpn-server init`         | Creates the config, a self-signed certificate and the admin account, and prints the admin's key (shown once). Running it again keeps everything. `--new-admin-key` issues a new key for the admin, which is how you recover a lost key. |
+| `vpn-server serve`        | Runs the server. |
+| `vpn-server fingerprint`  | Prints the certificate fingerprint, to compare with the one the app shows. |
+
+`init` options: `--listen ADDR` (default `0.0.0.0:8443`), `--host NAME` (put
+in the certificate; repeatable), `--public-url URL`,
+`--subscription-listen ADDR`, `--admin NAME` (default `admin`), `--json`. All
+commands take `--data-dir DIR` (`VPN_SERVER_DATA_DIR`, default
+`/var/lib/vpn-server`). It holds:
+
+| File          | Contents |
+|---------------|----------|
+| `config.json` | `listen`, `tls`, `public_url`, `subscription_listen` |
+| `state.json`  | accounts (key hashes), nodes with their SSH credentials, protocols, protocol users. Mode 0600. |
+| `tls/`        | the self-signed certificate and its key |
+
+`tls` is `{"mode": "self-signed"}` (the default), `{"mode": "files", "cert":
+"...", "key": "..."}` for a certificate from a CA, or `{"mode": "none"}` behind
+a TLS-terminating reverse proxy on the same machine. The app trusts a
+self-signed certificate like an SSH host key: on the first connection it shows
+the fingerprint and asks.
+
+VPN apps refuse self-signed certificates when they fetch subscriptions. With
+the default TLS, set `subscription_listen` (e.g. `0.0.0.0:8080`) to serve
+`/sub/...`, and nothing else, over plain HTTP. Then set `public_url` to
+`http://<host>:8080` so the subscription URLs point there. Plain HTTP exposes
+the URL and links to anyone who can watch the traffic, so a CA certificate
+(`files`) is the better choice where you have a domain.
+
+Open the port in the firewall. The server runs as root because it also manages
+the machine it runs on. Changing `config.json` takes a restart. `init` may run
+while the server is up: the server picks up changes to `state.json`.
+
+### API
+
+JSON over HTTPS under `/api/v1`, with `Authorization: Bearer <key>`. The
+endpoints and who may call them are listed in `crates/vpn-server/src/api.rs`,
+which also holds the request and response types. Some behaviour to know about:
+
+- `POST /nodes/{id}/protocols` installs a backend on a node, or reinstalls it
+  (same backend, instance and config path). It works like `xray install`.
+- A node's first connection fails with `unknown_host_key`, which carries the
+  fingerprint. Trust it with `PUT /nodes/{id}/host-key`, then retry.
+- `POST /users` adds a protocol user. Non-admins can only add their own, on
+  nodes they may use. The user is named after their account and gets the default
+  options (the first user inbound); only the remark is theirs to choose.
+- Node errors shown to non-admins don't include the node's address or host key.
+- If an account loses access to a node, or is deleted, its subscriptions are
+  removed from the node first.
+- Forgetting a node or a protocol does not change the node. Its users keep
+  working until they are removed there.
+- `POST /connectors` chains two protocols of its nodes, like `matswuuu-vpn
+  connector install`: `{"type": "socks5", "settings": {...}, "a": {"node",
+  "protocol"}, "b": {"node", "protocol"}}`, with protocol ids from the nodes
+  and the settings of `configs/connectors`. B's side is applied first. When
+  the nodes differ, A reaches B at B's public address, or its host if B has
+  none. The server doesn't keep connectors: installing a protocol again drops
+  them, as on the command line.
+
+```sh
+curl --cacert /var/lib/vpn-server/tls/cert.pem https://localhost:8443/api/v1/me \
+  -H "Authorization: Bearer $KEY"
+```
+
+## GUI app (Android, iOS, Windows, Linux)
+
+`crates/vpn-app` is a [Slint](https://slint.dev) client of
+[vpn-server](#vpn-server-several-people-one-place). It needs a vpn-server, and
+the server is the only place where nodes, protocols, VPN users and accounts are
+stored. The app keeps only its logins. Through the server it offers what the
+CLI does: nodes, `install` (xray or sing-box, starting from any example in
+`configs/`), `add-user` (all options, with the share link, a QR code, the
+client `config.json` and the full JSON), `remove-user`, and `connector install`
+between nodes.
+
+### Workspace
+
+Nothing works until a vpn-server is open. The *Workspace* page offers:
+
+- **Log in to a server**: its URL (e.g. `https://203.0.113.10:8443`) and an API
+  key. Admins get *Nodes*, *Install*, *Users*, *Connectors* and *Accounts*.
+  *Accounts* creates accounts, chooses which nodes each may use, issues keys,
+  and shows or replaces subscription URLs. Other accounts get *Subscriptions*:
+  their subscription URL (with a QR code), and subscribing to or unsubscribing
+  from the protocols of their nodes.
+- **Create a new server**: sets up vpn-server on a Linux machine with systemd,
+  over the app's own SSH client ([russh](https://crates.io/crates/russh), so no
+  `ssh` binary is needed). You enter the host, port, user, and either a pasted
+  private key (OpenSSH or PEM, optionally with a passphrase) or a password. The
+  app uses them for this setup only and doesn't save them. It asks you to
+  confirm the machine's host key fingerprint on the first connection. The app
+  downloads the binary from an `https://` URL, where `{arch}` becomes the
+  machine's `uname -m`, or uploads a file from this device. Then it installs
+  the systemd service, runs `vpn-server init`, logs in as the admin, and
+  optionally adds the machine as the first node. Its certificate is read over
+  SSH, so the app doesn't ask about it. Running it again on the same machine
+  updates the binary, keeps the data and issues a new admin key.
+
+Logins are saved, and the last one opens on start. *Log out* closes it and
+keeps the login. The app only sends API keys over `https://` (plain `http://`
+only to `localhost`).
+
+Nodes are added on the *Nodes* page with the SSH key or password the
+*vpn-server* uses to reach them. Node secrets go to the server and never come
+back: when you edit a node, empty fields keep the stored ones. The first time
+the server connects to a node, the app shows the node's host key fingerprint
+and asks whether to trust it. The server then keeps the trusted key, and
+*Forget host key* in the node's settings removes it.
+
+The app keeps its logins (with their API keys, in plain text) and the trusted
+server certificates in `state.json`. On Unix the file is created mode 0600.
+Older versions also kept SSH servers and their users there. Those are ignored,
+and the next save removes them; add the machines as nodes of a vpn-server
+instead. The file lives in:
+
+| Platform | Directory                                                          |
+|----------|--------------------------------------------------------------------|
+| Linux    | `$XDG_DATA_HOME/matswuuu-vpn` (default `~/.local/share/matswuuu-vpn`) |
+| Windows  | `%APPDATA%\matswuuu-vpn`                                            |
+| Android  | the app's internal storage                                         |
+| iOS      | the app container's `Library/Application Support/matswuuu-vpn`      |
+
+### Desktop (Linux, Windows)
+
+```sh
+cargo run --release -p vpn-app            # binary: target/release/matswuuu-vpn-app
+```
+
+On Linux, Slint needs the fontconfig, freetype, xkbcommon, Wayland/X11 and
+OpenGL development packages. Release builds on Windows have no console window.
+
+### Android
+
+Install the Android SDK and an NDK (r25 or newer), set `ANDROID_HOME` and
+`ANDROID_NDK_ROOT`, and add the Rust targets you need
+(`rustup target add aarch64-linux-android x86_64-linux-android`). Then use
+[cargo-apk2](https://crates.io/crates/cargo-apk2) (or `cargo-apk`), which takes
+the manifest from `[package.metadata.android]` in `crates/vpn-app/Cargo.toml`:
+
+```sh
+cargo install cargo-apk2
+cd crates/vpn-app
+cargo apk2 run --lib --target aarch64-linux-android            # on a connected device
+cargo apk2 build --lib --target aarch64-linux-android --release
+```
+
+Or use the scripts, which find the SDK (default `~/Android/Sdk`) and the newest
+NDK r25+ themselves:
+
+```sh
+scripts/build-apk.sh      # release APK for aarch64; --debug, --target, --all-targets
+scripts/install-apk.sh    # install on the first adb device and start it; --debug, --no-launch
+```
+
+`build-apk.sh` signs release builds with `CARGO_APK_RELEASE_KEYSTORE` and
+`CARGO_APK_RELEASE_KEYSTORE_PASSWORD`, by default
+`~/.android/matswuuu-vpn-release.jks` with its password in
+`~/.android/matswuuu-vpn-release.pass`. Keep that keystore: Android refuses
+updates signed with a different key. On systems without `/bin/bash` (NixOS),
+cargo-apk2 can't run the SDK's `apksigner`, so the script signs the APK itself.
+
+The app needs Android 8.0 (API 26) or newer.
+
+### iOS
+
+This needs macOS, Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and
+the targets from `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`:
+
+```sh
+cd crates/vpn-app/ios
+xcodegen                     # creates "matswuuu-vpn.xcodeproj"
+open "matswuuu-vpn.xcodeproj" # set your signing team, then build and run
+```
+
+Xcode builds the Rust binary through `build-with-cargo.sh`. On iOS the app uses
+the Skia renderer.
+
+### Tests
+
+`cargo test -p vpn-app` covers the saved logins, the pages filled from a
+vpn-server, the node editor and the bundled examples. It also runs the vpn-server client against
+a real `vpn-server` on localhost: certificate pinning, keys and permissions.
+`cargo test -p vpn-server` tests the API end to end with faked nodes.
+`cargo test -p vpn-core --features russh -- --ignored`, with OpenSSH's `sshd`
+and `ssh-keygen` in `PATH`, also starts a throwaway `sshd` as the current user.
+It then tests the in-process SSH client against it: host-key checks, command
+quoting, exit codes, large stdin, and the remote file operations.
+
+## Troubleshooting
+
+- **`ssh user@host failed (code 255)`**: SSH itself failed (unreachable host,
+  rejected key, unknown host key). Run `ssh user@host` by hand once to check
+  access and accept the host key.
+- **`sudo: a password is required`**: `--sudo` uses `sudo -n`. Log in as root
+  or set up passwordless sudo for the SSH user.
+- **`no server host configured`**: pass `--host`. This happens when running
+  locally or when `--ssh` is an alias rather than an IP or domain.
+- **`xray run -test failed`**: xray rejected the settings file. The live
+  config was left untouched, and the error shows xray's message.
+- **`backend xray is not installed`**: run `xray install` first (likewise
+  `sing-box install`).
+- **`sing-box check failed`**: sing-box rejected the config; the live one was
+  left untouched. sing-box rejects unknown fields, so check field names.
+- **Clients connect but get no traffic**: check that the inbound port is open
+  in the server's firewall or your cloud provider's security group.
+
+## Project layout
+
+| Crate              | Role                                                                         |
+|--------------------|------------------------------------------------------------------------------|
+| `crates/vpn-core`  | backends (`VpnBackend` trait, Xray, sing-box), local and SSH command runners, and the in-process SSH client (`russh` feature) |
+| `crates/vpn-api`   | `VpnManager` facade plus serializable request and response types for clients |
+| `crates/vpn-cli`   | the `matswuuu-vpn` binary                                                     |
+| `crates/vpn-server`| the `vpn-server` daemon; without default features, just its API types       |
+| `crates/vpn-app`   | the Slint GUI for Android, iOS, Windows and Linux                            |
+
+Run the tests with `cargo test --workspace`.

@@ -1,0 +1,34 @@
+# XcodeGen description of the iOS app. On macOS: `cd crates/vpn-app/ios && xcodegen`,
+# then open "matswuuu-vpn.xcodeproj" in Xcode and set your signing team.
+name: matswuuu-vpn
+options:
+  bundleIdPrefix: dev.matswuuu
+settings:
+  ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  MatswuuuVpn:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: matswuuu-vpn
+        CADisableMinimumFrameDurationOnPhone: true
+        # Servers on the local network (e.g. 192.168.x.x) need this prompt.
+        NSLocalNetworkUsageDescription: Connects over SSH to servers you add.
+        UILaunchScreen:
+          - ImageRespectSafeAreaInsets: false
+        # UIKit scene life cycle with Slint's scene delegate (required from iOS 27).
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Slint
+                UISceneDelegateClassName: SlintWindowSceneDelegate
+    sources: []
+    postCompileScripts:
+      - script: ./build-with-cargo.sh matswuuu-vpn-app
+        name: Build with cargo
+        outputFileLists:
+          $TARGET_BUILD_DIR/$EXECUTABLE_PATH

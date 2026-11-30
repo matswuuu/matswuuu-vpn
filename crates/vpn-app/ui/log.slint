@@ -1,0 +1,34 @@
+import { Button, Palette } from "std-widgets.slint";
+import { AppState, Actions } from "globals.slint";
+import { Card, Hint, Page } from "common.slint";
+
+export component LogPage inherits Page {
+    title: "Activity";
+    HorizontalLayout {
+        alignment: start;
+        Button {
+            text: "Clear";
+            enabled: AppState.log.length > 0;
+            clicked => {
+                Actions.clear-log();
+            }
+        }
+    }
+
+    if AppState.log.length == 0: Hint {
+        text: "Results and errors of operations show up here.";
+    }
+    for entry in AppState.log: Card {
+        highlighted: entry.error;
+        Hint {
+            text: entry.time;
+        }
+
+        Text {
+            text: entry.text;
+            wrap: word-wrap;
+            color: entry.error ? #d13438 : Palette.foreground;
+            font-family: "monospace";
+        }
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "vpn-api"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# Re-exports the in-process SSH client as `runner::ssh_client`.
+russh = ["vpn-core/russh"]
+
+[dependencies]
+vpn-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+vpn-core = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

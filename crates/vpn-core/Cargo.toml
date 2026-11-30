@@ -1,0 +1,25 @@
+[package]
+name = "vpn-core"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# Exposes `test_support::FakeRunner` to other crates' tests.
+test-support = []
+# In-process SSH client (`ssh_client`), for front ends without an `ssh` binary.
+russh = ["dep:russh"]
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process", "macros", "rt-multi-thread", "io-util", "sync", "time"] }
+uuid.workspace = true
+x25519-dalek.workspace = true
+russh = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

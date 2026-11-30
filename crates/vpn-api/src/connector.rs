@@ -1,0 +1,398 @@
+//! Connector settings files: what `matswuuu-vpn connector install` reads, turned into a
+//! [`Connector`] between server A (sends traffic on) and server B (receives it).
+
+use serde::{Deserialize, Serialize};
+use vpn_core::backend::template::{
+    resolve_placeholder, RANDOM_PASSWORD, RANDOM_PATH, RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID,
+    RANDOM_UUID,
+};
+use vpn_core::backend::{Connector, LinuxInterface, Socks5, Socks5Auth, VlessKcp, VlessReality};
+
+use crate::{ApiError, BackendError};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectorType {
+    Socks5,
+    Interface,
+    Vless,
+    #[serde(rename = "vless-kcp")]
+    VlessKcp,
+}
+
+/// Where B is as seen from A.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Link {
+    /// A and B are the same server.
+    SameServer,
+    /// B is another server; `b_host` is its address, when known.
+    Remote { b_host: Option<String> },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A socks5 inbound on B and a socks5 outbound on A that connects to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Socks5ConnectorSettings {
+    pub id: String,
+    pub port: u16,
+    /// Where B listens. Defaults to `127.0.0.1` on one server and `0.0.0.0` across servers.
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Address A connects to. Defaults to `127.0.0.1` on one server, otherwise B's host.
+    #[serde(default)]
+    pub address: Option<String>,
+    /// `user` and `pass` may be placeholders such as `{{RANDOM_PASSWORD}}`; both sides get the
+    /// same generated value.
+    #[serde(default)]
+    pub auth: Option<Socks5Auth>,
+    #[serde(default = "default_true")]
+    pub udp: bool,
+}
+
+/// A `inbound` interface on B and an `outbound` interface on A.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterfaceConnectorSettings {
+    pub id: String,
+    pub inbound: LinuxInterface,
+    pub outbound: LinuxInterface,
+}
+
+fn random_path() -> String {
+    RANDOM_PATH.into()
+}
+fn random_uuid() -> String {
+    RANDOM_UUID.into()
+}
+fn random_private_key() -> String {
+    RANDOM_REALITY_PRIVATE_KEY.into()
+}
+fn random_short_id() -> String {
+    RANDOM_SHORT_ID.into()
+}
+fn random_password() -> String {
+    RANDOM_PASSWORD.into()
+}
+fn chrome() -> String {
+    "chrome".into()
+}
+
+/// A VLESS + REALITY + XHTTP inbound on B and the matching outbound on A. The secrets default
+/// to placeholders, generated once per install so both sides match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VlessConnectorSettings {
+    pub id: String,
+    /// Port B listens on (and A connects to).
+    pub port: u16,
+    /// SNI A sends; B's REALITY borrows the handshake of `target`, which must serve this name.
+    pub server_name: String,
+    /// Defaults to `<server_name>:443`.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Where B listens. Defaults to `127.0.0.1` on one server and `0.0.0.0` across servers.
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Address A connects to. Defaults to `127.0.0.1` on one server, otherwise B's host.
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default = "random_path")]
+    pub path: String,
+    #[serde(default = "random_uuid")]
+    pub uuid: String,
+    #[serde(default = "random_private_key")]
+    pub private_key: String,
+    #[serde(default = "random_short_id")]
+    pub short_id: String,
+    #[serde(default = "chrome")]
+    pub fingerprint: String,
+}
+
+/// A VLESS inbound on B over mKCP (UDP) and the matching outbound on A, for paths that stall
+/// TCP connections. The secrets default to placeholders, generated once per install so both
+/// sides match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VlessKcpConnectorSettings {
+    pub id: String,
+    /// UDP port B listens on (and A connects to).
+    pub port: u16,
+    /// Where B listens. Defaults to `127.0.0.1` on one server and `0.0.0.0` across servers.
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Address A connects to. Defaults to `127.0.0.1` on one server, otherwise B's host.
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default = "random_uuid")]
+    pub uuid: String,
+    /// x25519 key of B's VLESS Encryption.
+    #[serde(default = "random_private_key")]
+    pub private_key: String,
+    /// mKCP packet key.
+    #[serde(default = "random_password")]
+    pub password: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ConnectorSettings {
+    Socks5(Socks5ConnectorSettings),
+    Interface(InterfaceConnectorSettings),
+    Vless(VlessConnectorSettings),
+    #[serde(rename = "vless-kcp")]
+    VlessKcp(VlessKcpConnectorSettings),
+}
+
+/// B's listen address and A's connect address for `link`, unless set explicitly.
+fn endpoints(
+    kind: &str,
+    listen: &Option<String>,
+    address: &Option<String>,
+    link: &Link,
+) -> Result<(String, String), ApiError> {
+    let same = *link == Link::SameServer;
+    let listen = listen
+        .clone()
+        .unwrap_or_else(|| if same { "127.0.0.1" } else { "0.0.0.0" }.into());
+    let address = match (address, link) {
+        (Some(address), _) => address.clone(),
+        (None, Link::SameServer) => "127.0.0.1".into(),
+        (None, Link::Remote { b_host: Some(host) }) => host.clone(),
+        (None, Link::Remote { b_host: None }) => {
+            return Err(ApiError::Backend(BackendError::Config(format!(
+                "{kind} connector: B's host is unknown; set \"address\""
+            ))))
+        }
+    };
+    Ok((listen, address))
+}
+
+impl ConnectorSettings {
+    /// Settings file of the given type (without a `type` field).
+    pub fn from_json(kind: ConnectorType, bytes: &[u8]) -> Result<Self, ApiError> {
+        let err = |e: serde_json::Error| {
+            ApiError::Backend(BackendError::Config(format!("connector settings: {e}")))
+        };
+        Ok(match kind {
+            ConnectorType::Socks5 => Self::Socks5(serde_json::from_slice(bytes).map_err(err)?),
+            ConnectorType::Interface => {
+                Self::Interface(serde_json::from_slice(bytes).map_err(err)?)
+            }
+            ConnectorType::Vless => Self::Vless(serde_json::from_slice(bytes).map_err(err)?),
+            ConnectorType::VlessKcp => Self::VlessKcp(serde_json::from_slice(bytes).map_err(err)?),
+        })
+    }
+
+    pub fn kind(&self) -> ConnectorType {
+        match self {
+            Self::Socks5(_) => ConnectorType::Socks5,
+            Self::Interface(_) => ConnectorType::Interface,
+            Self::Vless(_) => ConnectorType::Vless,
+            Self::VlessKcp(_) => ConnectorType::VlessKcp,
+        }
+    }
+
+    pub fn build(&self, link: &Link) -> Result<Connector, ApiError> {
+        let connector = match self {
+            Self::Socks5(s) => {
+                let (listen, address) = endpoints("socks5", &s.listen, &s.address, link)?;
+                let auth = s
+                    .auth
+                    .as_ref()
+                    .map(|a| {
+                        Ok::<_, BackendError>(Socks5Auth {
+                            user: resolve_placeholder(&a.user)?,
+                            pass: resolve_placeholder(&a.pass)?,
+                        })
+                    })
+                    .transpose()?;
+                let side = |address: String| Socks5 {
+                    address,
+                    port: s.port,
+                    auth: auth.clone(),
+                    udp: s.udp,
+                };
+                Connector::new(s.id.clone(), side(listen), side(address))
+            }
+            Self::Interface(s) => {
+                Connector::new(s.id.clone(), s.inbound.clone(), s.outbound.clone())
+            }
+            Self::Vless(s) => {
+                let (listen, address) = endpoints("vless", &s.listen, &s.address, link)?;
+                let template = VlessReality {
+                    address: String::new(),
+                    port: s.port,
+                    uuid: resolve_placeholder(&s.uuid)?,
+                    path: resolve_placeholder(&s.path)?,
+                    target: s
+                        .target
+                        .clone()
+                        .unwrap_or_else(|| format!("{}:443", s.server_name)),
+                    server_name: s.server_name.clone(),
+                    private_key: resolve_placeholder(&s.private_key)?,
+                    short_id: resolve_placeholder(&s.short_id)?,
+                    fingerprint: s.fingerprint.clone(),
+                };
+                let side = |address: String| VlessReality {
+                    address,
+                    ..template.clone()
+                };
+                Connector::new(s.id.clone(), side(listen), side(address))
+            }
+            Self::VlessKcp(s) => {
+                let (listen, address) = endpoints("vless-kcp", &s.listen, &s.address, link)?;
+                let template = VlessKcp {
+                    address: String::new(),
+                    port: s.port,
+                    uuid: resolve_placeholder(&s.uuid)?,
+                    private_key: resolve_placeholder(&s.private_key)?,
+                    password: resolve_placeholder(&s.password)?,
+                };
+                let side = |address: String| VlessKcp {
+                    address,
+                    ..template.clone()
+                };
+                Connector::new(s.id.clone(), side(listen), side(address))
+            }
+        };
+        connector.validate()?;
+        Ok(connector)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use vpn_core::backend::Bound;
+
+    use super::*;
+
+    fn socks(bound: &dyn Bound) -> &Socks5 {
+        bound.as_any().downcast_ref().unwrap()
+    }
+
+    fn socks_settings(v: serde_json::Value) -> ConnectorSettings {
+        ConnectorSettings::from_json(ConnectorType::Socks5, v.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn socks5_defaults_depend_on_link() {
+        let settings = socks_settings(json!({ "id": "ab", "port": 1080 }));
+        let remote = settings
+            .build(&Link::Remote {
+                b_host: Some("203.0.113.20".into()),
+            })
+            .unwrap();
+        assert_eq!(socks(remote.inbound.as_ref()).address, "0.0.0.0");
+        assert_eq!(socks(remote.outbound.as_ref()).address, "203.0.113.20");
+
+        let local = settings.build(&Link::SameServer).unwrap();
+        assert_eq!(socks(local.inbound.as_ref()).address, "127.0.0.1");
+        assert_eq!(socks(local.outbound.as_ref()).address, "127.0.0.1");
+
+        assert!(settings.build(&Link::Remote { b_host: None }).is_err());
+    }
+
+    #[test]
+    fn socks5_auth_placeholders_match_on_both_sides() {
+        let settings = socks_settings(json!({
+            "id": "ab",
+            "port": 1080,
+            "address": "b.example.com",
+            "auth": { "user": "chain", "pass": "{{RANDOM_PASSWORD}}" }
+        }));
+        let c = settings.build(&Link::Remote { b_host: None }).unwrap();
+        let (inb, out) = (socks(c.inbound.as_ref()), socks(c.outbound.as_ref()));
+        assert_eq!(out.address, "b.example.com");
+        let auth = inb.auth.as_ref().unwrap();
+        assert_eq!(auth.user, "chain");
+        assert_eq!(auth.pass.len(), 32);
+        assert_eq!(inb.auth, out.auth);
+    }
+
+    #[test]
+    fn from_json_rejects_unknown_fields_and_wrong_type() {
+        let bytes = json!({ "id": "ab", "port": 1080, "prot": 1 }).to_string();
+        assert!(ConnectorSettings::from_json(ConnectorType::Socks5, bytes.as_bytes()).is_err());
+        let bytes = json!({ "id": "ab", "port": 1080 }).to_string();
+        assert!(ConnectorSettings::from_json(ConnectorType::Interface, bytes.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn vless_defaults_generate_shared_secrets() {
+        let settings = ConnectorSettings::from_json(
+            ConnectorType::Vless,
+            json!({ "id": "ab", "port": 8443, "server_name": "dl.google.com" })
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let c = settings
+            .build(&Link::Remote {
+                b_host: Some("203.0.113.20".into()),
+            })
+            .unwrap();
+        let vless = |b: &dyn Bound| b.as_any().downcast_ref::<VlessReality>().unwrap().clone();
+        let (inb, out) = (vless(c.inbound.as_ref()), vless(c.outbound.as_ref()));
+        assert_eq!(inb.address, "0.0.0.0");
+        assert_eq!(out.address, "203.0.113.20");
+        assert_eq!(out.target, "dl.google.com:443");
+        assert_eq!(
+            inb,
+            VlessReality {
+                address: "0.0.0.0".into(),
+                ..out.clone()
+            }
+        );
+        assert!(!format!("{out:?}").contains("{{"));
+
+        // Each build generates fresh secrets.
+        let again = settings.build(&Link::SameServer).unwrap();
+        assert_ne!(vless(again.outbound.as_ref()).uuid, out.uuid);
+        assert_eq!(vless(again.outbound.as_ref()).address, "127.0.0.1");
+    }
+
+    #[test]
+    fn vless_kcp_defaults_generate_shared_secrets() {
+        let settings = ConnectorSettings::from_json(
+            ConnectorType::VlessKcp,
+            json!({ "id": "ab", "port": 8444 }).to_string().as_bytes(),
+        )
+        .unwrap();
+        let c = settings
+            .build(&Link::Remote {
+                b_host: Some("203.0.113.20".into()),
+            })
+            .unwrap();
+        let kcp = |b: &dyn Bound| b.as_any().downcast_ref::<VlessKcp>().unwrap().clone();
+        let (inb, out) = (kcp(c.inbound.as_ref()), kcp(c.outbound.as_ref()));
+        assert_eq!(inb.address, "0.0.0.0");
+        assert_eq!(out.address, "203.0.113.20");
+        assert_eq!(
+            inb,
+            VlessKcp {
+                address: "0.0.0.0".into(),
+                ..out.clone()
+            }
+        );
+        assert!(!format!("{out:?}").contains("{{"));
+
+        // REALITY fields belong to the vless type.
+        let bytes = json!({ "id": "ab", "port": 8444, "server_name": "dl.google.com" });
+        assert!(ConnectorSettings::from_json(
+            ConnectorType::VlessKcp,
+            bytes.to_string().as_bytes()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn build_validates() {
+        let settings = socks_settings(json!({ "id": "a b", "port": 1080 }));
+        assert!(settings.build(&Link::SameServer).is_err());
+    }
+}

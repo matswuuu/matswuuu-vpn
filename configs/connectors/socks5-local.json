@@ -1,0 +1,5 @@
+{
+  "id": "local-hop",
+  "port": 10801,
+  "udp": true
+}

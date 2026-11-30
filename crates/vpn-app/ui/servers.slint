@@ -1,0 +1,85 @@
+import { Button, Palette } from "std-widgets.slint";
+import { AppState, Actions } from "globals.slint";
+import { Card, Hint, Page } from "common.slint";
+
+export component ServersPage inherits Page {
+    title: "Nodes";
+    Hint {
+        text: "VPN nodes of " + AppState.workspace-name + ", reached by the vpn-server over SSH. Tap a node to make it the target of the Install and Users pages.";
+    }
+
+    HorizontalLayout {
+        alignment: start;
+        Button {
+            text: "Add node";
+            primary: true;
+            clicked => {
+                Actions.new-server();
+            }
+        }
+    }
+
+    if AppState.servers.length == 0: Card {
+        Text {
+            text: "No nodes yet. Add one with its address and an SSH key or password; the vpn-server connects to it.";
+            wrap: word-wrap;
+            color: Palette.foreground;
+        }
+    }
+
+    for server[i] in AppState.servers: Card {
+        highlighted: i == AppState.current-server;
+        TouchArea {
+            clicked => {
+                Actions.select-server(i);
+            }
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: server.name + (i == AppState.current-server ? "  (selected)" : "");
+                    font-size: 1.05rem;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                    overflow: elide;
+                }
+
+                Hint {
+                    text: server.subtitle;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button {
+                text: "Use";
+                enabled: i != AppState.current-server;
+                clicked => {
+                    Actions.select-server(i);
+                }
+            }
+
+            Button {
+                text: "Check";
+                clicked => {
+                    Actions.check-server(i);
+                }
+            }
+
+            Button {
+                text: "Edit";
+                clicked => {
+                    Actions.edit-server(i);
+                }
+            }
+
+            Button {
+                text: "Delete";
+                clicked => {
+                    Actions.delete-server(i);
+                }
+            }
+        }
+    }
+}

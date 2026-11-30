@@ -1,0 +1,316 @@
+# Builds vpn-server and the matswuuu-vpn-app GUI for every platform and publishes them as a
+# GitHub release for a git tag.
+#
+# Runs on pushing a tag `v*`, or by hand (Actions → Release → Run workflow) for an existing tag.
+#
+# Optional repository secrets:
+#   ANDROID_KEYSTORE_BASE64    release keystore (`base64 -w0 matswuuu-vpn-release.jks`)
+#   ANDROID_KEYSTORE_PASSWORD  its password
+# Without them the APK is signed with a throwaway key, and Android won't install it as an
+# update over a build signed with your real key.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and release (e.g. v0.1.0)"
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - name: Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev \
+            libfreetype-dev libxkbcommon-dev libwayland-dev libgl-dev libudev-dev \
+            libinput-dev libgbm-dev libdrm-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p vpn-core -p vpn-api -p vpn-server -p vpn-app
+
+  server:
+    name: vpn-server (${{ matrix.target }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, arch: aarch64 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked -p vpn-server --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          name="vpn-server-$TAG-${{ matrix.arch }}-linux-musl"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/vpn-server" README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  linux:
+    name: App (Linux ${{ matrix.arch }})
+    needs: test
+    # 22.04: an older glibc, so the binary runs on more distributions.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, arch: x86_64 }
+          - { os: ubuntu-22.04-arm, arch: aarch64 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev \
+            libfreetype-dev libxkbcommon-dev libwayland-dev libgl-dev libudev-dev \
+            libinput-dev libgbm-dev libdrm-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p vpn-app --bin matswuuu-vpn-app
+      - name: Package
+        run: |
+          name="matswuuu-vpn-app-$TAG-${{ matrix.arch }}-linux"
+          mkdir -p "dist/$name"
+          cp target/release/matswuuu-vpn-app README.md "dist/$name/"
+          cat > "dist/$name/matswuuu-vpn.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=matswuuu-vpn
+          Exec=matswuuu-vpn-app
+          Categories=Network;Utility;
+          Terminal=false
+          EOF
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: App (Windows x86_64)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p vpn-app --bin matswuuu-vpn-app
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "matswuuu-vpn-app-$env:TAG-x86_64-windows"
+          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+          Copy-Item target/release/matswuuu-vpn-app.exe, README.md "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-windows-x86_64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  macos:
+    name: App (macOS universal)
+    needs: test
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p vpn-app --bin matswuuu-vpn-app --target "$target"
+          done
+      - name: Package (unsigned .app)
+        run: |
+          version="${TAG#v}"
+          app="dist/matswuuu-vpn.app"
+          mkdir -p "$app/Contents/MacOS"
+          lipo -create -output "$app/Contents/MacOS/matswuuu-vpn-app" \
+            target/aarch64-apple-darwin/release/matswuuu-vpn-app \
+            target/x86_64-apple-darwin/release/matswuuu-vpn-app
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>matswuuu-vpn</string>
+            <key>CFBundleDisplayName</key><string>matswuuu-vpn</string>
+            <key>CFBundleIdentifier</key><string>dev.matswuuu.vpn</string>
+            <key>CFBundleExecutable</key><string>matswuuu-vpn-app</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$version</string>
+            <key>CFBundleVersion</key><string>$version</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          # Ad-hoc signature: required to launch on Apple silicon.
+          codesign --force --deep --sign - "$app"
+          ditto -c -k --keepParent "$app" "dist/matswuuu-vpn-app-$TAG-macos-universal.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-macos-universal
+          path: dist/*.zip
+          if-no-files-found: error
+
+  android:
+    name: App (Android)
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-apk2
+        run: cargo install --locked cargo-apk2
+      - name: Release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          keystore="$RUNNER_TEMP/release.jks"
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+            base64 -d <<<"$KEYSTORE_BASE64" > "$keystore"
+            password="$KEYSTORE_PASSWORD"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set: signing the APK with a throwaway key"
+            password="$(openssl rand -hex 16)"
+            keytool -genkeypair -keystore "$keystore" -storetype PKCS12 -storepass "$password" \
+              -alias matswuuu-vpn -keyalg RSA -keysize 4096 -validity 10000 -dname 'CN=matswuuu-vpn'
+          fi
+          echo "::add-mask::$password"
+          echo "CARGO_APK_RELEASE_KEYSTORE=$keystore" >> "$GITHUB_ENV"
+          echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=$password" >> "$GITHUB_ENV"
+      - name: Build APK
+        run: |
+          scripts/build-apk.sh --all-targets | tee "$RUNNER_TEMP/build.log"
+          apk="$(sed -n 's/^APK: //p' "$RUNNER_TEMP/build.log" | tail -1)"
+          [[ -f "$apk" ]] || apk="crates/vpn-app/$apk"   # the script runs cargo from there
+          [[ -f "$apk" ]] || { echo "APK not found" >&2; exit 1; }
+          mkdir -p dist
+          cp "$apk" "dist/matswuuu-vpn-app-$TAG-android.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-android
+          path: dist/*.apk
+          if-no-files-found: error
+
+  ios:
+    name: App (iOS, unsigned)
+    needs: test
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      # Xcode keeps cargo's target dir under DerivedSources; this still caches the registry.
+      - uses: Swatinem/rust-cache@v2
+      - run: brew install xcodegen
+      - name: Build
+        working-directory: crates/vpn-app/ios
+        run: |
+          xcodegen
+          xcodebuild -project "matswuuu-vpn.xcodeproj" -target MatswuuuVpn \
+            -configuration Release -sdk iphoneos ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="${TAG#v}" CURRENT_PROJECT_VERSION="${TAG#v}" \
+            build
+      - name: Package (unsigned .ipa)
+        run: |
+          app="$(find crates/vpn-app/ios/build -maxdepth 3 -type d -path '*Release-iphoneos/*.app' | head -1)"
+          [[ -d "$app" ]] || { echo "app bundle not found" >&2; exit 1; }
+          mkdir -p dist/ipa/Payload
+          cp -R "$app" dist/ipa/Payload/
+          (cd dist/ipa && zip -qr "../matswuuu-vpn-app-$TAG-ios-unsigned.ipa" Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-ios
+          path: dist/*.ipa
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [server, linux, windows, macos, android, ios]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          flags=()
+          [[ "$TAG" == *-* ]] && flags+=(--prerelease)   # e.g. v1.0.0-rc.1
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes "${flags[@]}"
+          fi

@@ -1,0 +1,695 @@
+//! Client for `vpn-server`'s HTTP API.
+//!
+//! The server usually has a self-signed certificate, so it is trusted like an SSH host key:
+//! the first connection reports the certificate's fingerprint, and once the user trusts it,
+//! only that certificate is accepted. Certificates from a public CA are accepted as is.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD_NO_PAD;
+use base64::Engine;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use vpn_server::api::{
+    codes, Account, AccountSpec, CheckResult, ConnectorResult, ConnectorSpec, ErrorBody, HostKey,
+    InstallSpec, Me, NewAccount, NewKey, NewProtocolUser, Node, NodeProtocol, NodeSpec,
+    ProtocolUser, RemoveByName, API_PREFIX,
+};
+
+use crate::ops::OpError;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Installs run the backend's installer on the node, which can take minutes.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Where a server is: `http(s)://host[:port][/prefix]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerUrl {
+    pub https: bool,
+    pub host: String,
+    pub port: u16,
+    /// Path prefix without a trailing `/`, e.g. behind a reverse proxy.
+    pub prefix: String,
+}
+
+impl ServerUrl {
+    /// Parse a URL; without a scheme it is `https://`, without a port the scheme's default.
+    pub fn parse(url: &str) -> Result<Self, String> {
+        let url = url.trim();
+        let (https, rest) = match url.split_once("://") {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (true, rest),
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (false, rest),
+            Some((scheme, _)) => return Err(format!("unsupported URL scheme {scheme:?}")),
+            None => (true, url),
+        };
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let default_port = if https { 443 } else { 80 };
+        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+            let (host, after) = v6
+                .split_once(']')
+                .ok_or_else(|| "unclosed [ in the URL".to_string())?;
+            let port = match after.strip_prefix(':') {
+                Some(p) => Some(p),
+                None if after.is_empty() => None,
+                None => return Err("unexpected text after ] in the URL".into()),
+            };
+            (host.to_string(), port)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((host, port)) => (host.to_string(), Some(port)),
+                None => (authority.to_string(), None),
+            }
+        };
+        let port = match port {
+            Some(p) => p
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(|| format!("invalid port {p:?}"))?,
+            None => default_port,
+        };
+        if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c == '@') {
+            return Err("the URL needs a host, e.g. https://203.0.113.10:8443".into());
+        }
+        Ok(Self {
+            https,
+            host,
+            port,
+            prefix: path.trim_end_matches('/').to_string(),
+        })
+    }
+
+    /// `host:port`: trusted certificates are stored under it.
+    pub fn endpoint(&self) -> String {
+        vpn_api::runner::ssh_client::endpoint(&self.host, self.port)
+    }
+
+    /// Normalized URL, without a trailing `/`.
+    pub fn base(&self) -> String {
+        let scheme = if self.https { "https" } else { "http" };
+        format!("{scheme}://{}{}", self.endpoint(), self.prefix)
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Fingerprint of a certificate, as `vpn-server fingerprint` prints it.
+pub fn fingerprint(der: &[u8]) -> String {
+    format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(der)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteError {
+    UnknownCert {
+        endpoint: String,
+        fingerprint: String,
+    },
+    CertChanged {
+        endpoint: String,
+        expected: String,
+        actual: String,
+    },
+    Api {
+        status: u16,
+        body: ErrorBody,
+    },
+    Other(String),
+}
+
+impl std::fmt::Display for RemoteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownCert {
+                endpoint,
+                fingerprint,
+            } => write!(f, "{endpoint}: unknown certificate {fingerprint}"),
+            Self::CertChanged {
+                endpoint,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "{endpoint}: CERTIFICATE CHANGED (trusted {expected}, server sent {actual}). \
+                 This can mean someone is intercepting the connection. If the server got a new \
+                 certificate, remove the connection on the Workspace page and log in again."
+            ),
+            Self::Api { status, body } if *status == 401 => {
+                write!(f, "the server rejected the key: {}", body.message)
+            }
+            Self::Api { body, .. } => f.write_str(&body.message),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<RemoteError> for OpError {
+    fn from(e: RemoteError) -> Self {
+        match e {
+            RemoteError::UnknownCert {
+                endpoint,
+                fingerprint,
+            } => OpError::UnknownCert {
+                endpoint,
+                fingerprint,
+            },
+            RemoteError::Api { body, .. } if body.error == codes::UNKNOWN_HOST_KEY => {
+                match (body.node, body.endpoint, body.fingerprint) {
+                    (Some(node), Some(endpoint), Some(fingerprint)) => OpError::NodeHostKey {
+                        node,
+                        endpoint,
+                        fingerprint,
+                    },
+                    _ => OpError::Failed(body.message),
+                }
+            }
+            other => OpError::Failed(other.to_string()),
+        }
+    }
+}
+
+/// Accepts certificates from public CAs, and otherwise only the pinned one. Remembers what
+/// the server sent so a rejection can be explained.
+#[derive(Debug)]
+struct Verifier {
+    webpki: Arc<WebPkiServerVerifier>,
+    provider: Arc<CryptoProvider>,
+    pin: Option<String>,
+    seen: Arc<Mutex<Option<String>>>,
+}
+
+impl ServerCertVerifier for Verifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let fp = fingerprint(end_entity);
+        *self.seen.lock().unwrap() = Some(fp.clone());
+        if self.pin.as_deref() == Some(fp.as_str()) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        self.webpki
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// All the server tells the app about itself, fetched after each change.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub me: Me,
+    pub nodes: Vec<Node>,
+    pub users: Vec<ProtocolUser>,
+    /// Empty for non-admins.
+    pub accounts: Vec<Account>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    url: ServerUrl,
+    key: String,
+    pin: Option<String>,
+}
+
+fn other(context: &str, e: impl std::fmt::Display) -> RemoteError {
+    RemoteError::Other(format!("{context}: {e}"))
+}
+
+impl Client {
+    /// Client for `url` with API `key`, trusting the certificate stored for its endpoint in
+    /// `known_certs`.
+    pub fn new(
+        url: &str,
+        key: &str,
+        known_certs: &BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        let url = ServerUrl::parse(url)?;
+        let key = key.trim().to_string();
+        if key.is_empty() || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("paste the API key (vpns_...)".into());
+        }
+        if !url.https && !is_loopback(&url.host) {
+            return Err(
+                "use https://: over plain http the API key would cross the network unencrypted"
+                    .into(),
+            );
+        }
+        let pin = known_certs.get(&url.endpoint()).cloned();
+        Ok(Self { url, key, pin })
+    }
+
+    pub fn url(&self) -> &ServerUrl {
+        &self.url
+    }
+
+    /// The same server with another key.
+    pub fn with_key(&self, key: &str) -> Self {
+        Self {
+            key: key.trim().to_string(),
+            ..self.clone()
+        }
+    }
+
+    fn tls_config(
+        &self,
+        seen: Arc<Mutex<Option<String>>>,
+    ) -> Result<rustls::ClientConfig, RemoteError> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let roots = RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .map_err(|e| other("TLS setup", e))?;
+        let verifier = Verifier {
+            webpki,
+            provider: provider.clone(),
+            pin: self.pin.clone(),
+            seen,
+        };
+        Ok(rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| other("TLS setup", e))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth())
+    }
+
+    /// Send one request on a new connection; returns the status and body.
+    async fn exchange(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> Result<(StatusCode, Bytes), RemoteError> {
+        let endpoint = self.url.endpoint();
+        let host = vpn_api::runner::ssh_client::bare_host(&self.url.host).to_string();
+        let tcp = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio::net::TcpStream::connect((host.as_str(), self.url.port)),
+        )
+        .await
+        .map_err(|_| RemoteError::Other(format!("{endpoint}: connection timed out")))?
+        .map_err(|e| other(&endpoint, e))?;
+        if !self.url.https {
+            return send(TokioIo::new(tcp), request, &endpoint).await;
+        }
+        let seen = Arc::new(Mutex::new(None));
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(self.tls_config(seen.clone())?));
+        let name = ServerName::try_from(host).map_err(|e| other(&endpoint, e))?;
+        match connector.connect(name, tcp).await {
+            Ok(tls) => send(TokioIo::new(tls), request, &endpoint).await,
+            Err(e) => {
+                let seen = seen.lock().unwrap().clone();
+                Err(match (seen, self.pin.clone()) {
+                    (Some(actual), None) => RemoteError::UnknownCert {
+                        endpoint,
+                        fingerprint: actual,
+                    },
+                    (Some(actual), Some(expected)) if actual != expected => {
+                        RemoteError::CertChanged {
+                            endpoint,
+                            expected,
+                            actual,
+                        }
+                    }
+                    _ => other(&endpoint, e),
+                })
+            }
+        }
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&(impl Serialize + ?Sized)>,
+    ) -> Result<T, RemoteError> {
+        let uri = format!("{}{API_PREFIX}{path}", self.url.prefix);
+        let body = match body {
+            Some(b) => serde_json::to_vec(b).map_err(|e| other("encoding the request", e))?,
+            None => Vec::new(),
+        };
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(hyper::header::HOST, self.url.endpoint())
+            .header(hyper::header::AUTHORIZATION, format!("Bearer {}", self.key))
+            .header(hyper::header::ACCEPT, "application/json")
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|e| other("building the request", e))?;
+        let (status, bytes) = tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(request))
+            .await
+            .map_err(|_| RemoteError::Other("the server did not answer in time".into()))??;
+        if !status.is_success() {
+            let body = serde_json::from_slice::<ErrorBody>(&bytes).unwrap_or_else(|_| ErrorBody {
+                error: String::new(),
+                message: format!("HTTP {status}: {}", String::from_utf8_lossy(&bytes).trim()),
+                node: None,
+                endpoint: None,
+                fingerprint: None,
+            });
+            return Err(RemoteError::Api {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let bytes: &[u8] = if bytes.is_empty() { b"null" } else { &bytes };
+        serde_json::from_slice(bytes).map_err(|e| other("reading the server's answer", e))
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, RemoteError> {
+        self.call(Method::GET, path, None::<&()>).await
+    }
+
+    async fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &(impl Serialize + ?Sized),
+    ) -> Result<T, RemoteError> {
+        self.call(Method::POST, path, Some(body)).await
+    }
+
+    async fn put<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &(impl Serialize + ?Sized),
+    ) -> Result<T, RemoteError> {
+        self.call(Method::PUT, path, Some(body)).await
+    }
+
+    async fn delete(&self, path: &str) -> Result<(), RemoteError> {
+        self.call(Method::DELETE, path, None::<&()>).await
+    }
+
+    pub async fn me(&self) -> Result<Me, RemoteError> {
+        self.get("/me").await
+    }
+
+    pub async fn snapshot(&self) -> Result<Snapshot, RemoteError> {
+        let me = self.me().await?;
+        let (nodes, users, accounts) = tokio::try_join!(
+            self.get::<Vec<Node>>("/nodes"),
+            self.get::<Vec<ProtocolUser>>("/users"),
+            async {
+                if me.account.admin {
+                    self.get::<Vec<Account>>("/accounts").await
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+        )?;
+        Ok(Snapshot {
+            me,
+            nodes,
+            users,
+            accounts,
+        })
+    }
+
+    pub async fn create_node(&self, spec: &NodeSpec) -> Result<Node, RemoteError> {
+        self.post("/nodes", spec).await
+    }
+
+    pub async fn update_node(&self, id: &str, spec: &NodeSpec) -> Result<Node, RemoteError> {
+        self.put(&format!("/nodes/{id}"), spec).await
+    }
+
+    pub async fn delete_node(&self, id: &str) -> Result<(), RemoteError> {
+        self.delete(&format!("/nodes/{id}")).await
+    }
+
+    pub async fn check_node(&self, id: &str) -> Result<CheckResult, RemoteError> {
+        self.post(&format!("/nodes/{id}/check"), &()).await
+    }
+
+    pub async fn set_host_key(
+        &self,
+        id: &str,
+        fingerprint: Option<String>,
+    ) -> Result<Node, RemoteError> {
+        self.put(&format!("/nodes/{id}/host-key"), &HostKey { fingerprint })
+            .await
+    }
+
+    pub async fn install(
+        &self,
+        node: &str,
+        spec: &InstallSpec,
+    ) -> Result<NodeProtocol, RemoteError> {
+        self.post(&format!("/nodes/{node}/protocols"), spec).await
+    }
+
+    pub async fn remove_by_name(
+        &self,
+        node: &str,
+        protocol: &str,
+        name: &str,
+    ) -> Result<(), RemoteError> {
+        self.post(
+            &format!("/nodes/{node}/protocols/{protocol}/remove-user"),
+            &RemoveByName { name: name.into() },
+        )
+        .await
+    }
+
+    pub async fn install_connector(
+        &self,
+        spec: &ConnectorSpec,
+    ) -> Result<ConnectorResult, RemoteError> {
+        self.post("/connectors", spec).await
+    }
+
+    pub async fn add_user(&self, request: &NewProtocolUser) -> Result<ProtocolUser, RemoteError> {
+        self.post("/users", request).await
+    }
+
+    pub async fn delete_user(&self, id: &str) -> Result<(), RemoteError> {
+        self.delete(&format!("/users/{id}")).await
+    }
+
+    pub async fn create_account(&self, spec: &AccountSpec) -> Result<NewAccount, RemoteError> {
+        self.post("/accounts", spec).await
+    }
+
+    pub async fn update_account(
+        &self,
+        id: &str,
+        spec: &AccountSpec,
+    ) -> Result<Account, RemoteError> {
+        self.put(&format!("/accounts/{id}"), spec).await
+    }
+
+    pub async fn delete_account(&self, id: &str) -> Result<(), RemoteError> {
+        self.delete(&format!("/accounts/{id}")).await
+    }
+
+    pub async fn new_key(&self, account: &str) -> Result<NewKey, RemoteError> {
+        self.post(&format!("/accounts/{account}/key"), &()).await
+    }
+
+    pub async fn new_subscription_token(&self, account: &str) -> Result<Account, RemoteError> {
+        self.post(&format!("/accounts/{account}/subscription-token"), &())
+            .await
+    }
+}
+
+async fn send<I>(
+    io: I,
+    request: Request<Full<Bytes>>,
+    endpoint: &str,
+) -> Result<(StatusCode, Bytes), RemoteError>
+where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|e| other(endpoint, e))?;
+    // Drives the connection; ends when the response is read and the sender dropped.
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|e| other(endpoint, e))?;
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| other(endpoint, e))?
+        .to_bytes();
+    Ok((status, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_urls() {
+        let u = ServerUrl::parse("https://203.0.113.10:8443").unwrap();
+        assert_eq!(
+            (u.https, u.host.as_str(), u.port),
+            (true, "203.0.113.10", 8443)
+        );
+        assert_eq!(u.base(), "https://203.0.113.10:8443");
+        let u = ServerUrl::parse("vpn.example.com").unwrap();
+        assert_eq!((u.https, u.port), (true, 443));
+        let u = ServerUrl::parse("http://[2001:db8::1]:8080/vpn/").unwrap();
+        assert_eq!(
+            (u.https, u.host.as_str(), u.port),
+            (false, "2001:db8::1", 8080)
+        );
+        assert_eq!(u.prefix, "/vpn");
+        assert_eq!(u.endpoint(), "[2001:db8::1]:8080");
+        assert_eq!(u.base(), "http://[2001:db8::1]:8080/vpn");
+        assert!(ServerUrl::parse("ftp://x").is_err());
+        assert!(ServerUrl::parse("https://:8443").is_err());
+        assert!(ServerUrl::parse("https://h:99999").is_err());
+        assert!(Client::new("https://h:1", "  ", &BTreeMap::new()).is_err());
+        assert!(Client::new("http://203.0.113.10:80", "vpns_x", &BTreeMap::new()).is_err());
+        assert!(Client::new("http://127.0.0.1:8080", "vpns_x", &BTreeMap::new()).is_ok());
+    }
+
+    /// Against a real `vpn-server` on localhost, with its self-signed certificate.
+    #[tokio::test]
+    async fn talks_to_a_real_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let data = vpn_server::config::DataDir(dir.path().to_path_buf());
+        let init = vpn_server::daemon::init(
+            &data,
+            &vpn_server::daemon::InitOptions {
+                listen: Some(format!("127.0.0.1:{port}").parse().unwrap()),
+                hosts: vec!["127.0.0.1".into()],
+                admin: "admin".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tokio::spawn(vpn_server::daemon::serve(data));
+        let url = format!("https://127.0.0.1:{port}");
+        let key = init.key.unwrap();
+        let mut known = BTreeMap::new();
+
+        // Wait for it to listen; the first answer is about the unknown certificate.
+        let mut first = None;
+        for _ in 0..50 {
+            match Client::new(&url, &key, &known).unwrap().me().await {
+                Err(RemoteError::Other(_)) => tokio::time::sleep(Duration::from_millis(100)).await,
+                other => {
+                    first = Some(other);
+                    break;
+                }
+            }
+        }
+        let Some(Err(RemoteError::UnknownCert {
+            endpoint,
+            fingerprint,
+        })) = first
+        else {
+            panic!("expected an unknown certificate, got {first:?}")
+        };
+        assert_eq!(Some(fingerprint.clone()), init.fingerprint);
+        assert_eq!(endpoint, format!("127.0.0.1:{port}"));
+
+        known.insert(endpoint.clone(), "SHA256:wrong".into());
+        let changed = Client::new(&url, &key, &known).unwrap().me().await;
+        assert!(
+            matches!(changed, Err(RemoteError::CertChanged { .. })),
+            "{changed:?}"
+        );
+
+        known.insert(endpoint, fingerprint);
+        let client = Client::new(&url, &key, &known).unwrap();
+        let snapshot = client.snapshot().await.unwrap();
+        assert_eq!(snapshot.me.account.name, "admin");
+        assert!(snapshot.nodes.is_empty());
+        assert_eq!(snapshot.accounts.len(), 1);
+
+        let created = client
+            .create_account(&AccountSpec {
+                name: "alice".into(),
+                admin: false,
+                nodes: vec![],
+            })
+            .await
+            .unwrap();
+        let alice = Client::new(&url, &created.key, &known).unwrap();
+        assert_eq!(alice.snapshot().await.unwrap().me.account.name, "alice");
+        let err = alice.delete_account(&created.account.id).await.unwrap_err();
+        assert!(matches!(err, RemoteError::Api { status: 403, .. }), "{err}");
+        client.delete_account(&created.account.id).await.unwrap();
+
+        let bad = Client::new(&url, "vpns_nope", &known)
+            .unwrap()
+            .me()
+            .await
+            .unwrap_err();
+        assert!(
+            bad.to_string().starts_with("the server rejected the key"),
+            "{bad}"
+        );
+    }
+}
