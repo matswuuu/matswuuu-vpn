@@ -27,6 +27,59 @@ export interface SessionView {
   /** Empty for non-admins. */
   accounts: AccountItem[];
   users: UserItem[];
+  /** Cloud accounts and the servers rented from them; admins of servers that can rent them. */
+  cloud: CloudView | null;
+}
+
+export interface CloudView {
+  providers: ProviderItem[];
+  servers: CloudServerItem[];
+}
+
+export type ServerSize = "minimal" | "medium" | "high";
+
+export interface SizeItem {
+  size: ServerSize;
+  label: string;
+}
+
+/** A cloud provider account. */
+export interface ProviderItem {
+  id: string;
+  name: string;
+  /** `Oracle Cloud`. */
+  kind: string;
+  subtitle: string;
+  sizes: SizeItem[];
+  servers: number;
+  /** The editor's fields; the private key is never sent back, so it is empty. */
+  oracle: ProviderForm;
+}
+
+/** A server rented from a cloud provider. */
+export interface CloudServerItem {
+  id: string;
+  name: string;
+  provider: string;
+  providerKind: string;
+  /** `Starting`, `Setting up`, `Ready`, `Failed`, `Deleting`. */
+  status: string;
+  failed: boolean;
+  deleting: boolean;
+  /** Still changing by itself: worth reloading. */
+  busy: boolean;
+  subtitle: string;
+  /** Its node, once it is one. */
+  node: string | null;
+  /** Its node is the vpn-server machine itself, which can't delete itself. */
+  local: boolean;
+  sshPort: number;
+  /** The rules besides SSH, one per line. */
+  firewall: string;
+  /** Comma-separated; empty is anywhere. */
+  sshSources: string;
+  /** The provider has a firewall of its own in front of the server. */
+  networkRules: boolean;
 }
 
 export interface NodeItem {
@@ -38,6 +91,8 @@ export interface NodeItem {
   protocols: ProtocolItem[];
   connection: ConnectionItem | null;
   users: number;
+  /** The cloud server it is, if it was rented from a provider. */
+  cloud: string | null;
 }
 
 export interface ProtocolItem {
@@ -165,6 +220,8 @@ export interface InitData {
   loadError: string | null;
   tunnel: TunnelStatus;
   tunnelSupport: TunnelSupport;
+  /** The sizes of a new Oracle Cloud server, for setting up a vpn-server there. */
+  cloudSizes: SizeItem[];
 }
 
 // ---- forms ----------------------------------------------------------------------------------
@@ -208,6 +265,57 @@ export interface DeployPlan {
   user: string;
   endpoint: string;
   port: number;
+}
+
+/** An Oracle Cloud account: its API signing key, and where servers go. */
+export interface ProviderForm {
+  name: string;
+  region: string;
+  tenancy: string;
+  user: string;
+  fingerprint: string;
+  /** PEM; empty keeps the stored one when editing. */
+  privateKey: string;
+  compartment: string;
+  subnet: string;
+  availabilityDomain: string;
+  image: string;
+  ubuntuVersion: string;
+  bootVolumeGb: string;
+}
+
+/** A new server rented through the vpn-server, which adds it as a node. */
+export interface CloudServerForm {
+  provider: string;
+  name: string;
+  size: ServerSize;
+  user: string;
+  sshPort: string;
+  sshSources: string;
+  /** Rules besides SSH, one per line: `tcp 443`, `udp 51820-51830 from 203.0.113.0/24 # wg`. */
+  firewall: string;
+}
+
+export interface FirewallForm {
+  rules: string;
+  sshSources: string;
+}
+
+/** A new vpn-server on a server the app rents from Oracle Cloud. */
+export interface CloudDeployForm {
+  provider: ProviderForm;
+  name: string;
+  size: ServerSize;
+  firewall: string;
+  sshSources: string;
+  /** Save the account on the new vpn-server, to rent nodes there. */
+  keepProvider: boolean;
+  source: BinarySource;
+  version: string;
+  binaryUrl: string;
+  sha256: string;
+  port: string;
+  addNode: boolean;
 }
 
 export interface NodeForm {
@@ -275,8 +383,20 @@ export const api = {
   serverReleases: () => invoke<ServerRelease[]>("server_releases"),
   checkDeploy: (form: DeployForm) => invoke<DeployPlan>("check_deploy", { form }),
   deploy: (form: DeployForm) => invoke<Done<null>>("deploy", { form }),
+  /** Rent a server from Oracle Cloud and set up vpn-server on it; shows its SSH key. */
+  deployCloud: (form: CloudDeployForm) => invoke<Done<Shown>>("deploy_cloud", { form }),
   trust: ({ trust, endpoint, fingerprint, node }: TrustError) =>
     invoke<Done<null>>("trust", { trust, endpoint, fingerprint, node }),
+
+  /** Reload everything from the open server, quietly. */
+  refresh: () => invoke<AppView>("refresh"),
+  saveProvider: (id: string | null, form: ProviderForm) => invoke<Done<string>>("save_provider", { id, form }),
+  deleteProvider: (id: string) => invoke<Done<null>>("delete_provider", { id }),
+  /** Rent a server through the vpn-server; shows its SSH key. */
+  createCloudServer: (form: CloudServerForm) => invoke<Done<Shown>>("create_cloud_server", { form }),
+  /** Delete a cloud server at its provider, or with `forget` only forget it. */
+  deleteCloudServer: (id: string, forget: boolean) => invoke<Done<null>>("delete_cloud_server", { id, forget }),
+  setFirewall: (id: string, form: FirewallForm) => invoke<Done<null>>("set_firewall", { id, form }),
 
   saveNode: (id: string | null, form: NodeForm) => invoke<Done<string>>("save_node", { id, form }),
   forgetHostKey: (id: string) => invoke<Done<null>>("forget_host_key", { id }),

@@ -1,10 +1,18 @@
 // Open a vpn-server, which keeps the nodes, their users and the accounts: log in with a key,
 // or set up a new one on a machine over SSH. Each has its own page, under the Workspace page.
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, errorText, type BinarySource, type DeployForm, type ServerRelease } from "../api";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  api,
+  errorText,
+  type BinarySource,
+  type CloudDeployForm,
+  type DeployForm,
+  type ProviderForm,
+  type ServerRelease,
+} from "../api";
 import { q, useApp } from "../context";
-import { SshFields } from "../forms";
-import { useForm } from "../hooks";
+import { EMPTY_PROVIDER, FirewallField, ORACLE_HELP, OracleFields, SshFields, sizeChoices } from "../forms";
+import { useForm, type FieldSetter } from "../hooks";
 import {
   Actions,
   Button,
@@ -152,9 +160,32 @@ function useReleases(active: boolean): [Releases, () => void] {
   return [releases ?? { state: "loading" }, load];
 }
 
-function DeployForm({ active }: { active: boolean }) {
-  const { busy, run } = useApp();
-  const [form, set] = useForm(DEPLOY_DEFAULTS);
+/** What both setup forms say about vpn-server itself. */
+interface ServerSourceForm {
+  source: BinarySource;
+  version: string;
+  binaryUrl: string;
+  sha256: string;
+  port: string;
+  addNode: boolean;
+}
+
+/** Whether the form says where vpn-server comes from. */
+const sourceReady = (f: ServerSourceForm) =>
+  f.source === "release" ? f.version !== "" : !binaryUrlError(f.binaryUrl) && !sha256Error(f.sha256);
+
+/** The vpn-server section of a setup form: where it comes from, its port, and `children`. */
+function ServerSection<F extends ServerSourceForm>({
+  form,
+  set,
+  active,
+  children,
+}: {
+  form: F;
+  set: FieldSetter<F>;
+  active: boolean;
+  children?: ReactNode;
+}) {
   const fromRelease = form.source === "release";
   const [releases, reloadReleases] = useReleases(active && fromRelease);
   const list = releases.state === "ok" ? releases.list : [];
@@ -163,7 +194,6 @@ function DeployForm({ active }: { active: boolean }) {
   const [sumLeft, setSumLeft] = useState(false);
   const badUrl = binaryUrlError(form.binaryUrl);
   const badSum = sha256Error(form.sha256);
-  const sourceReady = fromRelease ? form.version !== "" : !badUrl && !badSum;
 
   // Pick a version once the list is in, unless the chosen one is still there.
   useEffect(() => {
@@ -177,10 +207,76 @@ function DeployForm({ active }: { active: boolean }) {
       : releases.state === "ok" && list.length === 0
         ? "No vpn-server release is published on GitHub yet"
         : undefined;
-  const versionHint =
-    releases.state === "loading"
-      ? "Loading the releases from GitHub…"
-      : "";
+  const versionHint = releases.state === "loading" ? "Loading the releases from GitHub…" : "";
+
+  return (
+    <FormSection title="vpn-server">
+      <div className="form-control">
+        <span className="label-large">Binary</span>
+        <SegmentedButton
+          label="Binary"
+          options={SOURCE_CHOICES.map((c) => c.label)}
+          selected={SOURCE_CHOICES.findIndex((c) => c.value === form.source)}
+          onSelect={(i) => set("source", SOURCE_CHOICES[i]?.value ?? "release")}
+        />
+      </div>
+      {fromRelease ? (
+        <>
+          <Select
+            label="Version"
+            required
+            hint={versionHint}
+            error={versionError}
+            value={form.version}
+            onChange={(v) => set("version", v)}
+            options={list.map((r) => ({ value: r.tag, label: releaseLabel(r) }))}
+          />
+          {releases.state === "error" && (
+            <Actions start>
+              <Button variant="outlined" onClick={reloadReleases}>
+                Retry
+              </Button>
+            </Actions>
+          )}
+        </>
+      ) : (
+        <>
+          <TextField
+            label="Binary URL"
+            type="url"
+            inputMode="url"
+            required
+            value={form.binaryUrl}
+            onChange={(v) => set("binaryUrl", v)}
+            onBlur={() => setUrlLeft(true)}
+            error={urlLeft ? badUrl : undefined}
+            hint="The vpn-server binary, or a .tar.gz with it. {arch} becomes x86_64 or aarch64."
+          />
+          <TextField
+            label="SHA-256"
+            value={form.sha256}
+            onChange={(v) => set("sha256", v)}
+            onBlur={() => setSumLeft(true)}
+            error={sumLeft ? badSum : undefined}
+            hint="Of the downloaded file. Leave empty to skip the check."
+          />
+        </>
+      )}
+      <TextField label="API port" inputMode="numeric" value={form.port} onChange={(v) => set("port", v)} />
+      <SwitchItem
+        text="Manage this machine as a node"
+        supporting="Add it to Nodes, to install VPN protocols on it"
+        checked={form.addNode}
+        onChange={(v) => set("addNode", v)}
+      />
+      {children}
+    </FormSection>
+  );
+}
+
+function DeployForm({ active }: { active: boolean }) {
+  const { busy, run } = useApp();
+  const [form, set] = useForm(DEPLOY_DEFAULTS);
 
   const deploy = () => {
     const name = form.host.trim().replace(/^\[|\]$/g, "");
@@ -189,84 +285,107 @@ function DeployForm({ active }: { active: boolean }) {
   };
 
   return (
-    <Form>
+    <>
       <FormSection title="Machine">
         <SshFields form={form} set={set} port={form.sshPort} setPort={(v) => set("sshPort", v)} />
       </FormSection>
-      <FormSection title="vpn-server">
-        <div className="form-control">
-          <span className="label-large">Binary</span>
-          <SegmentedButton
-            label="Binary"
-            options={SOURCE_CHOICES.map((c) => c.label)}
-            selected={SOURCE_CHOICES.findIndex((c) => c.value === form.source)}
-            onSelect={(i) => set("source", SOURCE_CHOICES[i]?.value ?? "release")}
-          />
-        </div>
-        {fromRelease ? (
-          <>
-            <Select
-              label="Version"
-              required
-              hint={versionHint}
-              error={versionError}
-              value={form.version}
-              onChange={(v) => set("version", v)}
-              options={list.map((r) => ({ value: r.tag, label: releaseLabel(r) }))}
-            />
-            {releases.state === "error" && (
-              <Actions start>
-                <Button variant="outlined" onClick={reloadReleases}>
-                  Retry
-                </Button>
-              </Actions>
-            )}
-          </>
-        ) : (
-          <>
-            <TextField
-              label="Binary URL"
-              type="url"
-              inputMode="url"
-              required
-              value={form.binaryUrl}
-              onChange={(v) => set("binaryUrl", v)}
-              onBlur={() => setUrlLeft(true)}
-              error={urlLeft ? badUrl : undefined}
-              hint="The vpn-server binary, or a .tar.gz with it. {arch} becomes x86_64 or aarch64."
-            />
-            <TextField
-              label="SHA-256"
-              value={form.sha256}
-              onChange={(v) => set("sha256", v)}
-              onBlur={() => setSumLeft(true)}
-              error={sumLeft ? badSum : undefined}
-              hint="Of the downloaded file. Leave empty to skip the check."
-            />
-          </>
-        )}
-        <TextField
-          label="API port"
-          inputMode="numeric"
-          value={form.port}
-          onChange={(v) => set("port", v)}
-        />
-        <SwitchItem
-          text="Manage this machine as a node"
-          supporting="Add it to Nodes, to install VPN protocols on it"
-          checked={form.addNode}
-          onChange={(v) => set("addNode", v)}
-        />
-      </FormSection>
+      <ServerSection form={form} set={set} active={active} />
       <Actions>
-        <Button
-          variant="filled"
-          disabled={busy || form.host.trim() === "" || !sourceReady}
-          onClick={deploy}
-        >
+        <Button variant="filled" disabled={busy || form.host.trim() === "" || !sourceReady(form)} onClick={deploy}>
           Create server
         </Button>
       </Actions>
+    </>
+  );
+}
+
+const CLOUD_DEPLOY_DEFAULTS: CloudDeployForm = {
+  provider: EMPTY_PROVIDER,
+  name: "vpn-server",
+  size: "minimal",
+  firewall: "tcp 443",
+  sshSources: "",
+  keepProvider: true,
+  source: "release",
+  version: "",
+  binaryUrl: "",
+  sha256: "",
+  port: "8443",
+  addNode: true,
+};
+
+/** Rent a server from Oracle Cloud, protected on its first boot, and set up vpn-server on it. */
+function CloudDeployFormView({ active }: { active: boolean }) {
+  const { busy, run, show, init } = useApp();
+  const [form, set] = useForm(CLOUD_DEPLOY_DEFAULTS);
+  const setProvider: FieldSetter<ProviderForm> = useCallback(
+    (key, value) => set("provider", { ...form.provider, [key]: value }),
+    [form.provider, set],
+  );
+  const p = form.provider;
+  const filled = [p.region, p.tenancy, p.user, p.fingerprint, p.privateKey].every((v) => v.trim() !== "");
+
+  const deploy = () => {
+    const submitted = { ...form };
+    void run(`Setting up vpn-server on Oracle Cloud…`, () => api.deployCloud(submitted), { enter: true }).then(
+      (r) => r.ok && show(r.value),
+    );
+  };
+
+  return (
+    <>
+      <FormSection title="Oracle Cloud account" supporting={ORACLE_HELP}>
+        <OracleFields form={form.provider} set={setProvider} />
+      </FormSection>
+      <FormSection
+        title="Server"
+        supporting="On its first boot the server protects itself before anything can log in: SSH with keys only, on a random port, as a new admin user; a firewall that drops everything but SSH, the API port and the ports below; fail2ban. It reports its SSH host key through Oracle Cloud, so the app trusts it without asking. Creating it and setting it up takes 5–15 minutes."
+      >
+        <TextField label="Name" value={form.name} onChange={(v) => set("name", v)} placeholder="vpn-server" />
+        <Select label="Size" value={form.size} options={sizeChoices(init.cloudSizes)} onChange={(v) => set("size", v)} />
+        <FirewallField value={form.firewall} onChange={(v) => set("firewall", v)} label="Open ports (besides the API)" />
+      </FormSection>
+      <ServerSection form={form} set={set} active={active}>
+        <SwitchItem
+          text="Keep the Oracle Cloud account on the server"
+          supporting="To rent more servers as nodes from the Nodes page, and to change this machine's firewall"
+          checked={form.keepProvider}
+          onChange={(v) => set("keepProvider", v)}
+        />
+      </ServerSection>
+      <Actions>
+        <Button variant="filled" disabled={busy || !filled || !sourceReady(form)} onClick={deploy}>
+          Create server
+        </Button>
+      </Actions>
+    </>
+  );
+}
+
+type Target = "ssh" | "cloud";
+const TARGETS: Choice<Target>[] = [
+  { value: "ssh", label: "Existing machine" },
+  { value: "cloud", label: "New cloud server" },
+];
+
+/** Set up a new vpn-server: on a machine one has, over SSH, or on a new cloud server. */
+function CreateServer({ active }: { active: boolean }) {
+  const [target, setTarget] = useState<Target>("ssh");
+  return (
+    <Form>
+      <SegmentedButton
+        label="Where to set it up"
+        options={TARGETS.map((t) => t.label)}
+        selected={TARGETS.findIndex((t) => t.value === target)}
+        onSelect={(i) => setTarget(TARGETS[i]?.value ?? "ssh")}
+      />
+      {/* Both stay mounted, so switching keeps what was typed. */}
+      <div className="form-group" hidden={target !== "ssh"}>
+        <DeployForm active={active && target === "ssh"} />
+      </div>
+      <div className="form-group" hidden={target !== "cloud"}>
+        <CloudDeployFormView active={active && target === "cloud"} />
+      </div>
     </Form>
   );
 }
@@ -362,7 +481,7 @@ export function WorkspacePage({ hidden }: { hidden: boolean }) {
         {!session && (
           <Card roomy>
             <SectionTitle>Add a server</SectionTitle>
-            <Hint>Log in to a vpn-server you already run, or set up a new one on a machine over SSH.</Hint>
+            <Hint>Log in to a vpn-server you already run, or set up a new one: on a machine you have, over SSH, or on a new Oracle Cloud server.</Hint>
             <Actions start>
               <Button variant="tonal" disabled={busy} onClick={() => openSub("login")}>
                 Log in to a server
@@ -384,7 +503,7 @@ export function WorkspacePage({ hidden }: { hidden: boolean }) {
         onBack={back}
         backDisabled={busy}
       >
-        <DeployForm active={!hidden && inSub && sub === "create"} />
+        <CreateServer active={!hidden && inSub && sub === "create"} />
       </Page>
     </>
   );

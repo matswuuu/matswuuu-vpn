@@ -6135,7 +6135,11 @@ dependencies = [
  "clap",
  "getrandom 0.4.3",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "rcgen",
+ "ring",
+ "russh",
  "rustls",
  "serde",
  "serde_json",
@@ -6143,10 +6147,12 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tower",
  "uuid",
  "vpn-api",
  "vpn-core",
+ "webpki-roots",
 ]
 
 [[package]]

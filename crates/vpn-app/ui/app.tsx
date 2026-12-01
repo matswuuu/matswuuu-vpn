@@ -12,6 +12,7 @@ import {
   type Done,
   type InitData,
   type NodeItem,
+  type ProviderItem,
   type SessionView,
   type Shown,
   type TrustError,
@@ -24,6 +25,7 @@ import { Navigation, Snackbar, Spinner, useLayout, type Destination } from "./m3
 import { AccountEditor } from "./dialogs/AccountEditor";
 import { BusyDialog, ConfirmDialog, TrustDialog, type Confirm } from "./dialogs/common";
 import { NodeEditor } from "./dialogs/NodeEditor";
+import { ProviderEditor } from "./dialogs/ProviderEditor";
 import { ResultDialog } from "./dialogs/ResultDialog";
 import { AccountsPage } from "./pages/AccountsPage";
 import { NodesPage } from "./pages/NodesPage";
@@ -77,6 +79,10 @@ function Shell({ init }: { init: InitData }) {
   const [shown, setShown] = useState<Shown | null>(null);
   const [nodeEditor, setNodeEditor] = useState<{ node: NodeItem | null } | null>(null);
   const [accountEditor, setAccountEditor] = useState<{ account: AccountItem | null } | null>(null);
+  const [providerEditor, setProviderEditor] = useState<{
+    provider: ProviderItem | null;
+    onAdded?: (id: string) => void;
+  } | null>(null);
   const [tunnel, setTunnel] = useState<TunnelStatus>(init.tunnel);
   const toastTimer = useRef<number | undefined>(undefined);
 
@@ -211,6 +217,7 @@ function Shell({ init }: { init: InitData }) {
       setView,
       editNode: (node) => setNodeEditor({ node }),
       editAccount: (account) => setAccountEditor({ account }),
+      editProvider: (provider, onAdded) => setProviderEditor({ provider, onAdded }),
       tunnel,
       connect,
       disconnect,
@@ -265,6 +272,16 @@ function Shell({ init }: { init: InitData }) {
         />
       )}
       {nodeEditor && <NodeEditor node={nodeEditor.node} onClose={() => setNodeEditor(null)} />}
+      {/* After the node editor: adding an account from it opens on top. */}
+      {providerEditor && (
+        <ProviderEditor
+          provider={providerEditor.provider}
+          onClose={(added) => {
+            setProviderEditor(null);
+            if (added) providerEditor.onAdded?.(added);
+          }}
+        />
+      )}
       {accountEditor && (
         <AccountEditor account={accountEditor.account} onClose={() => setAccountEditor(null)} />
       )}

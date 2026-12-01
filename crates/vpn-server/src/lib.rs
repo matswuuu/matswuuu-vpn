@@ -8,10 +8,13 @@
 //! a subscription URL that VPN client apps import.
 //!
 //! Without the default `server` feature this crate only has [`api`], the HTTP API's types,
-//! for clients such as the GUI.
+//! for clients such as the GUI. The `cloud` feature adds [`cloud`] without its routes: the
+//! providers' clients and the first-boot script, for clients that rent servers themselves.
 
 pub mod api;
 
+#[cfg(feature = "cloud")]
+pub mod cloud;
 #[cfg(feature = "server")]
 pub mod config;
 #[cfg(feature = "server")]

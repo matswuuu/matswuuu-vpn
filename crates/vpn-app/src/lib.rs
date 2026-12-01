@@ -7,6 +7,7 @@
 //! unknown host key or certificate comes back as [`CmdError::Trust`]: the UI asks the user,
 //! calls [`trust`], and retries the command.
 
+mod cloud;
 mod forms;
 mod ops;
 mod qr;
@@ -28,17 +29,19 @@ use tauri::{AppHandle, Emitter, State};
 use vpn_api::runner::ssh_client::ConnectError;
 use vpn_api::{AddUserRequest, ConnectorType, Protocol};
 use vpn_server::api::{
-    default_ssh_port, default_ssh_user, Account, NewProtocolUser, NodeKind, NodeSpec, ProtocolUser,
+    default_ssh_port, default_ssh_user, Account, CloudServerImport, NewProtocolUser, NodeKind,
+    NodeSpec, OracleConfig, OracleShapes, ProtocolUser, ProviderConfig,
 };
 
+use crate::cloud::{CloudDeployForm, CloudServerForm, FirewallForm, ProviderForm};
 use crate::forms::{
     AccountForm, AddUserForm, ConnectorForm, DeployForm, DeployPlan, InstallForm, NodeForm,
 };
 use crate::ops::OpError;
 use crate::remote::{Client, RemoteError, ServerUrl, Snapshot};
-use crate::store::{RemoteServer, Store};
+use crate::store::{Auth, RemoteServer, SshMachine, Store};
 use crate::tunnel::{Target, Tunnel, TunnelStatus, TunnelSupport};
-use crate::view::{AppView, Session, Shown};
+use crate::view::{AppView, Session, Shown, SizeItem};
 
 /// Event with progress messages of a running deploy.
 pub const PROGRESS_EVENT: &str = "progress";
@@ -374,6 +377,27 @@ pub struct InitData {
     /// This device's VPN connection.
     pub tunnel: TunnelStatus,
     pub tunnel_support: TunnelSupport,
+    /// What the sizes of a new Oracle Cloud server are, for setting up a vpn-server there.
+    pub cloud_sizes: Vec<SizeItem>,
+}
+
+/// The sizes of an Oracle Cloud account with the default shapes.
+fn oracle_sizes() -> Vec<SizeItem> {
+    let config = ProviderConfig::Oracle(OracleConfig {
+        region: String::new(),
+        tenancy: String::new(),
+        user: String::new(),
+        fingerprint: String::new(),
+        private_key: String::new(),
+        compartment: None,
+        subnet: None,
+        availability_domain: None,
+        image: None,
+        ubuntu_version: None,
+        shapes: OracleShapes::default(),
+        boot_volume_gb: None,
+    });
+    view::size_items(&vpn_server::cloud::sizes(&config))
 }
 
 fn templates() -> Templates {
@@ -420,6 +444,7 @@ fn init(state: State<'_, App>, tunnel: State<'_, Tunnel>) -> InitData {
         load_error: lock(&state.load_error).take(),
         tunnel: tunnel.status(),
         tunnel_support: tunnel::support(),
+        cloud_sizes: oracle_sizes(),
     }
 }
 
@@ -561,6 +586,165 @@ async fn first_login(
     }
 }
 
+/// Rent a server from Oracle Cloud, protected on its first boot, install vpn-server on it
+/// over SSH, and log in to it. Shows the server's SSH key (its admin user's, shown only once).
+#[tauri::command]
+async fn deploy_cloud(
+    app: AppHandle,
+    state: State<'_, App>,
+    form: CloudDeployForm,
+) -> CmdResult<Done<Shown>> {
+    let plan = form.parse()?;
+    let progress = move |msg: String| {
+        let _ = app.emit(PROGRESS_EVENT, msg);
+    };
+    let rented = cloud::rent(&plan.rent, &progress).await?;
+    let ip = rented.public_ip.clone();
+    let machine = SshMachine {
+        host: ip.clone(),
+        port: plan.rent.ssh_port,
+        user: plan.rent.user.clone(),
+        auth: Auth::Key {
+            private_key: rented.key.private.clone(),
+            passphrase: String::new(),
+        },
+        sudo: true,
+    };
+    // The host key the machine reported through the provider: nothing to ask about.
+    let known = BTreeMap::from([(machine.endpoint(), rented.host_key.clone())]);
+    let deployed = match deploy_over_ssh(&machine, &known, &plan.options, &progress).await {
+        Ok(d) => d,
+        Err(e) => {
+            let id = &rented.server.id;
+            return Err(
+                cloud::remove_after(&rented.provider, &rented.data, id, e, &progress)
+                    .await
+                    .into(),
+            );
+        }
+    };
+    let name = plan.rent.name.clone();
+    let shown = Shown::ssh_key(
+        &name,
+        &rented.key.private,
+        Some((&machine.user, &ip, machine.port)),
+    );
+    let node = form.add_node.then(|| NodeSpec {
+        name: name.clone(),
+        kind: NodeKind::Local,
+        host: String::new(),
+        port: default_ssh_port(),
+        user: default_ssh_user(),
+        auth: None,
+        sudo: false,
+        public_host: Some(ip.clone()),
+    });
+    // vpn-server is installed now: whatever happens next, keep the server and its key.
+    let login = first_login(&deployed, node).await;
+    let mut certs = BTreeMap::new();
+    if let (Some(fp), Ok(url)) = (&deployed.fingerprint, ServerUrl::parse(&deployed.url)) {
+        lock(&state.store)
+            .known_certs
+            .insert(url.endpoint(), fp.clone());
+        certs.insert(url.endpoint(), fp.clone());
+    }
+    let remote = RemoteServer::new(name.clone(), &deployed.url, &deployed.key);
+    let snapshot = match login {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            lock(&state.store).remotes.push(remote);
+            let save_error = state.save();
+            let error = format!(
+                "vpn-server was installed at {}, but logging in failed: {e}. The login is saved \
+                 on the Workspace page; press Open to try again.{}",
+                deployed.url,
+                save_error.map(|e| format!(" ({e})")).unwrap_or_default()
+            );
+            return Ok(state.done(shown, None, Some(error)));
+        }
+    };
+    // Hand the account and the machine to the new server, so it can rent nodes and keep the
+    // machine's firewall.
+    let mut error = None;
+    let mut snapshot = snapshot;
+    if form.keep_provider {
+        let client = Client::new(&deployed.url, &deployed.key, &certs)?;
+        let handed = async {
+            let provider = client.create_provider(&plan.provider).await?;
+            let s = &rented.server;
+            client
+                .import_cloud_server(&CloudServerImport {
+                    provider: provider.id,
+                    name: s.name.clone(),
+                    size: s.size,
+                    provider_data: rented.data.clone(),
+                    public_ip: s.public_ip.clone(),
+                    ssh_port: s.ssh_port,
+                    user: s.user.clone(),
+                    ssh_sources: s.ssh_sources.clone(),
+                    firewall: s.firewall.clone(),
+                    host_key: s.host_key.clone(),
+                    node: snapshot
+                        .nodes
+                        .iter()
+                        .find(|n| {
+                            n.connection
+                                .as_ref()
+                                .is_some_and(|c| c.kind == NodeKind::Local)
+                        })
+                        .map(|n| n.id.clone()),
+                })
+                .await?;
+            client.snapshot().await
+        }
+        .await;
+        match handed {
+            Ok(s) => snapshot = s,
+            Err(e) => {
+                error = Some(format!(
+                    "vpn-server is running at {}, but saving the Oracle Cloud account on it \
+                     failed: {}. Add it on the Nodes page.",
+                    deployed.url,
+                    OpError::from(e)
+                ));
+            }
+        }
+    }
+    let mut done = state.enter(remote, snapshot);
+    done.info = Some(format!(
+        "vpn-server is running at {} on a new Oracle Cloud server; its admin key is saved in \
+         this app. Save the server's SSH key now: it is shown only once.",
+        deployed.url
+    ));
+    done.error = error.or(done.error);
+    Ok(Done {
+        view: done.view,
+        value: shown,
+        info: done.info,
+        error: done.error,
+    })
+}
+
+/// [`ops::deploy_server`], waiting a little for SSH if it doesn't answer yet.
+async fn deploy_over_ssh(
+    machine: &SshMachine,
+    known: &BTreeMap<String, String>,
+    options: &ops::DeployOptions,
+    progress: &impl Fn(String),
+) -> Result<ops::Deployed, OpError> {
+    let mut attempt = 0;
+    loop {
+        match ops::deploy_server(machine, known, options, progress).await {
+            Err(OpError::Connect(ConnectError::Other(e))) if attempt < 6 => {
+                attempt += 1;
+                progress(format!("waiting for SSH on {} ({e})", machine.endpoint()));
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// The user trusted what a [`CmdError::Trust`] asked about: remember it. Retry the command
 /// afterwards.
 #[tauri::command]
@@ -656,6 +840,132 @@ async fn delete_node(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
         .remote(|c| async move { c.delete_node(&id).await })
         .await?;
     Ok(state.done((), format!("node {name:?} deleted"), error))
+}
+
+// ---- cloud accounts and servers -----------------------------------------------------------
+
+/// Reload everything from the open server, quietly (cloud servers change by themselves).
+#[tauri::command]
+async fn refresh(state: State<'_, App>) -> CmdResult<AppView> {
+    let (client, id) = state.client()?;
+    let snapshot = client.snapshot().await?;
+    state.apply(&id, snapshot);
+    Ok(state.view())
+}
+
+/// Add a cloud provider account (`id: None`) or change one; returns its id.
+#[tauri::command]
+async fn save_provider(
+    state: State<'_, App>,
+    id: Option<String>,
+    form: ProviderForm,
+) -> CmdResult<Done<String>> {
+    // The form doesn't edit the shapes: keep the stored ones.
+    let shapes = match &id {
+        None => OracleShapes::default(),
+        Some(id) => state
+            .session(|s| {
+                s.snapshot
+                    .cloud
+                    .as_ref()
+                    .and_then(|c| c.providers.iter().find(|p| &p.id == id))
+                    .map(|p| {
+                        let ProviderConfig::Oracle(c) = &p.config;
+                        c.shapes.clone()
+                    })
+            })?
+            .ok_or("that cloud account is gone")?,
+    };
+    let spec = form.spec(id.is_none(), shapes)?;
+    let name = spec.name.clone();
+    let (provider, error) = state
+        .remote(|c| async move {
+            match id {
+                None => c.create_provider(&spec).await,
+                Some(id) => c.update_provider(&id, &spec).await,
+            }
+        })
+        .await?;
+    Ok(state.done(provider.id, format!("cloud account {name:?} saved"), error))
+}
+
+#[tauri::command]
+async fn delete_provider(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
+    let ((), error) = state
+        .remote(|c| async move { c.delete_provider(&id).await })
+        .await?;
+    Ok(state.done((), "cloud account deleted".to_string(), error))
+}
+
+/// Rent a new server through the vpn-server, which adds it as a node once it is set up.
+/// Shows its SSH key, which the vpn-server returns only this once.
+#[tauri::command]
+async fn create_cloud_server(
+    state: State<'_, App>,
+    form: CloudServerForm,
+) -> CmdResult<Done<Shown>> {
+    let spec = form.spec()?;
+    let (created, error) = state
+        .remote(|c| async move { c.create_cloud_server(&spec).await })
+        .await?;
+    let s = &created.server;
+    let shown = Shown::ssh_key(&s.name, &created.ssh_private_key, None);
+    Ok(state.done(
+        shown,
+        format!(
+            "{} is starting; it becomes a node in a few minutes. Save its SSH key now: it is \
+             shown only once.",
+            s.name
+        ),
+        error,
+    ))
+}
+
+/// Delete a cloud server at its provider (and its node), or with `forget` only forget it.
+#[tauri::command]
+async fn delete_cloud_server(
+    state: State<'_, App>,
+    id: String,
+    forget: bool,
+) -> CmdResult<Done<()>> {
+    let ((), error) = state
+        .remote(|c| async move { c.delete_cloud_server(&id, forget).await })
+        .await?;
+    let info = if forget {
+        "forgotten; the server keeps running at the provider"
+    } else {
+        "the server is being deleted at the provider"
+    };
+    Ok(state.done((), info.to_string(), error))
+}
+
+/// Replace a cloud server's firewall, on the server itself and at the provider.
+#[tauri::command]
+async fn set_firewall(
+    state: State<'_, App>,
+    id: String,
+    form: FirewallForm,
+) -> CmdResult<Done<()>> {
+    let spec = form.spec()?;
+    let (firewall, error) = state
+        .remote(|c| async move { c.set_firewall(&id, &spec).await })
+        .await?;
+    let places = firewall
+        .applied
+        .iter()
+        .map(|a| match a.as_str() {
+            "provider" => "at the provider",
+            "host" => "on the server",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let info = if places.is_empty() {
+        "firewall saved; it applies once the server is ready".to_string()
+    } else {
+        format!("firewall applied {places}")
+    };
+    Ok(state.done((), info, error))
 }
 
 /// Check the install form; returns the protocol's label.
@@ -953,7 +1263,14 @@ pub fn run() {
             server_releases,
             check_deploy,
             deploy,
+            deploy_cloud,
             trust,
+            refresh,
+            save_provider,
+            delete_provider,
+            create_cloud_server,
+            delete_cloud_server,
+            set_firewall,
             save_node,
             forget_host_key,
             check_node,

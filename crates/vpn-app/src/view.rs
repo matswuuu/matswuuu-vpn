@@ -3,8 +3,12 @@
 
 use serde::Serialize;
 use vpn_api::{AddUserResponse, ClientConfig, Protocol};
-use vpn_server::api::{Account, Node, NodeKind, NodeProtocol, ProtocolUser};
+use vpn_server::api::{
+    Account, CloudServer, CloudServerStatus, Node, NodeKind, NodeProtocol, ProtocolUser, Provider,
+    ProviderConfig, ServerSize, SizeInfo,
+};
 
+use crate::cloud::format_rules;
 use crate::qr;
 use crate::remote::{ServerUrl, Snapshot};
 use crate::store::{RemoteServer, Store};
@@ -62,8 +66,41 @@ impl Session {
             nodes: snap
                 .nodes
                 .iter()
-                .map(|n| node_item(n, users_of(&|u| u.node == n.id)))
+                .map(|n| {
+                    let cloud = snap.cloud.as_ref().and_then(|c| {
+                        c.servers
+                            .iter()
+                            .find(|s| s.node.as_deref() == Some(n.id.as_str()))
+                    });
+                    node_item(n, users_of(&|u| u.node == n.id), cloud)
+                })
                 .collect(),
+            cloud: snap.cloud.as_ref().map(|c| CloudView {
+                providers: c
+                    .providers
+                    .iter()
+                    .map(|p| {
+                        provider_item(p, c.servers.iter().filter(|s| s.provider == p.id).count())
+                    })
+                    .collect(),
+                servers: c
+                    .servers
+                    .iter()
+                    .map(|s| {
+                        let provider = c.providers.iter().find(|p| p.id == s.provider);
+                        let local =
+                            s.node
+                                .as_deref()
+                                .and_then(|id| self.node(id))
+                                .is_some_and(|n| {
+                                    n.connection
+                                        .as_ref()
+                                        .is_some_and(|c| c.kind == NodeKind::Local)
+                                });
+                        cloud_server_item(s, provider, local)
+                    })
+                    .collect(),
+            }),
             accounts: snap
                 .accounts
                 .iter()
@@ -151,7 +188,110 @@ pub fn protocols_summary(node: &Node) -> String {
     }
 }
 
-fn node_item(n: &Node, users: usize) -> NodeItem {
+/// What a provider's kind is called.
+pub fn provider_kind(config: &ProviderConfig) -> &'static str {
+    match config {
+        ProviderConfig::Oracle(_) => "Oracle Cloud",
+    }
+}
+
+fn size_name(size: ServerSize) -> &'static str {
+    match size {
+        ServerSize::Minimal => "Minimal",
+        ServerSize::Medium => "Medium",
+        ServerSize::High => "High",
+    }
+}
+
+/// The sizes as the UI lists them: `Minimal: VM.Standard.E2.1.Micro (1 OCPU, 1 GB)`.
+pub fn size_items(sizes: &[SizeInfo]) -> Vec<SizeItem> {
+    sizes
+        .iter()
+        .map(|s| SizeItem {
+            size: s.size,
+            label: format!("{}: {}", size_name(s.size), s.description),
+        })
+        .collect()
+}
+
+fn provider_item(p: &Provider, servers: usize) -> ProviderItem {
+    let ProviderConfig::Oracle(c) = &p.config;
+    let opt = |o: &Option<String>| o.clone().unwrap_or_default();
+    ProviderItem {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        kind: provider_kind(&p.config).into(),
+        subtitle: format!(
+            "{} · {} · {servers} server(s)",
+            provider_kind(&p.config),
+            c.region
+        ),
+        sizes: size_items(&p.sizes),
+        servers,
+        oracle: OracleFields {
+            name: p.name.clone(),
+            region: c.region.clone(),
+            tenancy: c.tenancy.clone(),
+            user: c.user.clone(),
+            fingerprint: c.fingerprint.clone(),
+            private_key: String::new(),
+            compartment: opt(&c.compartment),
+            subnet: opt(&c.subnet),
+            availability_domain: opt(&c.availability_domain),
+            image: opt(&c.image),
+            ubuntu_version: opt(&c.ubuntu_version),
+            boot_volume_gb: c.boot_volume_gb.map(|g| g.to_string()).unwrap_or_default(),
+        },
+    }
+}
+
+fn status_label(status: CloudServerStatus) -> &'static str {
+    match status {
+        CloudServerStatus::Provisioning => "Starting",
+        CloudServerStatus::Configuring => "Setting up",
+        CloudServerStatus::Ready => "Ready",
+        CloudServerStatus::Failed => "Failed",
+        CloudServerStatus::Deleting => "Deleting",
+    }
+}
+
+fn cloud_server_item(s: &CloudServer, provider: Option<&Provider>, local: bool) -> CloudServerItem {
+    let mut parts = vec![provider.map_or_else(|| "?".to_string(), |p| p.name.clone())];
+    parts.push(size_name(s.size).to_lowercase());
+    if let Some(ip) = &s.public_ip {
+        parts.push(format!("{}@{}", s.user, vpn_api::endpoint(ip, s.ssh_port)));
+    }
+    if let Some(m) = &s.message {
+        parts.push(m.clone());
+    }
+    let busy = matches!(
+        s.status,
+        CloudServerStatus::Provisioning
+            | CloudServerStatus::Configuring
+            | CloudServerStatus::Deleting
+    );
+    CloudServerItem {
+        id: s.id.clone(),
+        name: s.name.clone(),
+        provider: s.provider.clone(),
+        provider_kind: provider
+            .map_or("Cloud", |p| provider_kind(&p.config))
+            .into(),
+        status: status_label(s.status).into(),
+        failed: s.status == CloudServerStatus::Failed,
+        deleting: s.status == CloudServerStatus::Deleting,
+        busy,
+        subtitle: parts.join(" · "),
+        node: s.node.clone(),
+        local,
+        ssh_port: s.ssh_port,
+        firewall: format_rules(&s.firewall),
+        ssh_sources: s.ssh_sources.join(", "),
+        network_rules: provider.is_some_and(|p| p.network_rules),
+    }
+}
+
+fn node_item(n: &Node, users: usize, cloud: Option<&CloudServer>) -> NodeItem {
     let summary = protocols_summary(n);
     let local = n
         .connection
@@ -175,6 +315,7 @@ fn node_item(n: &Node, users: usize) -> NodeItem {
         summary,
         local,
         users,
+        cloud: cloud.map(|c| c.id.clone()),
         protocols: n
             .protocols
             .iter()
@@ -248,6 +389,85 @@ pub struct SessionView {
     pub accounts: Vec<AccountItem>,
     /// Admins see every protocol user, others their own.
     pub users: Vec<UserItem>,
+    /// Cloud accounts and servers; admins of servers that rent servers only.
+    pub cloud: Option<CloudView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudView {
+    pub providers: Vec<ProviderItem>,
+    pub servers: Vec<CloudServerItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SizeItem {
+    pub size: ServerSize,
+    pub label: String,
+}
+
+/// A cloud provider account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderItem {
+    pub id: String,
+    pub name: String,
+    /// `Oracle Cloud`.
+    pub kind: String,
+    pub subtitle: String,
+    pub sizes: Vec<SizeItem>,
+    /// Servers rented from it.
+    pub servers: usize,
+    /// The editor's fields; the private key is never sent back, so it is empty.
+    pub oracle: OracleFields,
+}
+
+/// The fields of an Oracle Cloud account, as the editor has them (`ProviderForm`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OracleFields {
+    pub name: String,
+    pub region: String,
+    pub tenancy: String,
+    pub user: String,
+    pub fingerprint: String,
+    pub private_key: String,
+    pub compartment: String,
+    pub subnet: String,
+    pub availability_domain: String,
+    pub image: String,
+    pub ubuntu_version: String,
+    pub boot_volume_gb: String,
+}
+
+/// A server rented from a cloud provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudServerItem {
+    pub id: String,
+    pub name: String,
+    /// The provider account's id.
+    pub provider: String,
+    pub provider_kind: String,
+    /// `Starting`, `Setting up`, `Ready`, `Failed`, `Deleting`.
+    pub status: String,
+    pub failed: bool,
+    pub deleting: bool,
+    /// Still changing by itself: worth reloading.
+    pub busy: bool,
+    pub subtitle: String,
+    /// Its node, once it is one.
+    pub node: Option<String>,
+    /// Its node is the vpn-server machine itself, which can't delete itself.
+    pub local: bool,
+    pub ssh_port: u16,
+    /// The rules besides SSH, one per line (see `cloud::parse_rules`).
+    pub firewall: String,
+    /// Where SSH may come from, comma-separated; empty is anywhere.
+    pub ssh_sources: String,
+    /// The provider has a firewall of its own in front of the server.
+    pub network_rules: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -265,6 +485,8 @@ pub struct NodeItem {
     pub connection: Option<ConnectionItem>,
     /// Protocol users on the node.
     pub users: usize,
+    /// The cloud server it is, if it was rented from a provider.
+    pub cloud: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -381,6 +603,31 @@ impl Shown {
         )
     }
 
+    /// The SSH key of a new cloud server's admin user; `login` is `(user, address, port)` once
+    /// the address is known.
+    pub fn ssh_key(server: &str, private_key: &str, login: Option<(&str, &str, u16)>) -> Self {
+        let file = format!("{server}_ed25519");
+        let how = match login {
+            Some((user, host, port)) => {
+                format!("Log in with: ssh -i {file} -p {port} {user}@{host}")
+            }
+            None => "Once it is ready, its node shows the address, port and user to log in with \
+                     (ssh -i FILE -p PORT USER@ADDRESS)."
+                .into(),
+        };
+        Self::text(
+            &format!("SSH key of {server}"),
+            &format!("Private key ({file})"),
+            private_key,
+            &format!(
+                "The key of the server's admin user (sudo; passwords and root logins are off). \
+                 It is shown only this once: save it as {file}, readable only by you \
+                 (chmod 600). {how}"
+            ),
+            false,
+        )
+    }
+
     pub fn key(url: &str, account: &str, key: &str) -> Self {
         Self::text(
             &format!("API key of {account}"),
@@ -469,6 +716,7 @@ pub(crate) mod tests {
             nodes: vec![node],
             users: vec![user],
             accounts: vec![admin, account("a2", "alice", false, &["n1"])],
+            cloud: None,
         }
     }
 
@@ -519,6 +767,83 @@ pub(crate) mod tests {
         assert_eq!(u.subtitle, "inbound main · 203.0.113.10:443");
         assert_eq!(u.account.as_deref(), Some("a2"));
         assert_eq!(u.backend, Protocol::Xray);
+    }
+
+    #[test]
+    fn cloud_servers_in_the_view() {
+        use vpn_server::api::{FirewallProtocol, FirewallRule, OracleConfig, OracleShapes};
+        let mut s = session();
+        let config = ProviderConfig::Oracle(OracleConfig {
+            region: "eu-frankfurt-1".into(),
+            tenancy: "ocid1.tenancy.oc1..a".into(),
+            user: "ocid1.user.oc1..b".into(),
+            fingerprint: "aa".into(),
+            private_key: String::new(),
+            compartment: None,
+            subnet: None,
+            availability_domain: None,
+            image: None,
+            ubuntu_version: None,
+            shapes: OracleShapes::default(),
+            boot_volume_gb: Some(50),
+        });
+        let server = |id: &str, node: Option<&str>, status| CloudServer {
+            id: id.into(),
+            name: id.into(),
+            provider: "p1".into(),
+            size: ServerSize::Minimal,
+            status,
+            message: None,
+            public_ip: Some("203.0.113.10".into()),
+            ssh_port: 40022,
+            user: "vpnadmin".into(),
+            ssh_sources: vec![],
+            firewall: vec![FirewallRule {
+                protocol: FirewallProtocol::Tcp,
+                port: 443,
+                to_port: None,
+                sources: vec![],
+                description: None,
+            }],
+            node: node.map(str::to_string),
+            host_key: None,
+            verified: true,
+            created: 0,
+        };
+        s.snapshot.cloud = Some(crate::remote::Cloud {
+            providers: vec![Provider {
+                id: "p1".into(),
+                name: "oci".into(),
+                sizes: vpn_server::cloud::sizes(&config),
+                config,
+                network_rules: true,
+            }],
+            servers: vec![
+                server("c1", Some("n1"), CloudServerStatus::Ready),
+                server("c2", None, CloudServerStatus::Configuring),
+            ],
+        });
+        let v = s.view();
+        assert_eq!(v.nodes[0].cloud.as_deref(), Some("c1"));
+        let cloud = v.cloud.unwrap();
+        let p = &cloud.providers[0];
+        assert_eq!(p.subtitle, "Oracle Cloud · eu-frankfurt-1 · 2 server(s)");
+        assert_eq!(p.oracle.boot_volume_gb, "50");
+        assert_eq!(
+            p.sizes[0].label,
+            "Minimal: VM.Standard.E2.1.Micro (1 OCPU, 1 GB)"
+        );
+        let [ready, starting] = &cloud.servers[..] else {
+            panic!("two servers")
+        };
+        assert!(!ready.busy && !ready.local && ready.network_rules);
+        assert_eq!(ready.firewall, "tcp 443");
+        assert_eq!(
+            ready.subtitle,
+            "oci · minimal · vpnadmin@203.0.113.10:40022"
+        );
+        assert!(starting.busy);
+        assert_eq!(starting.status, "Setting up");
     }
 
     #[test]

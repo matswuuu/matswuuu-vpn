@@ -23,7 +23,8 @@ tauri-plugin-clipboard-manager = "2"
 # The system VPN on Android and iOS (does nothing on desktop).
 tauri-plugin-vpn-tunnel = { path = "../tauri-plugin-vpn-tunnel" }
 vpn-api = { workspace = true, features = ["russh"] }
-vpn-server.workspace = true
+# `cloud`: renting a server from a provider for a new vpn-server, with the server's own client.
+vpn-server = { workspace = true, features = ["cloud"] }
 qrcode = { workspace = true, features = ["svg"] }
 serde.workspace = true
 serde_json.workspace = true

@@ -1,8 +1,21 @@
-import { api, type NodeForm, type NodeItem } from "../api";
+import { useState } from "react";
+import { api, type CloudServerForm, type NodeForm, type NodeItem } from "../api";
 import { useApp } from "../context";
-import { SshFields } from "../forms";
-import { useForm, useSubmit } from "../hooks";
-import { Actions, Button, Card, Dialog, Divider, FormError, SwitchItem, TextField } from "../m3/components";
+import { FirewallField, SshFields, SshSourcesField, sizeChoices } from "../forms";
+import { useForm, useSubmit, type FieldSetter } from "../hooks";
+import {
+  Actions,
+  Button,
+  Card,
+  Dialog,
+  Divider,
+  FormError,
+  Hint,
+  SegmentedButton,
+  Select,
+  SwitchItem,
+  TextField,
+} from "../m3/components";
 
 function initial(node: NodeItem | null): NodeForm {
   const c = node?.connection;
@@ -22,16 +35,110 @@ function initial(node: NodeItem | null): NodeForm {
   };
 }
 
-/** Editor of a vpn-server node; `node: null` adds one. */
+const CLOUD_DEFAULTS: CloudServerForm = {
+  provider: "",
+  name: "",
+  size: "minimal",
+  user: "",
+  sshPort: "",
+  sshSources: "",
+  firewall: "tcp 443",
+};
+
+type Mode = "existing" | "cloud";
+const MODES: { value: Mode; label: string }[] = [
+  { value: "existing", label: "Existing machine" },
+  { value: "cloud", label: "New cloud server" },
+];
+
+/** A new server rented through the vpn-server, which adds it as a node once it is set up. */
+function CloudServerFields({ form, set }: { form: CloudServerForm; set: FieldSetter<CloudServerForm> }) {
+  const { view, editProvider } = useApp();
+  const providers = view.session?.cloud?.providers ?? [];
+  const provider = providers.find((p) => p.id === form.provider) ?? providers[0];
+  const [more, setMore] = useState(false);
+  const addAccount = (
+    <Button variant={providers.length === 0 ? "tonal" : "text"} icon="add" onClick={() => editProvider(null, (id) => set("provider", id))}>
+      Add account
+    </Button>
+  );
+  if (!provider) {
+    return (
+      <>
+        <Hint>
+          The vpn-server rents the server from your Oracle Cloud account, protects it on its first boot (SSH with
+          keys only on a random port, a firewall, fail2ban) and adds it as a node. Add the account first.
+        </Hint>
+        <Actions start>{addAccount}</Actions>
+      </>
+    );
+  }
+  return (
+    <>
+      <Hint>
+        The vpn-server rents the server, protects it on its first boot (SSH with keys only on a random port, a
+        firewall, fail2ban) and adds it as a node. That takes a few minutes; it shows on the Nodes page meanwhile.
+      </Hint>
+      <Select
+        label="Cloud account"
+        value={provider.id}
+        options={providers.map((p) => ({ value: p.id, label: `${p.name} · ${p.subtitle}` }))}
+        onChange={(v) => set("provider", v)}
+      />
+      <Actions start>{addAccount}</Actions>
+      <TextField label="Name" required value={form.name} onChange={(v) => set("name", v)} placeholder="edge-1" autoFocus />
+      <Select label="Size" value={form.size} options={sizeChoices(provider.sizes)} onChange={(v) => set("size", v)} />
+      <FirewallField value={form.firewall} onChange={(v) => set("firewall", v)} />
+      <div>
+        <Button icon={more ? "expandLess" : "expandMore"} onClick={() => setMore(!more)}>
+          {more ? "Fewer options" : "More options"}
+        </Button>
+      </div>
+      {more && (
+        <>
+          <div className="row split">
+            <TextField label="Admin user" value={form.user} onChange={(v) => set("user", v)} placeholder="vpnadmin" />
+            <TextField
+              label="SSH port"
+              inputMode="numeric"
+              value={form.sshPort}
+              onChange={(v) => set("sshPort", v)}
+              placeholder="random"
+            />
+          </div>
+          <SshSourcesField value={form.sshSources} onChange={(v) => set("sshSources", v)} />
+        </>
+      )}
+    </>
+  );
+}
+
+/** Editor of a vpn-server node; `node: null` adds one, or rents a new cloud server for it. */
 export function NodeEditor({ node, onClose }: { node: NodeItem | null; onClose: () => void }) {
-  const { run, view } = useApp();
+  const { run, view, show } = useApp();
   const [form, set] = useForm(() => initial(node));
+  const [cloud, setCloud] = useForm(CLOUD_DEFAULTS);
   const { error, submit } = useSubmit();
   const isNew = node === null;
+  const canRent = isNew && view.session?.cloud != null;
+  const [mode, setMode] = useState<Mode>("existing");
+  const renting = canRent && mode === "cloud";
   // The trusted host key, as of the latest snapshot (it changes when forgotten).
   const hostKey = view.session?.nodes.find((n) => n.id === node?.id)?.connection?.hostKey ?? null;
+  const providers = view.session?.cloud?.providers ?? [];
 
-  const save = () => void submit(`Saving node ${form.name.trim()}…`, () => api.saveNode(node?.id ?? null, form), onClose);
+  const save = () => {
+    if (renting) {
+      const provider = providers.find((p) => p.id === cloud.provider) ?? providers[0];
+      const submitted = { ...cloud, provider: provider?.id ?? "" };
+      void submit(`Creating ${cloud.name.trim()}…`, () => api.createCloudServer(submitted), (key) => {
+        onClose();
+        show(key);
+      });
+    } else {
+      void submit(`Saving node ${form.name.trim()}…`, () => api.saveNode(node?.id ?? null, form), onClose);
+    }
+  };
 
   const forget = () => {
     if (node) void run("Forgetting the host key…", () => api.forgetHostKey(node.id));
@@ -41,36 +148,51 @@ export function NodeEditor({ node, onClose }: { node: NodeItem | null; onClose: 
     <Dialog
       title={isNew ? "Add node" : "Edit node"}
       fullScreenWhenCompact
-      confirmText="Save"
+      confirmText={renting ? "Create server" : "Save"}
+      confirmDisabled={renting && providers.length === 0}
       onConfirm={save}
       onDismiss={onClose}
     >
-      <TextField label="Name" value={form.name} onChange={(v) => set("name", v)} placeholder="my-vps" autoFocus={isNew} />
-      <SwitchItem
-        text="The vpn-server machine itself"
-        checked={form.local}
-        onChange={(v) => set("local", v)}
-      />
-      <TextField
-        label="Public address"
-        value={form.publicHost}
-        onChange={(v) => set("publicHost", v)}
-        placeholder={form.local ? "vpn.example.com" : "optional"}
-      />
-      {!form.local && (
+      {canRent && (
+        <SegmentedButton
+          label="Where the node is"
+          options={MODES.map((m) => m.label)}
+          selected={MODES.findIndex((m) => m.value === mode)}
+          onSelect={(i) => setMode(MODES[i]?.value ?? "existing")}
+        />
+      )}
+      {renting ? (
+        <CloudServerFields form={cloud} set={setCloud} />
+      ) : (
         <>
-          <Divider />
-          <SshFields form={form} set={set} port={form.port} setPort={(v) => set("port", v)} />
-          {hostKey && (
-            <Card kind="filled">
-              <span className="label-large field-label">Trusted host key</span>
-              <span className="mono selectable">{hostKey}</span>
-              <Actions start>
-                <Button variant="outlined" icon="delete" onClick={forget}>
-                  Forget host key
-                </Button>
-              </Actions>
-            </Card>
+          <TextField label="Name" value={form.name} onChange={(v) => set("name", v)} placeholder="my-vps" autoFocus={isNew} />
+          <SwitchItem
+            text="The vpn-server machine itself"
+            checked={form.local}
+            onChange={(v) => set("local", v)}
+          />
+          <TextField
+            label="Public address"
+            value={form.publicHost}
+            onChange={(v) => set("publicHost", v)}
+            placeholder={form.local ? "vpn.example.com" : "optional"}
+          />
+          {!form.local && (
+            <>
+              <Divider />
+              <SshFields form={form} set={set} port={form.port} setPort={(v) => set("port", v)} />
+              {hostKey && (
+                <Card kind="filled">
+                  <span className="label-large field-label">Trusted host key</span>
+                  <span className="mono selectable">{hostKey}</span>
+                  <Actions start>
+                    <Button variant="outlined" icon="delete" onClick={forget}>
+                      Forget host key
+                    </Button>
+                  </Actions>
+                </Card>
+              )}
+            </>
           )}
         </>
       )}

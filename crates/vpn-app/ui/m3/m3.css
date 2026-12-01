@@ -830,6 +830,15 @@ button {
   max-width: 560px;
   padding-top: 8px;
 }
+/* Sections of a form that are shown one at a time, spaced like the form's own. */
+.form-group {
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+}
+.form-group[hidden] {
+  display: none;
+}
 .form-section {
   display: flex;
   flex-direction: column;

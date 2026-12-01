@@ -133,7 +133,11 @@ fn binary_url_error(url: &str) -> Option<String> {
 
 /// Whether the file at `url` is a gzipped tar archive, going by its path.
 fn is_archive_url(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
     path.ends_with(".tar.gz") || path.ends_with(".tgz")
 }
 
@@ -296,7 +300,11 @@ async fn deploy_steps(
         ServerSource::Url { url, sha256 } => {
             let arch = release_arch(&uname).unwrap_or(uname.trim());
             let url = url.replace(ARCH_PLACEHOLDER, arch);
-            let kind = if is_archive_url(&url) { "archive" } else { "binary" };
+            let kind = if is_archive_url(&url) {
+                "archive"
+            } else {
+                "binary"
+            };
             let sum = sha256.as_deref().unwrap_or_default().to_ascii_lowercase();
             progress(format!("downloading vpn-server from {url}"));
             script(runner, DOWNLOAD_URL_SCRIPT, &[&new, &url, &sum, kind]).await?;

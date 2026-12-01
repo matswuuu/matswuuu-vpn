@@ -1,6 +1,6 @@
 import type { Shown } from "../api";
 import { useApp } from "../context";
-import { Dialog, IconButton, TextArea } from "../m3/components";
+import { Dialog, Hint, IconButton, TextArea } from "../m3/components";
 
 /** Read-only monospace text with a copy button. */
 export function CopyArea({ label, text, rows }: { label: string; text: string; rows: number }) {
@@ -20,6 +20,7 @@ export function CopyArea({ label, text, rows }: { label: string; text: string; r
 export function ResultDialog({ shown, onClose }: { shown: Shown; onClose: () => void }) {
   return (
     <Dialog title={shown.title} fullScreenWhenCompact dismissText="Close" onDismiss={onClose}>
+      {shown.hint && <Hint>{shown.hint}</Hint>}
       {shown.qr && (
         <div className="qr-frame">
           <img

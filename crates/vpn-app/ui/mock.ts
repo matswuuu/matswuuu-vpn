@@ -9,6 +9,8 @@ import { emit } from "@tauri-apps/api/event";
 import type {
   AccountItem,
   AppView,
+  CloudServerItem,
+  CloudView,
   Done,
   InitData,
   NodeItem,
@@ -48,6 +50,7 @@ const nodes: NodeItem[] = [
       hostKey: "SHA256:3f9a…c1",
     },
     users: 2,
+    cloud: "c1",
   },
   {
     id: "n2",
@@ -66,6 +69,7 @@ const nodes: NodeItem[] = [
       hostKey: null,
     },
     users: 1,
+    cloud: null,
   },
   {
     id: "n3",
@@ -76,8 +80,65 @@ const nodes: NodeItem[] = [
     protocols: [{ id: "hy2", label: "Hysteria2", xray: false, amneziawg: false }],
     connection: null,
     users: 0,
+    cloud: null,
   },
 ];
+
+const sizes = [
+  { size: "minimal" as const, label: "Minimal: VM.Standard.E2.1.Micro (1 OCPU, 1 GB)" },
+  { size: "medium" as const, label: "Medium: VM.Standard.E4.Flex (1 OCPU, 8 GB)" },
+  { size: "high" as const, label: "High: VM.Standard.E4.Flex (2 OCPU, 16 GB)" },
+];
+
+function cloudServer(id: string, name: string, node: string | null, status: string): CloudServerItem {
+  return {
+    id,
+    name,
+    provider: "p1",
+    providerKind: "Oracle Cloud",
+    status,
+    failed: status === "Failed",
+    deleting: status === "Deleting",
+    busy: status === "Starting" || status === "Setting up" || status === "Deleting",
+    subtitle: `oci · minimal${node ? " · vpnadmin@fra.example.com:40022" : " · creating it at the provider"}`,
+    node,
+    local: false,
+    sshPort: 40022,
+    firewall: "tcp 443 # xray",
+    sshSources: "",
+    networkRules: true,
+  };
+}
+
+const cloud: CloudView = {
+  providers: [
+    {
+      id: "p1",
+      name: "oci",
+      kind: "Oracle Cloud",
+      subtitle: "Oracle Cloud · eu-frankfurt-1 · 1 server(s)",
+      sizes,
+      servers: 1,
+      oracle: {
+        name: "oci",
+        region: "eu-frankfurt-1",
+        tenancy: "ocid1.tenancy.oc1..aaaa",
+        user: "ocid1.user.oc1..bbbb",
+        fingerprint: "12:34:56:78:9a:bc:de:f0:12:34:56:78:9a:bc:de:f0",
+        privateKey: "",
+        compartment: "",
+        subnet: "",
+        availabilityDomain: "",
+        image: "",
+        ubuntuVersion: "",
+        bootVolumeGb: "",
+      },
+    },
+  ],
+  servers: [cloudServer("c1", "Frankfurt", "n1", "Ready")],
+};
+/** Refreshes until a starting server is a node. */
+let refreshes = 0;
 
 const accounts: AccountItem[] = [
   { id: "a1", name: "admin", subtitle: "Admin · all nodes", admin: true, me: asAdmin, nodes: ["n1", "n2", "n3"], users: 2 },
@@ -116,6 +177,7 @@ function login(remoteId: string) {
     nodes: me.admin ? nodes : nodes.filter((n) => me.nodes.includes(n.id)),
     accounts: me.admin ? accounts : [],
     users: me.admin ? users : users.filter((u) => u.account === me.id),
+    cloud: me.admin ? cloud : null,
   };
 }
 if (params.get("state") === "in") login("r1");
@@ -148,6 +210,18 @@ function fakeQr(text: string): string {
         cells.push(`<rect x="${x}" y="${y}" width="1" height="1"/>`);
     }
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 29 29"><rect x="-2" y="-2" width="29" height="29" fill="#fff"/><g fill="#000">${cells.join("")}</g></svg>`;
+}
+
+function sshKey(server: string): Shown {
+  return {
+    title: `SSH key of ${server}`,
+    hint: `Shown only this once: save it as ${server}_ed25519 (chmod 600).`,
+    linkLabel: `Private key (${server}_ed25519)`,
+    link: "-----BEGIN OPENSSH PRIVATE KEY-----\nmock\n-----END OPENSSH PRIVATE KEY-----",
+    qr: null,
+    clientConfig: null,
+    json: null,
+  };
 }
 
 const template = (name: string) => ({ name, json: JSON.stringify({ inbounds: [{ port: 443, protocol: name }] }, null, 2) });
@@ -189,6 +263,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
         loadError: null,
         tunnel,
         tunnelSupport: { xray: true, singBox: true, amneziawg: false, note: "AmneziaWG needs the kernel module (mock)." },
+        cloudSizes: sizes,
       } satisfies InitData;
 
     case "login": {
@@ -223,11 +298,52 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "deploy":
       await progress("Connecting over SSH…", "Downloading vpn-server…", "Writing the systemd unit…", "Starting…");
       return done(null, "Deployed");
+    case "deploy_cloud":
+      await progress("Creating vpn-server at Oracle Cloud…", "Waiting for its first-boot setup…", "Downloading vpn-server…", "Starting…");
+      login(remotes[0]!.id);
+      return done(sshKey(a.form.name || "vpn-server"), "Deployed on Oracle Cloud");
+
+    case "refresh":
+      if (++refreshes >= 2)
+        for (const s of cloud.servers.filter((s) => s.busy && !s.deleting)) {
+          const n = { id: id(), name: s.name, subtitle: "vpnadmin@198.51.100.9:40022 · key · sudo", summary: "nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: s.id };
+          nodes.push(n);
+          Object.assign(s, { status: "Ready", busy: false, node: n.id, subtitle: "oci · minimal · vpnadmin@198.51.100.9:40022" });
+        }
+      cloud.servers = cloud.servers.filter((s) => !s.deleting);
+      return view();
+    case "save_provider": {
+      let p = cloud.providers.find((p) => p.id === a.id);
+      if (!p) cloud.providers.push((p = { ...structuredClone(cloud.providers[0]!), id: id(), servers: 0 }));
+      p.name = a.form.name || "oci";
+      p.oracle = { ...a.form, privateKey: "" };
+      p.subtitle = `Oracle Cloud · ${a.form.region} · ${p.servers} server(s)`;
+      return done(p.id, "Saved");
+    }
+    case "delete_provider":
+      cloud.providers = cloud.providers.filter((p) => p.id !== a.id);
+      return done(null);
+    case "create_cloud_server":
+      cloud.servers.push(cloudServer(id(), a.form.name || "edge", null, "Starting"));
+      refreshes = 0;
+      return done(sshKey(a.form.name || "edge"), "Starting");
+    case "delete_cloud_server": {
+      const s = cloud.servers.find((s) => s.id === a.id)!;
+      if (s.node) nodes.splice(nodes.findIndex((n) => n.id === s.node), 1);
+      if (a.forget) cloud.servers = cloud.servers.filter((x) => x.id !== a.id);
+      else Object.assign(s, { status: "Deleting", deleting: true, busy: true, node: null });
+      return done(null);
+    }
+    case "set_firewall": {
+      const s = cloud.servers.find((s) => s.id === a.id)!;
+      Object.assign(s, { firewall: a.form.rules, sshSources: a.form.sshSources });
+      return done(null, "firewall applied at the provider and on the server");
+    }
 
     case "save_node": {
       const f = a.form;
       let n = nodes.find((n) => n.id === a.id);
-      if (!n) nodes.push((n = { id: id(), name: "", subtitle: "", summary: "Nothing installed", local: false, protocols: [], connection: null, users: 0 }));
+      if (!n) nodes.push((n = { id: id(), name: "", subtitle: "", summary: "Nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: null }));
       n.name = f.name;
       n.local = f.local;
       n.subtitle = f.local ? "local" : `${f.user}@${f.host}:${f.port || 22}`;

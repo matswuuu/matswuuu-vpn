@@ -16,19 +16,31 @@ required-features = ["server"]
 default = ["server"]
 # The daemon. Without it the crate only has `api`, the HTTP API's types, for clients.
 server = [
+    "cloud",
     "vpn-api/russh",
-    "dep:async-trait",
     "dep:axum",
     "dep:axum-server",
-    "dep:base64",
     "dep:clap",
-    "dep:getrandom",
     "dep:rcgen",
+    "dep:thiserror",
+    "dep:uuid",
+]
+# Just the cloud providers' clients and the first-boot script (`cloud`, without its routes),
+# for clients that rent servers themselves, like the GUI setting up a new vpn-server.
+cloud = [
+    "dep:async-trait",
+    "dep:base64",
+    "dep:getrandom",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:ring",
+    "dep:russh",
     "dep:rustls",
     "dep:sha2",
-    "dep:thiserror",
     "dep:tokio",
-    "dep:uuid",
+    "dep:tokio-rustls",
+    "dep:webpki-roots",
 ]
 
 [dependencies]
@@ -47,8 +59,17 @@ rcgen = { version = "0.14", optional = true, default-features = false, features 
 rustls = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true, features = ["macros", "rt-multi-thread", "net", "signal", "sync", "fs"] }
+tokio = { workspace = true, optional = true, features = ["macros", "rt-multi-thread", "net", "signal", "sync", "fs", "time"] }
 uuid = { workspace = true, optional = true }
+# Cloud providers: their HTTPS APIs (hyper and rustls with `ring`, like the app's client), request
+# signing (Oracle Cloud signs with the API key's RSA key) and SSH keys for new servers.
+http-body-util = { workspace = true, optional = true }
+hyper = { version = "1", optional = true, features = ["client", "http1"] }
+hyper-util = { version = "0.1", optional = true, features = ["tokio"] }
+ring = { version = "0.17", optional = true }
+russh = { workspace = true, optional = true }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
+webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
 async-trait.workspace = true

@@ -138,6 +138,29 @@ pub enum BinarySource {
     Url,
 }
 
+/// Where vpn-server comes from and its port, as both deploy forms have them.
+pub fn deploy_options(
+    source: BinarySource,
+    version: &str,
+    binary_url: &str,
+    sha256: &str,
+    port: &str,
+) -> Result<DeployOptions, String> {
+    let source = match source {
+        BinarySource::Release => ServerSource::Release(version.trim().to_string()),
+        BinarySource::Url => ServerSource::Url {
+            url: binary_url.trim().to_string(),
+            sha256: opt(sha256),
+        },
+    };
+    let options = DeployOptions {
+        source,
+        port: opt_port(port, "port")?.unwrap_or(vpn_server::api::DEFAULT_PORT),
+    };
+    options.validate()?;
+    Ok(options)
+}
+
 /// What a deploy will do, for the confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,18 +180,13 @@ impl DeployForm {
         );
         let machine = ssh_machine(&self.host, &self.ssh_port, &self.user, auth, self.sudo)?;
         machine.validate()?;
-        let source = match self.source {
-            BinarySource::Release => ServerSource::Release(self.version.trim().to_string()),
-            BinarySource::Url => ServerSource::Url {
-                url: self.binary_url.trim().to_string(),
-                sha256: opt(&self.sha256),
-            },
-        };
-        let options = DeployOptions {
-            source,
-            port: opt_port(&self.port, "port")?.unwrap_or(vpn_server::api::DEFAULT_PORT),
-        };
-        options.validate()?;
+        let options = deploy_options(
+            self.source,
+            &self.version,
+            &self.binary_url,
+            &self.sha256,
+            &self.port,
+        )?;
         Ok((machine, options))
     }
 

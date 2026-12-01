@@ -24,6 +24,7 @@ use crate::api::{
     NodeProtocol, NodeSpec, ProtocolUser, RemoveByName, ServerInfo, API_PREFIX,
     SUBSCRIPTION_PREFIX, USER_NAME_CHARS,
 };
+use crate::cloud::{self, Providers, RealProviders, Timings};
 use crate::nodes::{self, Connector, NodeConn, NodeError};
 use crate::secrets;
 use crate::state::{self, AccountRecord, NodeRecord, State};
@@ -36,7 +37,7 @@ pub struct ApiErr {
 }
 
 impl ApiErr {
-    fn new(status: StatusCode, code: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &str, message: impl Into<String>) -> Self {
         Self {
             status,
             body: Box::new(ErrorBody {
@@ -57,7 +58,7 @@ impl ApiErr {
         Self::new(StatusCode::FORBIDDEN, codes::FORBIDDEN, message)
     }
 
-    fn not_found(what: &str) -> Self {
+    pub(crate) fn not_found(what: &str) -> Self {
         Self::new(
             StatusCode::NOT_FOUND,
             codes::NOT_FOUND,
@@ -65,21 +66,21 @@ impl ApiErr {
         )
     }
 
-    fn bad_request(message: impl Into<String>) -> Self {
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, codes::BAD_REQUEST, message)
     }
 
-    fn conflict(message: impl Into<String>) -> Self {
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, codes::CONFLICT, message)
     }
 
-    fn internal(message: impl Into<String>) -> Self {
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
         let message = message.into();
         eprintln!("vpn-server: internal error: {message}");
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, codes::INTERNAL, message)
     }
 
-    fn node(node: &NodeRecord, e: NodeError) -> Self {
+    pub(crate) fn node(node: &NodeRecord, e: NodeError) -> Self {
         let (status, code, endpoint, fingerprint) = match &e {
             NodeError::Connect(ConnectError::UnknownHostKey {
                 endpoint,
@@ -136,9 +137,9 @@ impl IntoResponse for ApiErr {
     }
 }
 
-type ApiResult<T> = Result<T, ApiErr>;
+pub(crate) type ApiResult<T> = Result<T, ApiErr>;
 
-trait OrNotFound<T> {
+pub(crate) trait OrNotFound<T> {
     /// The value, or a 404 saying `what` was not found.
     fn or_404(self, what: &str) -> ApiResult<T>;
 }
@@ -180,9 +181,11 @@ pub struct Server {
     state_path: PathBuf,
     public_url: Option<String>,
     loaded: Mutex<Loaded>,
-    connector: Arc<dyn Connector>,
+    pub(crate) connector: Arc<dyn Connector>,
     /// Operations on one node run one at a time: each reads, changes and writes its config.
     node_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub(crate) providers: Arc<dyn Providers>,
+    pub(crate) cloud_timings: Timings,
 }
 
 pub type Shared = Arc<Server>;
@@ -207,7 +210,16 @@ impl Server {
             public_url,
             connector,
             node_locks: StdMutex::new(HashMap::new()),
+            providers: Arc::new(RealProviders),
+            cloud_timings: Timings::default(),
         })
+    }
+
+    /// Use `providers` for cloud providers (tests use fakes), waiting as `timings` say.
+    pub fn with_providers(mut self, providers: Arc<dyn Providers>, timings: Timings) -> Self {
+        self.providers = providers;
+        self.cloud_timings = timings;
+        self
     }
 
     fn reload_if_changed(&self, loaded: &mut Loaded) -> ApiResult<()> {
@@ -219,14 +231,17 @@ impl Server {
         Ok(())
     }
 
-    async fn read<T>(&self, f: impl FnOnce(&State) -> T) -> ApiResult<T> {
+    pub(crate) async fn read<T>(&self, f: impl FnOnce(&State) -> T) -> ApiResult<T> {
         let mut loaded = self.loaded.lock().await;
         self.reload_if_changed(&mut loaded)?;
         Ok(f(&loaded.state))
     }
 
     /// Change the state and save it; nothing changes if `f` fails or saving does.
-    async fn mutate<T>(&self, f: impl FnOnce(&mut State) -> ApiResult<T>) -> ApiResult<T> {
+    pub(crate) async fn mutate<T>(
+        &self,
+        f: impl FnOnce(&mut State) -> ApiResult<T>,
+    ) -> ApiResult<T> {
         let mut loaded = self.loaded.lock().await;
         self.reload_if_changed(&mut loaded)?;
         let mut next = loaded.state.clone();
@@ -237,7 +252,7 @@ impl Server {
         Ok(out)
     }
 
-    async fn lock_node(&self, id: &str) -> OwnedMutexGuard<()> {
+    pub(crate) async fn lock_node(&self, id: &str) -> OwnedMutexGuard<()> {
         let lock = self
             .node_locks
             .lock()
@@ -360,7 +375,7 @@ impl Server {
 pub struct Caller(AccountRecord);
 
 impl Caller {
-    fn admin(&self) -> ApiResult<()> {
+    pub(crate) fn admin(&self) -> ApiResult<()> {
         if self.0.admin {
             Ok(())
         } else {
@@ -422,6 +437,7 @@ pub fn router(server: Shared) -> Router {
             post(new_subscription_token),
         )
         .route("/connectors", post(install_connector))
+        .merge(cloud::routes::routes())
         .fallback(|| async { ApiErr::not_found("endpoint") });
     Router::new()
         .nest(API_PREFIX, api)

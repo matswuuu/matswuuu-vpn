@@ -5,6 +5,7 @@ import type {
   Done,
   InitData,
   NodeItem,
+  ProviderItem,
   SessionView,
   Shown,
   TunnelStatus,
@@ -55,6 +56,8 @@ export interface AppContext {
   setView(view: AppView): void;
   editNode(node: NodeItem | null): void;
   editAccount(account: AccountItem | null): void;
+  /** Edit a cloud account, or add one (`null`); `onAdded` gets a new one's id. */
+  editProvider(provider: ProviderItem | null, onAdded?: (id: string) => void): void;
   /** This device's VPN connection. */
   tunnel: TunnelStatus;
   /** Connect this device through a protocol user (after asking, when it replaces another). */

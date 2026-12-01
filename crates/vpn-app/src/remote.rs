@@ -23,9 +23,10 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use vpn_server::api::{
-    codes, Account, AccountSpec, CheckResult, ConnectorResult, ConnectorSpec, ErrorBody, HostKey,
-    InstallSpec, Me, NewAccount, NewKey, NewProtocolUser, Node, NodeProtocol, NodeSpec,
-    ProtocolUser, API_PREFIX,
+    codes, Account, AccountSpec, CheckResult, CloudServer, CloudServerImport, CloudServerSpec,
+    ConnectorResult, ConnectorSpec, ErrorBody, Firewall, FirewallSpec, HostKey, InstallSpec, Me,
+    NewAccount, NewCloudServer, NewKey, NewProtocolUser, Node, NodeProtocol, NodeSpec,
+    ProtocolUser, Provider, ProviderSpec, API_PREFIX,
 };
 
 use crate::ops::OpError;
@@ -242,6 +243,15 @@ pub struct Snapshot {
     pub users: Vec<ProtocolUser>,
     /// Empty for non-admins.
     pub accounts: Vec<Account>,
+    /// Cloud provider accounts and their servers; `None` for non-admins, and for servers too
+    /// old to rent servers.
+    pub cloud: Option<Cloud>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cloud {
+    pub providers: Vec<Provider>,
+    pub servers: Vec<CloudServer>,
 }
 
 #[derive(Debug, Clone)]
@@ -423,14 +433,22 @@ impl Client {
 
     pub async fn snapshot(&self) -> Result<Snapshot, RemoteError> {
         let me = self.me().await?;
-        let (nodes, users, accounts) = tokio::try_join!(
+        let admin = me.account.admin;
+        let (nodes, users, accounts, cloud) = tokio::try_join!(
             self.get::<Vec<Node>>("/nodes"),
             self.get::<Vec<ProtocolUser>>("/users"),
             async {
-                if me.account.admin {
+                if admin {
                     self.get::<Vec<Account>>("/accounts").await
                 } else {
                     Ok(Vec::new())
+                }
+            },
+            async {
+                if admin {
+                    self.cloud().await
+                } else {
+                    Ok(None)
                 }
             }
         )?;
@@ -439,7 +457,72 @@ impl Client {
             nodes,
             users,
             accounts,
+            cloud,
         })
+    }
+
+    /// The providers and cloud servers; `None` if the server has no `/cloud` endpoints.
+    async fn cloud(&self) -> Result<Option<Cloud>, RemoteError> {
+        let both = tokio::try_join!(
+            self.get::<Vec<Provider>>("/cloud/providers"),
+            self.get::<Vec<CloudServer>>("/cloud/servers"),
+        );
+        match both {
+            Ok((providers, servers)) => Ok(Some(Cloud { providers, servers })),
+            Err(RemoteError::Api { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn create_provider(&self, spec: &ProviderSpec) -> Result<Provider, RemoteError> {
+        self.post("/cloud/providers", spec).await
+    }
+
+    pub async fn update_provider(
+        &self,
+        id: &str,
+        spec: &ProviderSpec,
+    ) -> Result<Provider, RemoteError> {
+        self.put(&format!("/cloud/providers/{id}"), spec).await
+    }
+
+    pub async fn delete_provider(&self, id: &str) -> Result<(), RemoteError> {
+        self.delete(&format!("/cloud/providers/{id}")).await
+    }
+
+    pub async fn create_cloud_server(
+        &self,
+        spec: &CloudServerSpec,
+    ) -> Result<NewCloudServer, RemoteError> {
+        self.post("/cloud/servers", spec).await
+    }
+
+    pub async fn import_cloud_server(
+        &self,
+        spec: &CloudServerImport,
+    ) -> Result<CloudServer, RemoteError> {
+        self.post("/cloud/servers/import", spec).await
+    }
+
+    /// Delete a cloud server at its provider (in the background), or only `forget` it here.
+    pub async fn delete_cloud_server(&self, id: &str, forget: bool) -> Result<(), RemoteError> {
+        // 202 with the server, or 204.
+        self.call::<serde_json::Value>(
+            Method::DELETE,
+            &format!("/cloud/servers/{id}?forget={forget}"),
+            None::<&()>,
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn set_firewall(
+        &self,
+        id: &str,
+        spec: &FirewallSpec,
+    ) -> Result<Firewall, RemoteError> {
+        self.put(&format!("/cloud/servers/{id}/firewall"), spec)
+            .await
     }
 
     pub async fn create_node(&self, spec: &NodeSpec) -> Result<Node, RemoteError> {

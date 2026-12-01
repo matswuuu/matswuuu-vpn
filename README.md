@@ -670,7 +670,7 @@ commands take `--data-dir DIR` (`VPN_SERVER_DATA_DIR`, default
 | File          | Contents |
 |---------------|----------|
 | `config.json` | `listen`, `tls`, `public_url`, `subscription_listen` |
-| `state.json`  | accounts (key hashes), nodes with their SSH credentials, protocols, protocol users. Mode 0600. |
+| `state.json`  | accounts (key hashes), nodes with their SSH credentials, protocols, protocol users, cloud provider accounts with their API keys and the servers rented from them. Mode 0600. |
 | `tls/`        | the self-signed certificate and its key |
 
 `tls` is `{"mode": "self-signed"}` (the default), `{"mode": "files", "cert":
@@ -721,6 +721,119 @@ curl --cacert /var/lib/vpn-server/tls/cert.pem https://localhost:8443/api/v1/me 
   -H "Authorization: Bearer $KEY"
 ```
 
+### Cloud providers: renting new servers
+
+vpn-server can rent servers from a cloud provider, protect them on their first boot and add
+them as nodes. Oracle Cloud (OCI) is the provider implemented so far. All of it is for admins,
+under `/api/v1/cloud` (types in `crates/vpn-server/src/api.rs`, the provider interface in
+`crates/vpn-server/src/cloud/mod.rs`).
+
+**Add a provider account** with an OCI API signing key (*Profile → API keys → Add API key*
+shows every field but the key):
+
+```sh
+curl ... -X POST https://localhost:8443/api/v1/cloud/providers -d '{
+  "name": "oci",
+  "config": {
+    "kind": "oracle",
+    "region": "eu-frankfurt-1",
+    "tenancy": "ocid1.tenancy.oc1..aaaa...",
+    "user": "ocid1.user.oc1..aaaa...",
+    "fingerprint": "12:34:...:ef",
+    "private_key": "-----BEGIN PRIVATE KEY-----\n..."
+  }
+}'
+```
+
+The key is kept in `state.json` like node credentials and is never sent back; `PUT
+/cloud/providers/{id}` with an empty `private_key` keeps it. The key must be unencrypted. The
+user needs `manage instance-family` and `manage virtual-network-family` in the compartment.
+Optional fields:
+
+| Field                 | Default |
+|-----------------------|---------|
+| `compartment`         | the tenancy (root compartment) |
+| `subnet`              | a VCN and public subnet called `vpn-server`, set up on first use and shared by every server. Its security list lets nothing in, so each server's own network security group decides what reaches it. With your own subnet, its security lists apply on top of that. |
+| `availability_domain` | each one in turn until one has capacity |
+| `image`               | the newest Canonical Ubuntu `ubuntu_version` (`24.04`) image for the shape |
+| `shapes`              | per size, e.g. `{"minimal": {"shape": "VM.Standard.A1.Flex", "ocpus": 1, "memory_gb": 6}}` |
+| `boot_volume_gb`      | the image's |
+
+| Size                | OCI shape |
+|---------------------|-----------|
+| `minimal` (default) | `VM.Standard.E2.1.Micro`: 1 OCPU, 1 GB (Always Free) |
+| `medium`            | `VM.Standard.E4.Flex`: 1 OCPU, 8 GB |
+| `high`              | `VM.Standard.E4.Flex`: 2 OCPU, 16 GB |
+
+**Create a server:**
+
+```sh
+curl ... -X POST https://localhost:8443/api/v1/cloud/servers -d '{
+  "provider": "<provider id>", "name": "edge-1", "size": "minimal",
+  "firewall": [{ "protocol": "tcp", "port": 443, "description": "xray" }]
+}'
+```
+
+| Field         | Default |
+|---------------|---------|
+| `size`        | `minimal` |
+| `user`        | `vpnadmin`: the admin user to create |
+| `ssh_port`    | random, 20000-60999 (never 22) |
+| `ssh_sources` | anywhere; addresses or CIDR blocks SSH may come from |
+| `firewall`    | nothing; `{"protocol": "tcp"\|"udp", "port", "to_port", "sources", "description"}` rules for what else may come in |
+| `add_node`    | `true`: add the server as a node when it is ready |
+
+The answer (`201`) has `ssh_private_key`, the admin user's ed25519 key. **It is shown only
+this once:** vpn-server does not keep it, so save it right away (`chmod 600`). The call returns
+once OCI has started the server; `GET /cloud/servers/{id}` shows its `status`: `provisioning`,
+`configuring` (its first-boot setup is running), then `ready`, or `failed` with a
+`message`. Then: `ssh -i edge-1_ed25519 -p <ssh_port> vpnadmin@<public_ip>`.
+
+On its first boot (cloud-init user data, before anything can log in), the server:
+
+- creates the admin user with that key, no password, and sudo without one;
+- locks root's password and drops root's keys;
+- moves SSH to `ssh_port`, allows only public keys, no root login, only the admin user,
+  and only an ed25519 host key;
+- drops everything coming in except replies, the SSH port, the `firewall` rules and the ICMP
+  that networking needs, with an nftables table (`/etc/vpn-server/firewall.nft`, loaded on
+  boot). Oracle's iptables rules that reject all but port 22 are made to accept instead.
+  Outgoing and forwarded traffic is left alone;
+- installs fail2ban: 5 failed logins in 10 minutes ban the address for an hour, longer each
+  time it comes back.
+
+OCI also gets the rules: every server has its own network security group with exactly the SSH
+rule and the `firewall` rules, so the other ports are closed before traffic reaches the
+server. The first-boot script reports the SSH host key on the serial console. vpn-server reads
+it from OCI's console history, pins it, logs in, checks that all of the above is in place
+(`verified`), and adds the node. That node logs in as the admin user with the same key that
+was returned to you, which vpn-server keeps. With `add_node: false` vpn-server forgets the
+key once it has returned it, and nothing is checked over SSH. The script
+logs to `/var/log/vpn-server-bootstrap.log`. It targets Debian and Ubuntu.
+
+**Firewall:** `GET /cloud/servers/{id}/firewall`, and `PUT` with `{"rules": [...],
+"ssh_sources": [...]}` to replace the rules on the server itself (once it is a ready node)
+and at the provider. The answer's `applied` says where they went. Nothing is saved unless both
+took the rules, so sending them again is the way to retry. Open the ports of the protocols you
+install. If `ssh_sources` leaves out the address vpn-server connects from, it locks itself
+out of the node.
+
+**Delete:** `DELETE /cloud/servers/{id}` forgets its node at once and terminates the server and
+its security group at OCI in the background (`202`, status `deleting`). `?forget=true` only
+forgets it here and leaves it running. A provider with servers can't be deleted.
+Provisioning and deleting carry on when vpn-server restarts.
+
+**Import:** `POST /cloud/servers/import` keeps a server that a client rented and protected
+itself with the same first-boot script, `ready` at once: `{"provider", "name", "size",
+"provider_data", "public_ip", "ssh_port", "user", "ssh_sources", "firewall", "host_key",
+"node"}`, with `provider_data` as the provider returned it. The app does this for the machine
+it sets up a vpn-server on (see [Workspace](#workspace)), so that machine's firewall can be
+changed like any other's. vpn-server can't delete the machine it runs on (`409`):
+`?forget=true` stops managing it and keeps its node.
+
+The providers' clients and the first-boot script are in the crate's `cloud` feature too
+(without the routes), which the app uses to rent a server before there is a vpn-server.
+
 ## GUI app (Android, iOS, Windows, macOS, Linux)
 
 `crates/vpn-app` is a [Tauri](https://tauri.app) app: a React frontend
@@ -763,6 +876,18 @@ Nothing works until a vpn-server is open. The *Workspace* page offers:
   optionally adds the machine as the first node. Its certificate is read over
   SSH, so the app doesn't ask about it. Running it again on the same machine
   updates the binary, keeps the data and issues a new admin key.
+- **Create a new server → New cloud server**: the same, on a server the app rents from
+  Oracle Cloud first. You enter the account's API signing key (as for
+  [vpn-server](#cloud-providers-renting-new-servers)), a name, a size and the ports to open
+  besides the API port. The app creates the server with vpn-server's own first-boot script, so
+  it is protected the same way (a `vpnadmin` user with a new ed25519 key, SSH on a random port,
+  the firewall at OCI and on the machine, fail2ban). It waits for the script to report the SSH
+  host key on the serial console, pins it, and installs vpn-server over SSH as above. That
+  takes 5-15 minutes. The admin user's SSH key is shown once at the end: save it. With *Keep
+  the Oracle Cloud account on the server* (the default), the account is saved on the new
+  vpn-server and the machine is imported as its cloud server, so it can rent nodes and change
+  this machine's firewall. If anything fails before vpn-server answers, the app deletes the
+  server at OCI again.
 
 ### Connect (use a VPN user on this device)
 
@@ -831,6 +956,16 @@ back: when you edit a node, empty fields keep the stored ones. The first time
 the server connects to a node, the app shows the node's host key fingerprint
 and asks whether to trust it. The server then keeps the trusted key, and
 *Forget host key* in the node's settings removes it.
+
+*Add node → New cloud server* has the vpn-server rent a server from one of its cloud
+accounts and add it as a node once it is set up (`POST /cloud/servers`). The accounts are
+listed, added and edited under *Cloud accounts* at the bottom of the *Nodes* page. While a
+server is starting it has a card of its own, and the page reloads every 10 seconds until it is
+a node. The server's SSH key is shown once, when it is created. Nodes that are cloud servers
+have a *Firewall* action: the ports that may come in, one rule per line (`tcp 443`,
+`udp 51820-51830`, `tcp 8080 from 203.0.113.0/24 # note`), and where SSH may come from.
+Open the ports of the protocols you install there. *Delete* on such a node terminates the
+server at the provider, or only forgets it.
 
 The app keeps its logins (with their API keys, in plain text) and the trusted
 server certificates in `state.json`. On Unix the file is created mode 0600.

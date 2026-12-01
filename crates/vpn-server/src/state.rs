@@ -8,7 +8,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use vpn_api::SshAuth;
 
-use crate::api::{self, NodeConnection, NodeKind, NodeProtocol, ProtocolUser};
+use crate::api::{
+    self, CloudServer, NodeConnection, NodeKind, NodeProtocol, ProtocolUser, ProviderConfig,
+};
 use crate::secrets;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +119,29 @@ impl NodeRecord {
     }
 }
 
+/// A cloud provider account, with its credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRecord {
+    pub id: String,
+    pub name: String,
+    pub config: ProviderConfig,
+}
+
+/// A server rented from a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudServerRecord {
+    #[serde(flatten)]
+    pub server: CloudServer,
+    /// What the provider needs to find the server's resources again (instance, security
+    /// group, ...); `null` until it created them.
+    #[serde(default)]
+    pub provider_data: serde_json::Value,
+    /// The admin user's key (the one given to the caller), until the server becomes a node
+    /// (which then keeps it). `None` without `add_node`: then the key is never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_auth: Option<SshAuth>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
@@ -125,6 +150,10 @@ pub struct State {
     pub nodes: Vec<NodeRecord>,
     #[serde(default)]
     pub users: Vec<ProtocolUser>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ProviderRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloud_servers: Vec<CloudServerRecord>,
 }
 
 impl State {
@@ -200,6 +229,18 @@ impl State {
     pub fn record_user(&mut self, user: ProtocolUser) {
         self.forget_user_named(&user.node, &user.protocol, &user.name);
         self.users.push(user);
+    }
+
+    pub fn provider(&self, id: &str) -> Option<&ProviderRecord> {
+        self.providers.iter().find(|p| p.id == id)
+    }
+
+    pub fn cloud_server(&self, id: &str) -> Option<&CloudServerRecord> {
+        self.cloud_servers.iter().find(|v| v.server.id == id)
+    }
+
+    pub fn cloud_server_mut(&mut self, id: &str) -> Option<&mut CloudServerRecord> {
+        self.cloud_servers.iter_mut().find(|v| v.server.id == id)
     }
 
     pub fn remove_node(&mut self, id: &str) {

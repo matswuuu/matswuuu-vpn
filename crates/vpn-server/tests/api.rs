@@ -2,7 +2,8 @@
 //! temporary directory).
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -15,11 +16,92 @@ use tower::ServiceExt;
 use vpn_api::runner::ssh_client::ConnectError;
 use vpn_core::test_support::{example_config, FakeRunner};
 use vpn_server::api::API_PREFIX;
+use vpn_server::cloud::{CloudProvider, CreateRequest, InstanceState, Phase, Providers, Timings};
 use vpn_server::config::DataDir;
 use vpn_server::daemon::{self, InitOptions};
 use vpn_server::http::{router, Server};
 use vpn_server::nodes::{Connector, NodeConn, NodeError};
 use vpn_server::state::NodeRecord;
+
+/// A cloud provider that creates servers instantly, records what it is asked, and whose
+/// servers report a finished first boot on their console.
+#[derive(Clone, Default)]
+struct FakeProviders {
+    log: Arc<Mutex<Vec<String>>>,
+    /// The last first-boot script it got.
+    user_data: Arc<Mutex<String>>,
+}
+
+const FAKE_IP: &str = "203.0.113.50";
+const FAKE_HOST_KEY: &str = "SHA256:fakehostkey";
+
+impl FakeProviders {
+    fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+impl Providers for FakeProviders {
+    fn provider(
+        &self,
+        _config: &vpn_server::api::ProviderConfig,
+    ) -> Result<Arc<dyn CloudProvider>, String> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+#[async_trait]
+impl CloudProvider for FakeProviders {
+    async fn create(&self, request: &CreateRequest<'_>) -> Result<Value, String> {
+        if request.name == "no-capacity" {
+            return Err("Out of host capacity.".into());
+        }
+        *self.user_data.lock().unwrap() = request.user_data.to_string();
+        self.log.lock().unwrap().push(format!(
+            "create {} {:?} rules={}",
+            request.name,
+            request.size,
+            request.rules.len()
+        ));
+        Ok(json!({ "instance": format!("i-{}", request.name) }))
+    }
+
+    async fn state(&self, _data: &Value) -> Result<InstanceState, String> {
+        Ok(InstanceState {
+            phase: Phase::Running,
+            public_ip: Some(FAKE_IP.into()),
+        })
+    }
+
+    async fn console(&self, _data: &Value) -> Result<Option<String>, String> {
+        Ok(Some(format!(
+            "boot noise\r\nvpn-server-bootstrap: host-key {FAKE_HOST_KEY}\r\nvpn-server-bootstrap: done\r\n"
+        )))
+    }
+
+    async fn set_rules(
+        &self,
+        data: &Value,
+        rules: &[vpn_server::api::FirewallRule],
+    ) -> Result<(), String> {
+        let ports: Vec<String> = rules.iter().map(|r| r.port.to_string()).collect();
+        self.log.lock().unwrap().push(format!(
+            "rules {} {}",
+            data["instance"].as_str().unwrap(),
+            ports.join(",")
+        ));
+        Ok(())
+    }
+
+    async fn delete(&self, data: &Value) -> Result<bool, String> {
+        let mut log = self.log.lock().unwrap();
+        let entry = format!("delete {}", data["instance"].as_str().unwrap());
+        // Takes two rounds, like a real termination.
+        let done = log.contains(&entry);
+        log.push(entry);
+        Ok(done)
+    }
+}
 
 /// Host whose SSH key has to be trusted before it connects.
 const PICKY_HOST: &str = "203.0.113.99";
@@ -125,14 +207,30 @@ impl Api {
 }
 
 fn api(dir: &Path) -> Api {
+    api_with(dir, FakeProviders::default())
+}
+
+fn api_with(dir: &Path, providers: FakeProviders) -> Api {
     let data = DataDir(dir.join("data"));
     let init = daemon::init(&data, &InitOptions::default()).unwrap();
+    let fast = Duration::from_millis(5);
+    let long = Duration::from_secs(10);
     let server = Server::new(
         data.state(),
         Some("https://vpn.example.com:8443".into()),
         Arc::new(FakeConnector),
     )
-    .unwrap();
+    .unwrap()
+    .with_providers(
+        Arc::new(providers),
+        Timings {
+            poll: fast,
+            console_poll: fast,
+            boot: long,
+            setup: long,
+            delete: long,
+        },
+    );
     Api {
         app: router(Arc::new(server)),
         admin_key: init.key.unwrap(),
@@ -601,4 +699,390 @@ async fn connectors_chain_two_nodes() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// ---- Cloud providers and servers --------------------------------------------------------------
+
+/// A throwaway RSA key, only for tests.
+const OCI_TEST_KEY: &str = include_str!("../src/cloud/testdata/oci_test_key.pem");
+
+fn oracle_provider(name: &str) -> Value {
+    json!({
+        "name": name,
+        "config": {
+            "kind": "oracle",
+            "region": "eu-frankfurt-1",
+            "tenancy": "ocid1.tenancy.oc1..aaaa",
+            "user": "ocid1.user.oc1..bbbb",
+            "fingerprint": "12:34:56:78:9a:bc:de:f0:12:34:56:78:9a:bc:de:f0",
+            "private_key": OCI_TEST_KEY,
+        }
+    })
+}
+
+/// Poll cloud server `id` until `done` says so.
+async fn wait_for(api: &Api, id: &str, done: impl Fn(StatusCode, &Value) -> bool) -> Value {
+    for _ in 0..400 {
+        let (status, server) = api
+            .admin("GET", &format!("/cloud/servers/{id}"), None)
+            .await;
+        if done(status, &server) {
+            return server;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("server {id} did not get there");
+}
+
+#[tokio::test]
+async fn cloud_servers_are_created_protected_and_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeProviders::default();
+    let api = api_with(dir.path(), fake.clone());
+    let state_file = dir.path().join("data/state.json");
+
+    // A provider account: its key is kept, never shown.
+    let (status, provider) = api
+        .admin("POST", "/cloud/providers", Some(oracle_provider("oci")))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{provider}");
+    let provider_id = provider["id"].as_str().unwrap().to_string();
+    assert!(provider["config"].get("private_key").is_none());
+    assert_eq!(provider["network_rules"], true);
+    assert_eq!(provider["sizes"][0]["size"], "minimal");
+    assert!(provider["sizes"][0]["description"]
+        .as_str()
+        .unwrap()
+        .starts_with("VM.Standard.E2.1.Micro"));
+    // Changing it without a key keeps the stored one.
+    let mut spec = oracle_provider("oci-2");
+    spec["config"]["private_key"] = json!("");
+    let (status, updated) = api
+        .admin(
+            "PUT",
+            &format!("/cloud/providers/{provider_id}"),
+            Some(spec),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["name"], "oci-2");
+    assert!(std::fs::read_to_string(&state_file)
+        .unwrap()
+        .contains("BEGIN PRIVATE KEY"));
+    let mut bad = oracle_provider("bad");
+    bad["config"]["private_key"] = json!("not a key");
+    let (status, _) = api.admin("POST", "/cloud/providers", Some(bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Bad server specs never reach the provider.
+    for (field, value) in [
+        ("ssh_port", json!(22)),
+        ("user", json!("root")),
+        ("ssh_sources", json!(["not-an-ip"])),
+        (
+            "firewall",
+            json!([{ "protocol": "tcp", "port": 443, "to_port": 80 }]),
+        ),
+        ("name", json!("a b")),
+    ] {
+        let mut spec = json!({ "provider": provider_id, "name": "edge" });
+        spec[field] = value;
+        let (status, body) = api.admin("POST", "/cloud/servers", Some(spec)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+    }
+    let (status, body) = api
+        .admin(
+            "POST",
+            "/cloud/servers",
+            Some(json!({ "provider": provider_id, "name": "no-capacity" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["error"], "provider_failed");
+    let (_, list) = api.admin("GET", "/cloud/servers", None).await;
+    assert_eq!(list, json!([]));
+    assert!(fake.log().is_empty());
+
+    // A new server: the admin user's key comes back once and isn't kept.
+    let (status, created) = api
+        .admin(
+            "POST",
+            "/cloud/servers",
+            Some(json!({
+                "provider": provider_id, "name": "edge-1",
+                "firewall": [{ "protocol": "tcp", "port": 443, "description": "xray" }],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let private_key = created["ssh_private_key"].as_str().unwrap();
+    assert!(private_key.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+    let public_key = created["ssh_public_key"].as_str().unwrap();
+    assert!(public_key.starts_with("ssh-ed25519 "));
+    assert_eq!(created["ssh_key_file"], "edge-1_ed25519");
+    let server = &created["server"];
+    let id = server["id"].as_str().unwrap().to_string();
+    assert_eq!(server["size"], "minimal");
+    assert_eq!(server["user"], "vpnadmin");
+    let ssh_port = server["ssh_port"].as_u64().unwrap();
+    assert!((20000..=60999).contains(&ssh_port));
+    assert_eq!(fake.log(), vec!["create edge-1 Minimal rules=2"]);
+    // The first boot authorizes only the user's key, which this server keeps for the node.
+    let user_data = fake.user_data.lock().unwrap().clone();
+    let keys: Vec<&str> = user_data
+        .lines()
+        .filter(|l| l.starts_with("ssh-ed25519 "))
+        .collect();
+    assert_eq!(keys, vec![public_key]);
+    assert!(user_data.contains(&format!("SSH_PORT={ssh_port}")));
+    assert!(user_data.contains("tcp dport 443 accept"));
+    let private_line = private_key.lines().nth(1).unwrap();
+    assert!(std::fs::read_to_string(&state_file)
+        .unwrap()
+        .contains(private_line));
+
+    // It becomes ready: checked over SSH with the reported host key, and a node.
+    let server = wait_for(&api, &id, |_, s| s["status"] == "ready").await;
+    assert_eq!(server["verified"], true, "{server}");
+    assert_eq!(server["public_ip"], FAKE_IP);
+    assert_eq!(server["host_key"], FAKE_HOST_KEY);
+    let node_id = server["node"].as_str().unwrap().to_string();
+    let (_, nodes) = api.admin("GET", "/nodes", None).await;
+    let node = &nodes[0];
+    assert_eq!(node["id"], node_id.as_str());
+    assert_eq!(node["name"], "edge-1");
+    let c = &node["connection"];
+    assert_eq!(
+        (c["host"].as_str(), c["port"].as_u64(), c["user"].as_str()),
+        (Some(FAKE_IP), Some(ssh_port), Some("vpnadmin"))
+    );
+    assert_eq!(
+        (c["auth"].as_str(), c["sudo"].as_bool()),
+        (Some("key"), Some(true))
+    );
+    assert_eq!(c["host_key"], FAKE_HOST_KEY);
+    let state = std::fs::read_to_string(&state_file).unwrap();
+    assert!(!state.contains("pending_auth"));
+    // Now only in the node.
+    assert_eq!(state.matches(private_line).count(), 1);
+
+    // Its firewall: replaced at the provider and on the host.
+    let (status, fw) = api
+        .admin(
+            "PUT",
+            &format!("/cloud/servers/{id}/firewall"),
+            Some(json!({
+                "rules": [{ "protocol": "udp", "port": 51820 }],
+                "ssh_sources": ["198.51.100.0/24"],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{fw}");
+    assert_eq!(fw["applied"], json!(["provider", "host"]));
+    assert_eq!(fw["ssh_sources"], json!(["198.51.100.0/24"]));
+    assert_eq!(
+        fake.log().last().unwrap(),
+        &format!("rules i-edge-1 {ssh_port},51820")
+    );
+    let (_, fw) = api
+        .admin("GET", &format!("/cloud/servers/{id}/firewall"), None)
+        .await;
+    assert_eq!(fw["rules"][0]["port"], 51820);
+    let (status, _) = api
+        .admin(
+            "PUT",
+            &format!("/cloud/servers/{id}/firewall"),
+            Some(json!({ "rules": [{ "protocol": "udp", "port": 0 }] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The provider can't go while it has servers; the server goes with its node.
+    let (status, _) = api
+        .admin("DELETE", &format!("/cloud/providers/{provider_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, deleting) = api
+        .admin("DELETE", &format!("/cloud/servers/{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{deleting}");
+    assert_eq!(deleting["status"], "deleting");
+    let (_, nodes) = api.admin("GET", "/nodes", None).await;
+    assert_eq!(nodes, json!([]));
+    wait_for(&api, &id, |status, _| status == StatusCode::NOT_FOUND).await;
+    assert_eq!(
+        fake.log()
+            .iter()
+            .filter(|l| l.starts_with("delete "))
+            .count(),
+        2
+    );
+    let (status, _) = api
+        .admin("DELETE", &format!("/cloud/providers/{provider_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn cloud_servers_without_a_node_and_for_admins_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeProviders::default();
+    let api = api_with(dir.path(), fake.clone());
+    let (_, provider) = api
+        .admin("POST", "/cloud/providers", Some(oracle_provider("oci")))
+        .await;
+    let provider_id = provider["id"].as_str().unwrap();
+
+    let (_, alice) = api.create_account(json!({ "name": "alice" })).await;
+    let alice_key = alice["key"].as_str().unwrap();
+    for (method, path) in [("GET", "/cloud/providers"), ("GET", "/cloud/servers")] {
+        let (status, _) = api.call(method, path, Some(alice_key), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    let (status, created) = api
+        .admin(
+            "POST",
+            "/cloud/servers",
+            Some(json!({
+                "provider": provider_id, "name": "plain", "size": "high",
+                "user": "ops", "ssh_port": 40022, "add_node": false,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["server"]["id"].as_str().unwrap().to_string();
+    assert_eq!(fake.log(), vec!["create plain High rules=1"]);
+    // Only the user's key gets in.
+    let user_data = fake.user_data.lock().unwrap().clone();
+    assert_eq!(
+        user_data
+            .lines()
+            .filter(|l| l.starts_with("ssh-ed25519 "))
+            .count(),
+        1
+    );
+    assert!(user_data.contains("ADMIN_USER='ops'"));
+    // Without a node the key isn't kept.
+    let plain_key = created["ssh_private_key"].as_str().unwrap();
+    assert!(!std::fs::read_to_string(dir.path().join("data/state.json"))
+        .unwrap()
+        .contains(plain_key.lines().nth(1).unwrap()));
+
+    let server = wait_for(&api, &id, |_, s| s["status"] == "ready").await;
+    assert_eq!(server["verified"], false);
+    assert!(server.get("node").is_none());
+    assert_eq!(server["host_key"], FAKE_HOST_KEY);
+    let (_, nodes) = api.admin("GET", "/nodes", None).await;
+    assert_eq!(nodes, json!([]));
+    // Without a node only the provider's rules change.
+    let (_, fw) = api
+        .admin(
+            "PUT",
+            &format!("/cloud/servers/{id}/firewall"),
+            Some(json!({ "rules": [] })),
+        )
+        .await;
+    assert_eq!(fw["applied"], json!(["provider"]));
+
+    // Forgetting leaves it at the provider.
+    let (status, _) = api
+        .admin("DELETE", &format!("/cloud/servers/{id}?forget=true"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!fake.log().iter().any(|l| l.starts_with("delete ")));
+    let (status, _) = api
+        .admin("GET", &format!("/cloud/servers/{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn servers_set_up_by_a_client_are_imported() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeProviders::default();
+    let api = api_with(dir.path(), fake.clone());
+    let (_, provider) = api
+        .admin("POST", "/cloud/providers", Some(oracle_provider("oci")))
+        .await;
+    let provider_id = provider["id"].as_str().unwrap();
+    let (status, node) = api
+        .create_node(json!({ "name": "self", "kind": "local" }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{node}");
+    let node_id = node["id"].as_str().unwrap();
+
+    let import = |node: &str, data: Value| {
+        json!({
+            "provider": provider_id, "name": "vpn-server", "provider_data": data,
+            "public_ip": "203.0.113.50", "ssh_port": 40022, "user": "vpnadmin",
+            "firewall": [{ "protocol": "tcp", "port": 8443 }], "node": node,
+        })
+    };
+    let (status, _) = api
+        .admin(
+            "POST",
+            "/cloud/servers/import",
+            Some(import(node_id, json!(null))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = api
+        .admin(
+            "POST",
+            "/cloud/servers/import",
+            Some(import("nope", json!({ "instance": "i-self" }))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, server) = api
+        .admin(
+            "POST",
+            "/cloud/servers/import",
+            Some(import(node_id, json!({ "instance": "i-self" }))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{server}");
+    assert_eq!(server["status"], "ready");
+    assert_eq!(server["node"], node_id);
+    let id = server["id"].as_str().unwrap();
+    let (status, _) = api
+        .admin(
+            "POST",
+            "/cloud/servers/import",
+            Some(import(node_id, json!({ "instance": "i-2" }))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Its firewall is managed like any other's, on the machine and at the provider.
+    let (status, fw) = api
+        .admin(
+            "PUT",
+            &format!("/cloud/servers/{id}/firewall"),
+            Some(json!({ "rules": [
+                { "protocol": "tcp", "port": 8443 }, { "protocol": "tcp", "port": 443 }
+            ] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{fw}");
+    assert_eq!(fw["applied"], json!(["provider", "host"]));
+    assert!(
+        fake.log().iter().any(|l| l.starts_with("rules i-self")),
+        "{:?}",
+        fake.log()
+    );
+
+    // The server can't delete the machine it runs on; forgetting keeps the node.
+    let (status, _) = api
+        .admin("DELETE", &format!("/cloud/servers/{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = api
+        .admin("DELETE", &format!("/cloud/servers/{id}?forget=true"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, nodes) = api.admin("GET", "/nodes", None).await;
+    assert_eq!(nodes.as_array().unwrap().len(), 1);
+    assert!(!fake.log().iter().any(|l| l.starts_with("delete ")));
 }

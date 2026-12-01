@@ -113,6 +113,8 @@ pub async fn serve(data: DataDir) -> Result<(), String> {
         config.public_url.clone(),
         Arc::new(RealConnector),
     )?);
+    // Servers being created or deleted at a cloud provider when the server last stopped.
+    crate::cloud::routes::resume(&server);
 
     if let Some(addr) = config.subscription_listen {
         let listener = tokio::net::TcpListener::bind(addr)
@@ -185,7 +187,7 @@ mod tests {
             &InitOptions {
                 new_admin_key: true,
                 listen: Some("127.0.0.1:9443".parse().unwrap()),
-                ..options.clone()
+                ..options
             },
         )
         .unwrap();

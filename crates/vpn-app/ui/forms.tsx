@@ -1,8 +1,8 @@
 // Form parts that several pages and dialogs share.
 import { useState } from "react";
-import type { AuthKind, NodeItem, ProtocolItem, Template } from "./api";
+import type { AuthKind, NodeItem, ProtocolItem, ProviderForm, SizeItem, Template } from "./api";
 import type { FieldSetter } from "./hooks";
-import { SegmentedButton, Select, SwitchItem, TextArea, TextField, type Choice } from "./m3/components";
+import { Button, SegmentedButton, Select, SwitchItem, TextArea, TextField, type Choice } from "./m3/components";
 
 // ---- SSH ------------------------------------------------------------------------------------
 
@@ -148,6 +148,164 @@ export function SshFields<F extends SshForm>({
         onChange={(v) => set("sudo", v)}
       />
     </>
+  );
+}
+
+// ---- cloud servers --------------------------------------------------------------------------
+
+export const EMPTY_PROVIDER: ProviderForm = {
+  name: "",
+  region: "",
+  tenancy: "",
+  user: "",
+  fingerprint: "",
+  privateKey: "",
+  compartment: "",
+  subnet: "",
+  availabilityDomain: "",
+  image: "",
+  ubuntuVersion: "",
+  bootVolumeGb: "",
+};
+
+/** What an Oracle Cloud account needs, and where the console shows it. */
+export const ORACLE_HELP =
+  "In the Oracle Cloud console: Profile → API keys → Add API key. It shows the region, tenancy, user and fingerprint; paste the private key it lets you download. The user needs “manage instance-family” and “manage virtual-network-family” in the compartment.";
+
+/**
+ * The fields of an Oracle Cloud account. `editing`: the stored private key is kept when its
+ * field is left empty. `named`: with the account's own name (not when it only sets up a server).
+ */
+export function OracleFields({
+  form,
+  set,
+  editing,
+  named,
+}: {
+  form: ProviderForm;
+  set: FieldSetter<ProviderForm>;
+  editing?: boolean;
+  named?: boolean;
+}) {
+  const [more, setMore] = useState(false);
+  return (
+    <>
+      {named && (
+        <TextField label="Account name" value={form.name} onChange={(v) => set("name", v)} placeholder="oci" />
+      )}
+      <TextField
+        label="Region"
+        required
+        value={form.region}
+        onChange={(v) => set("region", v)}
+        placeholder="eu-frankfurt-1"
+      />
+      <TextField
+        label="Tenancy OCID"
+        required
+        value={form.tenancy}
+        onChange={(v) => set("tenancy", v)}
+        placeholder="ocid1.tenancy.oc1..aaaa…"
+      />
+      <TextField
+        label="User OCID"
+        required
+        value={form.user}
+        onChange={(v) => set("user", v)}
+        placeholder="ocid1.user.oc1..aaaa…"
+      />
+      <TextField
+        label="Fingerprint"
+        required
+        value={form.fingerprint}
+        onChange={(v) => set("fingerprint", v)}
+        placeholder="12:34:56:…:ef"
+      />
+      <TextArea
+        label="API private key"
+        required={!editing}
+        value={form.privateKey}
+        onChange={(v) => set("privateKey", v)}
+        hint={
+          editing
+            ? "Leave empty to keep the stored key. It is never shown again."
+            : "The whole PEM key, from -----BEGIN to -----END; unencrypted"
+        }
+        mono
+        rows={4}
+      />
+      <div>
+        <Button icon={more ? "expandLess" : "expandMore"} onClick={() => setMore(!more)}>
+          {more ? "Fewer options" : "More options"}
+        </Button>
+      </div>
+      {more && (
+        <>
+          <TextField
+            label="Compartment OCID"
+            value={form.compartment}
+            onChange={(v) => set("compartment", v)}
+            hint="Default: the tenancy (root compartment)"
+          />
+          <TextField
+            label="Subnet OCID"
+            value={form.subnet}
+            onChange={(v) => set("subnet", v)}
+            hint="A public subnet. Default: a VCN and subnet called vpn-server, set up on first use"
+          />
+          <TextField
+            label="Availability domain"
+            value={form.availabilityDomain}
+            onChange={(v) => set("availabilityDomain", v)}
+            hint="Default: each in turn until one has capacity"
+          />
+          <TextField
+            label="Image OCID"
+            value={form.image}
+            onChange={(v) => set("image", v)}
+            hint="Default: the newest Canonical Ubuntu image for the shape"
+          />
+          <div className="row split">
+            <TextField
+              label="Ubuntu version"
+              value={form.ubuntuVersion}
+              onChange={(v) => set("ubuntuVersion", v)}
+              placeholder="24.04"
+            />
+            <TextField
+              label="Boot volume (GB)"
+              inputMode="numeric"
+              value={form.bootVolumeGb}
+              onChange={(v) => set("bootVolumeGb", v)}
+              placeholder="the image's"
+            />
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
+export const sizeChoices = (sizes: SizeItem[]) => sizes.map((s) => ({ value: s.size, label: s.label }));
+
+export const FIREWALL_HINT =
+  "One rule per line: tcp 443, udp 51820-51830, tcp 8080 from 203.0.113.0/24, with an optional # note. Everything else coming in is dropped, so open the ports of the protocols you install.";
+
+/** The rules that let traffic in besides SSH. */
+export function FirewallField({ value, onChange, label = "Open ports" }: { value: string; onChange: (v: string) => void; label?: string }) {
+  return <TextArea label={label} value={value} onChange={onChange} hint={FIREWALL_HINT} mono rows={4} />;
+}
+
+/** Where SSH may come from. */
+export function SshSourcesField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return (
+    <TextField
+      label="SSH allowed from"
+      value={value}
+      onChange={onChange}
+      placeholder="anywhere"
+      hint="Addresses or CIDR blocks, comma-separated. Include the vpn-server's own address, or it locks itself out."
+    />
   );
 }
 
