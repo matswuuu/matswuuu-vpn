@@ -1,6 +1,6 @@
 // Open a vpn-server, which keeps the nodes, their users and the accounts: log in with a key,
 // or set up a new one on a machine over SSH. Each has its own page, under the Workspace page.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errorText, type BinarySource, type DeployForm, type ServerRelease } from "../api";
 import { q, useApp } from "../context";
 import { SshFields } from "../forms";
@@ -280,12 +280,22 @@ const subPageOf = (state: unknown): SubPage | null => {
 
 /**
  * The open sub-page, kept in the history so the system back button (Android) and back gestures
- * return to the Workspace page.
+ * return to the Workspace page. While `locked` (a setup or login is running), going back is
+ * undone: the page stays, and its history entry is put back.
  */
-function useSubPage(): [SubPage | null, (sub: SubPage) => void, () => void] {
+function useSubPage(locked: boolean): [SubPage | null, (sub: SubPage) => void, () => void] {
   const [sub, setSub] = useState<SubPage | null>(() => subPageOf(window.history.state));
+  const current = useRef({ sub, locked });
+  current.current = { sub, locked };
   useEffect(() => {
-    const onPop = (e: PopStateEvent) => setSub(subPageOf(e.state));
+    const onPop = (e: PopStateEvent) => {
+      const { sub: open, locked: stay } = current.current;
+      if (stay && open !== null) {
+        window.history.pushState({ workspace: open }, "");
+        return;
+      }
+      setSub(subPageOf(e.state));
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
@@ -304,7 +314,7 @@ function useSubPage(): [SubPage | null, (sub: SubPage) => void, () => void] {
 export function WorkspacePage({ hidden }: { hidden: boolean }) {
   const { view, run, busy, confirmRun, setView } = useApp();
   const session = view.session;
-  const [sub, openSub, back] = useSubPage();
+  const [sub, openSub, back] = useSubPage(busy);
 
   // Logging in or creating a server leaves its page.
   useEffect(() => {
@@ -365,10 +375,15 @@ export function WorkspacePage({ hidden }: { hidden: boolean }) {
         )}
       </Page>
       {/* Both stay mounted, so going back keeps what was typed. */}
-      <Page title="Log in to a server" hidden={hidden || !inSub || sub !== "login"} onBack={back}>
+      <Page title="Log in to a server" hidden={hidden || !inSub || sub !== "login"} onBack={back} backDisabled={busy}>
         <LoginForm />
       </Page>
-      <Page title="Create a new server" hidden={hidden || !inSub || sub !== "create"} onBack={back}>
+      <Page
+        title="Create a new server"
+        hidden={hidden || !inSub || sub !== "create"}
+        onBack={back}
+        backDisabled={busy}
+      >
         <DeployForm active={!hidden && inSub && sub === "create"} />
       </Page>
     </>

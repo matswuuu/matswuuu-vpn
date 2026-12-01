@@ -712,12 +712,14 @@ export function Page({
   hidden,
   fab,
   onBack,
+  backDisabled,
   children,
 }: {
   title: string;
   hidden?: boolean;
   fab?: ReactNode;
   onBack?: () => void;
+  backDisabled?: boolean;
   children?: ReactNode;
 }) {
   const [scrolled, setScrolled] = useState(false);
@@ -726,7 +728,7 @@ export function Page({
   return (
     <main className={cx("page", fab != null && "has-fab")} hidden={hidden} aria-label={title}>
       <header className={cx("top-app-bar", scrolled && "scrolled")}>
-        {onBack && <IconButton icon="arrowBack" label="Back" onClick={onBack} />}
+        {onBack && <IconButton icon="arrowBack" label="Back" disabled={backDisabled} onClick={onBack} />}
         <h1 className="title-large">{title}</h1>
       </header>
       <div className="page-scroll" onScroll={onScroll}>

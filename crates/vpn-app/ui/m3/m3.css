@@ -1181,6 +1181,20 @@ button {
   overflow: hidden;
   animation: dialog-in var(--md-medium) var(--md-easing);
 }
+/* A running operation: spinner and its current step, which may be a long URL. */
+.busy-dialog {
+  flex-direction: row;
+  align-items: center;
+  gap: 16px;
+  width: min(400px, 100%);
+  padding: 24px;
+}
+.busy-text {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
 .dialog-header {
   display: flex;
   flex-direction: column;

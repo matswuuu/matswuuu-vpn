@@ -6,14 +6,20 @@ export interface Confirm extends Ask {
   action: () => void;
 }
 
-/** Blocks the UI while a long operation runs. */
+/**
+ * Blocks the UI while a long operation runs. The text is a step that can be long (a deploy
+ * reports download URLs), so it is body text beside the spinner, not a headline.
+ */
 export function BusyDialog({ text }: { text: string }) {
   return (
-    <Dialog title={text} dismissText="">
-      <div className="row middle">
+    <div className="scrim">
+      <div className="dialog busy-dialog" role="alertdialog" aria-modal="true" aria-busy="true" aria-label={text}>
         <Spinner />
+        <p className="body-large busy-text" aria-live="polite">
+          {text}
+        </p>
       </div>
-    </Dialog>
+    </div>
   );
 }
 

@@ -211,8 +211,8 @@ tar -xzf "$dir/archive.tar.gz" -O "$4/vpn-server" > "$1""#;
 const DOWNLOAD_URL_SCRIPT: &str = r#"set -e
 dir="$(mktemp -d)"
 trap 'rm -rf "$dir"' EXIT
-if command -v curl >/dev/null 2>&1; then curl -fsSL --proto '=http,https' -o "$dir/download" "$2" || { echo "downloading $2 failed" >&2; exit 1; }
-elif command -v wget >/dev/null 2>&1; then wget -q -O "$dir/download" "$2" || { echo "downloading $2 failed" >&2; exit 1; }
+if command -v curl >/dev/null 2>&1; then curl -fsSL --proto '=http,https' --connect-timeout 10 -o "$dir/download" "$2" || { echo "downloading $2 failed" >&2; exit 1; }
+elif command -v wget >/dev/null 2>&1; then wget -q -T 10 -O "$dir/download" "$2" || { echo "downloading $2 failed" >&2; exit 1; }
 else echo "neither curl nor wget is installed" >&2; exit 1; fi
 if [ -n "$3" ]; then
   actual="$(sha256sum "$dir/download" | cut -d' ' -f1)"
