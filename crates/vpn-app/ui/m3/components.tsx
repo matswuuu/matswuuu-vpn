@@ -476,12 +476,14 @@ export function TextArea({
   mono,
   code,
   readOnly,
+  onBlur,
 }: Omit<FieldProps, "onChange" | "leadingIcon"> & {
   onChange?: (value: string) => void;
   rows?: number;
   mono?: boolean;
   code?: boolean;
   readOnly?: boolean;
+  onBlur?: () => void;
 }) {
   const id = useId();
   const shownLabel = fullLabel(label, required);
@@ -504,6 +506,7 @@ export function TextArea({
           autoCorrect="off"
           spellCheck={false}
           onChange={(e) => onChange?.(e.target.value)}
+          onBlur={onBlur}
         />
         <FloatingLabel htmlFor={id} label={label} required={required} />
         <Outline label={shownLabel} />

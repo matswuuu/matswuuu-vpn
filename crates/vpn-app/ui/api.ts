@@ -173,6 +173,8 @@ export type AuthKind = "key" | "password";
 export type Backend = "xray" | "sing-box" | "amneziawg";
 export type Flow = "auto" | "none" | "vision";
 
+export type BinarySource = "release" | "url";
+
 export interface DeployForm {
   host: string;
   sshPort: string;
@@ -182,8 +184,14 @@ export interface DeployForm {
   passphrase: string;
   password: string;
   sudo: boolean;
-  /** Release tag of vpn-server to install. */
+  /** Where vpn-server comes from: a GitHub release, or a custom URL. */
+  source: BinarySource;
+  /** Release tag of vpn-server to install, with the `release` source. */
   version: string;
+  /** The vpn-server binary, or a .tar.gz with it, with the `url` source; `{arch}` becomes the machine's. */
+  binaryUrl: string;
+  /** SHA-256 of what `binaryUrl` downloads; optional. */
+  sha256: string;
   port: string;
   addNode: boolean;
 }

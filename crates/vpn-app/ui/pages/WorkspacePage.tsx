@@ -1,7 +1,7 @@
 // Open a vpn-server, which keeps the nodes, their users and the accounts: log in with a key,
 // or set up a new one on a machine over SSH. Each has its own page, under the Workspace page.
 import { useCallback, useEffect, useState } from "react";
-import { api, errorText, type DeployForm, type ServerRelease } from "../api";
+import { api, errorText, type BinarySource, type DeployForm, type ServerRelease } from "../api";
 import { q, useApp } from "../context";
 import { SshFields } from "../forms";
 import { useForm } from "../hooks";
@@ -15,9 +15,11 @@ import {
   ListItem,
   Page,
   SectionTitle,
+  SegmentedButton,
   Select,
   SwitchItem,
   TextField,
+  type Choice,
 } from "../m3/components";
 import { ConnectPanel, TunnelCard } from "./TunnelCard";
 
@@ -30,7 +32,10 @@ const DEPLOY_DEFAULTS: DeployForm = {
   passphrase: "",
   password: "",
   sudo: false,
+  source: "release",
   version: "",
+  binaryUrl: "",
+  sha256: "",
   port: "8443",
   addNode: true,
 };
@@ -78,7 +83,6 @@ function LoginForm() {
           onChange={setUrl}
           onBlur={() => setUrlLeft(url.trim() !== "")}
           error={urlLeft ? badUrl : undefined}
-          hint="Address and port of the server, such as https://203.0.113.10:8443"
         />
         <TextField
           label="API key"
@@ -87,7 +91,6 @@ function LoginForm() {
           value={key}
           onChange={setKey}
           onEnter={logIn}
-          hint="Starts with vpns_. The server's admin can issue one."
         />
       </FormSection>
       <Actions>
@@ -105,6 +108,31 @@ const defaultRelease = (releases: ServerRelease[]) =>
 
 const releaseLabel = (r: ServerRelease) =>
   r.tag + (r.current ? " (this app's version)" : r.prerelease ? " (pre-release)" : "");
+
+const SOURCE_CHOICES: Choice<BinarySource>[] = [
+  { value: "release", label: "GitHub release" },
+  { value: "url", label: "Custom URL" },
+];
+
+/** Why `url` is not where a vpn-server binary can be downloaded from, if it is not. */
+function binaryUrlError(url: string): string | undefined {
+  const u = url.trim();
+  if (u === "") return "Enter the URL of the vpn-server binary";
+  if (/\s/.test(u)) return "A URL has no spaces";
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "Use an https:// or http:// address";
+    return parsed.host === "" ? "Enter a full address" : undefined;
+  } catch {
+    return "Enter a full address, such as https://example.com/vpn-server-{arch}";
+  }
+}
+
+/** Why `sum` is not a SHA-256 in hex, if it is not; empty skips the check. */
+function sha256Error(sum: string): string | undefined {
+  const s = sum.trim();
+  return s === "" || /^[0-9a-f]{64}$/i.test(s) ? undefined : "A SHA-256 is 64 hexadecimal digits";
+}
 
 type Releases = { state: "loading" } | { state: "ok"; list: ServerRelease[] } | { state: "error"; message: string };
 
@@ -125,10 +153,17 @@ function useReleases(active: boolean): [Releases, () => void] {
 }
 
 function DeployForm({ active }: { active: boolean }) {
-  const { busy, confirmRun, attempt } = useApp();
+  const { busy, run } = useApp();
   const [form, set] = useForm(DEPLOY_DEFAULTS);
-  const [releases, reloadReleases] = useReleases(active);
+  const fromRelease = form.source === "release";
+  const [releases, reloadReleases] = useReleases(active && fromRelease);
   const list = releases.state === "ok" ? releases.list : [];
+  // Checked once left, like the SSH fields.
+  const [urlLeft, setUrlLeft] = useState(false);
+  const [sumLeft, setSumLeft] = useState(false);
+  const badUrl = binaryUrlError(form.binaryUrl);
+  const badSum = sha256Error(form.sha256);
+  const sourceReady = fromRelease ? form.version !== "" : !badUrl && !badSum;
 
   // Pick a version once the list is in, unless the chosen one is still there.
   useEffect(() => {
@@ -145,24 +180,12 @@ function DeployForm({ active }: { active: boolean }) {
   const versionHint =
     releases.state === "loading"
       ? "Loading the releases from GitHub…"
-      : "Downloaded from GitHub; its SHA-256 is checked";
+      : "";
 
-  const deploy = async () => {
-    const checked = await attempt(() => api.checkDeploy(form));
-    if (!checked.ok) return;
-    const plan = checked.value;
+  const deploy = () => {
     const name = form.host.trim().replace(/^\[|\]$/g, "");
     const submitted = { ...form };
-    confirmRun(
-      {
-        title: "Create server",
-        text: `Install vpn-server ${form.version} on ${plan.user}@${plan.endpoint} as a systemd service listening on port ${plan.port}, and issue a new key for its admin account "admin"? If vpn-server runs there already, it is updated and keeps its data.`,
-        ok: "Create",
-      },
-      `Setting up vpn-server on ${name}…`,
-      () => api.deploy(submitted),
-      { enter: true },
-    );
+    void run(`Setting up vpn-server on ${name}…`, () => api.deploy(submitted), { enter: true });
   };
 
   return (
@@ -171,28 +194,62 @@ function DeployForm({ active }: { active: boolean }) {
         <SshFields form={form} set={set} port={form.sshPort} setPort={(v) => set("sshPort", v)} />
       </FormSection>
       <FormSection title="vpn-server">
-        <Select
-          label="Version"
-          required
-          hint={versionHint}
-          error={versionError}
-          value={form.version}
-          onChange={(v) => set("version", v)}
-          options={list.map((r) => ({ value: r.tag, label: releaseLabel(r) }))}
-        />
-        {releases.state === "error" && (
-          <Actions start>
-            <Button variant="outlined" onClick={reloadReleases}>
-              Retry
-            </Button>
-          </Actions>
+        <div className="form-control">
+          <span className="label-large">Binary</span>
+          <SegmentedButton
+            label="Binary"
+            options={SOURCE_CHOICES.map((c) => c.label)}
+            selected={SOURCE_CHOICES.findIndex((c) => c.value === form.source)}
+            onSelect={(i) => set("source", SOURCE_CHOICES[i]?.value ?? "release")}
+          />
+        </div>
+        {fromRelease ? (
+          <>
+            <Select
+              label="Version"
+              required
+              hint={versionHint}
+              error={versionError}
+              value={form.version}
+              onChange={(v) => set("version", v)}
+              options={list.map((r) => ({ value: r.tag, label: releaseLabel(r) }))}
+            />
+            {releases.state === "error" && (
+              <Actions start>
+                <Button variant="outlined" onClick={reloadReleases}>
+                  Retry
+                </Button>
+              </Actions>
+            )}
+          </>
+        ) : (
+          <>
+            <TextField
+              label="Binary URL"
+              type="url"
+              inputMode="url"
+              required
+              value={form.binaryUrl}
+              onChange={(v) => set("binaryUrl", v)}
+              onBlur={() => setUrlLeft(true)}
+              error={urlLeft ? badUrl : undefined}
+              hint="The vpn-server binary, or a .tar.gz with it. {arch} becomes x86_64 or aarch64."
+            />
+            <TextField
+              label="SHA-256"
+              value={form.sha256}
+              onChange={(v) => set("sha256", v)}
+              onBlur={() => setSumLeft(true)}
+              error={sumLeft ? badSum : undefined}
+              hint="Of the downloaded file. Leave empty to skip the check."
+            />
+          </>
         )}
         <TextField
           label="API port"
           inputMode="numeric"
           value={form.port}
           onChange={(v) => set("port", v)}
-          hint="The HTTPS port this app connects to"
         />
         <SwitchItem
           text="Manage this machine as a node"
@@ -204,7 +261,7 @@ function DeployForm({ active }: { active: boolean }) {
       <Actions>
         <Button
           variant="filled"
-          disabled={busy || form.host.trim() === "" || form.version === ""}
+          disabled={busy || form.host.trim() === "" || !sourceReady}
           onClick={deploy}
         >
           Create server

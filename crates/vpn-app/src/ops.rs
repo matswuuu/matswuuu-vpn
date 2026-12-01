@@ -84,16 +84,58 @@ pub const SERVER_BINARY: &str = "/usr/local/bin/vpn-server";
 pub const SERVER_DATA_DIR: &str = "/var/lib/vpn-server";
 const SERVER_UNIT: &str = "/etc/systemd/system/vpn-server.service";
 
+/// Where the machine downloads vpn-server from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerSource {
+    /// The build in the GitHub release with this tag, checked against its `SHA256SUMS.txt`.
+    Release(String),
+    /// A vpn-server binary, or a `.tar.gz`/`.tgz` archive with one, at an http(s) URL.
+    /// [`ARCH_PLACEHOLDER`] in it becomes the machine's architecture.
+    Url {
+        url: String,
+        /// The SHA-256 of the downloaded file, in hex, checked when given.
+        sha256: Option<String>,
+    },
+}
+
+/// What a custom binary URL may contain to download the build for the machine's architecture.
+pub const ARCH_PLACEHOLDER: &str = "{arch}";
+
 /// How to set up `vpn-server` on a machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeployOptions {
-    /// Tag of the GitHub release whose vpn-server build the machine downloads.
-    pub version: String,
+    pub source: ServerSource,
     pub port: u16,
 }
 
 /// What account and protocol user names may use.
 pub const NAME_RULE: &str = "letters, digits, '.', '_', '@' and '-'";
+
+/// Why `url` can't be downloaded from, if it can't.
+fn binary_url_error(url: &str) -> Option<String> {
+    if url.is_empty() {
+        return Some("enter the URL of the vpn-server binary".into());
+    }
+    if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some("the binary URL is too long or has spaces in it".into());
+    }
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return Some("the binary URL must start with https:// or http://".into());
+    };
+    if rest.is_empty() || rest.starts_with(['/', '?', '#']) {
+        return Some("the binary URL has no host".into());
+    }
+    None
+}
+
+/// Whether the file at `url` is a gzipped tar archive, going by its path.
+fn is_archive_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    path.ends_with(".tar.gz") || path.ends_with(".tgz")
+}
 
 impl DeployOptions {
     /// Problems that make the options unusable: checked by the form, and again before
@@ -102,12 +144,26 @@ impl DeployOptions {
         if self.port == 0 {
             return Err("port must be 1-65535".into());
         }
-        let version = self.version.trim();
-        if version.is_empty() {
-            return Err("choose the vpn-server version to install".into());
-        }
-        if !releases::is_valid_tag(version) {
-            return Err(format!("{version:?} is not a release tag"));
+        match &self.source {
+            ServerSource::Release(version) => {
+                let version = version.trim();
+                if version.is_empty() {
+                    return Err("choose the vpn-server version to install".into());
+                }
+                if !releases::is_valid_tag(version) {
+                    return Err(format!("{version:?} is not a release tag"));
+                }
+            }
+            ServerSource::Url { url, sha256 } => {
+                if let Some(e) = binary_url_error(url) {
+                    return Err(e);
+                }
+                if let Some(sum) = sha256 {
+                    if sum.len() != 64 || !sum.chars().all(|c| c.is_ascii_hexdigit()) {
+                        return Err("a SHA-256 is 64 hexadecimal digits".into());
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -149,6 +205,28 @@ actual="$(sha256sum "$dir/archive.tar.gz" | cut -d' ' -f1)"
 [ "$actual" = "$expected" ] || { echo "$4.tar.gz: SHA-256 mismatch" >&2; exit 1; }
 mkdir -p "$(dirname "$1")"
 tar -xzf "$dir/archive.tar.gz" -O "$4/vpn-server" > "$1""#;
+
+/// Downloads `$2` and, if `$3` is not empty, checks that its SHA-256 is `$3`. Then puts it at
+/// `$1`: as is when `$4` is `binary`, else the first `vpn-server` file in the `.tar.gz`.
+const DOWNLOAD_URL_SCRIPT: &str = r#"set -e
+dir="$(mktemp -d)"
+trap 'rm -rf "$dir"' EXIT
+if command -v curl >/dev/null 2>&1; then curl -fsSL --proto '=http,https' -o "$dir/download" "$2" || { echo "downloading $2 failed" >&2; exit 1; }
+elif command -v wget >/dev/null 2>&1; then wget -q -O "$dir/download" "$2" || { echo "downloading $2 failed" >&2; exit 1; }
+else echo "neither curl nor wget is installed" >&2; exit 1; fi
+if [ -n "$3" ]; then
+  actual="$(sha256sum "$dir/download" | cut -d' ' -f1)"
+  [ "$actual" = "$3" ] || { echo "SHA-256 mismatch: the download's is $actual" >&2; exit 1; }
+fi
+mkdir -p "$(dirname "$1")"
+if [ "$4" = binary ]; then
+  cp "$dir/download" "$1"
+else
+  tar -tzf "$dir/download" > "$dir/list" 2>/dev/null || { echo "$2 is not a .tar.gz archive" >&2; exit 1; }
+  member="$(awk '!found && ($0 == "vpn-server" || $0 ~ /\/vpn-server$/) { print; found = 1 }' "$dir/list")"
+  [ -n "$member" ] || { echo "there is no vpn-server file in $2" >&2; exit 1; }
+  tar -xzf "$dir/download" -O "$member" > "$1"
+fi"#;
 
 fn systemd_unit() -> String {
     format!(
@@ -199,19 +277,31 @@ async fn deploy_steps(
     )
     .await?;
     let uname = script(runner, "uname -m", &[]).await?;
-    let arch = release_arch(&uname).ok_or_else(|| {
-        failed(format!(
-            "there is no vpn-server build for {} machines (only {})",
-            uname.trim(),
-            releases::ARCHES.join(", ")
-        ))
-    })?;
-    let tag = options.version.trim();
-    let name = releases::archive_name(tag, arch);
-    let url = releases::download_url(tag, &format!("{name}.tar.gz"));
-    let sums = releases::download_url(tag, "SHA256SUMS.txt");
-    progress(format!("downloading vpn-server {tag} ({arch})"));
-    script(runner, DOWNLOAD_SCRIPT, &[&new, &url, &sums, &name]).await?;
+    match &options.source {
+        ServerSource::Release(tag) => {
+            let arch = release_arch(&uname).ok_or_else(|| {
+                failed(format!(
+                    "there is no vpn-server build for {} machines (only {})",
+                    uname.trim(),
+                    releases::ARCHES.join(", ")
+                ))
+            })?;
+            let tag = tag.trim();
+            let name = releases::archive_name(tag, arch);
+            let url = releases::download_url(tag, &format!("{name}.tar.gz"));
+            let sums = releases::download_url(tag, "SHA256SUMS.txt");
+            progress(format!("downloading vpn-server {tag} ({arch})"));
+            script(runner, DOWNLOAD_SCRIPT, &[&new, &url, &sums, &name]).await?;
+        }
+        ServerSource::Url { url, sha256 } => {
+            let arch = release_arch(&uname).unwrap_or(uname.trim());
+            let url = url.replace(ARCH_PLACEHOLDER, arch);
+            let kind = if is_archive_url(&url) { "archive" } else { "binary" };
+            let sum = sha256.as_deref().unwrap_or_default().to_ascii_lowercase();
+            progress(format!("downloading vpn-server from {url}"));
+            script(runner, DOWNLOAD_URL_SCRIPT, &[&new, &url, &sum, kind]).await?;
+        }
+    }
     script(
         runner,
         r#"set -e
@@ -321,7 +411,7 @@ mod tests {
         assert_eq!(release_arch("aarch64"), Some("aarch64"));
         assert_eq!(release_arch("armv7l"), None);
         let options = DeployOptions {
-            version: "v0.1.0".into(),
+            source: ServerSource::Release("v0.1.0".into()),
             port: 8443,
         };
         assert!(options.validate().is_ok());
@@ -330,16 +420,36 @@ mod tests {
             ..options.clone()
         };
         assert!(bad_port.validate().is_err());
-        let no_version = DeployOptions {
-            version: " ".into(),
+        let with = |source| DeployOptions {
+            source,
             ..options.clone()
         };
-        assert!(no_version.validate().is_err());
-        let bad_version = DeployOptions {
-            version: "v1; reboot".into(),
-            ..options
+        assert!(with(ServerSource::Release(" ".into())).validate().is_err());
+        assert!(with(ServerSource::Release("v1; reboot".into()))
+            .validate()
+            .is_err());
+
+        let url = |url: &str, sha256: Option<&str>| {
+            with(ServerSource::Url {
+                url: url.into(),
+                sha256: sha256.map(str::to_string),
+            })
+            .validate()
         };
-        assert!(bad_version.validate().is_err());
+        let sum = "ab".repeat(32);
+        assert!(url("https://example.com/vpn-server-{arch}", None).is_ok());
+        assert!(url("http://10.0.0.1:8000/vpn-server.tar.gz", Some(&sum)).is_ok());
+        assert!(url("", None).is_err());
+        assert!(url("ftp://example.com/vpn-server", None).is_err());
+        assert!(url("https://", None).is_err());
+        assert!(url("https://example.com/a b", None).is_err());
+        assert!(url("https://example.com/x", Some("abc")).is_err());
+        assert!(url("https://example.com/x", Some(&"zz".repeat(32))).is_err());
+
+        assert!(is_archive_url("https://x/vpn-server.tar.gz?token=1"));
+        assert!(is_archive_url("https://x/VPN.TGZ"));
+        assert!(!is_archive_url("https://x/vpn-server"));
+        assert!(!is_archive_url("https://x/a.tar.gz.sig"));
         let unit = systemd_unit();
         assert!(unit
             .contains("ExecStart=/usr/local/bin/vpn-server --data-dir /var/lib/vpn-server serve"));

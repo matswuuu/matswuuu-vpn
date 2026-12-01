@@ -13,7 +13,7 @@ use vpn_server::api::{
     NodeProtocol, NodeSpec,
 };
 
-use crate::ops::{DeployOptions, NAME_RULE};
+use crate::ops::{DeployOptions, ServerSource, NAME_RULE};
 use crate::store::{Auth, SshMachine};
 
 fn opt(s: &str) -> Option<String> {
@@ -118,10 +118,24 @@ pub struct DeployForm {
     pub passphrase: String,
     pub password: String,
     pub sudo: bool,
-    /// Release tag of vpn-server to install.
+    /// Where vpn-server comes from: a GitHub release, or a custom URL.
+    pub source: BinarySource,
+    /// Release tag of vpn-server to install, with [`BinarySource::Release`].
     pub version: String,
+    /// The binary (or `.tar.gz` with it) to install, with [`BinarySource::Url`].
+    pub binary_url: String,
+    /// Its SHA-256, optional.
+    pub sha256: String,
     pub port: String,
     pub add_node: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BinarySource {
+    #[default]
+    Release,
+    Url,
 }
 
 /// What a deploy will do, for the confirmation.
@@ -143,8 +157,15 @@ impl DeployForm {
         );
         let machine = ssh_machine(&self.host, &self.ssh_port, &self.user, auth, self.sudo)?;
         machine.validate()?;
+        let source = match self.source {
+            BinarySource::Release => ServerSource::Release(self.version.trim().to_string()),
+            BinarySource::Url => ServerSource::Url {
+                url: self.binary_url.trim().to_string(),
+                sha256: opt(&self.sha256),
+            },
+        };
         let options = DeployOptions {
-            version: self.version.trim().to_string(),
+            source,
             port: opt_port(&self.port, "port")?.unwrap_or(vpn_server::api::DEFAULT_PORT),
         };
         options.validate()?;
@@ -545,7 +566,33 @@ mod tests {
         .is_err());
         assert!(DeployForm {
             ssh_port: "x".into(),
+            ..form.clone()
+        }
+        .plan()
+        .is_err());
+        let custom = DeployForm {
+            source: BinarySource::Url,
+            version: String::new(),
+            binary_url: " https://example.com/vpn-server-{arch} ".into(),
             ..form
+        };
+        let (_, options) = custom.parse().unwrap();
+        assert_eq!(
+            options.source,
+            ServerSource::Url {
+                url: "https://example.com/vpn-server-{arch}".into(),
+                sha256: None
+            }
+        );
+        assert!(DeployForm {
+            binary_url: String::new(),
+            ..custom.clone()
+        }
+        .plan()
+        .is_err());
+        assert!(DeployForm {
+            sha256: "nope".into(),
+            ..custom
         }
         .plan()
         .is_err());
