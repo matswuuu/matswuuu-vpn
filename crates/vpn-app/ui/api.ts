@@ -185,7 +185,6 @@ export interface DeployForm {
   /** Release tag of vpn-server to install. */
   version: string;
   port: string;
-  admin: string;
   addNode: boolean;
 }
 
@@ -201,7 +200,6 @@ export interface DeployPlan {
   user: string;
   endpoint: string;
   port: number;
-  admin: string;
 }
 
 export interface NodeForm {

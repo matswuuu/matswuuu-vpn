@@ -90,8 +90,6 @@ pub struct DeployOptions {
     /// Tag of the GitHub release whose vpn-server build the machine downloads.
     pub version: String,
     pub port: u16,
-    /// Name of the admin account.
-    pub admin: String,
 }
 
 /// What account and protocol user names may use.
@@ -101,9 +99,6 @@ impl DeployOptions {
     /// Problems that make the options unusable: checked by the form, and again before
     /// deploying.
     pub fn validate(&self) -> Result<(), String> {
-        if !vpn_api::is_valid_user_name(self.admin.trim()) {
-            return Err(format!("the admin name may use {NAME_RULE}"));
-        }
         if self.port == 0 {
             return Err("port must be 1-65535".into());
         }
@@ -176,7 +171,7 @@ async fn script(runner: &Runner, script: &str, args: &[&str]) -> OpResult<String
 }
 
 /// Install `vpn-server` on `machine` as a systemd service, (re)initialize it with a new key
-/// for `options.admin`, and start it. Reports each step through `progress`.
+/// for its `admin` account, and start it. Reports each step through `progress`.
 pub async fn deploy_server(
     machine: &SshMachine,
     known_hosts: &BTreeMap<String, String>,
@@ -237,8 +232,6 @@ mv -f "$1" "$2""#,
         "init".into(),
         "--listen".into(),
         listen,
-        "--admin".into(),
-        options.admin.trim().into(),
         "--new-admin-key".into(),
         "--json".into(),
     ];
@@ -330,7 +323,6 @@ mod tests {
         let options = DeployOptions {
             version: "v0.1.0".into(),
             port: 8443,
-            admin: "admin".into(),
         };
         assert!(options.validate().is_ok());
         let bad_port = DeployOptions {

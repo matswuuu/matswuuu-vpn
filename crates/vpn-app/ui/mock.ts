@@ -219,7 +219,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
         { tag: "v0.1.0", prerelease: false, current: true },
       ];
     case "check_deploy":
-      return { user: a.form.user || "root", endpoint: `${a.form.host}:${a.form.port || 8443}`, port: Number(a.form.port) || 8443, admin: a.form.admin || "admin" };
+      return { user: a.form.user || "root", endpoint: `${a.form.host}:${a.form.port || 8443}`, port: Number(a.form.port) || 8443 };
     case "deploy":
       await progress("Connecting over SSH…", "Downloading vpn-server…", "Writing the systemd unit…", "Starting…");
       return done(null, "Deployed");

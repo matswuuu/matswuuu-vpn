@@ -126,14 +126,7 @@ impl Api {
 
 fn api(dir: &Path) -> Api {
     let data = DataDir(dir.join("data"));
-    let init = daemon::init(
-        &data,
-        &InitOptions {
-            admin: "admin".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let init = daemon::init(&data, &InitOptions::default()).unwrap();
     let server = Server::new(
         data.state(),
         Some("https://vpn.example.com:8443".into()),

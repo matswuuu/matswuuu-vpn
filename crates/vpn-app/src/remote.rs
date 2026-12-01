@@ -590,7 +590,6 @@ mod tests {
             &vpn_server::daemon::InitOptions {
                 listen: Some(format!("127.0.0.1:{port}").parse().unwrap()),
                 hosts: vec!["127.0.0.1".into()],
-                admin: "admin".into(),
                 ..Default::default()
             },
         )

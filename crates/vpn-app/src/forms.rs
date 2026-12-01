@@ -121,7 +121,6 @@ pub struct DeployForm {
     /// Release tag of vpn-server to install.
     pub version: String,
     pub port: String,
-    pub admin: String,
     pub add_node: bool,
 }
 
@@ -132,7 +131,6 @@ pub struct DeployPlan {
     pub user: String,
     pub endpoint: String,
     pub port: u16,
-    pub admin: String,
 }
 
 impl DeployForm {
@@ -148,7 +146,6 @@ impl DeployForm {
         let options = DeployOptions {
             version: self.version.trim().to_string(),
             port: opt_port(&self.port, "port")?.unwrap_or(vpn_server::api::DEFAULT_PORT),
-            admin: opt(&self.admin).unwrap_or_else(|| "admin".into()),
         };
         options.validate()?;
         Ok((machine, options))
@@ -160,7 +157,6 @@ impl DeployForm {
             user: machine.user.clone(),
             endpoint: machine.endpoint(),
             port: options.port,
-            admin: options.admin,
         })
     }
 }
@@ -541,15 +537,8 @@ mod tests {
         assert_eq!(plan.user, "root");
         assert_eq!(plan.endpoint, "203.0.113.10:22");
         assert_eq!(plan.port, vpn_server::api::DEFAULT_PORT);
-        assert_eq!(plan.admin, "admin");
         assert!(DeployForm {
             version: String::new(),
-            ..form.clone()
-        }
-        .plan()
-        .is_err());
-        assert!(DeployForm {
-            admin: "a b".into(),
             ..form.clone()
         }
         .plan()

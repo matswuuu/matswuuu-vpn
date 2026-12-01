@@ -657,13 +657,13 @@ WantedBy=multi-user.target
 
 | Command                   | What it does |
 |---------------------------|--------------|
-| `vpn-server init`         | Creates the config, a self-signed certificate and the admin account, and prints the admin's key (shown once). Running it again keeps everything. `--new-admin-key` issues a new key for the admin, which is how you recover a lost key. |
+| `vpn-server init`         | Creates the config, a self-signed certificate and the admin account (always named `admin`), and prints the admin's key (shown once). Running it again keeps everything. `--new-admin-key` issues a new key for the admin, which is how you recover a lost key. |
 | `vpn-server serve`        | Runs the server. |
 | `vpn-server fingerprint`  | Prints the certificate fingerprint, to compare with the one the app shows. |
 
 `init` options: `--listen ADDR` (default `0.0.0.0:8443`), `--host NAME` (put
 in the certificate; repeatable), `--public-url URL`,
-`--subscription-listen ADDR`, `--admin NAME` (default `admin`), `--json`. All
+`--subscription-listen ADDR`, `--json`. All
 commands take `--data-dir DIR` (`VPN_SERVER_DATA_DIR`, default
 `/var/lib/vpn-server`). It holds:
 

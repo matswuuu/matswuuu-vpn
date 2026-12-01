@@ -32,7 +32,6 @@ const DEPLOY_DEFAULTS: DeployForm = {
   sudo: false,
   version: "",
   port: "8443",
-  admin: "admin",
   addNode: true,
 };
 
@@ -157,7 +156,7 @@ function DeployForm({ active }: { active: boolean }) {
     confirmRun(
       {
         title: "Create server",
-        text: `Install vpn-server ${form.version} on ${plan.user}@${plan.endpoint} as a systemd service listening on port ${plan.port}, and issue a new key for its admin account ${q(plan.admin)}? If vpn-server runs there already, it is updated and keeps its data.`,
+        text: `Install vpn-server ${form.version} on ${plan.user}@${plan.endpoint} as a systemd service listening on port ${plan.port}, and issue a new key for its admin account "admin"? If vpn-server runs there already, it is updated and keeps its data.`,
         ok: "Create",
       },
       `Setting up vpn-server on ${name}…`,
@@ -194,12 +193,6 @@ function DeployForm({ active }: { active: boolean }) {
           value={form.port}
           onChange={(v) => set("port", v)}
           hint="The HTTPS port this app connects to"
-        />
-        <TextField
-          label="Admin account"
-          value={form.admin}
-          onChange={(v) => set("admin", v)}
-          hint="A new API key is issued for it and saved in this app"
         />
         <SwitchItem
           text="Manage this machine as a node"

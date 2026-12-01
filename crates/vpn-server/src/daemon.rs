@@ -5,13 +5,15 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::api::{valid_user_name, USER_NAME_CHARS};
 use crate::config::{DataDir, ServerConfig, Tls};
 use crate::http::{router, subscription_router, Server};
 use crate::nodes::RealConnector;
 use crate::secrets;
 use crate::state::{trimmed, AccountRecord, State};
 use crate::tls;
+
+/// Name of the admin account `init` creates (or issues a key to).
+pub const ADMIN_NAME: &str = "admin";
 
 #[derive(Debug, Clone, Default)]
 pub struct InitOptions {
@@ -20,9 +22,7 @@ pub struct InitOptions {
     pub hosts: Vec<String>,
     pub public_url: Option<String>,
     pub subscription_listen: Option<SocketAddr>,
-    /// Name of the admin account to create (or to issue a key to).
-    pub admin: String,
-    /// Issue a new key for `admin` on an initialized server.
+    /// Issue a new key for the [`ADMIN_NAME`] account on an initialized server.
     pub new_admin_key: bool,
 }
 
@@ -41,10 +41,7 @@ pub struct InitResult {
 /// Set up the data directory: config, self-signed certificate and the first admin. Safe to
 /// run again: existing settings stay unless given, and keys only change when asked.
 pub fn init(data: &DataDir, options: &InitOptions) -> Result<InitResult, String> {
-    let admin = options.admin.trim();
-    if !valid_user_name(admin) {
-        return Err(format!("the admin name may use {USER_NAME_CHARS}"));
-    }
+    let admin = ADMIN_NAME;
     std::fs::create_dir_all(&data.0).map_err(|e| format!("{}: {e}", data.0.display()))?;
     #[cfg(unix)]
     {
@@ -168,7 +165,6 @@ mod tests {
         let data = DataDir(dir.path().join("data"));
         let options = InitOptions {
             hosts: vec!["203.0.113.10".into()],
-            admin: "admin".into(),
             ..Default::default()
         };
         let first = init(&data, &options).unwrap();
@@ -198,11 +194,5 @@ mod tests {
         assert!(state.account_by_key(&rotated.key.unwrap()).is_some());
         assert_eq!(state.accounts.len(), 1);
         assert_eq!(rotated.listen.port(), 9443);
-
-        let bad = InitOptions {
-            admin: "a b".into(),
-            ..options
-        };
-        assert!(init(&data, &bad).is_err());
     }
 }

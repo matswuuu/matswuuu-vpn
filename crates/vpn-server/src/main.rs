@@ -39,9 +39,6 @@ enum Command {
         /// certificates).
         #[arg(long)]
         subscription_listen: Option<SocketAddr>,
-        /// Name of the admin account.
-        #[arg(long, default_value = "admin")]
-        admin: String,
         /// Issue a new key for the admin account on an initialized server (the old key
         /// stops working). Also creates the account if missing.
         #[arg(long)]
@@ -65,7 +62,6 @@ fn main() -> ExitCode {
             hosts,
             public_url,
             subscription_listen,
-            admin,
             new_admin_key,
             json,
         } => {
@@ -74,7 +70,6 @@ fn main() -> ExitCode {
                 hosts,
                 public_url,
                 subscription_listen,
-                admin,
                 new_admin_key,
             };
             daemon::init(&data, &options).map(|r| {
