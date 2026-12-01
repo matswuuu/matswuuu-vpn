@@ -8,6 +8,7 @@ use vpn_api::runner::ssh_client::{ConnectError, SshSession};
 use vpn_api::runner::{CommandRunner, RemoteRunner};
 use vpn_api::{ApiError, BackendError};
 
+use crate::releases;
 use crate::store::SshMachine;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -86,9 +87,8 @@ const SERVER_UNIT: &str = "/etc/systemd/system/vpn-server.service";
 /// How to set up `vpn-server` on a machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeployOptions {
-    /// `https://...` (`{arch}` is replaced with the machine's `uname -m`) to download it on
-    /// the machine, or a file on this device to upload.
-    pub binary: String,
+    /// Tag of the GitHub release whose vpn-server build the machine downloads.
+    pub version: String,
     pub port: u16,
     /// Name of the admin account.
     pub admin: String,
@@ -107,12 +107,12 @@ impl DeployOptions {
         if self.port == 0 {
             return Err("port must be 1-65535".into());
         }
-        if self.binary.trim().is_empty() {
-            return Err(
-                "give a download URL for vpn-server or the path of a vpn-server binary on this \
-                 device"
-                    .into(),
-            );
+        let version = self.version.trim();
+        if version.is_empty() {
+            return Err("choose the vpn-server version to install".into());
+        }
+        if !releases::is_valid_tag(version) {
+            return Err(format!("{version:?} is not a release tag"));
         }
         Ok(())
     }
@@ -127,13 +127,33 @@ pub struct Deployed {
     pub fingerprint: Option<String>,
 }
 
-/// `https` or `http` when `s` is a download URL.
-fn url_scheme(s: &str) -> Option<&'static str> {
-    let s = s.trim().to_ascii_lowercase();
-    ["https", "http"]
-        .into_iter()
-        .find(|scheme| s.strip_prefix(scheme).is_some_and(|r| r.starts_with("://")))
+/// The release build for `uname -m`, or `None` when there is none.
+fn release_arch(uname: &str) -> Option<&'static str> {
+    match uname.trim() {
+        "x86_64" | "amd64" => Some("x86_64"),
+        "aarch64" | "arm64" => Some("aarch64"),
+        _ => None,
+    }
 }
+
+/// Downloads the archive (`$2`) and `SHA256SUMS.txt` (`$3`), checks the archive's sum, and
+/// extracts `$4/vpn-server` from it to `$1`.
+const DOWNLOAD_SCRIPT: &str = r#"set -e
+dir="$(mktemp -d)"
+trap 'rm -rf "$dir"' EXIT
+get() {
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --proto '=https' -o "$1" "$2"
+  elif command -v wget >/dev/null 2>&1; then wget -q -O "$1" "$2"
+  else echo "neither curl nor wget is installed" >&2; exit 1; fi
+}
+get "$dir/archive.tar.gz" "$2" || { echo "downloading $2 failed" >&2; exit 1; }
+get "$dir/SHA256SUMS.txt" "$3" || { echo "downloading $3 failed" >&2; exit 1; }
+expected="$(awk -v f="$4.tar.gz" '$2 == f || $2 == "*" f { print $1 }' "$dir/SHA256SUMS.txt")"
+[ -n "$expected" ] || { echo "$4.tar.gz is not in the release's SHA256SUMS.txt" >&2; exit 1; }
+actual="$(sha256sum "$dir/archive.tar.gz" | cut -d' ' -f1)"
+[ "$actual" = "$expected" ] || { echo "$4.tar.gz: SHA-256 mismatch" >&2; exit 1; }
+mkdir -p "$(dirname "$1")"
+tar -xzf "$dir/archive.tar.gz" -O "$4/vpn-server" > "$1""#;
 
 fn systemd_unit() -> String {
     format!(
@@ -164,20 +184,8 @@ pub async fn deploy_server(
     progress: impl Fn(String),
 ) -> OpResult<Deployed> {
     options.validate()?;
-    let upload = match url_scheme(&options.binary) {
-        Some("https") => None,
-        Some(_) => {
-            return Err(failed(
-                "download vpn-server over https://: it runs as root on the machine",
-            ))
-        }
-        None => {
-            let path = options.binary.trim();
-            Some(std::fs::read(path).map_err(|e| failed(format!("reading {path}: {e}")))?)
-        }
-    };
     let runner = connect(machine, known_hosts).await?;
-    let result = deploy_steps(&runner, machine, options, upload, &progress).await;
+    let result = deploy_steps(&runner, machine, options, &progress).await;
     runner.shell().close().await;
     result
 }
@@ -186,7 +194,6 @@ async fn deploy_steps(
     runner: &Runner,
     machine: &SshMachine,
     options: &DeployOptions,
-    upload: Option<Vec<u8>>,
     progress: &impl Fn(String),
 ) -> OpResult<Deployed> {
     let new = format!("{SERVER_BINARY}.new");
@@ -196,38 +203,20 @@ async fn deploy_steps(
         &[],
     )
     .await?;
-    if let Some(bytes) = upload {
-        progress(format!("uploading vpn-server ({} KiB)", bytes.len() / 1024));
-        let out = runner
-            .run_with_stdin(
-                "sh",
-                &[
-                    "-c".into(),
-                    r#"set -e; mkdir -p "$(dirname "$1")"; cat > "$1""#.into(),
-                    "sh".into(),
-                    new.clone(),
-                ],
-                &bytes,
-            )
-            .await?;
-        if !out.success() {
-            return Err(failed(out.error_text()));
-        }
-    } else {
-        let arch = script(runner, "uname -m", &[]).await?.trim().to_string();
-        let url = options.binary.trim().replace("{arch}", &arch);
-        progress(format!("downloading {url}"));
-        script(
-            runner,
-            r#"set -e
-    mkdir -p "$(dirname "$1")"
-    if command -v curl >/dev/null 2>&1; then curl -fsSL -o "$1" "$2"
-    elif command -v wget >/dev/null 2>&1; then wget -q -O "$1" "$2"
-    else echo "neither curl nor wget is installed" >&2; exit 1; fi"#,
-            &[&new, &url],
-        )
-        .await?;
-    }
+    let uname = script(runner, "uname -m", &[]).await?;
+    let arch = release_arch(&uname).ok_or_else(|| {
+        failed(format!(
+            "there is no vpn-server build for {} machines (only {})",
+            uname.trim(),
+            releases::ARCHES.join(", ")
+        ))
+    })?;
+    let tag = options.version.trim();
+    let name = releases::archive_name(tag, arch);
+    let url = releases::download_url(tag, &format!("{name}.tar.gz"));
+    let sums = releases::download_url(tag, "SHA256SUMS.txt");
+    progress(format!("downloading vpn-server {tag} ({arch})"));
+    script(runner, DOWNLOAD_SCRIPT, &[&new, &url, &sums, &name]).await?;
     script(
         runner,
         r#"set -e
@@ -335,15 +324,11 @@ mod tests {
 
     #[test]
     fn deploy_helpers() {
-        assert_eq!(
-            url_scheme("https://example.com/vpn-server-{arch}"),
-            Some("https")
-        );
-        assert_eq!(url_scheme(" HTTP://x"), Some("http"));
-        assert_eq!(url_scheme("/home/me/vpn-server"), None);
-        assert_eq!(url_scheme("httpsx://x"), None);
+        assert_eq!(release_arch("x86_64\n"), Some("x86_64"));
+        assert_eq!(release_arch("aarch64"), Some("aarch64"));
+        assert_eq!(release_arch("armv7l"), None);
         let options = DeployOptions {
-            binary: "https://example.com/vpn-server".into(),
+            version: "v0.1.0".into(),
             port: 8443,
             admin: "admin".into(),
         };
@@ -353,11 +338,16 @@ mod tests {
             ..options.clone()
         };
         assert!(bad_port.validate().is_err());
-        let no_binary = DeployOptions {
-            binary: " ".into(),
+        let no_version = DeployOptions {
+            version: " ".into(),
+            ..options.clone()
+        };
+        assert!(no_version.validate().is_err());
+        let bad_version = DeployOptions {
+            version: "v1; reboot".into(),
             ..options
         };
-        assert!(no_binary.validate().is_err());
+        assert!(bad_version.validate().is_err());
         let unit = systemd_unit();
         assert!(unit
             .contains("ExecStart=/usr/local/bin/vpn-server --data-dir /var/lib/vpn-server serve"));

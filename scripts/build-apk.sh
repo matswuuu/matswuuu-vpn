@@ -54,18 +54,20 @@ if [[ -z "${NDK_HOME:-}" ]]; then
 fi
 export NDK_HOME
 
+# node_modules is always needed: the frontend build and the Gradle Rust task
+# (gen/android/buildSrc/.../BuildTask.kt runs `npm run -- tauri`) use it.
+[[ -d "$app/node_modules" ]] || (cd "$app" && npm ci)
 # The Tauri CLI: `cargo tauri` (e.g. from `nix develop`), else the one from npm.
 if cargo tauri --version >/dev/null 2>&1; then
   tauri=(cargo tauri)
 else
-  [[ -d "$app/node_modules" ]] || (cd "$app" && npm ci)
   tauri=(npx --no-install tauri)
 fi
 
 keystore_props="$app/gen/android/keystore.properties"
 args=(--apk)
 if [[ "$profile" == release ]]; then
-  keystore="${ANDROID_KEYSTORE:-${CARGO_APK_RELEASE_KEYSTORE:-$HOME/.android/matswuuu-vpn-release.jks}}"
+  keystore="${ANDROID_KEYSTORE:-${CARGO_APK_RELEASE_KEYSTORE:-$HOME/.android/matswuuu-vpn.jks}}"
   [[ -f "$keystore" ]] || die "release keystore not found: $keystore
 create one with:
   keytool -genkeypair -keystore $keystore -storetype PKCS12 \\

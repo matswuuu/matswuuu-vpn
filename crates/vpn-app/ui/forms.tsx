@@ -2,7 +2,7 @@
 import { useState } from "react";
 import type { AuthKind, NodeItem, ProtocolItem, Template } from "./api";
 import type { FieldSetter } from "./hooks";
-import { Select, SwitchItem, TextArea, TextField, type Choice } from "./m3/components";
+import { SegmentedButton, Select, SwitchItem, TextArea, TextField, type Choice } from "./m3/components";
 
 // ---- SSH ------------------------------------------------------------------------------------
 
@@ -36,21 +36,36 @@ export function SshFields<F extends SshForm>({
   port: string;
   setPort: (port: string) => void;
 }) {
+  const authIndex = AUTH_CHOICES.findIndex((c) => c.value === form.auth);
   return (
     <>
-      <TextField label="Host" value={form.host} onChange={(v) => set("host", v)} placeholder="203.0.113.10" />
+      <TextField
+        label="Host"
+        required
+        value={form.host}
+        onChange={(v) => set("host", v)}
+        hint="IP address or domain name"
+      />
       <div className="row split">
         <TextField label="SSH port" inputMode="numeric" value={port} onChange={setPort} />
         <TextField label="User" value={form.user} onChange={(v) => set("user", v)} />
       </div>
-      <Select label="Authentication" value={form.auth} options={AUTH_CHOICES} onChange={(v) => set("auth", v)} />
+      <div className="form-control">
+        <span className="label-large">Authentication</span>
+        <SegmentedButton
+          label="Authentication"
+          options={AUTH_CHOICES.map((c) => c.label)}
+          selected={authIndex}
+          onSelect={(i) => set("auth", AUTH_CHOICES[i]?.value ?? "key")}
+        />
+      </div>
       {form.auth === "key" ? (
         <>
           <TextArea
             label="Private key"
             value={form.privateKey}
             onChange={(v) => set("privateKey", v)}
-            placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+            hint="The whole key, from -----BEGIN to -----END"
             mono
             rows={5}
           />
@@ -59,12 +74,23 @@ export function SshFields<F extends SshForm>({
             type="password"
             value={form.passphrase}
             onChange={(v) => set("passphrase", v)}
+            hint="Leave empty if the key has none"
           />
         </>
       ) : (
-        <TextField label="Password" type="password" value={form.password} onChange={(v) => set("password", v)} />
+        <TextField
+          label="Password"
+          type="password"
+          value={form.password}
+          onChange={(v) => set("password", v)}
+        />
       )}
-      <SwitchItem text="Use sudo" checked={form.sudo} onChange={(v) => set("sudo", v)} />
+      <SwitchItem
+        text="Use sudo"
+        supporting="Run the setup as root through sudo, for a user other than root"
+        checked={form.sudo}
+        onChange={(v) => set("sudo", v)}
+      />
     </>
   );
 }

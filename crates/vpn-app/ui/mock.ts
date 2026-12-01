@@ -1,0 +1,330 @@
+// A fake backend for running the UI in a plain browser (`npm run dev`, then open
+// http://localhost:5173). Only loaded outside Tauri, in dev builds; see main.tsx.
+//
+// URL switches:  ?as=user   log in as a non-admin account
+//                ?state=in  start already logged in
+//                ?fail=1    make every mutating command fail, to see the error UI
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { emit } from "@tauri-apps/api/event";
+import type {
+  AccountItem,
+  AppView,
+  Done,
+  InitData,
+  NodeItem,
+  SessionView,
+  Shown,
+  TunnelStatus,
+  UserItem,
+} from "./api";
+
+const params = new URLSearchParams(location.search);
+const asAdmin = params.get("as") !== "user";
+const failAll = params.has("fail");
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const id = () => Math.random().toString(36).slice(2, 10);
+
+// ---- state ----------------------------------------------------------------------------------
+
+const nodes: NodeItem[] = [
+  {
+    id: "n1",
+    name: "Frankfurt",
+    subtitle: "root@fra.example.com:22",
+    summary: "Xray · 2 inbounds",
+    local: false,
+    protocols: [
+      { id: "vless-reality", label: "VLESS Reality", xray: true, amneziawg: false },
+      { id: "vless-ws", label: "VLESS WS", xray: true, amneziawg: false },
+    ],
+    connection: {
+      host: "fra.example.com",
+      port: 22,
+      user: "root",
+      password: false,
+      sudo: false,
+      publicHost: null,
+      hostKey: "SHA256:3f9a…c1",
+    },
+    users: 2,
+  },
+  {
+    id: "n2",
+    name: "Amsterdam",
+    subtitle: "deploy@ams.example.com:2222",
+    summary: "AmneziaWG",
+    local: false,
+    protocols: [{ id: "awg", label: "AmneziaWG", xray: false, amneziawg: true }],
+    connection: {
+      host: "ams.example.com",
+      port: 2222,
+      user: "deploy",
+      password: true,
+      sudo: true,
+      publicHost: "vpn.ams.example.com",
+      hostKey: null,
+    },
+    users: 1,
+  },
+  {
+    id: "n3",
+    name: "This server",
+    subtitle: "local",
+    summary: "sing-box · 1 inbound",
+    local: true,
+    protocols: [{ id: "hy2", label: "Hysteria2", xray: false, amneziawg: false }],
+    connection: null,
+    users: 0,
+  },
+];
+
+const accounts: AccountItem[] = [
+  { id: "a1", name: "admin", subtitle: "Admin · all nodes", admin: true, me: asAdmin, nodes: ["n1", "n2", "n3"], users: 2 },
+  { id: "a2", name: "alice", subtitle: "Frankfurt, Amsterdam", admin: false, me: !asAdmin, nodes: ["n1", "n2"], users: 1 },
+  { id: "a3", name: "bob-with-a-really-long-account-name", subtitle: "Frankfurt", admin: false, me: false, nodes: ["n1"], users: 0 },
+];
+
+const users: UserItem[] = [
+  user("u1", "laptop", nodes[0]!, "vless-reality", "a1", "xray"),
+  user("u2", "phone", nodes[0]!, "vless-ws", "a1", "singbox"),
+  user("u3", "alice-pc", nodes[1]!, "awg", "a2", "amneziawg"),
+];
+
+function user(id: string, name: string, node: NodeItem, protocol: string, account: string | null, backend: UserItem["backend"]): UserItem {
+  const p = node.protocols.find((p) => p.id === protocol);
+  return { id, name, node: node.id, protocol, account, label: `${node.name} · ${p?.label ?? protocol}`, subtitle: account ?? "", backend };
+}
+
+const remotes = [
+  { id: "r1", name: "main", url: "https://vpn.example.com:8443", active: false },
+  { id: "r2", name: "staging", url: "https://staging.example.com:8443", active: false },
+];
+
+let session: SessionView | null = null;
+let tunnel: TunnelStatus = { state: "off", error: null };
+
+function login(remoteId: string) {
+  for (const r of remotes) r.active = r.id === remoteId;
+  const me = accounts.find((a) => a.me)!;
+  session = {
+    name: remotes.find((r) => r.active)?.name ?? "vpn",
+    admin: me.admin,
+    accountId: me.id,
+    accountName: me.name,
+    subscriptionUrl: `https://vpn.example.com:8443/sub/${me.id}-${id()}`,
+    nodes: me.admin ? nodes : nodes.filter((n) => me.nodes.includes(n.id)),
+    accounts: me.admin ? accounts : [],
+    users: me.admin ? users : users.filter((u) => u.account === me.id),
+  };
+}
+if (params.get("state") === "in") login("r1");
+
+const view = (): AppView => structuredClone({ remotes, session });
+const done = <T>(value: T, info: string | null = null): Done<T> => ({ view: view(), value, info, error: null });
+const failed = (message: string) => ({ kind: "failed", message });
+
+function shown(title: string, link: string): Shown {
+  return {
+    title,
+    hint: "Scan it in the client app, or copy the link.",
+    linkLabel: "Link",
+    link,
+    qr: fakeQr(link),
+    clientConfig: "[Interface]\nPrivateKey = mock\nAddress = 10.8.0.2/32\n\n[Peer]\nPublicKey = mock\nEndpoint = vpn.example.com:51820",
+    json: JSON.stringify({ outbounds: [{ protocol: "vless", settings: { address: "vpn.example.com" } }] }, null, 2),
+  };
+}
+
+/** Not a real QR code: a deterministic grid of squares, enough to judge the layout. */
+function fakeQr(text: string): string {
+  let h = 0;
+  const cells: string[] = [];
+  for (let y = 0; y < 25; y++)
+    for (let x = 0; x < 25; x++) {
+      h = (h * 31 + text.charCodeAt((x + y * 25) % text.length)) >>> 0;
+      const finder = (x < 7 || x > 17) && y < 7 || (x < 7 && y > 17);
+      if (finder ? (x % 6 === 0 || y % 6 === 0 || (x % 18 > 1 && x % 18 < 5 && y % 18 > 1 && y % 18 < 5)) : h % 3 === 0)
+        cells.push(`<rect x="${x}" y="${y}" width="1" height="1"/>`);
+    }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 29 29"><rect x="-2" y="-2" width="29" height="29" fill="#fff"/><g fill="#000">${cells.join("")}</g></svg>`;
+}
+
+const template = (name: string) => ({ name, json: JSON.stringify({ inbounds: [{ port: 443, protocol: name }] }, null, 2) });
+
+// ---- commands -------------------------------------------------------------------------------
+
+async function progress(...steps: string[]) {
+  for (const s of steps) {
+    await emit("progress", s);
+    await sleep(600);
+  }
+}
+
+async function setTunnel(t: TunnelStatus) {
+  tunnel = t;
+  await emit("tunnel", t);
+}
+
+type Args = Record<string, any>;
+
+const readOnly = new Set(["init", "tunnel_status", "user_config", "subscription", "server_releases", "check_deploy", "check_install", "check_connector"]);
+
+async function handle(cmd: string, a: Args): Promise<unknown> {
+  await sleep(250 + Math.random() * 350);
+  if (failAll && !readOnly.has(cmd) && !cmd.startsWith("plugin:")) throw failed(`${cmd}: mock failure (?fail=1)`);
+
+  switch (cmd) {
+    case "init":
+      return {
+        templates: {
+          xray: [template("vless-reality"), template("vless-ws")],
+          singBox: [template("hysteria2")],
+          amneziawg: [template("awg")],
+          connectors: [{ ...template("socks5"), kind: "socks5" }, { ...template("vless"), kind: "vless" }],
+        },
+        placeholders: ["{{host}}", "{{port}}", "{{uuid}}"],
+        view: view(),
+        last: null,
+        loadError: null,
+        tunnel,
+        tunnelSupport: { xray: true, singBox: true, amneziawg: false, note: "AmneziaWG needs the kernel module (mock)." },
+      } satisfies InitData;
+
+    case "login": {
+      if (!String(a.key).trim()) throw failed("The API key is empty");
+      if (String(a.url).includes("trust"))
+        throw { kind: "trust", trust: "cert", endpoint: a.url, fingerprint: "SHA256:aa:bb:cc:dd", node: null };
+      let r = remotes.find((r) => r.url === a.url);
+      if (!r) remotes.push((r = { id: id(), name: new URL(a.url).hostname, url: a.url, active: false }));
+      login(r.id);
+      return done(null);
+    }
+    case "open_remote":
+      login(a.id);
+      return done(null);
+    case "log_out":
+      session = null;
+      for (const r of remotes) r.active = false;
+      return view();
+    case "remove_remote":
+      remotes.splice(remotes.findIndex((r) => r.id === a.id), 1);
+      return done(null);
+    case "trust":
+      return done(null, "Trusted");
+
+    case "server_releases":
+      return [
+        { tag: "v0.2.0-rc.1", prerelease: true, current: false },
+        { tag: "v0.1.0", prerelease: false, current: true },
+      ];
+    case "check_deploy":
+      return { user: a.form.user || "root", endpoint: `${a.form.host}:${a.form.port || 8443}`, port: Number(a.form.port) || 8443, admin: a.form.admin || "admin" };
+    case "deploy":
+      await progress("Connecting over SSH…", "Downloading vpn-server…", "Writing the systemd unit…", "Starting…");
+      return done(null, "Deployed");
+
+    case "save_node": {
+      const f = a.form;
+      let n = nodes.find((n) => n.id === a.id);
+      if (!n) nodes.push((n = { id: id(), name: "", subtitle: "", summary: "Nothing installed", local: false, protocols: [], connection: null, users: 0 }));
+      n.name = f.name;
+      n.local = f.local;
+      n.subtitle = f.local ? "local" : `${f.user}@${f.host}:${f.port || 22}`;
+      n.connection = f.local
+        ? null
+        : { host: f.host, port: Number(f.port) || 22, user: f.user, password: f.auth === "password", sudo: f.sudo, publicHost: f.publicHost || null, hostKey: null };
+      return done(n.id, "Saved");
+    }
+    case "forget_host_key":
+      nodes.find((n) => n.id === a.id)!.connection!.hostKey = null;
+      return done(null);
+    case "check_node":
+      if (a.id === "n2") throw { kind: "trust", trust: "ssh", endpoint: "ams.example.com:2222", fingerprint: "SHA256:Zk3…9q", node: "n2" };
+      return done(null, "Connected fine");
+    case "delete_node":
+      nodes.splice(nodes.findIndex((n) => n.id === a.id), 1);
+      return done(null);
+    case "check_install":
+      return `Will install ${a.form.backend} as ${a.form.instance || "default"}`;
+    case "install":
+      await progress("Downloading…", "Writing the config…", "Restarting…");
+      return done(null, "Installed");
+    case "check_connector":
+      return null;
+    case "install_connector":
+      await progress("Configuring both ends…");
+      return done(null, "Connected");
+
+    case "add_user": {
+      const n = nodes.find((n) => n.id === a.form.node)!;
+      const u = user(id(), a.form.user || "new-user", n, a.form.protocol, a.form.account, n.protocols.find((p) => p.id === a.form.protocol)?.amneziawg ? "amneziawg" : "xray");
+      users.push(u);
+      n.users++;
+      return done(shown(`User ${u.name}`, `vless://${u.id}@vpn.example.com:443#${u.name}`));
+    }
+    case "subscribe":
+      return done(shown("Subscribed", `vless://${id()}@vpn.example.com:443`));
+    case "user_config": {
+      const u = users.find((u) => u.id === a.id)!;
+      return shown(u.name, `vless://${u.id}@vpn.example.com:443#${u.name}`);
+    }
+    case "delete_user":
+      users.splice(users.findIndex((u) => u.id === a.id), 1);
+      return done(null);
+
+    case "subscription":
+      return shown("Subscription", `https://vpn.example.com:8443/sub/${a.account}`);
+    case "new_subscription_url":
+      return done(shown("New subscription URL", `https://vpn.example.com:8443/sub/${a.account}-${id()}`));
+    case "new_key":
+      return done(shown("New API key", `vpn_${id()}${id()}`));
+    case "save_account": {
+      const f = a.form;
+      let acc = accounts.find((x) => x.id === a.id);
+      const isNew = !acc;
+      if (!acc) accounts.push((acc = { id: id(), name: "", subtitle: "", admin: false, me: false, nodes: [], users: 0 }));
+      Object.assign(acc, { name: f.name, admin: f.admin, nodes: f.nodes, subtitle: f.admin ? "Admin" : `${f.nodes.length} nodes` });
+      return done(isNew ? shown(`API key for ${acc.name}`, `vpn_${id()}${id()}`) : null);
+    }
+    case "delete_account":
+      accounts.splice(accounts.findIndex((x) => x.id === a.id), 1);
+      return done(null);
+
+    case "tunnel_status":
+      return tunnel;
+    case "connect": {
+      const u = users.find((u) => u.id === a.id)!;
+      const t: TunnelStatus = { state: "connecting", user: u.id, label: u.label, step: "Starting the core…" };
+      void (async () => {
+        await sleep(1500);
+        await setTunnel({ state: "on", user: u.id, label: u.label, since: Math.floor(Date.now() / 1000), detail: "10.8.0.2 · mock" });
+      })();
+      tunnel = t;
+      return t;
+    }
+    case "disconnect":
+      tunnel = { state: "off", error: null };
+      return tunnel;
+
+    case "plugin:clipboard-manager|write_text":
+      await navigator.clipboard?.writeText(a.text ?? a.data ?? "").catch(() => {});
+      return null;
+  }
+  console.warn("[mock] unhandled command", cmd, a);
+  throw failed(`Not mocked: ${cmd}`);
+}
+
+export function install() {
+  mockIPC(
+    (cmd, payload) => {
+      const args = (payload ?? {}) as Args;
+      return handle(cmd, args).then(
+        (r) => (console.debug("[mock]", cmd, args, "→", r), r),
+        (e) => (console.debug("[mock]", cmd, args, "✗", e), Promise.reject(e)),
+      );
+    },
+    { shouldMockEvents: true },
+  );
+  console.info("[mock] Fake backend installed. Switches: ?as=user, ?state=in, ?fail=1");
+}

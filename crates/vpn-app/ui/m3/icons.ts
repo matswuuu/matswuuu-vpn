@@ -1,6 +1,7 @@
 // Material Symbols (Outlined, weight 400; Apache-2.0, github.com/google/material-design-icons).
 import add from "../icons/add.svg";
 import admin from "../icons/admin_panel_settings.svg";
+import arrowBack from "../icons/arrow_back.svg";
 import check from "../icons/check.svg";
 import close from "../icons/close.svg";
 import cloud from "../icons/cloud.svg";
@@ -21,19 +22,26 @@ import key from "../icons/key.svg";
 import link from "../icons/link.svg";
 import login from "../icons/login.svg";
 import logout from "../icons/logout.svg";
+import newReleases from "../icons/new_releases.svg";
 import networkCheck from "../icons/network_check.svg";
+import password from "../icons/password.svg";
 import person from "../icons/person.svg";
 import power from "../icons/power_settings_new.svg";
 import qrCode from "../icons/qr_code_2.svg";
 import rocket from "../icons/rocket_launch.svg";
 import rss from "../icons/rss_feed.svg";
 import rssFill from "../icons/rss_feed_fill.svg";
+import settingsEthernet from "../icons/settings_ethernet.svg";
 import sync from "../icons/sync.svg";
+import terminal from "../icons/terminal.svg";
+import visibility from "../icons/visibility.svg";
+import visibilityOff from "../icons/visibility_off.svg";
 import vpnLock from "../icons/vpn_lock.svg";
 
 export const Icons = {
   add,
   admin,
+  arrowBack,
   check,
   close,
   cloud,
@@ -55,13 +63,19 @@ export const Icons = {
   login,
   logout,
   networkCheck,
+  newReleases,
+  password,
   person,
   power,
   qrCode,
   rocket,
   rss,
   rssFill,
+  settingsEthernet,
   sync,
+  terminal,
+  visibility,
+  visibilityOff,
   vpnLock,
 } as const;
 

@@ -752,9 +752,13 @@ Nothing works until a vpn-server is open. The *Workspace* page offers:
   `ssh` binary is needed). You enter the host, port, user, and either a pasted
   private key (OpenSSH or PEM, optionally with a passphrase) or a password. The
   app uses them for this setup only and doesn't save them. It asks you to
-  confirm the machine's host key fingerprint on the first connection. The app
-  downloads the binary from an `https://` URL, where `{arch}` becomes the
-  machine's `uname -m`, or uploads a file from this device. Then it installs
+  confirm the machine's host key fingerprint on the first connection. You pick
+  the vpn-server version from this project's GitHub releases (by default the
+  one matching the app's version). The machine downloads that release's
+  `vpn-server-<tag>-<arch>-linux-musl.tar.gz` for its architecture (x86_64 or
+  aarch64) and checks it against the release's `SHA256SUMS.txt`, so it needs
+  `curl` or `wget`, `tar` and `sha256sum`, and must be able to reach
+  github.com. Then it installs
   the systemd service, runs `vpn-server init`, logs in as the admin, and
   optionally adds the machine as the first node. Its certificate is read over
   SSH, so the app doesn't ask about it. Running it again on the same machine
@@ -888,7 +892,7 @@ NDK themselves:
 
 ```sh
 scripts/build-apk.sh      # release APK for aarch64; --debug, --target, --all-targets
-scripts/install-apk.sh    # install on the first adb device and start it; --debug, --no-launch
+scripts/install-apk.sh    # build, install on the first adb device and start it; --debug, --no-build, --no-launch
 ```
 
 `build-apk.sh` signs release builds with `ANDROID_KEYSTORE` and

@@ -190,6 +190,13 @@ button {
   letter-spacing: 0.15px;
   margin: 0;
 }
+.title-small {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  letter-spacing: 0.1px;
+  margin: 0;
+}
 .body-large {
   font-size: 16px;
   line-height: 24px;
@@ -246,8 +253,7 @@ button {
 .list-headline .title-medium,
 .nav-item .label-medium,
 .top-app-bar .title-large,
-.dialog-fs-header .title-large,
-.field-box > fieldset > legend {
+.dialog-fs-header .title-large {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -606,10 +612,26 @@ button {
 /* ---- text fields and menus (outlined: https://m3.material.io/components/text-fields) ------ */
 
 .field {
+  --field-label: var(--md-on-surface-variant);
+  --field-outline: var(--md-outline);
+  --field-outline-hover: var(--md-on-surface);
+  --field-outline-focus: var(--md-primary);
+  --field-support: var(--md-on-surface-variant);
+  --field-start: 16px;
   display: flex;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+}
+.field.error {
+  --field-label: var(--md-error);
+  --field-outline: var(--md-error);
+  --field-outline-hover: var(--md-on-error-container);
+  --field-outline-focus: var(--md-error);
+  --field-support: var(--md-error);
+}
+.field.has-leading {
+  --field-start: 52px;
 }
 .field-box {
   position: relative;
@@ -633,9 +655,24 @@ button {
   letter-spacing: 0.5px;
   caret-color: var(--md-primary);
 }
+.field.error .field-box > * {
+  caret-color: var(--md-error);
+}
 .field-box > input {
   height: 56px;
-  padding: 0 16px;
+  padding: 0 16px 0 var(--field-start);
+}
+.field.has-trailing .field-box > input,
+.field-box > select {
+  padding-right: 52px;
+}
+.field-box > select {
+  height: 56px;
+  padding-left: var(--field-start);
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+  text-overflow: ellipsis;
 }
 .field-box > textarea {
   display: block;
@@ -647,14 +684,6 @@ button {
   overflow-wrap: normal;
   overflow-x: auto;
 }
-.field-box > select {
-  height: 56px;
-  padding: 0 48px 0 16px;
-  appearance: none;
-  -webkit-appearance: none;
-  cursor: pointer;
-  text-overflow: ellipsis;
-}
 .field-box > select:disabled {
   cursor: default;
 }
@@ -662,24 +691,85 @@ button {
   background: var(--md-surface-container);
   color: var(--md-on-surface);
 }
-.field-box .trailing {
+
+/* Leading and trailing icons: 24px, 12px in from the edge. */
+.field-box > .leading,
+.field-box > .trailing {
   position: absolute;
-  right: 12px;
+  top: 16px;
   pointer-events: none;
   color: var(--md-on-surface-variant);
 }
-::placeholder {
-  color: var(--md-on-surface-variant);
-  opacity: 0.7;
+.field-box > .leading {
+  left: 12px;
+}
+.field-box > .trailing {
+  right: 12px;
+}
+.field.error .field-box > .trailing {
+  color: var(--md-error);
+}
+/* A trailing icon button (password visibility): 40px, so its icon sits 12px in. */
+.field-box > .trailing-action {
+  position: absolute;
+  top: 8px;
+  right: 4px;
 }
 
-/* The outline, with a notch for the label (the legend). */
+/* Placeholder text only shows while the label is up. */
+::placeholder {
+  color: var(--md-on-surface-variant);
+  opacity: 1;
+}
+.field:not(.populated) .field-box:not(:focus-within) ::placeholder {
+  color: transparent;
+}
+
+/* The label: body-large inside the empty field, body-small in the outline's notch once the
+   field is focused or holds a value. */
+.field-label-text {
+  position: absolute;
+  top: 16px;
+  left: var(--field-start);
+  max-width: calc(100% - var(--field-start) - 16px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--field-label);
+  font-size: 16px;
+  line-height: 24px;
+  letter-spacing: 0.5px;
+  pointer-events: none;
+  transform-origin: left top;
+  transition:
+    top var(--md-short) var(--md-easing),
+    left var(--md-short) var(--md-easing),
+    font-size var(--md-short) var(--md-easing),
+    line-height var(--md-short) var(--md-easing),
+    letter-spacing var(--md-short) var(--md-easing),
+    color var(--md-short) linear;
+}
+.field.populated .field-label-text,
+.field-box:focus-within > .field-label-text {
+  top: -8px;
+  left: 16px;
+  max-width: calc(100% - 32px);
+  font-size: 12px;
+  line-height: 16px;
+  letter-spacing: 0.4px;
+}
+.field-box:focus-within > .field-label-text {
+  color: var(--field-outline-focus);
+}
+
+/* The outline, with a notch for the label (the legend, whose text is hidden: the floating
+   label is drawn over it). */
 .field-box > fieldset {
   position: absolute;
   inset: -6px 0 0;
   margin: 0;
   padding: 0 12px;
-  border: 1px solid var(--md-outline);
+  border: 1px solid var(--field-outline);
   border-radius: inherit;
   pointer-events: none;
   min-width: 0;
@@ -689,32 +779,79 @@ button {
   inset: 0;
 }
 .field-box > fieldset > legend {
-  padding: 0 4px;
+  float: unset;
+  width: auto;
+  max-width: 0.01px;
+  height: 12px;
+  padding: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  visibility: hidden;
   font-size: 12px;
   line-height: 12px;
-  font-weight: 400;
   letter-spacing: 0.4px;
-  color: var(--md-on-surface-variant);
-  max-width: calc(100% - 8px);
+  transition: max-width var(--md-short) var(--md-easing);
+}
+.field-box > fieldset > legend > span {
+  display: inline-block;
+  padding: 0 4px;
+}
+.field.populated .field-box > fieldset > legend,
+.field-box:focus-within > fieldset > legend {
+  max-width: 100%;
 }
 .field-box:hover > fieldset {
-  border-color: var(--md-on-surface);
+  border-color: var(--field-outline-hover);
 }
 .field-box:focus-within > fieldset {
-  border: 2px solid var(--md-primary);
+  border: 2px solid var(--field-outline-focus);
   padding: 0 11px;
-}
-.field-box:focus-within > fieldset > legend {
-  color: var(--md-primary);
 }
 .field.disabled .field-box > fieldset {
   border-color: var(--md-disabled-container);
 }
-.field.disabled .field-box > * {
+.field.disabled .field-box > :not(fieldset) {
   opacity: var(--md-disabled-opacity);
+}
+.field.disabled .field-label-text {
+  color: var(--md-on-surface);
 }
 .field-support {
   padding: 0 16px;
+  color: var(--field-support);
+}
+
+/* ---- forms on a page of their own ---------------------------------------------------------- */
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+  max-width: 560px;
+  padding-top: 8px;
+}
+.form-section {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.form-section-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.form-section-header > .title-small {
+  color: var(--md-primary);
+}
+/* A segmented button or switch with a label over it, inside a form section. */
+.form-control {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.form-control > .label-large {
+  color: var(--md-on-surface-variant);
 }
 
 /* ---- selection controls ------------------------------------------------------------------ */
@@ -915,7 +1052,12 @@ button {
   height: 64px;
   padding: 0 max(var(--page-margin), calc((100% - var(--content-width)) / 2 + var(--page-margin)));
   background: var(--md-surface);
+  gap: 8px;
   transition: background-color var(--md-medium) var(--md-easing);
+}
+/* The leading navigation icon lines its glyph up with the content below. */
+.top-app-bar > .icon-btn {
+  margin-inline-start: -8px;
 }
 .top-app-bar.scrolled {
   background: var(--md-surface-container);

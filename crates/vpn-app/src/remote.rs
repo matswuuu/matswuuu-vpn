@@ -516,7 +516,7 @@ impl Client {
     }
 }
 
-async fn send<I>(
+pub(crate) async fn send<I>(
     io: I,
     request: Request<Full<Bytes>>,
     endpoint: &str,

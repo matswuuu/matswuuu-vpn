@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Installs the APK built by scripts/build-apk.sh on the first connected adb device and starts it.
+# Builds the APK with scripts/build-apk.sh, installs it on the first connected adb device and
+# starts it.
 set -euo pipefail
 # shellcheck source=scripts/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -10,11 +11,12 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [options] [APK]
 
-APK: path to the APK (default: the newest one scripts/build-apk.sh built, or the
-     newest debug one with --debug)
+APK: path to an APK to install instead of building one (default: build with
+     scripts/build-apk.sh, then install the newest APK it built)
 
 Options:
-  --debug        install the debug build
+  --debug        build and install the debug build
+  --no-build     don't run scripts/build-apk.sh, install the newest existing APK
   --no-launch    don't start the app after installing
   -h, --help     show this help
 
@@ -26,10 +28,12 @@ EOF
 
 profile=release
 launch=1
+build=1
 apk=
 while (($#)); do
   case "$1" in
     --debug) profile=debug ;;
+    --no-build) build=0 ;;
     --no-launch) launch=0 ;;
     -h | --help) usage; exit 0 ;;
     -*) usage >&2; die "unknown option: $1" ;;
@@ -39,6 +43,12 @@ while (($#)); do
 done
 
 if [[ -z "$apk" ]]; then
+  if ((build)); then
+    build_args=()
+    [[ "$profile" == debug ]] && build_args+=(--debug)
+    "$root/scripts/build-apk.sh" "${build_args[@]}"
+    echo
+  fi
   apk="$(newest_apk "$profile")"
 fi
 [[ -n "$apk" && -f "$apk" ]] || die "APK not found (build it with scripts/build-apk.sh$([[ $profile == debug ]] && echo " --debug"))"

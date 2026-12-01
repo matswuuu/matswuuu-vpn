@@ -207,6 +207,38 @@ export function Actions({ children, start }: { children: ReactNode; start?: bool
   return <div className={cx("actions", start && "start")}>{children}</div>;
 }
 
+/**
+ * A group of related fields on a form page: a subheader, optional supporting text, then the
+ * fields.
+ */
+export function FormSection({
+  title,
+  supporting,
+  children,
+}: {
+  title: string;
+  supporting?: ReactNode;
+  children: ReactNode;
+}) {
+  const id = useId();
+  return (
+    <section className="form-section" aria-labelledby={id}>
+      <div className="form-section-header">
+        <h2 id={id} className="title-small">
+          {title}
+        </h2>
+        {supporting && <p className="body-medium">{supporting}</p>}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+/** A form on a page of its own: width-capped, its sections apart and its actions last. */
+export function Form({ children }: { children: ReactNode }) {
+  return <div className="form">{children}</div>;
+}
+
 type AvatarColor = "primary" | "secondary" | "tertiary";
 
 /**
@@ -275,33 +307,73 @@ export function ListItem({
 
 // ---- fields ---------------------------------------------------------------------------------
 
-function Supporting({ id, children }: { id: string; children?: ReactNode }) {
-  if (!children) return null;
+/** Supporting text under a field; in the error state it is the error message. */
+function Supporting({ id, error, children }: { id: string; error?: string; children?: ReactNode }) {
+  const text = error || children;
+  if (!text) return null;
   return (
-    <div id={id} className="field-support body-small pre-line">
-      {children}
+    <div id={id} className="field-support body-small pre-line" role={error ? "alert" : undefined}>
+      {text}
     </div>
   );
 }
 
+/** The outline, with a notch the floating label sits in once it is up. */
 function Outline({ label }: { label?: string }) {
   return (
     <fieldset aria-hidden="true" className={label ? undefined : "no-label"}>
-      {label && <legend>{label}</legend>}
+      {label && (
+        <legend>
+          <span>{label}</span>
+        </legend>
+      )}
     </fieldset>
+  );
+}
+
+/** The label: in the field while it is empty and unfocused, then up in the outline's notch. */
+function FloatingLabel({ htmlFor, label, required }: { htmlFor: string; label?: string; required?: boolean }) {
+  if (!label) return null;
+  return (
+    <label htmlFor={htmlFor} className="field-label-text">
+      {label}
+      {required && <span aria-hidden="true">*</span>}
+    </label>
   );
 }
 
 interface FieldProps {
   label?: string;
+  /** Supporting text; an `error` replaces it. */
   hint?: ReactNode;
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
   disabled?: boolean;
+  /** Marks the label with an asterisk. */
+  required?: boolean;
+  /** Puts the field in the error state, with this as its supporting text. */
+  error?: string;
+  leadingIcon?: IconName;
 }
 
-/** Outlined text field. */
+const fullLabel = (label: string | undefined, required: boolean | undefined) =>
+  label && required ? `${label}*` : label;
+
+const fieldClass = (p: { disabled?: boolean; error?: string; leading?: boolean; trailing?: boolean; up: boolean }) =>
+  cx(
+    "field",
+    p.disabled && "disabled",
+    p.error && "error",
+    p.leading && "has-leading",
+    p.trailing && "has-trailing",
+    p.up && "populated",
+  );
+
+/**
+ * Outlined text field (https://m3.material.io/components/text-fields). A password field gets a
+ * trailing button that shows or hides it; the error state a trailing error icon.
+ */
 export function TextField({
   label,
   hint,
@@ -309,40 +381,83 @@ export function TextField({
   onChange,
   placeholder,
   disabled,
+  required,
+  error,
+  leadingIcon,
   type = "text",
   inputMode,
   autoFocus,
   onEnter,
+  onBlur,
 }: FieldProps & {
   type?: "text" | "password" | "url";
   inputMode?: "numeric" | "url" | "text";
   autoFocus?: boolean;
   onEnter?: () => void;
+  onBlur?: () => void;
 }) {
   const id = useId();
+  const [shown, setShown] = useState(false);
+  const password = type === "password";
+  const shownLabel = fullLabel(label, required);
+  const describedBy = hint || error ? `${id}-hint` : undefined;
   return (
-    <div className={cx("field", disabled && "disabled")}>
+    <div
+      className={fieldClass({
+        disabled,
+        error,
+        leading: !!leadingIcon,
+        trailing: password || !!error,
+        up: value !== "" || !!placeholder,
+      })}
+    >
       <div className="field-box">
+        {leadingIcon && (
+          <span className="leading">
+            <Icon name={leadingIcon} />
+          </span>
+        )}
         <input
           id={id}
-          type={type}
+          type={password && shown ? "text" : type}
           inputMode={inputMode}
           value={value}
           placeholder={placeholder}
           disabled={disabled}
+          required={required}
           autoFocus={autoFocus}
-          aria-label={label}
-          aria-describedby={hint ? `${id}-hint` : undefined}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={describedBy}
           autoComplete="off"
           autoCapitalize="off"
           autoCorrect="off"
           spellCheck={false}
           onChange={(e) => onChange(e.target.value)}
+          onBlur={onBlur}
           onKeyDown={onEnter ? (e) => e.key === "Enter" && onEnter() : undefined}
         />
-        <Outline label={label} />
+        <FloatingLabel htmlFor={id} label={label} required={required} />
+        {password ? (
+          <span className="trailing-action">
+            <IconButton
+              icon={shown ? "visibilityOff" : "visibility"}
+              label={`${shown ? "Hide" : "Show"} ${label ?? "password"}`}
+              disabled={disabled}
+              onClick={() => setShown(!shown)}
+            />
+          </span>
+        ) : (
+          error && (
+            <span className="trailing">
+              <Icon name="error" />
+            </span>
+          )
+        )}
+        <Outline label={shownLabel} />
       </div>
-      <Supporting id={`${id}-hint`}>{hint}</Supporting>
+      <Supporting id={`${id}-hint`} error={error}>
+        {hint}
+      </Supporting>
     </div>
   );
 }
@@ -355,11 +470,13 @@ export function TextArea({
   onChange,
   placeholder,
   disabled,
+  required,
+  error,
   rows = 5,
   mono,
   code,
   readOnly,
-}: Omit<FieldProps, "onChange"> & {
+}: Omit<FieldProps, "onChange" | "leadingIcon"> & {
   onChange?: (value: string) => void;
   rows?: number;
   mono?: boolean;
@@ -367,8 +484,9 @@ export function TextArea({
   readOnly?: boolean;
 }) {
   const id = useId();
+  const shownLabel = fullLabel(label, required);
   return (
-    <div className={cx("field", disabled && "disabled")}>
+    <div className={cx(fieldClass({ disabled, error, up: value !== "" || !!placeholder || !!readOnly }), "multiline")}>
       <div className="field-box">
         <textarea
           id={id}
@@ -377,18 +495,22 @@ export function TextArea({
           rows={rows}
           placeholder={placeholder}
           disabled={disabled}
+          required={required}
           readOnly={readOnly}
-          aria-label={label}
-          aria-describedby={hint ? `${id}-hint` : undefined}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={hint || error ? `${id}-hint` : undefined}
           autoComplete="off"
           autoCapitalize="off"
           autoCorrect="off"
           spellCheck={false}
           onChange={(e) => onChange?.(e.target.value)}
         />
-        <Outline label={label} />
+        <FloatingLabel htmlFor={id} label={label} required={required} />
+        <Outline label={shownLabel} />
       </div>
-      <Supporting id={`${id}-hint`}>{hint}</Supporting>
+      <Supporting id={`${id}-hint`} error={error}>
+        {hint}
+      </Supporting>
     </div>
   );
 }
@@ -406,6 +528,9 @@ export function Select<V extends string>({
   onChange,
   options,
   disabled,
+  required,
+  error,
+  leadingIcon,
 }: Omit<FieldProps, "placeholder" | "value" | "onChange"> & {
   value: V;
   onChange: (value: V) => void;
@@ -414,15 +539,30 @@ export function Select<V extends string>({
   const id = useId();
   const choices = options.map((o) => (typeof o === "string" ? { value: o, label: o } : o));
   const empty = choices.length === 0;
+  const shownLabel = fullLabel(label, required);
   return (
-    <div className={cx("field", (disabled || empty) && "disabled")}>
+    <div
+      className={fieldClass({
+        disabled: disabled || empty,
+        error,
+        leading: !!leadingIcon,
+        trailing: true,
+        up: true,
+      })}
+    >
       <div className="field-box">
+        {leadingIcon && (
+          <span className="leading">
+            <Icon name={leadingIcon} />
+          </span>
+        )}
         <select
           id={id}
           value={empty ? "" : value}
           disabled={disabled || empty}
-          aria-label={label}
-          aria-describedby={hint ? `${id}-hint` : undefined}
+          required={required}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={hint || error ? `${id}-hint` : undefined}
           onChange={(e) => onChange(e.target.value as V)}
         >
           {empty && <option value="">—</option>}
@@ -432,12 +572,15 @@ export function Select<V extends string>({
             </option>
           ))}
         </select>
+        <FloatingLabel htmlFor={id} label={label} required={required} />
         <span className="trailing">
-          <Icon name="expandMore" />
+          <Icon name={error ? "error" : "expandMore"} />
         </span>
-        <Outline label={label} />
+        <Outline label={shownLabel} />
       </div>
-      <Supporting id={`${id}-hint`}>{hint}</Supporting>
+      <Supporting id={`${id}-hint`} error={error}>
+        {hint}
+      </Supporting>
     </div>
   );
 }
@@ -559,17 +702,19 @@ export function Navigation<P extends string>({
 /**
  * A screen: top app bar over a scrolling, width-capped column, and an optional extended FAB
  * for the screen's main action. Without children it is just the bar (a page that needs a
- * server, while none is open).
+ * server, while none is open). `onBack` adds a leading back button, for a page under another.
  */
 export function Page({
   title,
   hidden,
   fab,
+  onBack,
   children,
 }: {
   title: string;
   hidden?: boolean;
   fab?: ReactNode;
+  onBack?: () => void;
   children?: ReactNode;
 }) {
   const [scrolled, setScrolled] = useState(false);
@@ -578,6 +723,7 @@ export function Page({
   return (
     <main className={cx("page", fab != null && "has-fab")} hidden={hidden} aria-label={title}>
       <header className={cx("top-app-bar", scrolled && "scrolled")}>
+        {onBack && <IconButton icon="arrowBack" label="Back" onClick={onBack} />}
         <h1 className="title-large">{title}</h1>
       </header>
       <div className="page-scroll" onScroll={onScroll}>

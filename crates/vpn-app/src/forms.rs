@@ -118,7 +118,8 @@ pub struct DeployForm {
     pub passphrase: String,
     pub password: String,
     pub sudo: bool,
-    pub binary: String,
+    /// Release tag of vpn-server to install.
+    pub version: String,
     pub port: String,
     pub admin: String,
     pub add_node: bool,
@@ -145,7 +146,7 @@ impl DeployForm {
         let machine = ssh_machine(&self.host, &self.ssh_port, &self.user, auth, self.sudo)?;
         machine.validate()?;
         let options = DeployOptions {
-            binary: self.binary.trim().to_string(),
+            version: self.version.trim().to_string(),
             port: opt_port(&self.port, "port")?.unwrap_or(vpn_server::api::DEFAULT_PORT),
             admin: opt(&self.admin).unwrap_or_else(|| "admin".into()),
         };
@@ -533,7 +534,7 @@ mod tests {
             host: "203.0.113.10".into(),
             password: "pw".into(),
             auth: AuthKind::Password,
-            binary: "https://example.com/vpn-server-{arch}".into(),
+            version: "v0.1.0".into(),
             ..Default::default()
         };
         let plan = form.plan().unwrap();
@@ -542,7 +543,7 @@ mod tests {
         assert_eq!(plan.port, vpn_server::api::DEFAULT_PORT);
         assert_eq!(plan.admin, "admin");
         assert!(DeployForm {
-            binary: String::new(),
+            version: String::new(),
             ..form.clone()
         }
         .plan()

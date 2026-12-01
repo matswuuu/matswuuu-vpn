@@ -1,11 +1,24 @@
 // Open a vpn-server, which keeps the nodes, their users and the accounts: log in with a key,
-// or set up a new one on a machine over SSH.
-import { useState } from "react";
-import { api, type DeployForm } from "../api";
+// or set up a new one on a machine over SSH. Each has its own page, under the Workspace page.
+import { useCallback, useEffect, useState } from "react";
+import { api, errorText, type DeployForm, type ServerRelease } from "../api";
 import { q, useApp } from "../context";
 import { SshFields } from "../forms";
 import { useForm } from "../hooks";
-import { Actions, Button, Card, ListItem, Page, SectionTitle, SwitchItem, TextField } from "../m3/components";
+import {
+  Actions,
+  Button,
+  Card,
+  Form,
+  FormSection,
+  Hint,
+  ListItem,
+  Page,
+  SectionTitle,
+  Select,
+  SwitchItem,
+  TextField,
+} from "../m3/components";
 import { ConnectPanel, TunnelCard } from "./TunnelCard";
 
 const DEPLOY_DEFAULTS: DeployForm = {
@@ -17,40 +30,123 @@ const DEPLOY_DEFAULTS: DeployForm = {
   passphrase: "",
   password: "",
   sudo: false,
-  binary: "",
+  version: "",
   port: "8443",
   admin: "admin",
   addNode: true,
 };
 
-function LoginCard() {
+/** Why `url` is not a vpn-server address, if it is not. */
+function urlError(url: string): string | undefined {
+  const u = url.trim();
+  if (u === "") return undefined;
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "Use an https:// address";
+    return undefined;
+  } catch {
+    return "Enter a full address, such as https://203.0.113.10:8443";
+  }
+}
+
+function LoginForm() {
   const { run, busy } = useApp();
   const [url, setUrl] = useState("");
   const [key, setKey] = useState("");
-  const canLogIn = !busy && url.trim() !== "" && key.trim() !== "";
+  // The URL is checked once it is left, not while it is typed.
+  const [urlLeft, setUrlLeft] = useState(false);
+  const badUrl = urlError(url);
+  const canLogIn = !busy && url.trim() !== "" && !badUrl && key.trim() !== "";
   const logIn = () => {
+    setUrlLeft(true);
     if (!canLogIn) return;
     const k = key;
     setKey("");
     void run(`Logging in to ${url.trim()}…`, () => api.login(url, k), { enter: true });
   };
   return (
-    <Card roomy>
-      <SectionTitle>Log in to a server</SectionTitle>
-      <TextField label="Server URL" type="url" inputMode="url" value={url} onChange={setUrl} placeholder="https://203.0.113.10:8443" />
-      <TextField label="API key" type="password" value={key} onChange={setKey} placeholder="vpns_..." onEnter={logIn} />
+    <Form>
+      <FormSection
+        title="Server"
+        supporting="Open a vpn-server you already run with an API key issued for your account."
+      >
+        <TextField
+          label="Server URL"
+          type="url"
+          inputMode="url"
+          required
+          value={url}
+          onChange={setUrl}
+          onBlur={() => setUrlLeft(url.trim() !== "")}
+          error={urlLeft ? badUrl : undefined}
+          hint="Address and port of the server, such as https://203.0.113.10:8443"
+        />
+        <TextField
+          label="API key"
+          type="password"
+          required
+          value={key}
+          onChange={setKey}
+          onEnter={logIn}
+          hint="Starts with vpns_. The server's admin can issue one."
+        />
+      </FormSection>
       <Actions>
-        <Button variant="filled" icon="login" disabled={!canLogIn} onClick={logIn}>
+        <Button variant="filled" disabled={!canLogIn} onClick={logIn}>
           Log in
         </Button>
       </Actions>
-    </Card>
+    </Form>
   );
 }
 
-function DeployCard() {
+/** What to pick first: this app's own version, else the newest stable release, else the newest. */
+const defaultRelease = (releases: ServerRelease[]) =>
+  (releases.find((r) => r.current) ?? releases.find((r) => !r.prerelease) ?? releases[0])?.tag ?? "";
+
+const releaseLabel = (r: ServerRelease) =>
+  r.tag + (r.current ? " (this app's version)" : r.prerelease ? " (pre-release)" : "");
+
+type Releases = { state: "loading" } | { state: "ok"; list: ServerRelease[] } | { state: "error"; message: string };
+
+/** The vpn-server releases on GitHub, fetched once `active`. */
+function useReleases(active: boolean): [Releases, () => void] {
+  const [releases, setReleases] = useState<Releases | null>(null);
+  const load = useCallback(() => {
+    setReleases({ state: "loading" });
+    api.serverReleases().then(
+      (list) => setReleases({ state: "ok", list }),
+      (e) => setReleases({ state: "error", message: errorText(e) }),
+    );
+  }, []);
+  useEffect(() => {
+    if (active && releases === null) load();
+  }, [active, releases, load]);
+  return [releases ?? { state: "loading" }, load];
+}
+
+function DeployForm({ active }: { active: boolean }) {
   const { busy, confirmRun, attempt } = useApp();
   const [form, set] = useForm(DEPLOY_DEFAULTS);
+  const [releases, reloadReleases] = useReleases(active);
+  const list = releases.state === "ok" ? releases.list : [];
+
+  // Pick a version once the list is in, unless the chosen one is still there.
+  useEffect(() => {
+    if (releases.state === "ok" && !releases.list.some((r) => r.tag === form.version))
+      set("version", defaultRelease(releases.list));
+  }, [releases, form.version, set]);
+
+  const versionError =
+    releases.state === "error"
+      ? releases.message
+      : releases.state === "ok" && list.length === 0
+        ? "No vpn-server release is published on GitHub yet"
+        : undefined;
+  const versionHint =
+    releases.state === "loading"
+      ? "Loading the releases from GitHub…"
+      : "Downloaded from GitHub; its SHA-256 is checked";
 
   const deploy = async () => {
     const checked = await attempt(() => api.checkDeploy(form));
@@ -61,7 +157,7 @@ function DeployCard() {
     confirmRun(
       {
         title: "Create server",
-        text: `Install vpn-server on ${plan.user}@${plan.endpoint} as a systemd service listening on port ${plan.port}, and issue a new key for its admin account ${q(plan.admin)}? If vpn-server runs there already, it is updated and keeps its data.`,
+        text: `Install vpn-server ${form.version} on ${plan.user}@${plan.endpoint} as a systemd service listening on port ${plan.port}, and issue a new key for its admin account ${q(plan.admin)}? If vpn-server runs there already, it is updated and keeps its data.`,
         ok: "Create",
       },
       `Setting up vpn-server on ${name}…`,
@@ -71,41 +167,99 @@ function DeployCard() {
   };
 
   return (
-    <Card roomy>
-      <SectionTitle>Create a new server</SectionTitle>
-      <SshFields form={form} set={set} port={form.sshPort} setPort={(v) => set("sshPort", v)} />
-      <TextField
-        label="vpn-server binary"
-        value={form.binary}
-        onChange={(v) => set("binary", v)}
-        placeholder="https://example.com/vpn-server-{arch}"
-      />
-      <div className="row split">
-        <TextField label="Port" inputMode="numeric" value={form.port} onChange={(v) => set("port", v)} />
-        <TextField label="Admin account" value={form.admin} onChange={(v) => set("admin", v)} />
-      </div>
-      <SwitchItem
-        text="Manage this machine as a node"
-        checked={form.addNode}
-        onChange={(v) => set("addNode", v)}
-      />
+    <Form>
+      <FormSection title="Machine">
+        <SshFields form={form} set={set} port={form.sshPort} setPort={(v) => set("sshPort", v)} />
+      </FormSection>
+      <FormSection title="vpn-server">
+        <Select
+          label="Version"
+          required
+          hint={versionHint}
+          error={versionError}
+          value={form.version}
+          onChange={(v) => set("version", v)}
+          options={list.map((r) => ({ value: r.tag, label: releaseLabel(r) }))}
+        />
+        {releases.state === "error" && (
+          <Actions start>
+            <Button variant="outlined" onClick={reloadReleases}>
+              Retry
+            </Button>
+          </Actions>
+        )}
+        <TextField
+          label="API port"
+          inputMode="numeric"
+          value={form.port}
+          onChange={(v) => set("port", v)}
+          hint="The HTTPS port this app connects to"
+        />
+        <TextField
+          label="Admin account"
+          value={form.admin}
+          onChange={(v) => set("admin", v)}
+          hint="A new API key is issued for it and saved in this app"
+        />
+        <SwitchItem
+          text="Manage this machine as a node"
+          supporting="Add it to Nodes, to install VPN protocols on it"
+          checked={form.addNode}
+          onChange={(v) => set("addNode", v)}
+        />
+      </FormSection>
       <Actions>
         <Button
           variant="filled"
-          icon="rocket"
-          disabled={busy || form.host.trim() === "" || form.binary.trim() === ""}
+          disabled={busy || form.host.trim() === "" || form.version === ""}
           onClick={deploy}
         >
           Create server
         </Button>
       </Actions>
-    </Card>
+    </Form>
   );
+}
+
+type SubPage = "login" | "create";
+
+const subPageOf = (state: unknown): SubPage | null => {
+  const sub = (state as { workspace?: unknown } | null)?.workspace;
+  return sub === "login" || sub === "create" ? sub : null;
+};
+
+/**
+ * The open sub-page, kept in the history so the system back button (Android) and back gestures
+ * return to the Workspace page.
+ */
+function useSubPage(): [SubPage | null, (sub: SubPage) => void, () => void] {
+  const [sub, setSub] = useState<SubPage | null>(() => subPageOf(window.history.state));
+  useEffect(() => {
+    const onPop = (e: PopStateEvent) => setSub(subPageOf(e.state));
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+  const open = useCallback((next: SubPage) => {
+    window.history.pushState({ workspace: next }, "");
+    setSub(next);
+  }, []);
+  // Closed right away, so it is never left twice before the history catches up.
+  const back = useCallback(() => {
+    setSub(null);
+    window.history.back();
+  }, []);
+  return [sub, open, back];
 }
 
 export function WorkspacePage({ hidden }: { hidden: boolean }) {
   const { view, run, busy, confirmRun, setView } = useApp();
   const session = view.session;
+  const [sub, openSub, back] = useSubPage();
+
+  // Logging in or creating a server leaves its page.
+  useEffect(() => {
+    if (session && sub) back();
+  }, [session, sub, back]);
 
   const remove = (id: string, name: string, url: string) =>
     confirmRun(
@@ -118,34 +272,55 @@ export function WorkspacePage({ hidden }: { hidden: boolean }) {
       () => api.removeRemote(id),
     );
 
+  const inSub = !session && sub !== null;
   return (
-    <Page title="Workspace" hidden={hidden}>
-      {session ? <ConnectPanel /> : <TunnelCard />}
-      {view.remotes.map((r) => (
-        <Card key={r.id} selected={r.active}>
-          <ListItem icon="cloud" headline={r.name} supporting={r.url} tags={r.active ? ["Open"] : []} />
-          <Actions>
-            {r.active && (
-              <Button icon="logout" disabled={busy} onClick={() => void api.logOut().then(setView)}>
-                Log out
+    <>
+      <Page title="Workspace" hidden={hidden || inSub}>
+        {session ? <ConnectPanel /> : <TunnelCard />}
+        {view.remotes.map((r) => (
+          <Card key={r.id} selected={r.active}>
+            <ListItem headline={r.name} supporting={r.url} tags={r.active ? ["Open"] : []} />
+            <Actions>
+              {r.active && (
+                <Button disabled={busy} onClick={() => void api.logOut().then(setView)}>
+                  Log out
+                </Button>
+              )}
+              <Button destructive onClick={() => remove(r.id, r.name, r.url)}>
+                Remove
               </Button>
-            )}
-            <Button icon="delete" destructive onClick={() => remove(r.id, r.name, r.url)}>
-              Remove
-            </Button>
-            <Button
-              variant="filled"
-              icon={r.active ? "sync" : "login"}
-              disabled={busy}
-              onClick={() => void run(`Logging in to ${r.url}…`, () => api.openRemote(r.id), { enter: true })}
-            >
-              {r.active ? "Reload" : "Open"}
-            </Button>
-          </Actions>
-        </Card>
-      ))}
-      {!session && <LoginCard />}
-      {!session && <DeployCard />}
-    </Page>
+              <Button
+                variant="filled"
+                disabled={busy}
+                onClick={() => void run(`Logging in to ${r.url}…`, () => api.openRemote(r.id), { enter: true })}
+              >
+                {r.active ? "Reload" : "Open"}
+              </Button>
+            </Actions>
+          </Card>
+        ))}
+        {!session && (
+          <Card roomy>
+            <SectionTitle>Add a server</SectionTitle>
+            <Hint>Log in to a vpn-server you already run, or set up a new one on a machine over SSH.</Hint>
+            <Actions start>
+              <Button variant="tonal" disabled={busy} onClick={() => openSub("login")}>
+                Log in to a server
+              </Button>
+              <Button variant="filled" disabled={busy} onClick={() => openSub("create")}>
+                Create a new server
+              </Button>
+            </Actions>
+          </Card>
+        )}
+      </Page>
+      {/* Both stay mounted, so going back keeps what was typed. */}
+      <Page title="Log in to a server" hidden={hidden || !inSub || sub !== "login"} onBack={back}>
+        <LoginForm />
+      </Page>
+      <Page title="Create a new server" hidden={hidden || !inSub || sub !== "create"} onBack={back}>
+        <DeployForm active={!hidden && inSub && sub === "create"} />
+      </Page>
+    </>
   );
 }

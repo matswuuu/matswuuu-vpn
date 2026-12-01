@@ -10,6 +10,7 @@
 mod forms;
 mod ops;
 mod qr;
+mod releases;
 mod remote;
 pub mod store;
 mod templates;
@@ -458,6 +459,12 @@ fn remove_remote(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
     lock(&state.store).remove_remote(&id, endpoint.as_deref());
     let error = state.save();
     Ok(state.done((), format!("login {:?} removed", remote.name), error))
+}
+
+/// The vpn-server versions "Create a new server" can install, newest first.
+#[tauri::command]
+async fn server_releases() -> CmdResult<Vec<releases::ServerRelease>> {
+    Ok(releases::server_releases().await?)
 }
 
 /// Check the deploy form and say what it will do.
@@ -943,6 +950,7 @@ pub fn run() {
             open_remote,
             log_out,
             remove_remote,
+            server_releases,
             check_deploy,
             deploy,
             trust,

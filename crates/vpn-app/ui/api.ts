@@ -182,10 +182,19 @@ export interface DeployForm {
   passphrase: string;
   password: string;
   sudo: boolean;
-  binary: string;
+  /** Release tag of vpn-server to install. */
+  version: string;
   port: string;
   admin: string;
   addNode: boolean;
+}
+
+/** A GitHub release with a vpn-server build. */
+export interface ServerRelease {
+  tag: string;
+  prerelease: boolean;
+  /** The release of this app's own version. */
+  current: boolean;
 }
 
 export interface DeployPlan {
@@ -257,6 +266,7 @@ export const api = {
   openRemote: (id: string) => invoke<Done<null>>("open_remote", { id }),
   logOut: () => invoke<AppView>("log_out"),
   removeRemote: (id: string) => invoke<Done<null>>("remove_remote", { id }),
+  serverReleases: () => invoke<ServerRelease[]>("server_releases"),
   checkDeploy: (form: DeployForm) => invoke<DeployPlan>("check_deploy", { form }),
   deploy: (form: DeployForm) => invoke<Done<null>>("deploy", { form }),
   trust: ({ trust, endpoint, fingerprint, node }: TrustError) =>
