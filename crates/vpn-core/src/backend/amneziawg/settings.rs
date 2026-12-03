@@ -593,7 +593,7 @@ impl AmneziaWgServerSettings {
         }
         Ok(Conf {
             interface,
-            peers: previous.map(|p| p.peers.clone()).unwrap_or_default(),
+            peers: previous.map_or_else(Vec::new, |p| p.peers.clone()),
         })
     }
 }

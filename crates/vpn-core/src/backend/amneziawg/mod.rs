@@ -299,8 +299,7 @@ impl<R: CommandRunner + 'static> VpnBackend for AmneziaWgBackend<R> {
             Some(dns) => dns.clone(),
             None => interface
                 .meta(META_CLIENT_DNS)
-                .map(|v| split_list(v).map(str::to_string).collect())
-                .unwrap_or_default(),
+                .map_or_else(Vec::new, |v| split_list(v).map(str::to_string).collect()),
         };
 
         conf.peers.retain(|p| !is_user(p, user));

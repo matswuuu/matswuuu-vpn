@@ -318,11 +318,10 @@ pub(crate) fn parse_inbound(v: &Value) -> Result<InboundSettings, BackendError> 
             let dest = reality
                 .get("dest")
                 .or_else(|| reality.get("target"))
-                .map(|d| match d {
+                .map_or_else(String::new, |d| match d {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
-                })
-                .unwrap_or_default();
+                });
             Security::Reality(RealitySettings {
                 dest,
                 server_names: strings_at(reality, "/serverNames"),

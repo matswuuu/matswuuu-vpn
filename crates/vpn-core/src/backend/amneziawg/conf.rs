@@ -44,8 +44,7 @@ impl Section {
     /// Comma-separated values of an entry such as `Address` or `AllowedIPs`.
     pub fn list(&self, key: &str) -> Vec<&str> {
         self.get(key)
-            .map(|v| split_list(v).collect())
-            .unwrap_or_default()
+            .map_or_else(Vec::new, |v| split_list(v).collect())
     }
 }
 
