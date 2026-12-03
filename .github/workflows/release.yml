@@ -261,10 +261,6 @@ jobs:
     name: App (iOS, unsigned)
     needs: test
     runs-on: macos-15
-    # Known broken: the generated Xcode project's "Build Rust Code" phase runs
-    # `tauri ios xcode-script`, which only works under a running `tauri ios build`, not a bare
-    # xcodebuild. Doesn't block the release.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -280,29 +276,26 @@ jobs:
           cache-dependency-path: crates/vpn-app/package-lock.json
       - run: npm ci
         working-directory: crates/vpn-app
-      # The Xcode project isn't kept in git (gen/apple); generate it, then build it without
-      # signing. Its build phase compiles the Rust library through the Tauri CLI.
-      - name: Build
+      # The Xcode project isn't kept in git (gen/apple); generate it and add the Packet Tunnel
+      # extension "Connect" needs, with LibXray (XcodeGen is on the runner).
+      - name: Generate the Xcode project
         working-directory: crates/vpn-app
         run: |
           npx tauri ios init --ci
-          # The Packet Tunnel extension "Connect" needs, with LibXray (XcodeGen is on the runner).
           command -v xcodegen >/dev/null || brew install xcodegen
           ../../scripts/ios-tunnel.sh
-          project="$(ls -d gen/apple/*.xcodeproj | head -1)"
-          scheme="$(basename "$project" .xcodeproj)_iOS"
-          xcodebuild -project "$project" -scheme "$scheme" -configuration release \
-            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build/ios ARCHS=arm64 \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            MARKETING_VERSION="${TAG#v}" CURRENT_PROJECT_VERSION="${TAG#v}" \
-            build
+      # Through the Tauri CLI, not a bare xcodebuild: the project's "Build Rust Code" phase
+      # (`tauri ios xcode-script`) only works while `tauri ios build` is running. --no-sign
+      # archives without signing and packs the .ipa from the archive.
+      - name: Build (unsigned)
+        working-directory: crates/vpn-app
+        run: npx tauri ios build --ci --no-sign --target aarch64 --config "{\"version\":\"${TAG#v}\"}"
       - name: Package (unsigned .ipa)
         run: |
-          app="$(find crates/vpn-app/build/ios -type d -path '*-iphoneos/*.app' | head -1)"
-          [[ -d "$app" ]] || { echo "app bundle not found" >&2; exit 1; }
-          mkdir -p dist/ipa/Payload
-          cp -R "$app" dist/ipa/Payload/
-          (cd dist/ipa && zip -qr "../matswuuu-vpn-app-$TAG-ios-unsigned.ipa" Payload)
+          ipa="$(find crates/vpn-app/gen/apple/build -name '*.ipa' | head -1)"
+          [[ -f "$ipa" ]] || { echo ".ipa not found" >&2; exit 1; }
+          mkdir -p dist
+          cp "$ipa" "dist/matswuuu-vpn-app-$TAG-ios-unsigned.ipa"
       - uses: actions/upload-artifact@v4
         with:
           name: app-ios
