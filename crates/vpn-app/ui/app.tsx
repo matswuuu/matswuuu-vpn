@@ -28,6 +28,7 @@ import { NodeEditor } from "./dialogs/NodeEditor";
 import { ProviderEditor } from "./dialogs/ProviderEditor";
 import { ResultDialog } from "./dialogs/ResultDialog";
 import { AccountsPage } from "./pages/AccountsPage";
+import { NetworkPage } from "./pages/NetworkPage";
 import { NodesPage } from "./pages/NodesPage";
 import { SubscriptionsPage } from "./pages/SubscriptionsPage";
 import { WorkspacePage } from "./pages/WorkspacePage";
@@ -35,6 +36,7 @@ import { WorkspacePage } from "./pages/WorkspacePage";
 const DESTINATIONS: Record<PageName, Destination<PageName>> = {
   workspace: { page: "workspace", label: "Workspace", icon: "cloud", activeIcon: "cloudFill" },
   nodes: { page: "nodes", label: "Nodes", icon: "dns", activeIcon: "dnsFill" },
+  network: { page: "network", label: "Network", icon: "hub", activeIcon: "hubFill" },
   accounts: { page: "accounts", label: "Accounts", icon: "group", activeIcon: "groupFill" },
   subscriptions: { page: "subscriptions", label: "Subscriptions", icon: "rss", activeIcon: "rssFill" },
 };
@@ -42,7 +44,7 @@ const DESTINATIONS: Record<PageName, Destination<PageName>> = {
 /** Pages shown when logged out, to admins and to other accounts. */
 function pagesFor(session: SessionView | null): PageName[] {
   if (!session) return ["workspace"];
-  return session.admin ? ["workspace", "nodes", "accounts"] : ["workspace", "subscriptions"];
+  return session.admin ? ["workspace", "nodes", "network", "accounts"] : ["workspace", "subscriptions"];
 }
 
 const shorten = (s: string, max = 300) => (s.length <= max ? s : s.slice(0, max) + "…");
@@ -254,6 +256,7 @@ function Shell({ init }: { init: InitData }) {
           {wide && <Navigation rail destinations={destinations} current={page} onNavigate={setPage} />}
           <WorkspacePage hidden={page !== "workspace"} />
           <NodesPage hidden={page !== "nodes"} />
+          <NetworkPage hidden={page !== "network"} />
           <AccountsPage hidden={page !== "accounts"} />
           <SubscriptionsPage hidden={page !== "subscriptions"} />
         </div>

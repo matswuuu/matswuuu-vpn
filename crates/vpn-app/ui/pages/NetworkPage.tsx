@@ -1,0 +1,704 @@
+// The network map: every node is a card listing its protocols, every connector an arrow from
+// the protocol that sends traffic on (its output, on the right) to the one that receives it
+// (its input, on the left). Dragging from a port to another one connects them.
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import type { ConnectorEnd, ConnectorItem, NodeItem, SessionView } from "../api";
+import { api } from "../api";
+import { q, useApp, useSession } from "../context";
+import { ConnectorDialog, type ConnectorDraft } from "../dialogs/ConnectorDialog";
+import { Actions, Button, EmptyState, Icon, IconButton, Page, useLayout } from "../m3/components";
+
+// ---- geometry, in map units (CSS pixels at 100%) --------------------------------------------
+
+const NODE_W = 240;
+const HEAD_H = 56;
+const ROW_H = 40;
+const PAD_B = 8;
+const COL_GAP = 150;
+const ROW_GAP = 48;
+const MIN_ZOOM = 0.25;
+const MAX_ZOOM = 2;
+/** "Fit" zooms out no further than this. */
+const FIT_MIN_ZOOM = 0.6;
+/** Pointer travel (screen px) before a press becomes a drag. */
+const SLOP = 4;
+
+interface Point {
+  x: number;
+  y: number;
+}
+
+/** The map's pan (screen px) and zoom. */
+interface Viewport extends Point {
+  k: number;
+}
+
+type Side = "in" | "out";
+
+interface Port extends ConnectorEnd {
+  side: Side;
+}
+
+type Positions = Record<string, Point>;
+
+const clamp = (k: number) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, k));
+const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
+const cx = (...classes: (string | false | null | undefined)[]) => classes.filter(Boolean).join(" ");
+const samePort = (a: Port | null, b: Port | null) =>
+  !!a && !!b && a.node === b.node && a.protocol === b.protocol && a.side === b.side;
+
+const nodeHeight = (n: NodeItem) => HEAD_H + Math.max(1, n.protocols.length) * ROW_H + PAD_B;
+
+/** Where a port is on the map, if its node and protocol still exist. */
+function portPoint(nodes: NodeItem[], positions: Positions, port: Port): Point | null {
+  const node = nodes.find((n) => n.id === port.node);
+  const at = positions[port.node];
+  const row = node?.protocols.findIndex((p) => p.id === port.protocol) ?? -1;
+  if (!node || !at || row < 0) return null;
+  return { x: at.x + (port.side === "out" ? NODE_W : 0), y: at.y + HEAD_H + row * ROW_H + ROW_H / 2 };
+}
+
+/** Columns by how far down the chains a node is, so arrows mostly run left to right. */
+function autoLayout(nodes: NodeItem[], connectors: ConnectorItem[]): Positions {
+  const layer = new Map(nodes.map((n) => [n.id, 0]));
+  const edges = connectors.filter((c) => c.a.node !== c.b.node && layer.has(c.a.node) && layer.has(c.b.node));
+  // Longest path from the sources; in a cycle this stops after as many rounds as there are nodes.
+  for (let round = 0; round < nodes.length; round++) {
+    let changed = false;
+    for (const c of edges) {
+      const next = layer.get(c.a.node)! + 1;
+      if (next > layer.get(c.b.node)!) {
+        layer.set(c.b.node, next);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  const columns: NodeItem[][] = [];
+  for (const n of nodes) (columns[layer.get(n.id)!] ??= []).push(n);
+  const height = (col: NodeItem[]) => col.reduce((h, n) => h + nodeHeight(n) + ROW_GAP, -ROW_GAP);
+  const tallest = Math.max(0, ...columns.filter(Boolean).map(height));
+  const out: Positions = {};
+  let x = 0;
+  for (const col of columns) {
+    if (!col) continue;
+    let y = (tallest - height(col)) / 2;
+    for (const n of col) {
+      out[n.id] = { x, y };
+      y += nodeHeight(n) + ROW_GAP;
+    }
+    x += NODE_W + COL_GAP;
+  }
+  return out;
+}
+
+/** The saved places, with nodes that have none put in a row under the others. */
+function placeAll(nodes: NodeItem[], connectors: ConnectorItem[], saved: Positions): Positions {
+  const placed = nodes.filter((n) => saved[n.id]);
+  if (placed.length === 0) return autoLayout(nodes, connectors);
+  const bottom = Math.max(...placed.map((n) => saved[n.id]!.y + nodeHeight(n))) + ROW_GAP;
+  let x = Math.min(...placed.map((n) => saved[n.id]!.x));
+  const out: Positions = {};
+  for (const n of nodes) {
+    const at = saved[n.id];
+    if (at) out[n.id] = at;
+    else {
+      out[n.id] = { x, y: bottom };
+      x += NODE_W + ROW_GAP;
+    }
+  }
+  return out;
+}
+
+function bounds(nodes: NodeItem[], positions: Positions) {
+  const boxes = nodes.flatMap((n) => {
+    const p = positions[n.id];
+    return p ? [{ x0: p.x, y0: p.y, x1: p.x + NODE_W, y1: p.y + nodeHeight(n) }] : [];
+  });
+  if (boxes.length === 0) return null;
+  return {
+    x0: Math.min(...boxes.map((b) => b.x0)),
+    y0: Math.min(...boxes.map((b) => b.y0)),
+    x1: Math.max(...boxes.map((b) => b.x1)),
+    y1: Math.max(...boxes.map((b) => b.y1)),
+  };
+}
+
+// ---- arrows ---------------------------------------------------------------------------------
+
+interface Edge {
+  connector: ConnectorItem;
+  d: string;
+  /** Where the label goes. */
+  mid: Point;
+  end: Point;
+}
+
+/**
+ * The path of an arrow from output `a` to input `b`. Forwards it is one S-curve; backwards
+ * (into its own node, or one to the left) it loops under both nodes, down to `below`.
+ * `offset` keeps arrows between the same two protocols apart.
+ */
+function route(a: Point, b: Point, offset: number, below: number): { d: string; mid: Point } {
+  if (b.x >= a.x + 40) {
+    const dx = Math.max(50, (b.x - a.x) / 2);
+    const c1 = { x: a.x + dx, y: a.y + offset };
+    const c2 = { x: b.x - dx, y: b.y + offset };
+    return {
+      d: `M${a.x},${a.y} C${c1.x},${c1.y} ${c2.x},${c2.y} ${b.x},${b.y}`,
+      // The curve's point at t = ½.
+      mid: { x: (a.x + 3 * c1.x + 3 * c2.x + b.x) / 8, y: (a.y + 3 * c1.y + 3 * c2.y + b.y) / 8 },
+    };
+  }
+  const y = below + 40 + Math.abs(offset);
+  const mx = (a.x + b.x) / 2;
+  return {
+    d: `M${a.x},${a.y} C${a.x + 90},${a.y} ${a.x + 90},${y} ${mx},${y} C${b.x - 90},${y} ${b.x - 90},${b.y} ${b.x},${b.y}`,
+    mid: { x: mx, y },
+  };
+}
+
+/** The arrowhead at input `b`, just outside its port. */
+const arrowHead = (b: Point) => `M${b.x - 19},${b.y - 6} L${b.x - 8},${b.y} L${b.x - 19},${b.y + 6} Z`;
+
+function edgesOf(nodes: NodeItem[], positions: Positions, connectors: ConnectorItem[]): Edge[] {
+  const seen = new Map<string, number>();
+  const pair = (c: ConnectorItem) => `${c.a.node}/${c.a.protocol}>${c.b.node}/${c.b.protocol}`;
+  const count = new Map<string, number>();
+  for (const c of connectors) count.set(pair(c), (count.get(pair(c)) ?? 0) + 1);
+  return connectors.flatMap((c) => {
+    const a = portPoint(nodes, positions, { ...c.a, side: "out" });
+    const b = portPoint(nodes, positions, { ...c.b, side: "in" });
+    if (!a || !b) return [];
+    const key = pair(c);
+    const index = seen.get(key) ?? 0;
+    seen.set(key, index + 1);
+    const offset = (index - ((count.get(key) ?? 1) - 1) / 2) * 28;
+    const bottom = (id: string) => {
+      const n = nodes.find((n) => n.id === id)!;
+      return positions[id]!.y + nodeHeight(n);
+    };
+    const { d, mid } = route(a, b, offset, Math.max(bottom(c.a.node), bottom(c.b.node)));
+    return [{ connector: c, d, mid, end: b }];
+  });
+}
+
+// ---- saved places ---------------------------------------------------------------------------
+
+const storageKey = (server: string) => `network-map:${server}`;
+
+function loadPositions(key: string): Positions {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(key) ?? "{}");
+    return value && typeof value === "object" ? (value as Positions) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Node places on the map of one vpn-server, kept on this device. */
+function usePositions(key: string): [Positions, (p: Positions) => void] {
+  const [saved, setSaved] = useState<{ key: string; positions: Positions }>(() => ({
+    key,
+    positions: loadPositions(key),
+  }));
+  const current = saved.key === key ? saved.positions : loadPositions(key);
+  const set = useCallback(
+    (positions: Positions) => {
+      setSaved({ key, positions });
+      try {
+        if (Object.keys(positions).length === 0) localStorage.removeItem(key);
+        else localStorage.setItem(key, JSON.stringify(positions));
+      } catch {
+        // Storage full or off: the places last until the app closes.
+      }
+    },
+    [key],
+  );
+  return [current, set];
+}
+
+// ---- interaction ----------------------------------------------------------------------------
+
+type Drag =
+  | { kind: "pan"; start: Point; origin: Point; moved: boolean; edge: string | null }
+  | { kind: "node"; id: string; grab: Point; start: Point; base: Positions; moved: boolean }
+  | { kind: "link"; from: Port; start: Point; moved: boolean; over: Port | null }
+  | { kind: "pinch"; k: number; dist: number; anchor: Point };
+
+/** A link being drawn: from a port to the pointer, or to the port under it. */
+interface Link {
+  from: Port;
+  to: Point;
+  over: Port | null;
+}
+
+function portOf(el: Element | null | undefined): Port | null {
+  const port = el?.closest<HTMLElement>("[data-port]");
+  if (!port) return null;
+  const { node, protocol, port: side } = port.dataset;
+  return node && protocol && (side === "in" || side === "out") ? { node, protocol, side } : null;
+}
+
+/** `a` and `b` as a connector's ends, if they are an output and an input. */
+function ends(a: Port, b: Port): ConnectorDraft | null {
+  if (a.side === b.side) return null;
+  const [out, inp] = a.side === "out" ? [a, b] : [b, a];
+  return { a: { node: out.node, protocol: out.protocol }, b: { node: inp.node, protocol: inp.protocol } };
+}
+
+export function NetworkPage({ hidden }: { hidden: boolean }) {
+  const session = useSession();
+  if (!session) return <Page title="Network" hidden={hidden} />;
+  return (
+    <Page title="Network" hidden={hidden} fill>
+      {session.nodes.length === 0 ? (
+        <div className="graph-empty">
+          <EmptyState icon="hub">
+            No nodes yet. Add them on the Nodes page and install a protocol on each; then connect them here.
+          </EmptyState>
+        </div>
+      ) : (
+        <NetworkMap session={session} hidden={hidden} />
+      )}
+    </Page>
+  );
+}
+
+function NetworkMap({ session, hidden }: { session: SessionView; hidden: boolean }) {
+  const { view: appView, confirmRun, busy } = useApp();
+  const { narrow } = useLayout();
+  const { nodes, connectors } = session;
+  const server = appView.remotes.find((r) => r.active)?.id ?? session.name;
+  const [saved, setSaved] = usePositions(storageKey(server));
+  const positions = useMemo(() => placeAll(nodes, connectors, saved), [nodes, connectors, saved]);
+  const edges = useMemo(() => edgesOf(nodes, positions, connectors), [nodes, positions, connectors]);
+
+  const [viewport, setViewport] = useState<Viewport>({ x: 48, y: 48, k: 1 });
+  const [selected, setSelected] = useState<string | null>(null);
+  const [link, setLink] = useState<Link | null>(null);
+  // A port chosen by clicking (or the keyboard), waiting for the port to connect it to.
+  const [pending, setPending] = useState<Port | null>(null);
+  const [draft, setDraft] = useState<ConnectorDraft | null>(null);
+  const [panning, setPanning] = useState(false);
+
+  const canvas = useRef<HTMLDivElement>(null);
+  const drag = useRef<Drag | null>(null);
+  const pointers = useRef(new Map<number, Point>());
+  const latest = useRef({ viewport, positions });
+  latest.current = { viewport, positions };
+
+  const selectedEdge = edges.find((e) => e.connector.id === selected) ?? null;
+  useEffect(() => {
+    if (selected && !connectors.some((c) => c.id === selected)) setSelected(null);
+  }, [selected, connectors]);
+
+  // ---- viewport ----
+
+  const local = (e: { clientX: number; clientY: number }): Point => {
+    const r = canvas.current!.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  };
+  const toMap = (p: Point, v = latest.current.viewport): Point => ({ x: (p.x - v.x) / v.k, y: (p.y - v.y) / v.k });
+
+  const zoomAt = useCallback((factor: number, at?: Point) => {
+    setViewport((v) => {
+      const el = canvas.current;
+      const p = at ?? { x: (el?.clientWidth ?? 0) / 2, y: (el?.clientHeight ?? 0) / 2 };
+      const k = clamp(v.k * factor);
+      const f = k / v.k;
+      return { k, x: p.x - (p.x - v.x) * f, y: p.y - (p.y - v.y) * f };
+    });
+  }, []);
+
+  /** Zoom and pan to show every node; false while the map has no size (hidden). */
+  const fit = useCallback((): boolean => {
+    const el = canvas.current;
+    const box = bounds(nodes, latest.current.positions);
+    if (!el || !box || el.clientWidth === 0 || el.clientHeight === 0) return false;
+    const pad = 56;
+    const w = box.x1 - box.x0;
+    // Room for the arrows that loop under the nodes.
+    const h = box.y1 - box.y0 + 60;
+    // Never so small the cards can't be read (on phones): a bigger map then starts at its
+    // top left, where the chains begin, and the rest is a pan away.
+    const k = clamp(Math.max(FIT_MIN_ZOOM, Math.min(1, (el.clientWidth - 2 * pad) / w, (el.clientHeight - 2 * pad) / h)));
+    const place = (room: number, size: number, start: number) =>
+      (size * k <= room - 2 * pad ? (room - size * k) / 2 : pad) - start * k;
+    setViewport({ k, x: place(el.clientWidth, w, box.x0), y: place(el.clientHeight, h, box.y0) });
+    return true;
+  }, [nodes]);
+
+  // Fit the map once it first shows for a server, and after "Arrange".
+  const fitted = useRef<string | null>(null);
+  const fitNext = useRef(false);
+  useLayoutEffect(() => {
+    if (hidden || (fitted.current === server && !fitNext.current)) return;
+    if (fit()) {
+      fitted.current = server;
+      fitNext.current = false;
+    }
+  }, [hidden, server, positions, fit]);
+
+  const arrange = () => {
+    fitNext.current = true;
+    setSaved({});
+  };
+
+  // Scrolling pans; with Ctrl (and pinching on a touchpad) it zooms.
+  useEffect(() => {
+    const el = canvas.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if ((e.target as Element).closest(".graph-panel")) return;
+      e.preventDefault();
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientHeight : 1;
+      if (e.ctrlKey || e.metaKey) zoomAt(Math.exp((-e.deltaY * unit) / 300), local(e));
+      else setViewport((v) => ({ ...v, x: v.x - e.deltaX * unit, y: v.y - e.deltaY * unit }));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [zoomAt]);
+
+  // Escape lets go of whatever is half done.
+  useEffect(() => {
+    if (hidden || draft) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setPending(null);
+      setSelected(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [hidden, draft]);
+
+  // ---- connecting ----
+
+  /** Connect `a` and `b` if they are an output and an input; says whether they were. */
+  const connect = (a: Port, b: Port): boolean => {
+    const d = ends(a, b);
+    if (d) setDraft(d);
+    return !!d;
+  };
+
+  /** A port clicked (or pressed with the keyboard) instead of dragged. */
+  const choosePort = (port: Port) => {
+    setSelected(null);
+    if (pending && !samePort(pending, port) && connect(pending, port)) setPending(null);
+    else setPending(samePort(pending, port) ? null : port);
+  };
+
+  // ---- pointer ----
+
+  const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const target = e.target as Element;
+    const port = portOf(target);
+    if (!port && target.closest("button, .graph-toolbar, .graph-panel")) return;
+    const at = local(e);
+    pointers.current.set(e.pointerId, at);
+    canvas.current!.setPointerCapture(e.pointerId);
+
+    if (pointers.current.size === 2) {
+      // A second finger: pinch to zoom around the point between them.
+      const [p1, p2] = [...pointers.current.values()] as [Point, Point];
+      const mid = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
+      setLink(null);
+      drag.current = { kind: "pinch", k: latest.current.viewport.k, dist: Math.max(1, distance(p1, p2)), anchor: toMap(mid) };
+      return;
+    }
+    if (pointers.current.size > 2) return;
+    if (port) {
+      drag.current = { kind: "link", from: port, start: at, moved: false, over: null };
+      return;
+    }
+    const head = target.closest<HTMLElement>("[data-node-head]");
+    const id = head?.dataset.nodeHead;
+    const p = id ? latest.current.positions[id] : undefined;
+    if (id && p) {
+      const m = toMap(at);
+      drag.current = { kind: "node", id, grab: { x: m.x - p.x, y: m.y - p.y }, start: at, base: latest.current.positions, moved: false };
+      return;
+    }
+    const edge = target.closest<SVGElement>("[data-edge]")?.dataset.edge ?? null;
+    const v = latest.current.viewport;
+    drag.current = { kind: "pan", start: at, origin: { x: v.x, y: v.y }, moved: false, edge };
+  };
+
+  const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!pointers.current.has(e.pointerId)) return;
+    const at = local(e);
+    pointers.current.set(e.pointerId, at);
+    const d = drag.current;
+    if (!d) return;
+    if (d.kind === "pinch") {
+      const [p1, p2] = [...pointers.current.values()] as [Point, Point];
+      const mid = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
+      const k = clamp((d.k * distance(p1, p2)) / d.dist);
+      setViewport({ k, x: mid.x - d.anchor.x * k, y: mid.y - d.anchor.y * k });
+      return;
+    }
+    if (!d.moved && distance(at, d.start) < SLOP) return;
+    d.moved = true;
+    if (d.kind === "pan") {
+      setPanning(true);
+      setViewport((v) => ({ ...v, x: d.origin.x + at.x - d.start.x, y: d.origin.y + at.y - d.start.y }));
+    } else if (d.kind === "node") {
+      const m = toMap(at);
+      setSaved({ ...d.base, [d.id]: { x: Math.round(m.x - d.grab.x), y: Math.round(m.y - d.grab.y) } });
+    } else {
+      const over = portOf(document.elementFromPoint(e.clientX, e.clientY));
+      d.over = over && ends(d.from, over) ? over : null;
+      setLink({ from: d.from, to: toMap(at), over: d.over });
+    }
+  };
+
+  const release = (e: ReactPointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    if (!pointers.current.delete(e.pointerId)) return;
+    const d = drag.current;
+    // After a pinch the finger left behind does nothing until it lifts too.
+    if (d?.kind === "pinch" || pointers.current.size > 0) {
+      if (pointers.current.size === 0) drag.current = null;
+      return;
+    }
+    drag.current = null;
+    setPanning(false);
+    setLink(null);
+    if (!d || cancelled) return;
+    if (d.kind === "link") {
+      if (!d.moved) choosePort(d.from);
+      else if (d.over) {
+        setPending(null);
+        connect(d.from, d.over);
+      }
+    } else if (!d.moved) {
+      // A click: on an arrow selects it, anywhere else lets go of the selection.
+      setSelected(d.kind === "pan" ? d.edge : null);
+      if (d.kind === "pan" && !d.edge) setPending(null);
+    }
+  };
+
+  // Keyboard users press ports like buttons (a pointer press is handled above).
+  const onPortClick = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    if (e.detail !== 0) return;
+    const port = portOf(e.currentTarget);
+    if (port) choosePort(port);
+  };
+
+  // ---- rendering ----
+
+  const usersOn = (node: string, protocol: string) =>
+    session.users.filter((u) => u.node === node && u.protocol === protocol).length;
+  const connected = (port: Port) =>
+    connectors.some((c) => {
+      const end = port.side === "out" ? c.a : c.b;
+      return end.node === port.node && end.protocol === port.protocol;
+    });
+  const source = link?.from ?? pending;
+  const linkPath = (() => {
+    if (!link) return null;
+    const from = portPoint(nodes, positions, link.from);
+    if (!from) return null;
+    const to = link.over ? (portPoint(nodes, positions, link.over) ?? link.to) : link.to;
+    const [a, b] = link.from.side === "out" ? [from, to] : [to, from];
+    const dx = Math.max(50, Math.abs(b.x - a.x) / 2);
+    return `M${a.x},${a.y} C${a.x + dx},${a.y} ${b.x - dx},${b.y} ${b.x},${b.y}`;
+  })();
+
+  const box = bounds(nodes, positions) ?? { x0: 0, y0: 0, x1: 0, y1: 0 };
+  const svgBox = { x: box.x0 - 600, y: box.y0 - 600, w: box.x1 - box.x0 + 1200, h: box.y1 - box.y0 + 1200 };
+  const { x, y, k } = viewport;
+
+  const forget = (c: ConnectorItem) =>
+    confirmRun(
+      {
+        title: "Forget connector",
+        text: `Remove ${q(c.name)} (${c.subtitle}) from the map? Only the vpn-server forgets it: both nodes keep what it added to their configs, so traffic keeps flowing that way until the protocols are reinstalled.`,
+        ok: "Forget",
+      },
+      `Forgetting ${c.name}…`,
+      () => api.forgetConnector(c.id),
+      { onDone: () => setSelected(null) },
+    );
+
+  const place = (port: Port) => {
+    const node = nodes.find((n) => n.id === port.node);
+    return `${node?.name ?? "?"} · ${node?.protocols.find((p) => p.id === port.protocol)?.label ?? "?"}`;
+  };
+  const hint = pending
+    ? `Now choose an ${pending.side === "out" ? "input (left side)" : "output (right side)"} to connect ${place(pending)} to. Esc cancels.`
+    : narrow
+      ? "Drag from an output (right) to an input (left) to connect two protocols."
+      : "Drag from a protocol's output (right) to another's input (left): traffic leaving the first goes on through the second. Drag cards to move them; scroll to pan, Ctrl + scroll to zoom.";
+
+  return (
+    <>
+    <div
+      ref={canvas}
+      className={cx("graph", panning && "panning", (link || pending) && "linking")}
+      style={{ backgroundSize: `${24 * k}px ${24 * k}px`, backgroundPosition: `${x}px ${y}px` }}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={(e) => release(e, false)}
+      onPointerCancel={(e) => release(e, true)}
+    >
+      <div className="graph-world" style={{ transform: `translate(${x}px, ${y}px) scale(${k})` }}>
+        <svg
+          className="graph-edges"
+          style={{ left: svgBox.x, top: svgBox.y, width: svgBox.w, height: svgBox.h }}
+          viewBox={`${svgBox.x} ${svgBox.y} ${svgBox.w} ${svgBox.h}`}
+          aria-hidden="true"
+        >
+          {edges.map(({ connector: c, d, end }) => (
+            <g key={c.id} className={cx("graph-edge", `kind-${c.kind}`, c.id === selected && "selected")} data-edge={c.id}>
+              <path className="hit" d={d} />
+              <path className="line" d={d} />
+              <path className="flow" d={d} />
+              <path className="arrow" d={arrowHead(end)} />
+            </g>
+          ))}
+          {linkPath && <path className="graph-link" d={linkPath} />}
+        </svg>
+
+        {nodes.map((n) => {
+          const at = positions[n.id]!;
+          const tag = n.local ? "This server" : n.cloud ? "Cloud server" : (n.connection?.host ?? "");
+          return (
+            <section
+              key={n.id}
+              className={cx("graph-node", n.local && "local")}
+              style={{ left: at.x, top: at.y, width: NODE_W }}
+              aria-label={`Node ${n.name}`}
+            >
+              <div className="graph-node-head" data-node-head={n.id} title={n.subtitle}>
+                <span className="graph-node-icon">
+                  <Icon name={n.cloud ? "cloud" : "dns"} small />
+                </span>
+                <span className="graph-node-title">
+                  <span className="title-small">{n.name}</span>
+                  {tag && <span className="label-medium">{tag}</span>}
+                </span>
+              </div>
+              {n.protocols.length === 0 && <div className="graph-row empty body-small">Nothing installed</div>}
+              {n.protocols.map((p) => {
+                const users = usersOn(n.id, p.id);
+                const port = (side: Side) => {
+                  const me: Port = { node: n.id, protocol: p.id, side };
+                  const target = !!source && !!ends(source, me);
+                  return (
+                    <button
+                      type="button"
+                      className={cx(
+                        "graph-port",
+                        side,
+                        connected(me) && "connected",
+                        samePort(source, me) && "source",
+                        target && "target",
+                        samePort(link?.over ?? null, me) && "over",
+                      )}
+                      data-port={side}
+                      data-node={n.id}
+                      data-protocol={p.id}
+                      aria-label={`${side === "out" ? "Output" : "Input"} of ${n.name} · ${p.label}`}
+                      title={side === "out" ? "Output: drag to an input to send this traffic on" : "Input: drag to an output to take its traffic"}
+                      disabled={busy}
+                      onClick={onPortClick}
+                    />
+                  );
+                };
+                return (
+                  <div key={p.id} className="graph-row">
+                    {port("in")}
+                    <span className="graph-row-label body-medium">{p.label}</span>
+                    {users > 0 && (
+                      <span className="graph-row-users label-medium" title={`${users} user(s)`}>
+                        <Icon name="person" small />
+                        {users}
+                      </span>
+                    )}
+                    {port("out")}
+                  </div>
+                );
+              })}
+            </section>
+          );
+        })}
+
+        {edges.map(({ connector: c, mid }) => (
+          <button
+            key={c.id}
+            type="button"
+            className={cx("graph-edge-label", `kind-${c.kind}`, c.id === selected && "selected")}
+            style={{ left: mid.x, top: mid.y }}
+            title={c.subtitle}
+            onClick={() => {
+              setPending(null);
+              setSelected(c.id === selected ? null : c.id);
+            }}
+          >
+            {c.kind} · {c.name}
+          </button>
+        ))}
+      </div>
+
+      <div className="graph-toolbar" role="toolbar" aria-label="Map">
+        <IconButton icon="add" label="Zoom in" onClick={() => zoomAt(1.25)} />
+        <IconButton icon="remove" label="Zoom out" onClick={() => zoomAt(0.8)} />
+        <IconButton icon="fitScreen" label="Fit to screen" onClick={() => void fit()} />
+        <IconButton icon="autoArrange" label="Arrange automatically" onClick={arrange} />
+      </div>
+
+      {selectedEdge ? (
+        <div className="graph-panel" role="region" aria-label="Connector">
+          <div className="graph-panel-text">
+            <span className={cx("graph-swatch", `kind-${selectedEdge.connector.kind}`)} />
+            <div>
+              <div className="title-medium">{selectedEdge.connector.label}</div>
+              <div className="body-medium">{selectedEdge.connector.subtitle}</div>
+            </div>
+          </div>
+          <Actions>
+            <Button
+              icon="sync"
+              disabled={busy}
+              onClick={() => {
+                const c = selectedEdge.connector;
+                setDraft({ a: c.a, b: c.b, kind: c.kind, name: c.name, port: c.port });
+              }}
+            >
+              Reinstall
+            </Button>
+            <Button icon="delete" destructive disabled={busy} onClick={() => forget(selectedEdge.connector)}>
+              Forget
+            </Button>
+            <IconButton icon="close" label="Close" onClick={() => setSelected(null)} />
+          </Actions>
+        </div>
+      ) : (
+        <p className={cx("graph-hint body-small", pending && "active")} aria-live="polite">
+          {hint}
+        </p>
+      )}
+    </div>
+    {/* Outside the map, so its pointer handling leaves the dialog alone. */}
+    {draft && (
+      <ConnectorDialog
+        draft={draft}
+        onClose={() => {
+          setDraft(null);
+          setPending(null);
+        }}
+      />
+    )}
+    </>
+  );
+}

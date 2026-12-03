@@ -226,6 +226,26 @@ impl ConnectorSettings {
         })
     }
 
+    /// The connector's id, which names what it adds to the configs.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Socks5(s) => &s.id,
+            Self::Interface(s) => &s.id,
+            Self::Vless(s) => &s.id,
+            Self::VlessKcp(s) => &s.id,
+        }
+    }
+
+    /// Port B listens on; interfaces have none.
+    pub fn port(&self) -> Option<u16> {
+        match self {
+            Self::Socks5(s) => Some(s.port),
+            Self::Interface(_) => None,
+            Self::Vless(s) => Some(s.port),
+            Self::VlessKcp(s) => Some(s.port),
+        }
+    }
+
     pub fn kind(&self) -> ConnectorType {
         match self {
             Self::Socks5(_) => ConnectorType::Socks5,

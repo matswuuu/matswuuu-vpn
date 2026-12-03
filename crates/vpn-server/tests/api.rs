@@ -16,6 +16,7 @@ use tower::ServiceExt;
 use vpn_api::runner::ssh_client::ConnectError;
 use vpn_core::test_support::{example_config, FakeRunner};
 use vpn_server::api::API_PREFIX;
+use vpn_server::cloud::dns::DnsProvider;
 use vpn_server::cloud::{CloudProvider, CreateRequest, InstanceState, Phase, Providers, Timings};
 use vpn_server::config::DataDir;
 use vpn_server::daemon::{self, InitOptions};
@@ -47,6 +48,34 @@ impl Providers for FakeProviders {
         _config: &vpn_server::api::ProviderConfig,
     ) -> Result<Arc<dyn CloudProvider>, String> {
         Ok(Arc::new(self.clone()))
+    }
+
+    fn dns(&self, _config: &vpn_server::api::DnsConfig) -> Result<Arc<dyn DnsProvider>, String> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+/// DNS records: logged, and refused for names under `refused.example`.
+#[async_trait]
+impl DnsProvider for FakeProviders {
+    async fn set_a(&self, name: &str, ip: &str, ttl: u32) -> Result<Value, String> {
+        if name.ends_with(".refused.example") {
+            return Err("no such zone".into());
+        }
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("dns set {name} {ip} {ttl}"));
+        Ok(json!({ "record": name }))
+    }
+
+    async fn delete_a(&self, name: &str, ip: &str, data: &Value) -> Result<(), String> {
+        assert_eq!(data["record"], name);
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("dns delete {name} {ip}"));
+        Ok(())
     }
 }
 
@@ -682,6 +711,30 @@ async fn connectors_chain_two_nodes() {
     assert_eq!(out["settings"]["servers"][0]["users"][0]["pass"], pass);
     assert!(!pass.contains("{{"));
 
+    // The server remembers it, without its secrets.
+    let (status, list) = api.admin("GET", "/connectors", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["name"], "a-to-b");
+    assert_eq!(list[0]["type"], "socks5");
+    assert_eq!(list[0]["port"], 10800);
+    assert_eq!(list[0]["a"], json!({ "node": a, "protocol": a_protocol }));
+    assert_eq!(list[0]["b"], json!({ "node": b, "protocol": b_protocol }));
+    assert!(!list[0].to_string().contains(pass));
+    // Installing it again replaces it rather than adding another.
+    let (status, _) = api
+        .admin(
+            "POST",
+            "/connectors",
+            Some(connector(&settings, &a_protocol)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, list) = api.admin("GET", "/connectors", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let id = list[0]["id"].as_str().unwrap().to_string();
+
     // Bad settings and unknown protocols are refused before anything changes.
     let (status, _) = api
         .admin(
@@ -699,6 +752,31 @@ async fn connectors_chain_two_nodes() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Forgetting it only forgets it.
+    let path = format!("/connectors/{id}");
+    let (status, _) = api.admin("DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, list) = api.admin("GET", "/connectors", None).await;
+    assert_eq!(list, json!([]));
+    let (status, _) = api.admin("DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        read_json(dir.path().join("203.0.113.10.json"))["outbounds"][0]["tag"],
+        "connector-a-to-b-out"
+    );
+
+    // Deleting a node forgets the connectors to and from it.
+    api.admin(
+        "POST",
+        "/connectors",
+        Some(connector(&settings, &a_protocol)),
+    )
+    .await;
+    let (status, _) = api.admin("DELETE", &format!("/nodes/{b}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, list) = api.admin("GET", "/connectors", None).await;
+    assert_eq!(list, json!([]));
 }
 
 // ---- Cloud providers and servers --------------------------------------------------------------
@@ -1085,4 +1163,203 @@ async fn servers_set_up_by_a_client_are_imported() {
     let (_, nodes) = api.admin("GET", "/nodes", None).await;
     assert_eq!(nodes.as_array().unwrap().len(), 1);
     assert!(!fake.log().iter().any(|l| l.starts_with("delete ")));
+}
+
+fn dns_logged(fake: &FakeProviders) -> Vec<String> {
+    fake.log()
+        .into_iter()
+        .filter(|l| l.starts_with("dns "))
+        .collect()
+}
+
+/// Wait until `fake` logged `entry`.
+async fn wait_logged(fake: &FakeProviders, entry: &str) {
+    for _ in 0..400 {
+        if fake.log().iter().any(|l| l == entry) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never logged {entry:?}: {:?}", fake.log());
+}
+
+#[tokio::test]
+async fn dns_records_follow_cloud_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeProviders::default();
+    let api = api_with(dir.path(), fake.clone());
+    let state_file = dir.path().join("data/state.json");
+    let (_, provider) = api
+        .admin("POST", "/cloud/providers", Some(oracle_provider("oci")))
+        .await;
+    let provider_id = provider["id"].as_str().unwrap().to_string();
+
+    // DNS accounts: secrets are kept, never shown.
+    let (status, _) = api
+        .admin(
+            "POST",
+            "/dns/providers",
+            Some(json!({ "name": "nc", "config": {
+                "kind": "namecheap", "api_user": "me", "api_key": "k", "client_ip": "nope",
+            } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, cf) = api
+        .admin(
+            "POST",
+            "/dns/providers",
+            Some(json!({ "name": "cf", "config": {
+                "kind": "cloudflare", "api_token": "cf-secret-token",
+            } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{cf}");
+    let dns_id = cf["id"].as_str().unwrap().to_string();
+    assert!(cf["config"].get("api_token").is_none());
+    let (status, cf) = api
+        .admin(
+            "PUT",
+            &format!("/dns/providers/{dns_id}"),
+            Some(json!({ "name": "cf-2", "config": { "kind": "cloudflare" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cf}");
+    assert!(std::fs::read_to_string(&state_file)
+        .unwrap()
+        .contains("cf-secret-token"));
+    let (_, list) = api.admin("GET", "/dns/providers", None).await;
+    assert_eq!(list[0]["name"], "cf-2");
+
+    // Bad records never reach a provider.
+    for dns in [
+        json!({ "provider": dns_id, "name": "localhost" }),
+        json!({ "provider": dns_id, "name": "vpn.example.com", "ttl": 1 }),
+        json!({ "provider": "nope", "name": "vpn.example.com" }),
+    ] {
+        let (status, body) = api
+            .admin(
+                "POST",
+                "/cloud/servers",
+                Some(json!({ "provider": provider_id, "name": "edge", "dns": dns })),
+            )
+            .await;
+        assert!(status.is_client_error(), "{dns}: {body}");
+    }
+    assert!(fake.log().is_empty());
+
+    // The record is made once the server has its address.
+    let (status, created) = api
+        .admin(
+            "POST",
+            "/cloud/servers",
+            Some(json!({
+                "provider": provider_id, "name": "edge",
+                "dns": { "provider": dns_id, "name": "VPN.Example.com." },
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["server"]["dns"]["name"], "vpn.example.com");
+    let id = created["server"]["id"].as_str().unwrap().to_string();
+    let server = wait_for(&api, &id, |_, s| s["status"] == "ready").await;
+    assert_eq!(server["dns"]["ip"], FAKE_IP, "{server}");
+    assert_eq!(
+        dns_logged(&fake),
+        vec![format!("dns set vpn.example.com {FAKE_IP} 300")]
+    );
+    let node = server["node"].as_str().unwrap().to_string();
+
+    // The DNS account can't go while records use it.
+    let (status, _) = api
+        .admin("DELETE", &format!("/dns/providers/{dns_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Renaming it makes the new record and deletes the old one.
+    let (status, server) = api
+        .admin(
+            "PUT",
+            &format!("/cloud/servers/{id}/dns"),
+            Some(json!({ "provider": dns_id, "name": "edge.example.com", "ttl": 120 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{server}");
+    assert_eq!(server["dns"]["name"], "edge.example.com");
+    wait_logged(&fake, &format!("dns delete vpn.example.com {FAKE_IP}")).await;
+    assert!(fake
+        .log()
+        .contains(&format!("dns set edge.example.com {FAKE_IP} 120")));
+    // A provider that refuses changes nothing.
+    let (status, body) = api
+        .admin(
+            "PUT",
+            &format!("/cloud/servers/{id}/dns"),
+            Some(json!({ "provider": dns_id, "name": "a.refused.example" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let (_, server) = api
+        .admin("GET", &format!("/cloud/servers/{id}"), None)
+        .await;
+    assert_eq!(server["dns"]["name"], "edge.example.com");
+
+    // Removing the node deletes the record; the server stays.
+    let (status, _) = api.admin("DELETE", &format!("/nodes/{node}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    wait_logged(&fake, &format!("dns delete edge.example.com {FAKE_IP}")).await;
+    let (_, server) = api
+        .admin("GET", &format!("/cloud/servers/{id}"), None)
+        .await;
+    assert!(
+        server.get("dns").is_none() && server.get("node").is_none(),
+        "{server}"
+    );
+
+    // Given again, it is made at once; deleting it deletes it.
+    let (status, server) = api
+        .admin(
+            "PUT",
+            &format!("/cloud/servers/{id}/dns"),
+            Some(json!({ "provider": dns_id, "name": "vpn.example.com" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{server}");
+    assert_eq!(server["dns"]["ip"], FAKE_IP);
+    let (status, _) = api
+        .admin("DELETE", &format!("/cloud/servers/{id}/dns"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        fake.log().last().unwrap(),
+        &format!("dns delete vpn.example.com {FAKE_IP}")
+    );
+    let (status, _) = api
+        .admin("DELETE", &format!("/cloud/servers/{id}/dns"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Deleting the server deletes its record too.
+    api.admin(
+        "PUT",
+        &format!("/cloud/servers/{id}/dns"),
+        Some(json!({ "provider": dns_id, "name": "last.example.com" })),
+    )
+    .await;
+    let (status, _) = api
+        .admin("DELETE", &format!("/cloud/servers/{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    wait_logged(&fake, &format!("dns delete last.example.com {FAKE_IP}")).await;
+    wait_for(&api, &id, |status, _| status == StatusCode::NOT_FOUND).await;
+    for _ in 0..400 {
+        let (status, _) = api
+            .admin("DELETE", &format!("/dns/providers/{dns_id}"), None)
+            .await;
+        if status == StatusCode::NO_CONTENT {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the DNS account could not be deleted");
 }

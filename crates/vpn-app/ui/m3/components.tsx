@@ -706,6 +706,7 @@ export function Navigation<P extends string>({
  * A screen: top app bar over a scrolling, width-capped column, and an optional extended FAB
  * for the screen's main action. Without children it is just the bar (a page that needs a
  * server, while none is open). `onBack` adds a leading back button, for a page under another.
+ * With `fill` the children get all the room under the bar, unscrolled (e.g. a canvas).
  */
 export function Page({
   title,
@@ -713,6 +714,7 @@ export function Page({
   fab,
   onBack,
   backDisabled,
+  fill,
   children,
 }: {
   title: string;
@@ -720,6 +722,7 @@ export function Page({
   fab?: ReactNode;
   onBack?: () => void;
   backDisabled?: boolean;
+  fill?: boolean;
   children?: ReactNode;
 }) {
   const [scrolled, setScrolled] = useState(false);
@@ -731,9 +734,13 @@ export function Page({
         {onBack && <IconButton icon="arrowBack" label="Back" disabled={backDisabled} onClick={onBack} />}
         <h1 className="title-large">{title}</h1>
       </header>
-      <div className="page-scroll" onScroll={onScroll}>
-        <div className="page-content">{children}</div>
-      </div>
+      {fill ? (
+        <div className="page-fill">{children}</div>
+      ) : (
+        <div className="page-scroll" onScroll={onScroll}>
+          <div className="page-content">{children}</div>
+        </div>
+      )}
       {fab}
     </main>
   );

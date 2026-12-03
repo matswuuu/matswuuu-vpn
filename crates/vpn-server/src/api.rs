@@ -25,7 +25,9 @@
 //! | `DELETE` | `/accounts/{id}`                            | admin                   |
 //! | `POST`   | `/accounts/{id}/key`                        | admin, or oneself       |
 //! | `POST`   | `/accounts/{id}/subscription-token`         | admin, or oneself       |
+//! | `GET`    | `/connectors`                               | admin                   |
 //! | `POST`   | `/connectors` ([`ConnectorSpec`])           | admin                   |
+//! | `DELETE` | `/connectors/{id}`                          | admin                   |
 //! | `GET`    | `/cloud/providers`                          | admin                   |
 //! | `POST`   | `/cloud/providers` ([`ProviderSpec`])       | admin                   |
 //! | `PUT`    | `/cloud/providers/{id}` ([`ProviderSpec`])  | admin                   |
@@ -37,6 +39,12 @@
 //! | `DELETE` | `/cloud/servers/{id}?forget=`               | admin                   |
 //! | `GET`    | `/cloud/servers/{id}/firewall`              | admin                   |
 //! | `PUT`    | `/cloud/servers/{id}/firewall` ([`FirewallSpec`]) | admin               |
+//! | `PUT`    | `/cloud/servers/{id}/dns` ([`DnsRecordSpec`]) | admin                   |
+//! | `DELETE` | `/cloud/servers/{id}/dns`                   | admin                   |
+//! | `GET`    | `/dns/providers`                            | admin                   |
+//! | `POST`   | `/dns/providers` ([`DnsProviderSpec`])      | admin                   |
+//! | `PUT`    | `/dns/providers/{id}` ([`DnsProviderSpec`]) | admin                   |
+//! | `DELETE` | `/dns/providers/{id}`                       | admin                   |
 
 use std::net::IpAddr;
 
@@ -338,6 +346,39 @@ pub struct ConnectorResult {
     pub steps: Vec<String>,
 }
 
+/// A connector this server installed, as remembered: which protocol sends traffic on (`a`)
+/// to which (`b`). It holds none of the connector's secrets. Forgetting it changes nothing on
+/// the nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledConnector {
+    pub id: String,
+    /// The connector's own id (its settings' `id`), which names what it added to the configs.
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: ConnectorType,
+    pub a: ConnectorEndSpec,
+    pub b: ConnectorEndSpec,
+    /// Port B listens on, for the connector types that have one.
+    #[serde(default)]
+    pub port: Option<u16>,
+}
+
+impl InstalledConnector {
+    /// Whether one end is `protocol` of `node` (any protocol of it with `None`).
+    pub fn touches(&self, node: &str, protocol: Option<&str>) -> bool {
+        let at =
+            |end: &ConnectorEndSpec| end.node == node && protocol.is_none_or(|p| end.protocol == p);
+        at(&self.a) || at(&self.b)
+    }
+
+    /// Whether installing `newer` overwrote what this one added: both have the same name, so
+    /// the same tags, and `newer` put its outbound where this one has its outbound, or its
+    /// inbound where this one has its inbound (a connector within one protocol has both).
+    pub fn replaced_by(&self, newer: &Self) -> bool {
+        self.name == newer.name && (self.a == newer.a || self.b == newer.b)
+    }
+}
+
 /// Valid account and protocol user names: what the backends accept as user names.
 pub fn valid_user_name(name: &str) -> bool {
     vpn_api::is_valid_user_name(name)
@@ -621,6 +662,9 @@ pub struct CloudServerSpec {
     /// user's key (the one returned) to manage the node.
     #[serde(default = "yes")]
     pub add_node: bool,
+    /// An A record to point at the server once it has its address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsRecordSpec>,
 }
 
 fn yes() -> bool {
@@ -675,6 +719,9 @@ pub struct CloudServer {
     pub verified: bool,
     /// Unix time it was created.
     pub created: u64,
+    /// Its DNS A record. Deleted with the server, and when its node is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsRecord>,
 }
 
 impl CloudServer {
@@ -745,6 +792,155 @@ pub struct Firewall {
     /// Where they apply: `provider` (its network rules) and/or `host` (the server's own
     /// firewall, which needs the server's node).
     pub applied: Vec<String>,
+}
+
+// ---- DNS providers and the records that point at cloud servers ---------------------------------
+
+/// An account at a DNS provider, where A records for cloud servers are made. Tagged by
+/// `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum DnsConfig {
+    Cloudflare(CloudflareConfig),
+    Namecheap(NamecheapConfig),
+}
+
+impl DnsConfig {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Cloudflare(_) => "cloudflare",
+            Self::Namecheap(_) => "namecheap",
+        }
+    }
+
+    /// The config without its secrets, as the API shows it.
+    pub fn redacted(&self) -> Self {
+        match self {
+            Self::Cloudflare(c) => Self::Cloudflare(CloudflareConfig {
+                api_token: String::new(),
+                ..c.clone()
+            }),
+            Self::Namecheap(c) => Self::Namecheap(NamecheapConfig {
+                api_key: String::new(),
+                ..c.clone()
+            }),
+        }
+    }
+
+    /// Take the secrets this config leaves empty from `stored`, the config it replaces.
+    pub fn keep_secrets(&mut self, stored: &Self) {
+        match (self, stored) {
+            (Self::Cloudflare(new), Self::Cloudflare(old)) if new.api_token.trim().is_empty() => {
+                new.api_token.clone_from(&old.api_token);
+            }
+            (Self::Namecheap(new), Self::Namecheap(old)) if new.api_key.trim().is_empty() => {
+                new.api_key.clone_from(&old.api_key);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A Cloudflare API token with *Zone → DNS → Edit* (and *Zone → Zone → Read*, unless
+/// `zone_id` is given) for the zones records go in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudflareConfig {
+    /// Never sent back; empty on `PUT` keeps it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_token: String,
+    /// The zone every record goes in; by default the zone is looked up by the record's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_id: Option<String>,
+}
+
+/// Namecheap API access (*Profile → Tools → Namecheap API Access*). The domains must use
+/// Namecheap's DNS, and `client_ip` must be on the API's whitelist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamecheapConfig {
+    pub api_user: String,
+    /// Never sent back; empty on `PUT` keeps it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_key: String,
+    /// The account the domains are in; defaults to `api_user`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// The (whitelisted) public IPv4 address this server calls the API from.
+    pub client_ip: String,
+    /// Use the sandbox API (`api.sandbox.namecheap.com`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox: bool,
+}
+
+/// Add a DNS provider account, or change one. On `PUT`, secrets left empty keep the stored
+/// ones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsProviderSpec {
+    pub name: String,
+    pub config: DnsConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsProvider {
+    pub id: String,
+    pub name: String,
+    /// Without secrets.
+    pub config: DnsConfig,
+}
+
+/// Point an A record at a cloud server. A record of the same name that is there already
+/// is replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsRecordSpec {
+    /// [`DnsProvider::id`].
+    pub provider: String,
+    /// Fully qualified name, e.g. `vpn.example.com`.
+    pub name: String,
+    /// Seconds; defaults to [`DEFAULT_DNS_TTL`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u32>,
+}
+
+pub const DEFAULT_DNS_TTL: u32 = 300;
+/// TTLs every provider takes.
+pub const DNS_TTL_RANGE: std::ops::RangeInclusive<u32> = 60..=86400;
+
+/// A cloud server's A record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsRecord {
+    /// [`DnsProvider::id`].
+    pub provider: String,
+    pub name: String,
+    pub ttl: u32,
+    /// The address it points at; `None` until it is made (the server has no address yet,
+    /// or making it failed: see `error`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    /// Why making it failed last time. `PUT /cloud/servers/{id}/dns` tries again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `name` lowercased and without a trailing dot, if it is a valid host name with at least
+/// two labels.
+pub fn normalize_dns_name(name: &str) -> Result<String, String> {
+    let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let labels: Vec<&str> = name.split('.').collect();
+    let ok = name.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    if ok {
+        Ok(name)
+    } else {
+        Err(format!(
+            "{name:?} is not a fully qualified host name (like vpn.example.com)"
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -825,6 +1021,33 @@ mod tests {
         .unwrap();
         let shown = serde_json::to_string(&config.redacted()).unwrap();
         assert!(!shown.contains("secret") && !shown.contains("private_key"));
+        let mut update = config.redacted();
+        update.keep_secrets(&config);
+        assert_eq!(update, config);
+    }
+
+    #[test]
+    fn dns_names_and_secrets() {
+        assert_eq!(
+            normalize_dns_name(" VPN.Example.com. ").unwrap(),
+            "vpn.example.com"
+        );
+        for bad in [
+            "",
+            "localhost",
+            "a..b",
+            "-a.com",
+            "a_b.com",
+            "*.example.com",
+        ] {
+            assert!(normalize_dns_name(bad).is_err(), "{bad}");
+        }
+        let config: DnsConfig = serde_json::from_str(
+            r#"{"kind":"namecheap","api_user":"u","api_key":"secret","client_ip":"203.0.113.1"}"#,
+        )
+        .unwrap();
+        let shown = serde_json::to_string(&config.redacted()).unwrap();
+        assert!(!shown.contains("secret") && !shown.contains("sandbox"));
         let mut update = config.redacted();
         update.keep_secrets(&config);
         assert_eq!(update, config);

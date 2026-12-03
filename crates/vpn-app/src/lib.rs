@@ -1011,6 +1011,24 @@ async fn install_connector(state: State<'_, App>, form: ConnectorForm) -> CmdRes
     ))
 }
 
+/// Forget a connector on the vpn-server; what it added to the nodes' configs stays.
+#[tauri::command]
+async fn forget_connector(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
+    let label = state
+        .session(|s| {
+            s.snapshot
+                .connectors
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| format!("{} {:?}", view::connector_kind(c.kind), c.name))
+        })?
+        .ok_or_else(|| CmdError::from("that connector is gone"))?;
+    let ((), error) = state
+        .remote(|c| async move { c.forget_connector(&id).await })
+        .await?;
+    Ok(state.done((), format!("connector {label} forgotten"), error))
+}
+
 // ---- protocol users -----------------------------------------------------------------------
 
 /// The `protocol` of `node`: its backend and `node · protocol`.
@@ -1279,6 +1297,7 @@ pub fn run() {
             install,
             check_connector,
             install_connector,
+            forget_connector,
             add_user,
             subscribe,
             user_config,

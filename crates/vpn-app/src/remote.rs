@@ -24,9 +24,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use vpn_server::api::{
     codes, Account, AccountSpec, CheckResult, CloudServer, CloudServerImport, CloudServerSpec,
-    ConnectorResult, ConnectorSpec, ErrorBody, Firewall, FirewallSpec, HostKey, InstallSpec, Me,
-    NewAccount, NewCloudServer, NewKey, NewProtocolUser, Node, NodeProtocol, NodeSpec,
-    ProtocolUser, Provider, ProviderSpec, API_PREFIX,
+    ConnectorResult, ConnectorSpec, ErrorBody, Firewall, FirewallSpec, HostKey, InstallSpec,
+    InstalledConnector, Me, NewAccount, NewCloudServer, NewKey, NewProtocolUser, Node,
+    NodeProtocol, NodeSpec, ProtocolUser, Provider, ProviderSpec, API_PREFIX,
 };
 
 use crate::ops::OpError;
@@ -246,6 +246,9 @@ pub struct Snapshot {
     /// Cloud provider accounts and their servers; `None` for non-admins, and for servers too
     /// old to rent servers.
     pub cloud: Option<Cloud>,
+    /// The connectors the server installed; empty for non-admins, and for servers too old to
+    /// remember them.
+    pub connectors: Vec<InstalledConnector>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,7 +437,7 @@ impl Client {
     pub async fn snapshot(&self) -> Result<Snapshot, RemoteError> {
         let me = self.me().await?;
         let admin = me.account.admin;
-        let (nodes, users, accounts, cloud) = tokio::try_join!(
+        let (nodes, users, accounts, cloud, connectors) = tokio::try_join!(
             self.get::<Vec<Node>>("/nodes"),
             self.get::<Vec<ProtocolUser>>("/users"),
             async {
@@ -450,6 +453,13 @@ impl Client {
                 } else {
                     Ok(None)
                 }
+            },
+            async {
+                if admin {
+                    self.connectors().await
+                } else {
+                    Ok(Vec::new())
+                }
             }
         )?;
         Ok(Snapshot {
@@ -458,7 +468,23 @@ impl Client {
             users,
             accounts,
             cloud,
+            connectors,
         })
+    }
+
+    /// The installed connectors; none if the server doesn't remember them.
+    async fn connectors(&self) -> Result<Vec<InstalledConnector>, RemoteError> {
+        match self.get("/connectors").await {
+            Err(RemoteError::Api {
+                status: 404 | 405, ..
+            }) => Ok(Vec::new()),
+            other => other,
+        }
+    }
+
+    /// Forget an installed connector; nothing changes on the nodes.
+    pub async fn forget_connector(&self, id: &str) -> Result<(), RemoteError> {
+        self.delete(&format!("/connectors/{id}")).await
     }
 
     /// The providers and cloud servers; `None` if the server has no `/cloud` endpoints.

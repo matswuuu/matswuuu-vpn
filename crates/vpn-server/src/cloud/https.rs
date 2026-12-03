@@ -1,6 +1,7 @@
 //! A small HTTPS client for provider APIs: one request per connection, certificates checked
 //! against the Mozilla roots (`webpki-roots`).
 
+use std::fmt::Write;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -115,4 +116,26 @@ async fn exchange(
         headers,
         body,
     })
+}
+
+/// Percent-encode `s` for a URL query or a form body.
+pub fn enc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// `k=v&...`, encoded.
+pub fn query(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={}", enc(v)))
+        .collect::<Vec<_>>()
+        .join("&")
 }

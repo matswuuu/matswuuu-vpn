@@ -20,8 +20,8 @@ use vpn_api::{AddUserRequest, ConnectorSettings, ConnectorSide, Link, Protocol};
 
 use crate::api::{
     codes, valid_user_name, Account, AccountSpec, CheckResult, ConnectorResult, ConnectorSpec,
-    ErrorBody, HostKey, InstallSpec, Me, NewAccount, NewKey, NewProtocolUser, Node, NodeKind,
-    NodeProtocol, NodeSpec, ProtocolUser, RemoveByName, ServerInfo, API_PREFIX,
+    ErrorBody, HostKey, InstallSpec, InstalledConnector, Me, NewAccount, NewKey, NewProtocolUser,
+    Node, NodeKind, NodeProtocol, NodeSpec, ProtocolUser, RemoveByName, ServerInfo, API_PREFIX,
     SUBSCRIPTION_PREFIX, USER_NAME_CHARS,
 };
 use crate::cloud::{self, Providers, RealProviders, Timings};
@@ -436,8 +436,10 @@ pub fn router(server: Shared) -> Router {
             "/accounts/{id}/subscription-token",
             post(new_subscription_token),
         )
-        .route("/connectors", post(install_connector))
+        .route("/connectors", get(list_connectors).post(install_connector))
+        .route("/connectors/{id}", delete(forget_connector))
         .merge(cloud::routes::routes())
+        .merge(cloud::dns::routes::routes())
         .fallback(|| async { ApiErr::not_found("endpoint") });
     Router::new()
         .nest(API_PREFIX, api)
@@ -614,19 +616,21 @@ async fn update_node(
     Ok(Json(view))
 }
 
-/// Forget the node, its protocols and protocol users. Nothing changes on the node.
+/// Forget the node, its protocols and protocol users. Nothing changes on the node; if it is
+/// a cloud server, the server's DNS record is deleted (in the background).
 async fn delete_node(
     AxState(s): AxState<Shared>,
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     caller.admin()?;
-    s.mutate(|st| {
-        st.node(&id).or_404("node")?;
-        st.remove_node(&id);
-        Ok(())
-    })
-    .await?;
+    let cleanup = s
+        .mutate(|st| {
+            st.node(&id).or_404("node")?;
+            Ok(st.remove_node(&id))
+        })
+        .await?;
+    cloud::dns::routes::spawn_cleanup(&s, cleanup);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -727,6 +731,9 @@ async fn install(
         let same = |p: &NodeProtocol| p.id == saved.id || p.same_install(&saved);
         if !node.protocols.iter().any(same) {
             node.protocols.push(saved);
+        } else {
+            // The new config replaced the old one, with what connectors added to it.
+            st.forget_connectors_on(&id, Some(&saved.id));
         }
         Ok(())
     })
@@ -749,6 +756,7 @@ async fn delete_protocol(
             return Err(ApiErr::not_found("protocol"));
         }
         st.users.retain(|u| !(u.node == id && u.protocol == pid));
+        st.forget_connectors_on(&id, Some(&pid));
         Ok(())
     })
     .await?;
@@ -780,6 +788,34 @@ async fn remove_by_name(
 }
 
 // ---- connectors -----------------------------------------------------------------------------
+
+/// The connectors installed through this server, oldest first.
+async fn list_connectors(
+    AxState(s): AxState<Shared>,
+    caller: Caller,
+) -> ApiResult<Json<Vec<InstalledConnector>>> {
+    caller.admin()?;
+    Ok(Json(s.read(|st| st.connectors.clone()).await?))
+}
+
+/// Forget a connector. Nothing changes on the nodes.
+async fn forget_connector(
+    AxState(s): AxState<Shared>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    caller.admin()?;
+    s.mutate(|st| {
+        let before = st.connectors.len();
+        st.connectors.retain(|c| c.id != id);
+        if st.connectors.len() == before {
+            return Err(ApiErr::not_found("connector"));
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 
 /// Chain two protocols: B gets the inbound, then A the outbound (or one protocol gets both).
 /// Every node is connected before anything changes.
@@ -844,10 +880,23 @@ async fn install_connector(
     for (_, conn) in conns {
         conn.close().await;
     }
+    let steps = result?;
+    s.mutate(|st| {
+        st.record_connector(InstalledConnector {
+            id: secrets::new_id(),
+            name: connector.id.clone(),
+            kind: spec.kind,
+            a: spec.a.clone(),
+            b: spec.b.clone(),
+            port: settings.port(),
+        });
+        Ok(())
+    })
+    .await?;
     drop(guards);
     Ok(Json(ConnectorResult {
         id: connector.id.clone(),
-        steps: result?,
+        steps,
     }))
 }
 

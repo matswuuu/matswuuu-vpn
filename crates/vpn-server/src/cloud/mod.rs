@@ -8,6 +8,7 @@
 //! can pin it before it ever connects.
 
 pub mod bootstrap;
+pub mod dns;
 mod https;
 pub mod oracle;
 #[cfg(feature = "server")]
@@ -22,7 +23,7 @@ use russh::keys::ssh_key::LineEnding;
 use russh::keys::{HashAlg, PrivateKey};
 
 use crate::api::{
-    CloudServer, FirewallProtocol, FirewallRule, ProviderConfig, ServerSize, SizeInfo,
+    CloudServer, DnsConfig, FirewallProtocol, FirewallRule, ProviderConfig, ServerSize, SizeInfo,
 };
 
 /// What a new server should be.
@@ -88,6 +89,11 @@ pub trait CloudProvider: Send + Sync {
 /// Builds providers from their configs; tests swap in fakes.
 pub trait Providers: Send + Sync + 'static {
     fn provider(&self, config: &ProviderConfig) -> Result<Arc<dyn CloudProvider>, String>;
+
+    /// The DNS provider of `config`.
+    fn dns(&self, config: &DnsConfig) -> Result<Arc<dyn dns::DnsProvider>, String> {
+        dns::provider(config)
+    }
 }
 
 /// The real providers.

@@ -1,0 +1,685 @@
+//! Cloud servers: the forms for provider accounts, new cloud nodes and their firewalls, and
+//! renting a server for a new vpn-server straight from the provider.
+//!
+//! A vpn-server rents its nodes itself (`POST /cloud/servers`). A new vpn-server has no
+//! vpn-server to do that yet, so the app rents its machine with the server's own client and
+//! first-boot script ([`vpn_server::cloud`]): the machine is protected on its first boot the
+//! same way, and reports its SSH host key on the serial console, which the app reads through
+//! the provider and pins before it logs in to install vpn-server.
+
+use std::fmt::Write;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use vpn_server::api::{
+    validate_sources, CloudServer, CloudServerSpec, CloudServerStatus, FirewallProtocol,
+    FirewallRule, FirewallSpec, OracleConfig, OracleShapes, ProviderConfig, ProviderSpec,
+    ServerSize, DEFAULT_CLOUD_USER, MAX_FIREWALL_RULES,
+};
+use vpn_server::cloud::bootstrap::{self, Bootstrap};
+use vpn_server::cloud::oracle::Oracle;
+use vpn_server::cloud::{
+    ingress_rules, new_ssh_key, random_ssh_port, validate_admin_user, CloudProvider, ConsoleReport,
+    CreateRequest, KeyPair, Phase,
+};
+
+use crate::ops::{OpError, OpResult};
+
+fn opt(s: &str) -> Option<String> {
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+// ---- firewall rules as text -----------------------------------------------------------------
+
+/// One rule per line: `tcp 443`, `udp 51820-51830`, `tcp 8080 from 203.0.113.0/24 198.51.100.7`,
+/// each optionally followed by `# description`. Empty lines are skipped.
+pub fn parse_rules(text: &str) -> Result<Vec<FirewallRule>, String> {
+    let mut rules = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let at = |e: String| format!("firewall line {}: {e}", i + 1);
+        let (rule, description) = match line.split_once('#') {
+            Some((r, d)) => (r, opt(d)),
+            None => (line, None),
+        };
+        let mut words = rule.split_whitespace();
+        let Some(protocol) = words.next() else {
+            if description.is_some() {
+                return Err(at("a comment needs a rule before it".into()));
+            }
+            continue;
+        };
+        let protocol = match protocol.to_ascii_lowercase().as_str() {
+            "tcp" => FirewallProtocol::Tcp,
+            "udp" => FirewallProtocol::Udp,
+            other => return Err(at(format!("{other:?} is not tcp or udp"))),
+        };
+        let ports = words
+            .next()
+            .ok_or_else(|| at("a port follows the protocol, like tcp 443".into()))?;
+        let port = |p: &str| {
+            p.parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(|| at(format!("{p:?} is not a port 1-65535")))
+        };
+        let (port, to_port) = match ports.split_once('-') {
+            Some((from, to)) => (port(from)?, Some(port(to)?)),
+            None => (port(ports)?, None),
+        };
+        let sources: Vec<String> = match words.next() {
+            None => Vec::new(),
+            Some(w) if w.eq_ignore_ascii_case("from") => words
+                .flat_map(|w| w.split(','))
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect(),
+            Some(w) => return Err(at(format!("unexpected {w:?}: sources go after \"from\""))),
+        };
+        let rule = FirewallRule {
+            protocol,
+            port,
+            to_port: to_port.filter(|t| *t != port),
+            sources,
+            description,
+        };
+        rule.validate().map_err(at)?;
+        rules.push(rule);
+    }
+    if rules.len() > MAX_FIREWALL_RULES {
+        return Err(format!("at most {MAX_FIREWALL_RULES} firewall rules"));
+    }
+    Ok(rules)
+}
+
+/// `rules` as [`parse_rules`] reads them.
+pub fn format_rules(rules: &[FirewallRule]) -> String {
+    rules
+        .iter()
+        .map(|r| {
+            let mut line = format!("{} {}", r.protocol.name(), r.port);
+            if let Some(to) = r.to_port {
+                let _ = write!(line, "-{to}");
+            }
+            if !r.sources.is_empty() {
+                let _ = write!(line, " from {}", r.sources.join(" "));
+            }
+            if let Some(d) = &r.description {
+                let _ = write!(line, " # {d}");
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Addresses or CIDR blocks, separated by commas or spaces; empty is anywhere.
+pub fn parse_sources(text: &str) -> Result<Vec<String>, String> {
+    let sources: Vec<String> = text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    validate_sources(&sources)?;
+    Ok(sources)
+}
+
+/// What the server calls a valid server name, checked before anything is created.
+fn check_server_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err("server names are 1-63 letters, digits, '.', '_' and '-'".into())
+    }
+}
+
+/// An optional SSH port for a new server; empty picks a random one, and 22 is refused (the
+/// scanners' favourite).
+fn ssh_port(text: &str) -> Result<Option<u16>, String> {
+    match opt(text) {
+        None => Ok(None),
+        Some(p) => match p.parse::<u16>() {
+            Ok(0 | 22) => Err("pick an SSH port other than 22".into()),
+            Ok(p) => Ok(Some(p)),
+            Err(_) => Err("SSH port must be 1-65535".into()),
+        },
+    }
+}
+
+// ---- forms ----------------------------------------------------------------------------------
+
+/// An Oracle Cloud account (an API signing key), as filled in.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProviderForm {
+    pub name: String,
+    pub region: String,
+    pub tenancy: String,
+    pub user: String,
+    pub fingerprint: String,
+    /// PEM; empty keeps the stored one when editing.
+    pub private_key: String,
+    pub compartment: String,
+    pub subnet: String,
+    pub availability_domain: String,
+    pub image: String,
+    pub ubuntu_version: String,
+    pub boot_volume_gb: String,
+}
+
+impl ProviderForm {
+    /// The config, with `shapes` (which the form doesn't edit) kept from the stored one.
+    pub fn oracle(&self, shapes: OracleShapes) -> Result<OracleConfig, String> {
+        let boot_volume_gb = opt(&self.boot_volume_gb)
+            .map(|g| {
+                g.parse::<u32>()
+                    .map_err(|_| "boot volume is a size in GB".to_string())
+            })
+            .transpose()?;
+        Ok(OracleConfig {
+            region: self.region.trim().to_string(),
+            tenancy: self.tenancy.trim().to_string(),
+            user: self.user.trim().to_string(),
+            fingerprint: self.fingerprint.trim().to_ascii_lowercase(),
+            private_key: self.private_key.trim().to_string(),
+            compartment: opt(&self.compartment),
+            subnet: opt(&self.subnet),
+            availability_domain: opt(&self.availability_domain),
+            image: opt(&self.image),
+            ubuntu_version: opt(&self.ubuntu_version),
+            shapes,
+            boot_volume_gb,
+        })
+    }
+
+    /// The config, checked as the server checks it. When editing (`!is_new`) an empty key
+    /// keeps the stored one, so everything else is checked with a stand-in for it.
+    pub fn config(&self, is_new: bool, shapes: OracleShapes) -> Result<ProviderConfig, String> {
+        let config = self.oracle(shapes)?;
+        if config.private_key.is_empty() {
+            if is_new {
+                return Err("paste the API key's private key (PEM)".into());
+            }
+            let mut check = config.clone();
+            check.private_key = TEST_KEY.into();
+            vpn_server::cloud::validate_config(&ProviderConfig::Oracle(check))?;
+        } else {
+            vpn_server::cloud::validate_config(&ProviderConfig::Oracle(config.clone()))?;
+        }
+        Ok(ProviderConfig::Oracle(config))
+    }
+
+    pub fn spec(&self, is_new: bool, shapes: OracleShapes) -> Result<ProviderSpec, String> {
+        let name = opt(&self.name).unwrap_or_else(|| "oci".into());
+        check_server_name(&name)
+            .map_err(|_| "account names are 1-63 letters, digits, '.', '_' and '-'".to_string())?;
+        Ok(ProviderSpec {
+            name,
+            config: self.config(is_new, shapes)?,
+        })
+    }
+}
+
+/// An RSA key in PEM, only to check the other fields of an edited account whose key is kept.
+const TEST_KEY: &str = include_str!("../../vpn-server/src/cloud/testdata/oci_test_key.pem");
+
+/// A new cloud server, rented by the vpn-server and added as a node.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CloudServerForm {
+    pub provider: String,
+    pub name: String,
+    pub size: ServerSize,
+    pub user: String,
+    pub ssh_port: String,
+    pub ssh_sources: String,
+    pub firewall: String,
+}
+
+impl CloudServerForm {
+    pub fn spec(&self) -> Result<CloudServerSpec, String> {
+        if self.provider.is_empty() {
+            return Err("choose a cloud account, or add one".into());
+        }
+        let name = self.name.trim().to_string();
+        check_server_name(&name)?;
+        let user = opt(&self.user);
+        if let Some(user) = &user {
+            validate_admin_user(user)?;
+        }
+        Ok(CloudServerSpec {
+            provider: self.provider.clone(),
+            name,
+            size: self.size,
+            user,
+            ssh_port: ssh_port(&self.ssh_port)?,
+            ssh_sources: parse_sources(&self.ssh_sources)?,
+            firewall: parse_rules(&self.firewall)?,
+            add_node: true,
+            dns: None,
+        })
+    }
+}
+
+/// A cloud server's firewall: the rules besides SSH, and where SSH may come from.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FirewallForm {
+    pub rules: String,
+    pub ssh_sources: String,
+}
+
+impl FirewallForm {
+    pub fn spec(&self) -> Result<FirewallSpec, String> {
+        Ok(FirewallSpec {
+            rules: parse_rules(&self.rules)?,
+            ssh_sources: Some(parse_sources(&self.ssh_sources)?),
+        })
+    }
+}
+
+/// A new vpn-server on a server rented from Oracle Cloud by the app.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CloudDeployForm {
+    pub provider: ProviderForm,
+    pub name: String,
+    pub size: ServerSize,
+    /// Ports to open besides SSH and the API, as [`parse_rules`] reads them.
+    pub firewall: String,
+    pub ssh_sources: String,
+    /// Save the account on the new vpn-server too, to rent nodes there.
+    pub keep_provider: bool,
+    pub source: crate::forms::BinarySource,
+    pub version: String,
+    pub binary_url: String,
+    pub sha256: String,
+    pub port: String,
+    pub add_node: bool,
+}
+
+/// Everything a [`CloudDeployForm`] asks for, checked.
+pub struct CloudDeploy {
+    pub provider: ProviderSpec,
+    pub rent: Rent,
+    pub options: crate::ops::DeployOptions,
+}
+
+impl CloudDeployForm {
+    pub fn parse(&self) -> Result<CloudDeploy, String> {
+        let provider = self.provider.spec(true, OracleShapes::default())?;
+        let name = opt(&self.name).unwrap_or_else(|| "vpn-server".into());
+        check_server_name(&name)?;
+        let options = crate::forms::deploy_options(
+            self.source,
+            &self.version,
+            &self.binary_url,
+            &self.sha256,
+            &self.port,
+        )?;
+        let mut firewall = vec![FirewallRule {
+            protocol: FirewallProtocol::Tcp,
+            port: options.port,
+            to_port: None,
+            sources: Vec::new(),
+            description: Some("vpn-server API".into()),
+        }];
+        firewall.extend(parse_rules(&self.firewall)?.into_iter().filter(|r| {
+            !(r.protocol == FirewallProtocol::Tcp
+                && r.ports() == (options.port, options.port)
+                && r.sources.is_empty())
+        }));
+        let ProviderConfig::Oracle(config) = provider.config.clone();
+        Ok(CloudDeploy {
+            rent: Rent {
+                config,
+                name,
+                size: self.size,
+                user: DEFAULT_CLOUD_USER.into(),
+                ssh_port: random_ssh_port(),
+                ssh_sources: parse_sources(&self.ssh_sources)?,
+                firewall,
+            },
+            provider,
+            options,
+        })
+    }
+}
+
+// ---- renting a server for a new vpn-server --------------------------------------------------
+
+/// What to rent.
+#[derive(Debug, Clone)]
+pub struct Rent {
+    pub config: OracleConfig,
+    pub name: String,
+    pub size: ServerSize,
+    pub user: String,
+    pub ssh_port: u16,
+    pub ssh_sources: Vec<String>,
+    /// Rules besides SSH.
+    pub firewall: Vec<FirewallRule>,
+}
+
+/// A rented, running and protected server.
+pub struct Rented {
+    pub provider: Oracle,
+    /// What the provider returned when it created it: to delete it, or hand it over.
+    pub data: serde_json::Value,
+    /// As a vpn-server would keep it, with its address and host key.
+    pub server: CloudServer,
+    pub public_ip: String,
+    pub host_key: String,
+    /// The admin user's key.
+    pub key: KeyPair,
+}
+
+const POLL: Duration = Duration::from_secs(10);
+const CONSOLE_POLL: Duration = Duration::from_secs(20);
+const BOOT: Duration = Duration::from_secs(15 * 60);
+const SETUP: Duration = Duration::from_secs(25 * 60);
+const DELETE: Duration = Duration::from_secs(10 * 60);
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Rent a server, wait until it runs and its first-boot setup is done, and learn its SSH host
+/// key from its console. If anything fails once it exists, it is deleted again.
+pub async fn rent(rent: &Rent, progress: &impl Fn(String)) -> OpResult<Rented> {
+    let provider = Oracle::new(rent.config.clone())?;
+    let key = new_ssh_key(&format!("{}@{}", rent.user, rent.name))?;
+    let mut server = CloudServer {
+        id: uuid::Uuid::new_v4().simple().to_string(),
+        name: rent.name.clone(),
+        provider: String::new(),
+        size: rent.size,
+        status: CloudServerStatus::Provisioning,
+        message: None,
+        public_ip: None,
+        ssh_port: rent.ssh_port,
+        user: rent.user.clone(),
+        ssh_sources: rent.ssh_sources.clone(),
+        firewall: rent.firewall.clone(),
+        node: None,
+        host_key: None,
+        verified: false,
+        created: now(),
+        dns: None,
+    };
+    let rules = ingress_rules(&server);
+    let user_data = bootstrap::user_data(&Bootstrap {
+        user: &rent.user,
+        ssh_port: rent.ssh_port,
+        authorized_keys: std::slice::from_ref(&key.public),
+        rules: &rules,
+    });
+    progress(format!(
+        "creating {} at Oracle Cloud ({})",
+        rent.name, rent.config.region
+    ));
+    let data = provider
+        .create(&CreateRequest {
+            id: &server.id,
+            name: &rent.name,
+            size: rent.size,
+            user_data: &user_data,
+            rules: &rules,
+        })
+        .await
+        .map_err(|e| OpError::Failed(format!("Oracle Cloud: {e}")))?;
+    match wait_ready(&provider, &data, progress).await {
+        Ok((public_ip, host_key)) => {
+            server.public_ip = Some(public_ip.clone());
+            server.host_key = Some(host_key.clone());
+            server.status = CloudServerStatus::Ready;
+            Ok(Rented {
+                provider,
+                data,
+                server,
+                public_ip,
+                host_key,
+                key,
+            })
+        }
+        Err(e) => Err(remove_after(&provider, &data, &server.id, e, progress).await),
+    }
+}
+
+/// Wait for the server to run and for its first-boot script to report `done`; returns its
+/// address and SSH host key.
+async fn wait_ready(
+    provider: &Oracle,
+    data: &serde_json::Value,
+    progress: &impl Fn(String),
+) -> Result<(String, String), String> {
+    let deadline = Instant::now() + BOOT;
+    let ip = loop {
+        match provider.state(data).await {
+            Ok(state) => match (state.phase, state.public_ip) {
+                (Phase::Running, Some(ip)) => break ip,
+                (Phase::Gone, _) => return Err("Oracle Cloud deleted the server".into()),
+                (Phase::Stopped, _) => return Err("the server was stopped at Oracle Cloud".into()),
+                _ => progress("waiting for the server to start".into()),
+            },
+            Err(e) if Instant::now() > deadline => return Err(e),
+            Err(e) => progress(format!("waiting for the server to start ({e})")),
+        }
+        if Instant::now() > deadline {
+            return Err("the server did not start within 15 minutes".into());
+        }
+        tokio::time::sleep(POLL).await;
+    };
+    progress(format!(
+        "{ip} is running; waiting for its first-boot setup (SSH, firewall, fail2ban; a few minutes)"
+    ));
+    let deadline = Instant::now() + SETUP;
+    loop {
+        tokio::time::sleep(CONSOLE_POLL).await;
+        match provider.console(data).await {
+            Ok(Some(console)) => {
+                let report = ConsoleReport::parse(&console);
+                if let Some(reason) = report.failed {
+                    return Err(format!(
+                        "the first-boot setup failed {reason}; see /var/log/vpn-server-bootstrap.log on the server"
+                    ));
+                }
+                if report.done {
+                    return match report.host_key {
+                        Some(key) => Ok((ip, key)),
+                        None => Err("the server did not report its SSH host key".into()),
+                    };
+                }
+            }
+            Ok(None) => return Err("Oracle Cloud shows no console for the server".into()),
+            Err(e) => progress(format!("waiting for the first-boot setup ({e})")),
+        }
+        if Instant::now() > deadline {
+            return Err("the first-boot setup did not finish within 25 minutes".into());
+        }
+    }
+}
+
+/// Delete the server after `error`, so nothing is left running; the error says how that went.
+pub async fn remove_after(
+    provider: &Oracle,
+    data: &serde_json::Value,
+    id: &str,
+    error: impl std::fmt::Display,
+    progress: &impl Fn(String),
+) -> OpError {
+    progress(format!("{error}; deleting the server again"));
+    let deadline = Instant::now() + DELETE;
+    let outcome = loop {
+        match provider.delete(data).await {
+            Ok(true) => break Ok(()),
+            Ok(false) => {}
+            Err(e) if Instant::now() > deadline => break Err(e),
+            Err(_) => {}
+        }
+        if Instant::now() > deadline {
+            break Err("it takes too long".into());
+        }
+        tokio::time::sleep(POLL).await;
+    };
+    OpError::Failed(match outcome {
+        Ok(()) => format!("{error}. The server was deleted at Oracle Cloud again."),
+        Err(e) => format!(
+            "{error}. Deleting the server again failed ({e}): delete the instance and network \
+             security group tagged vpn-server={id} in the Oracle Cloud console."
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_round_trip() {
+        let text =
+            "tcp 443\n\nUDP 51820-51830 # wireguard\ntcp 8080 from 203.0.113.0/24, 198.51.100.7";
+        let rules = parse_rules(text).unwrap();
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[1].protocol, FirewallProtocol::Udp);
+        assert_eq!(rules[1].ports(), (51820, 51830));
+        assert_eq!(rules[1].description.as_deref(), Some("wireguard"));
+        assert_eq!(rules[2].sources, ["203.0.113.0/24", "198.51.100.7"]);
+        assert_eq!(
+            format_rules(&rules),
+            "tcp 443\nudp 51820-51830 # wireguard\ntcp 8080 from 203.0.113.0/24 198.51.100.7"
+        );
+        assert_eq!(parse_rules(&format_rules(&rules)).unwrap(), rules);
+        assert!(parse_rules("").unwrap().is_empty());
+        for bad in [
+            "icmp 1",
+            "tcp",
+            "tcp 0",
+            "tcp 99999",
+            "tcp 10-5",
+            "tcp 1 2",
+            "tcp 1 from nope",
+            "# x",
+        ] {
+            let e = parse_rules(&format!("tcp 443\n{bad}")).unwrap_err();
+            assert!(e.starts_with("firewall line 2:"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn sources_and_ports() {
+        assert_eq!(
+            parse_sources(" 203.0.113.0/24, 2001:db8::1 ").unwrap(),
+            ["203.0.113.0/24", "2001:db8::1"]
+        );
+        assert!(parse_sources("").unwrap().is_empty());
+        assert!(parse_sources("example.com").is_err());
+        assert_eq!(ssh_port("").unwrap(), None);
+        assert_eq!(ssh_port("40022").unwrap(), Some(40022));
+        assert!(ssh_port("22").is_err() && ssh_port("x").is_err());
+    }
+
+    fn provider_form() -> ProviderForm {
+        ProviderForm {
+            region: "eu-frankfurt-1".into(),
+            tenancy: "ocid1.tenancy.oc1..aaaa".into(),
+            user: "ocid1.user.oc1..bbbb".into(),
+            fingerprint: "12:34:56:78:9A:bc:de:f0:12:34:56:78:9a:bc:de:f0".into(),
+            private_key: TEST_KEY.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn provider_forms() {
+        let spec = provider_form().spec(true, OracleShapes::default()).unwrap();
+        assert_eq!(spec.name, "oci");
+        let ProviderConfig::Oracle(c) = &spec.config;
+        assert_eq!(
+            c.fingerprint,
+            "12:34:56:78:9a:bc:de:f0:12:34:56:78:9a:bc:de:f0"
+        );
+        assert_eq!(c.compartment, None);
+
+        // Editing keeps the key when it is left empty, and still checks the rest.
+        let edit = ProviderForm {
+            private_key: String::new(),
+            ..provider_form()
+        };
+        assert!(edit.spec(true, OracleShapes::default()).is_err());
+        let spec = edit.spec(false, OracleShapes::default()).unwrap();
+        let ProviderConfig::Oracle(c) = &spec.config;
+        assert!(c.private_key.is_empty());
+        let bad = ProviderForm {
+            tenancy: "nope".into(),
+            ..edit
+        };
+        assert!(bad.spec(false, OracleShapes::default()).is_err());
+    }
+
+    #[test]
+    fn cloud_server_forms() {
+        let form = CloudServerForm {
+            provider: "p1".into(),
+            name: "edge-1".into(),
+            size: ServerSize::Medium,
+            firewall: "tcp 443".into(),
+            ..Default::default()
+        };
+        let spec = form.spec().unwrap();
+        assert_eq!(spec.user, None);
+        assert_eq!(spec.ssh_port, None);
+        assert!(spec.add_node);
+        assert_eq!(spec.firewall.len(), 1);
+        assert!(CloudServerForm {
+            name: "a b".into(),
+            ..form.clone()
+        }
+        .spec()
+        .is_err());
+        assert!(CloudServerForm {
+            user: "root".into(),
+            ..form.clone()
+        }
+        .spec()
+        .is_err());
+        assert!(CloudServerForm {
+            provider: String::new(),
+            ..form
+        }
+        .spec()
+        .is_err());
+    }
+
+    #[test]
+    fn cloud_deploys_open_the_api_port() {
+        let form = CloudDeployForm {
+            provider: provider_form(),
+            firewall: "tcp 443\ntcp 8443".into(),
+            source: crate::forms::BinarySource::Release,
+            version: "v0.1.0".into(),
+            port: "8443".into(),
+            ..Default::default()
+        };
+        let plan = form.parse().unwrap();
+        assert_eq!(plan.rent.name, "vpn-server");
+        assert_eq!(plan.rent.user, DEFAULT_CLOUD_USER);
+        assert_ne!(plan.rent.ssh_port, 22);
+        let ports: Vec<_> = plan.rent.firewall.iter().map(FirewallRule::ports).collect();
+        assert_eq!(ports, [(8443, 8443), (443, 443)]);
+        assert_eq!(plan.options.port, 8443);
+        assert!(CloudDeployForm {
+            version: String::new(),
+            ..form
+        }
+        .parse()
+        .is_err());
+    }
+}

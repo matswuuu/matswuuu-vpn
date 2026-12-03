@@ -52,7 +52,7 @@ pub fn routes() -> Router<Shared> {
         )
 }
 
-fn provider_failed(message: impl Into<String>) -> ApiErr {
+pub(crate) fn provider_failed(message: impl Into<String>) -> ApiErr {
     ApiErr::new(StatusCode::BAD_GATEWAY, codes::PROVIDER_FAILED, message)
 }
 
@@ -66,7 +66,7 @@ fn provider_view(p: &ProviderRecord) -> Provider {
     }
 }
 
-fn check_name(what: &str, name: &str) -> ApiResult<()> {
+pub(crate) fn check_name(what: &str, name: &str) -> ApiResult<()> {
     let ok = !name.is_empty()
         && name.len() <= 63
         && name
@@ -82,7 +82,7 @@ fn check_name(what: &str, name: &str) -> ApiResult<()> {
 }
 
 /// Lock for operations on cloud server `id`; separate from node locks.
-fn cloud_lock_key(id: &str) -> String {
+pub(crate) fn cloud_lock_key(id: &str) -> String {
     format!("cloud:{id}")
 }
 
@@ -257,6 +257,10 @@ async fn create_server(
         ));
     }
     check_rules(&spec.firewall, &spec.ssh_sources)?;
+    let dns = match &spec.dns {
+        Some(d) => Some(super::dns::routes::check_spec(&s, d).await?),
+        None => None,
+    };
     let (provider_record, provider) = provider_of(&s, &spec.provider).await?;
 
     // One key, for the admin user: it goes back to the caller, and with `add_node` it is also
@@ -280,6 +284,7 @@ async fn create_server(
         host_key: None,
         verified: false,
         created: now(),
+        dns,
     };
     let rules = ingress_rules(&server);
     let user_data = bootstrap::user_data(&Bootstrap {
@@ -296,6 +301,7 @@ async fn create_server(
             private_key: user_key.private.clone(),
             passphrase: String::new(),
         }),
+        dns_data: serde_json::Value::Null,
     };
     s.mutate(|st| {
         st.cloud_servers.push(record);
@@ -390,6 +396,7 @@ async fn import_server(
         host_key: spec.host_key,
         verified: false,
         created: now(),
+        dns: None,
     };
     let view = server.clone();
     s.mutate(|st| {
@@ -410,6 +417,7 @@ async fn import_server(
             server,
             provider_data: spec.provider_data,
             pending_auth: None,
+            dns_data: serde_json::Value::Null,
         });
         Ok(())
     })
@@ -425,7 +433,9 @@ struct DeleteQuery {
 }
 
 /// Delete a server at its provider (in the background: 202), or with `forget=true` only
-/// forget it. Either way its node is forgotten at once.
+/// forget it. Either way its node is forgotten at once, and with it its DNS record, which is
+/// deleted in the background. (Forgetting a server that is no node, or the machine this
+/// server runs on, leaves its DNS record as it is.)
 async fn delete_server(
     AxState(s): AxState<Shared>,
     caller: Caller,
@@ -434,7 +444,7 @@ async fn delete_server(
 ) -> ApiResult<Response> {
     caller.admin()?;
     let _guard = s.lock_node(&cloud_lock_key(&id)).await;
-    let (server, start) = s
+    let (server, start, cleanup) = s
         .mutate(|st| {
             let v = st.cloud_server(&id).cloned().or_404("server")?;
             if !q.forget
@@ -458,21 +468,28 @@ async fn delete_server(
                 ));
             }
             // Its own machine stays a node: forgetting only stops managing its firewall.
-            if let Some(node) = v.server.node.as_deref().filter(|_| !own_machine) {
-                st.remove_node(node);
-            }
+            let mut cleanup = match v.server.node.as_deref().filter(|_| !own_machine) {
+                Some(node) => st.remove_node(node),
+                None => Vec::new(),
+            };
             if q.forget || v.provider_data.is_null() {
                 st.cloud_servers.retain(|v| v.server.id != id);
-                return Ok((None, false));
+                return Ok((None, false, cleanup));
             }
             let v = st.cloud_server_mut(&id).or_404("server")?;
             let start = v.server.status != CloudServerStatus::Deleting;
             v.server.node = None;
             v.server.status = CloudServerStatus::Deleting;
             v.server.message = Some("deleting it at the provider".into());
-            Ok((Some(v.server.clone()), start))
+            let server = v.server.clone();
+            if let Some(c) = v.take_dns() {
+                cleanup.push(c.id.clone());
+                st.dns_cleanup.push(c);
+            }
+            Ok((Some(server), start, cleanup))
         })
         .await?;
+    super::dns::routes::spawn_cleanup(&s, cleanup);
     if start {
         spawn_delete(&s, id);
     }
@@ -609,6 +626,7 @@ async fn set_firewall(
 
 /// Pick up provisioning and deleting where they were when the server stopped.
 pub fn resume(s: &Shared) {
+    super::dns::routes::resume(s);
     let s = s.clone();
     tokio::spawn(async move {
         let Ok(pending) = s
@@ -740,6 +758,7 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
             Some("running; waiting for its first-boot setup (the protection)".into());
     })
     .await?;
+    super::dns::routes::ensure_record(s, id).await;
 
     // 2. The first-boot script's report on the console, where the provider shows it.
     let deadline = Instant::now() + t.setup;

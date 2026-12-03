@@ -554,7 +554,9 @@ on the same machine.
 `install` installs AmneziaWG from Amnezia's packages if `awg` is missing (the
 Launchpad PPA on Ubuntu and Debian, Copr on Fedora/RHEL; the kernel module is
 built with DKMS, so the running kernel's headers must be available and APT
-source repositories get enabled), plus iptables. Then it writes the interface
+source repositories get enabled), plus iptables. If APT can't install
+`amneziawg-tools` (Ubuntu 26.04's PPA doesn't publish it for the `amd64v3`
+variant, for example), the tools are built from the upstream release instead. Then it writes the interface
 config, and enables and restarts `awg-quick@NAME`. The settings file is JSON,
 and every field is optional, so `{}` works:
 
@@ -713,8 +715,15 @@ which also holds the request and response types. Some behaviour to know about:
   "protocol"}, "b": {"node", "protocol"}}`, with protocol ids from the nodes
   and the settings of `configs/connectors`. B's side is applied first. When
   the nodes differ, A reaches B at B's public address, or its host if B has
-  none. The server doesn't keep connectors: installing a protocol again drops
-  them, as on the command line.
+  none. Installing a protocol again drops its connectors, as on the command
+  line.
+- The server remembers which connectors it installed, without their settings
+  or secrets: `GET /connectors` lists them (`id`, `name` from the settings,
+  `type`, `a`, `b`, `port`), and the app draws them on its network map.
+  Installing one with the same `name` on the same output (A) or input (B)
+  replaces the old one. `DELETE /connectors/{id}` only forgets one; like
+  forgetting a node or protocol, it doesn't change the nodes. Connectors on a
+  forgotten or reinstalled protocol are forgotten with it.
 
 ```sh
 curl --cacert /var/lib/vpn-server/tls/cert.pem https://localhost:8443/api/v1/me \
@@ -888,6 +897,26 @@ Nothing works until a vpn-server is open. The *Workspace* page offers:
   vpn-server and the machine is imported as its cloud server, so it can rent nodes and change
   this machine's firewall. If anything fails before vpn-server answers, the app deletes the
   server at OCI again.
+
+### Network map
+
+Admins also get *Network*: a canvas, like a node editor, with a card for every node and
+a row for every protocol on it. Each protocol has an input on the left and an output on the
+right, and every connector the server installed is an arrow from A's output to B's input,
+named and colored by its type, with dashes flowing the way the traffic goes.
+
+- **Connect**: drag from an output to an input (or click one port, then the other; ports
+  also work from the keyboard). The dialog starts from an example of the chosen type, with
+  an `id` made from the node names, and installs it like *Add connector* on the Nodes page.
+  Connecting a protocol's output to its own input installs a connector within it.
+- **Click an arrow** (or its label) to see it, *Reinstall* it (same type, id and port,
+  fresh secrets) or *Forget* it, which takes it off the map but doesn't change the nodes.
+- Drag cards by their header to move them; the places are kept on this device, per server.
+  Scroll or drag the background to pan, Ctrl + scroll or pinch to zoom; the toolbar zooms,
+  fits the map to the screen, and arranges the cards in columns along the chains.
+
+Connectors installed before the server remembered them (or with the CLI) aren't on the map;
+installing them again from the app adds them.
 
 ### Connect (use a VPN user on this device)
 

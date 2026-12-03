@@ -1089,6 +1089,366 @@ button {
   padding-bottom: 96px;
 }
 
+/* A page whose content takes all the room under the bar, such as the network map. */
+.page-fill {
+  position: relative;
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+/* ---- network map ------------------------------------------------------------------------- */
+
+/* The map: a dotted canvas that pans and zooms; nodes are cards, connectors arrows. Geometry
+   (card width, header and row heights) must match NetworkPage.tsx. */
+.graph {
+  --graph-teal: #00696f;
+  --graph-amber: #855300;
+  --graph-card: var(--md-surface-container-lowest);
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
+  background-color: var(--md-surface-container-low);
+  background-image: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--md-on-surface) 20%, transparent) 1px,
+    transparent 1.5px
+  );
+}
+@media (prefers-color-scheme: dark) {
+  .graph {
+    --graph-teal: #4dd9e1;
+    --graph-amber: #ffb95c;
+    --graph-card: var(--md-surface-container-high);
+  }
+}
+.graph.panning {
+  cursor: grabbing;
+}
+.graph.linking {
+  cursor: crosshair;
+}
+.graph-world {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+}
+.graph-empty {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+/* Colors of the connector types. */
+.kind-socks5 {
+  --edge: var(--md-primary);
+}
+.kind-vless {
+  --edge: var(--md-tertiary);
+}
+.kind-vless-kcp {
+  --edge: var(--graph-teal);
+}
+.kind-interface {
+  --edge: var(--graph-amber);
+}
+
+/* Arrows: a faint line, dashes flowing along it in the traffic's direction, and a wide
+   invisible stroke to click. */
+.graph-edges {
+  position: absolute;
+  overflow: visible;
+  pointer-events: none;
+}
+.graph-edge .line,
+.graph-edge .flow,
+.graph-edge .hit {
+  fill: none;
+}
+.graph-edge .line {
+  stroke: var(--edge);
+  stroke-width: 2.5;
+  opacity: 0.45;
+  transition: opacity var(--md-short) var(--md-easing);
+}
+.graph-edge .flow {
+  stroke: var(--edge);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-dasharray: 3 15;
+  animation: graph-flow 0.9s linear infinite;
+}
+.graph-edge .hit {
+  stroke: transparent;
+  stroke-width: 18;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+.graph-edge .arrow {
+  fill: var(--edge);
+}
+.graph-edge:hover .line,
+.graph-edge.selected .line {
+  opacity: 1;
+}
+.graph-edge.selected .line {
+  stroke-width: 4;
+}
+@keyframes graph-flow {
+  to {
+    stroke-dashoffset: -18;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .graph-edge .flow {
+    animation: none;
+  }
+}
+/* The link being drawn. */
+.graph-link {
+  fill: none;
+  stroke: var(--md-primary);
+  stroke-width: 2.5;
+  stroke-dasharray: 7 6;
+}
+
+/* A node: header (the handle to move it), then one row per protocol with its ports. */
+.graph-node {
+  position: absolute;
+  box-sizing: border-box;
+  padding-bottom: 8px;
+  border-radius: var(--md-shape-md);
+  background: var(--graph-card);
+  color: var(--md-on-surface);
+  /* An outline rather than a border, which would shift the ports. */
+  box-shadow: 0 0 0 1px var(--md-outline-variant), var(--md-elevation-1);
+  cursor: default;
+}
+.graph-node-head {
+  box-sizing: border-box;
+  height: 56px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--md-outline-variant);
+  cursor: grab;
+}
+.graph.panning .graph-node-head {
+  cursor: grabbing;
+}
+.graph-node-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--md-shape-sm);
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+}
+.graph-node.local .graph-node-icon {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+.graph-node-title {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.graph-node-title > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.graph-node-title .label-medium {
+  color: var(--md-on-surface-variant);
+}
+.graph-row {
+  position: relative;
+  box-sizing: border-box;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 20px;
+}
+.graph-row.empty {
+  color: var(--md-on-surface-variant);
+  font-style: italic;
+}
+.graph-row-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.graph-row-users {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--md-on-surface-variant);
+}
+.graph-row-users .icon.small {
+  width: 16px;
+  height: 16px;
+}
+
+/* Ports: inputs on the left edge, outputs on the right. */
+.graph-port {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  margin-top: -7px;
+  padding: 0;
+  box-sizing: border-box;
+  border: 2px solid var(--md-outline);
+  border-radius: 50%;
+  background: var(--graph-card);
+  cursor: crosshair;
+  touch-action: none;
+  transition:
+    transform var(--md-short) var(--md-easing),
+    box-shadow var(--md-short) var(--md-easing);
+}
+/* A bigger target than it looks, for fingers. */
+.graph-port::before {
+  content: "";
+  position: absolute;
+  inset: -10px;
+  border-radius: 50%;
+}
+.graph-port.in {
+  left: -7px;
+}
+.graph-port.out {
+  right: -7px;
+}
+.graph-port.connected {
+  border-color: var(--md-primary);
+}
+.graph-port.out.connected {
+  background: var(--md-primary);
+}
+.graph-port:hover,
+.graph-port.source,
+.graph-port.over {
+  transform: scale(1.4);
+  border-color: var(--md-primary);
+}
+.graph-port.source {
+  background: var(--md-primary);
+}
+.graph-port.target {
+  border-color: var(--md-primary);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--md-primary) 22%, transparent);
+}
+.graph-port.over {
+  box-shadow: 0 0 0 7px color-mix(in srgb, var(--md-primary) 35%, transparent);
+}
+.graph-port:focus-visible {
+  outline: 2px solid var(--md-primary);
+  outline-offset: 3px;
+}
+.graph-port:disabled {
+  cursor: default;
+}
+
+/* A connector's name on its arrow. */
+.graph-edge-label {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 2px 10px;
+  border: 1px solid var(--edge);
+  border-radius: var(--md-shape-full);
+  background: var(--graph-card);
+  color: var(--edge);
+  font: 500 12px / 18px var(--md-font);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.graph-edge-label.selected {
+  background: var(--edge);
+  color: var(--graph-card);
+}
+.graph-edge-label:focus-visible {
+  outline: 2px solid var(--edge);
+  outline-offset: 2px;
+}
+
+/* Controls over the map. */
+.graph-toolbar {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  border-radius: var(--md-shape-lg);
+  background: var(--md-surface-container);
+  box-shadow: var(--md-elevation-2);
+  cursor: default;
+}
+.graph-hint {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  max-width: min(600px, calc(100% - 24px));
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: var(--md-shape-md);
+  background: color-mix(in srgb, var(--md-surface-container) 92%, transparent);
+  color: var(--md-on-surface-variant);
+  pointer-events: none;
+}
+.graph-hint.active {
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+}
+/* Top left, clear of the toolbar and of snackbars. */
+.graph-panel {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  box-sizing: border-box;
+  width: min(520px, calc(100% - 92px));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px 12px 4px 16px;
+  border-radius: var(--md-shape-lg);
+  background: var(--md-surface-container-high);
+  box-shadow: var(--md-elevation-3);
+  cursor: default;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.graph-panel-text {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+.graph-panel-text .body-medium {
+  color: var(--md-on-surface-variant);
+}
+.graph-swatch {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--edge);
+}
+
 /* ---- feedback ---------------------------------------------------------------------------- */
 
 /* https://m3.material.io/components/snackbar */

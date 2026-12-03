@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use vpn_api::SshAuth;
 
 use crate::api::{
-    self, CloudServer, NodeConnection, NodeKind, NodeProtocol, ProtocolUser, ProviderConfig,
+    self, CloudServer, DnsConfig, InstalledConnector, NodeConnection, NodeKind, NodeProtocol,
+    ProtocolUser, ProviderConfig,
 };
 use crate::secrets;
 
@@ -140,6 +141,46 @@ pub struct CloudServerRecord {
     /// (which then keeps it). `None` without `add_node`: then the key is never stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_auth: Option<SshAuth>,
+    /// What the DNS provider needs to find the server's record again; `null` until it is made.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub dns_data: serde_json::Value,
+}
+
+impl CloudServerRecord {
+    /// Take its DNS record away, for [`State::dns_cleanup`] if it was made.
+    pub fn take_dns(&mut self) -> Option<DnsCleanup> {
+        let record = self.server.dns.take()?;
+        let data = std::mem::take(&mut self.dns_data);
+        let ip = record.ip.clone()?;
+        Some(DnsCleanup {
+            id: secrets::new_id(),
+            provider: record.provider,
+            name: record.name,
+            ip,
+            data,
+        })
+    }
+}
+
+/// A DNS provider account, with its credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsProviderRecord {
+    pub id: String,
+    pub name: String,
+    pub config: DnsConfig,
+}
+
+/// An A record to delete: its server or node is gone. Kept until the provider deleted it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsCleanup {
+    pub id: String,
+    /// [`DnsProviderRecord::id`].
+    pub provider: String,
+    pub name: String,
+    /// It is only deleted while it still points here.
+    pub ip: String,
+    #[serde(default)]
+    pub data: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +195,13 @@ pub struct State {
     pub providers: Vec<ProviderRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cloud_servers: Vec<CloudServerRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_providers: Vec<DnsProviderRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_cleanup: Vec<DnsCleanup>,
+    /// Connectors installed through this server, for the network map.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connectors: Vec<InstalledConnector>,
 }
 
 impl State {
@@ -243,12 +291,41 @@ impl State {
         self.cloud_servers.iter_mut().find(|v| v.server.id == id)
     }
 
-    pub fn remove_node(&mut self, id: &str) {
+    pub fn dns_provider(&self, id: &str) -> Option<&DnsProviderRecord> {
+        self.dns_providers.iter().find(|p| p.id == id)
+    }
+
+    /// Forget node `id`, its protocols and protocol users. The cloud server it is stops
+    /// being a node, and its DNS record goes to [`Self::dns_cleanup`]; the ids of what goes
+    /// there are returned.
+    pub fn remove_node(&mut self, id: &str) -> Vec<String> {
+        let mut cleanup = Vec::new();
+        for v in &mut self.cloud_servers {
+            if v.server.node.as_deref() == Some(id) {
+                v.server.node = None;
+                cleanup.extend(v.take_dns());
+            }
+        }
+        let ids = cleanup.iter().map(|c| c.id.clone()).collect();
+        self.dns_cleanup.extend(cleanup);
         self.nodes.retain(|n| n.id != id);
         self.users.retain(|u| u.node != id);
+        self.forget_connectors_on(id, None);
         for account in &mut self.accounts {
             account.nodes.retain(|n| n != id);
         }
+        ids
+    }
+
+    /// Record a newly installed connector, forgetting the ones whose config it overwrote.
+    pub fn record_connector(&mut self, connector: InstalledConnector) {
+        self.connectors.retain(|c| !c.replaced_by(&connector));
+        self.connectors.push(connector);
+    }
+
+    /// Forget the connectors with an end on `protocol` of `node` (any protocol with `None`).
+    pub fn forget_connectors_on(&mut self, node: &str, protocol: Option<&str>) {
+        self.connectors.retain(|c| !c.touches(node, protocol));
     }
 }
 
@@ -381,6 +458,53 @@ mod tests {
         state.remove_node("n1");
         assert_eq!(state.users.len(), 1);
         assert!(state.accounts[0].nodes.is_empty());
+    }
+
+    fn connector(name: &str, a: (&str, &str), b: (&str, &str)) -> InstalledConnector {
+        let end = |(node, protocol): (&str, &str)| api::ConnectorEndSpec {
+            node: node.into(),
+            protocol: protocol.into(),
+        };
+        InstalledConnector {
+            id: secrets::new_id(),
+            name: name.into(),
+            kind: api::ConnectorType::Socks5,
+            a: end(a),
+            b: end(b),
+            port: Some(1080),
+        }
+    }
+
+    fn names(state: &State) -> Vec<&str> {
+        state.connectors.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[test]
+    fn connectors_replace_and_follow_their_ends() {
+        let mut state = State::default();
+        state.record_connector(connector("ab", ("a", "x"), ("b", "x")));
+        state.record_connector(connector("bc", ("b", "x"), ("c", "x")));
+        // Another name between the same protocols is another connector.
+        state.record_connector(connector("ab2", ("a", "x"), ("b", "x")));
+        assert_eq!(names(&state), ["ab", "bc", "ab2"]);
+
+        // The same name from A again overwrites A's outbound: the old one is gone.
+        state.record_connector(connector("ab", ("a", "x"), ("c", "x")));
+        assert_eq!(names(&state), ["bc", "ab2", "ab"]);
+        // Within one protocol it overwrites both of its tags.
+        state.record_connector(connector("bc", ("c", "x"), ("c", "x")));
+        assert_eq!(names(&state), ["ab2", "ab", "bc"]);
+
+        state.forget_connectors_on("a", Some("y"));
+        assert_eq!(state.connectors.len(), 3);
+        state.forget_connectors_on("a", Some("x"));
+        assert_eq!(names(&state), ["bc"]);
+        state.nodes.push(NodeRecord {
+            id: "c".into(),
+            ..NodeRecord::test_ssh("203.0.113.30")
+        });
+        state.remove_node("c");
+        assert!(state.connectors.is_empty());
     }
 
     #[test]

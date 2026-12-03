@@ -23,7 +23,7 @@ use rustls::pki_types::PrivateKeyDer;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::https;
+use super::https::{self, query};
 use super::{CloudProvider, CreateRequest, InstanceState, Phase};
 use crate::api::{FirewallProtocol, FirewallRule, OracleConfig, OracleShape, ServerSize};
 
@@ -173,26 +173,6 @@ fn http_date(t: SystemTime) -> String {
 }
 
 /// Percent-encode a query value.
-fn enc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            out.push(b as char);
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
-fn query(pairs: &[(&str, &str)]) -> String {
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{k}={}", enc(v)))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
 /// An error OCI answered with.
 #[derive(Debug, Clone)]
 struct OciError {

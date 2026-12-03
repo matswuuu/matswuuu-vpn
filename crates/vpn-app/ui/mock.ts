@@ -11,6 +11,8 @@ import type {
   AppView,
   CloudServerItem,
   CloudView,
+  ConnectorItem,
+  ConnectorKind,
   Done,
   InitData,
   NodeItem,
@@ -157,6 +159,41 @@ function user(id: string, name: string, node: NodeItem, protocol: string, accoun
   return { id, name, node: node.id, protocol, account, label: `${node.name} · ${p?.label ?? protocol}`, subtitle: account ?? "", backend };
 }
 
+const connectors: ConnectorItem[] = [];
+
+function addConnector(kind: ConnectorKind, settings: string, a: ConnectorItem["a"], b: ConnectorItem["b"]) {
+  let parsed: { id?: string; port?: number } = {};
+  try {
+    parsed = JSON.parse(settings);
+  } catch {
+    throw failed("connector settings: expected JSON");
+  }
+  const name = parsed.id ?? "a-to-b";
+  const place = (e: ConnectorItem["a"]) => {
+    const n = nodes.find((n) => n.id === e.node);
+    return `${n?.name ?? "?"} (${n?.protocols.find((p) => p.id === e.protocol)?.label ?? "?"})`;
+  };
+  const same = (x: ConnectorItem["a"], y: ConnectorItem["a"]) => x.node === y.node && x.protocol === y.protocol;
+  // As the server does: the same id on the same output or input replaces the old one.
+  for (let i = connectors.length - 1; i >= 0; i--) {
+    const c = connectors[i]!;
+    if (c.name === name && (same(c.a, a) || same(c.b, b))) connectors.splice(i, 1);
+  }
+  const port = typeof parsed.port === "number" ? parsed.port : null;
+  connectors.push({
+    id: id(),
+    name,
+    kind,
+    label: `${kind} · ${name}`,
+    subtitle: `${place(a)} → ${place(b)}${port ? ` · port ${port}` : ""}`,
+    port,
+    a,
+    b,
+  });
+}
+addConnector("vless", '{ "id": "fra-to-ams", "port": 8443 }', { node: "n1", protocol: "vless-reality" }, { node: "n2", protocol: "awg" });
+addConnector("socks5", '{ "id": "local-exit", "port": 10800 }', { node: "n3", protocol: "hy2" }, { node: "n1", protocol: "vless-ws" });
+
 const remotes = [
   { id: "r1", name: "main", url: "https://vpn.example.com:8443", active: false },
   { id: "r2", name: "staging", url: "https://staging.example.com:8443", active: false },
@@ -178,6 +215,7 @@ function login(remoteId: string) {
     accounts: me.admin ? accounts : [],
     users: me.admin ? users : users.filter((u) => u.account === me.id),
     cloud: me.admin ? cloud : null,
+    connectors: me.admin ? connectors : [],
   };
 }
 if (params.get("state") === "in") login("r1");
@@ -360,6 +398,8 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       return done(null, "Connected fine");
     case "delete_node":
       nodes.splice(nodes.findIndex((n) => n.id === a.id), 1);
+      for (let i = connectors.length - 1; i >= 0; i--)
+        if (connectors[i]!.a.node === a.id || connectors[i]!.b.node === a.id) connectors.splice(i, 1);
       return done(null);
     case "check_install":
       return `Will install ${a.form.backend} as ${a.form.instance || "default"}`;
@@ -369,8 +409,12 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "check_connector":
       return null;
     case "install_connector":
+      addConnector(a.form.kind, a.form.settings, a.form.a, a.form.b);
       await progress("Configuring both ends…");
       return done(null, "Connected");
+    case "forget_connector":
+      connectors.splice(connectors.findIndex((c) => c.id === a.id), 1);
+      return done(null, "Forgotten");
 
     case "add_user": {
       const n = nodes.find((n) => n.id === a.form.node)!;

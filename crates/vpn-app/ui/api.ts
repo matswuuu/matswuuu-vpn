@@ -29,6 +29,29 @@ export interface SessionView {
   users: UserItem[];
   /** Cloud accounts and the servers rented from them; admins of servers that can rent them. */
   cloud: CloudView | null;
+  /** Installed connectors, for the network map; empty for non-admins. */
+  connectors: ConnectorItem[];
+}
+
+/** A protocol on a node: one end of a connector. */
+export interface ConnectorEnd {
+  node: string;
+  protocol: string;
+}
+
+/** A connector between two protocols: traffic leaving `a` goes on to `b`. */
+export interface ConnectorItem {
+  id: string;
+  /** Its settings' `id`. */
+  name: string;
+  kind: ConnectorKind;
+  /** `socks5 · a-to-b`. */
+  label: string;
+  /** `vps-a (xray) → vps-b (xray) · port 10800`. */
+  subtitle: string;
+  port: number | null;
+  a: ConnectorEnd;
+  b: ConnectorEnd;
 }
 
 export interface CloudView {
@@ -342,8 +365,8 @@ export interface InstallForm {
 export interface ConnectorForm {
   kind: ConnectorKind;
   settings: string;
-  a: { node: string; protocol: string };
-  b: { node: string; protocol: string };
+  a: ConnectorEnd;
+  b: ConnectorEnd;
 }
 
 export interface AddUserForm {
@@ -406,6 +429,8 @@ export const api = {
   install: (node: string, form: InstallForm) => invoke<Done<null>>("install", { node, form }),
   checkConnector: (form: ConnectorForm) => invoke<null>("check_connector", { form }),
   installConnector: (form: ConnectorForm) => invoke<Done<null>>("install_connector", { form }),
+  /** Forget a connector on the vpn-server; the nodes keep what it added. */
+  forgetConnector: (id: string) => invoke<Done<null>>("forget_connector", { id }),
 
   addUser: (form: AddUserForm) => invoke<Done<Shown>>("add_user", { form }),
   subscribe: (node: string, protocol: string) => invoke<Done<Shown>>("subscribe", { node, protocol }),

@@ -5,7 +5,7 @@ import { NodeProtocolSelect, pick, protocolChoices, startFrom, TemplateEditor, t
 import { useForm } from "../hooks";
 import { Actions, Button, Card, SectionTitle, Select } from "../m3/components";
 
-const KINDS: ConnectorKind[] = ["socks5", "interface", "vless", "vless-kcp"];
+export const CONNECTOR_KINDS: ConnectorKind[] = ["socks5", "interface", "vless", "vless-kcp"];
 
 export interface ConnectorState extends TemplateChoice {
   kind: ConnectorKind;
@@ -68,7 +68,7 @@ export function ConnectorPanel({
   const nothing = "Nothing is installed on this node yet: install a protocol on it first.";
   return (
     <div className="stack">
-      <Select label="Connector type" value={s.kind} options={KINDS} onChange={selectKind} />
+      <Select label="Connector type" value={s.kind} options={CONNECTOR_KINDS} onChange={selectKind} />
       <TemplateEditor templates={templates} value={s} onChange={set} label="Connector settings (JSON)" rows={11} />
       <Card kind="filled">
         <SectionTitle>{`Node A: ${a.name}`}</SectionTitle>

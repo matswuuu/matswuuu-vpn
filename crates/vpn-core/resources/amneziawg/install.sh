@@ -19,13 +19,40 @@ enable_deb_src() {
   fi
 }
 
+# amneziawg-tools release built when APT can't install the package.
+TOOLS_VERSION=v3.1.20260812
+
+# Builds awg, awg-quick and the awg-quick@ unit from the upstream release.
+install_tools_from_source() {
+  echo "amneziawg-tools can't be installed from the package repository; building $TOOLS_VERSION from source" >&2
+  apt-get install -y -qq --no-install-recommends build-essential pkg-config curl ca-certificates
+  local dir
+  dir=$(mktemp -d)
+  curl -fsSL "https://github.com/amnezia-vpn/amneziawg-tools/archive/refs/tags/$TOOLS_VERSION.tar.gz" \
+    | tar -xz -C "$dir" --strip-components=1
+  make -C "$dir/src" -j"$(nproc)"
+  make -C "$dir/src" install WITH_WGQUICK=yes WITH_SYSTEMDUNITS=yes WITH_BASHCOMPLETION=yes
+  rm -rf "$dir"
+  systemctl daemon-reload 2>/dev/null || true
+}
+
+# Installs the module and the tools separately. The amneziawg metapackage pulls in
+# amneziawg-tools, which isn't always published for the host's architecture. For example,
+# the PPA's amd64v3 index for Ubuntu 26.04 only lists the arch-independent packages.
+install_apt_packages() {
+  apt-get install -y -qq amneziawg-dkms iptables
+  if ! apt-get install -y -qq amneziawg-tools; then
+    install_tools_from_source
+  fi
+}
+
 install_ubuntu() {
   apt-get update -qq
   apt-get install -y -qq software-properties-common python3-launchpadlib gnupg2 "linux-headers-$(uname -r)"
   add-apt-repository -y ppa:amnezia/ppa
   enable_deb_src
   apt-get update -qq
-  apt-get install -y -qq amneziawg iptables
+  install_apt_packages
 }
 
 install_debian() {
@@ -44,7 +71,7 @@ install_debian() {
     "$repo" "$repo" > /etc/apt/sources.list.d/amnezia.list
   enable_deb_src
   apt-get update -qq
-  apt-get install -y -qq amneziawg iptables
+  install_apt_packages
 }
 
 install_fedora() {

@@ -4,8 +4,8 @@
 use serde::Serialize;
 use vpn_api::{AddUserResponse, ClientConfig, Protocol};
 use vpn_server::api::{
-    Account, CloudServer, CloudServerStatus, Node, NodeKind, NodeProtocol, ProtocolUser, Provider,
-    ProviderConfig, ServerSize, SizeInfo,
+    Account, CloudServer, CloudServerStatus, ConnectorEndSpec, ConnectorType, InstalledConnector,
+    Node, NodeKind, NodeProtocol, ProtocolUser, Provider, ProviderConfig, ServerSize, SizeInfo,
 };
 
 use crate::cloud::format_rules;
@@ -115,6 +115,35 @@ impl Session {
                 })
                 .collect(),
             users: snap.users.iter().map(|u| self.user_item(u)).collect(),
+            connectors: snap
+                .connectors
+                .iter()
+                .map(|c| self.connector_item(c))
+                .collect(),
+        }
+    }
+
+    fn connector_item(&self, c: &InstalledConnector) -> ConnectorItem {
+        let end = |e: &ConnectorEndSpec| ConnectorEnd {
+            node: e.node.clone(),
+            protocol: e.protocol.clone(),
+        };
+        let place = |e: &ConnectorEndSpec| {
+            let node = self.node(&e.node).map_or("?", |n| n.name.as_str());
+            format!("{node} ({})", self.protocol_label(&e.node, &e.protocol))
+        };
+        let kind = connector_kind(c.kind);
+        let port = c.port.map(|p| format!(" · port {p}")).unwrap_or_default();
+        let subtitle = format!("{} → {}{port}", place(&c.a), place(&c.b));
+        ConnectorItem {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            kind: kind.into(),
+            label: format!("{kind} · {}", c.name),
+            subtitle,
+            port: c.port,
+            a: end(&c.a),
+            b: end(&c.b),
         }
     }
 
@@ -185,6 +214,16 @@ pub fn protocols_summary(node: &Node) -> String {
             .map(NodeProtocol::label)
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+/// A connector type as the settings files name it: `socks5`, `vless-kcp`.
+pub fn connector_kind(kind: ConnectorType) -> &'static str {
+    match kind {
+        ConnectorType::Socks5 => "socks5",
+        ConnectorType::Interface => "interface",
+        ConnectorType::Vless => "vless",
+        ConnectorType::VlessKcp => "vless-kcp",
     }
 }
 
@@ -391,6 +430,33 @@ pub struct SessionView {
     pub users: Vec<UserItem>,
     /// Cloud accounts and servers; admins of servers that rent servers only.
     pub cloud: Option<CloudView>,
+    /// Installed connectors, for the network map; empty for non-admins.
+    pub connectors: Vec<ConnectorItem>,
+}
+
+/// A connector between two protocols: traffic leaving `a` goes on to `b`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorItem {
+    pub id: String,
+    /// Its settings' `id`.
+    pub name: String,
+    /// `socks5`, `interface`, `vless`, `vless-kcp`.
+    pub kind: String,
+    /// `socks5 · a-to-b`.
+    pub label: String,
+    /// `vps-a (xray) → vps-b (xray) · port 10800`.
+    pub subtitle: String,
+    pub port: Option<u16>,
+    pub a: ConnectorEnd,
+    pub b: ConnectorEnd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorEnd {
+    pub node: String,
+    pub protocol: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -717,6 +783,20 @@ pub(crate) mod tests {
             users: vec![user],
             accounts: vec![admin, account("a2", "alice", false, &["n1"])],
             cloud: None,
+            connectors: vec![InstalledConnector {
+                id: "c1".into(),
+                name: "x-to-sb".into(),
+                kind: ConnectorType::Socks5,
+                a: ConnectorEndSpec {
+                    node: "n1".into(),
+                    protocol: "p1".into(),
+                },
+                b: ConnectorEndSpec {
+                    node: "n1".into(),
+                    protocol: "p2".into(),
+                },
+                port: Some(1080),
+            }],
         }
     }
 
@@ -755,6 +835,11 @@ pub(crate) mod tests {
         let c = node.connection.as_ref().unwrap();
         assert_eq!(c.host_key.as_deref(), Some("SHA256:node"));
         assert!(!c.password);
+
+        let c = &v.connectors[0];
+        assert_eq!(c.label, "socks5 · x-to-sb");
+        assert_eq!(c.subtitle, "vps (xray) → vps (sing-box) · port 1080");
+        assert_eq!((c.a.protocol.as_str(), c.b.protocol.as_str()), ("p1", "p2"));
 
         assert_eq!(v.accounts.len(), 2);
         assert!(v.accounts[0].me && v.accounts[0].admin);
@@ -809,6 +894,7 @@ pub(crate) mod tests {
             host_key: None,
             verified: true,
             created: 0,
+            dns: None,
         };
         s.snapshot.cloud = Some(crate::remote::Cloud {
             providers: vec![Provider {
