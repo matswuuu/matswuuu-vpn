@@ -31,7 +31,7 @@ use crate::api::{
 use crate::http::{ApiErr, ApiResult, Caller, OrNotFound, Shared};
 use crate::nodes::{NodeConn, NodeError};
 use crate::secrets;
-use crate::state::{CloudServerRecord, NodeRecord, ProviderRecord};
+use crate::state::{CloudServerRecord, DnsOwner, NodeRecord, ProviderRecord};
 
 pub fn routes() -> Router<Shared> {
     Router::new()
@@ -257,8 +257,9 @@ async fn create_server(
         ));
     }
     check_rules(&spec.firewall, &spec.ssh_sources)?;
+    let id = secrets::new_id();
     let dns = match &spec.dns {
-        Some(d) => Some(super::dns::routes::check_spec(&s, d).await?),
+        Some(d) => Some(super::dns::routes::check_spec(&s, d, DnsOwner::CloudServer(&id)).await?),
         None => None,
     };
     let (provider_record, provider) = provider_of(&s, &spec.provider).await?;
@@ -269,7 +270,7 @@ async fn create_server(
     let authorized = vec![user_key.public.clone()];
 
     let server = CloudServer {
-        id: secrets::new_id(),
+        id,
         name: name.clone(),
         provider: provider_record.id.clone(),
         size: spec.size,
@@ -819,6 +820,8 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
         public_host: None,
         host_key: host_key.clone(),
         protocols: Vec::new(),
+        dns: None,
+        dns_data: serde_json::Value::Null,
     };
     let deadline = Instant::now() + t.setup;
     loop {
@@ -898,11 +901,12 @@ async fn check_over_ssh(
     result
 }
 
-/// Add `node` and make it record `id`'s node; the record is then ready.
+/// Add `node` and make it record `id`'s node; the record is then ready. The server's DNS
+/// record becomes the node's.
 async fn register(
     s: &Shared,
     id: &str,
-    node: NodeRecord,
+    mut node: NodeRecord,
     verified: bool,
     message: Option<String>,
 ) -> Result<(), Stop> {
@@ -919,6 +923,8 @@ async fn register(
             v.server.verified = verified;
             v.server.message = message;
             v.pending_auth = None;
+            node.dns = v.server.dns.take();
+            node.dns_data = std::mem::take(&mut v.dns_data);
             st.nodes.push(node);
             Ok(true)
         })

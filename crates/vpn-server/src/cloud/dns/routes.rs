@@ -1,159 +1,143 @@
-//! `/dns/...`: DNS provider accounts; `/cloud/servers/{id}/dns`: a cloud server's A record
-//! (see [`crate::api`]).
+//! `/dns/provider`: the server's DNS provider account (one per server);
+//! `/nodes/{id}/dns` and `/cloud/servers/{id}/dns`: the A records that point at nodes and
+//! cloud servers (see [`crate::api`]).
 //!
-//! A record asked for before the server has its address is made by provisioning once it
-//! has one. Records go when their server is deleted or its node is removed: they are queued
-//! in [`State::dns_cleanup`](crate::state::State::dns_cleanup) and deleted in the
-//! background, again after a restart if need be ([`resume`]).
+//! A node's record is made when it is added or set, pointing at the node's address. A cloud
+//! server's record is made by provisioning once the server has its address, and moves to the
+//! node when the server becomes one. Records go when their node is removed or their server
+//! deleted, and when they are replaced by another name: they are queued in
+//! [`State::dns_cleanup`](crate::state::State::dns_cleanup) and deleted in the background,
+//! again after a restart if need be ([`resume`]).
 
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::{Path, State as AxState};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, put};
 use axum::{Json, Router};
 
 use super::{validate_config, DnsProvider};
 use crate::api::{
-    normalize_dns_name, CloudServer, CloudServerStatus, DnsProviderSpec, DnsRecord, DnsRecordSpec,
-    DEFAULT_DNS_TTL, DNS_TTL_RANGE,
+    normalize_dns_name, CloudServer, CloudServerStatus, DnsConfig, DnsRecord, DnsRecordSpec, Node,
+    NodeKind, DEFAULT_DNS_TTL, DNS_TTL_RANGE,
 };
-use crate::cloud::routes::{check_name, cloud_lock_key, provider_failed};
+use crate::cloud::routes::{cloud_lock_key, provider_failed};
 use crate::http::{ApiErr, ApiResult, Caller, OrNotFound, Shared};
-use crate::secrets;
-use crate::state::{DnsCleanup, DnsProviderRecord};
+use crate::state::{self, DnsCleanup, DnsOwner, NodeRecord, State};
 
 pub fn routes() -> Router<Shared> {
     Router::new()
-        .route("/dns/providers", get(list_providers).post(create_provider))
         .route(
-            "/dns/providers/{id}",
-            axum::routing::put(update_provider).delete(delete_provider),
+            "/dns/provider",
+            get(get_provider).put(set_provider).delete(delete_provider),
+        )
+        .route(
+            "/nodes/{id}/dns",
+            put(set_node_record).delete(delete_node_record),
         )
         .route(
             "/cloud/servers/{id}/dns",
-            axum::routing::put(set_record).delete(delete_record),
+            put(set_server_record).delete(delete_server_record),
         )
 }
 
-fn provider_view(p: &DnsProviderRecord) -> crate::api::DnsProvider {
-    crate::api::DnsProvider {
-        id: p.id.clone(),
-        name: p.name.clone(),
-        config: p.config.redacted(),
-    }
+/// Lock for changing node `id`'s record; separate from the node's own lock, so DNS calls
+/// don't hold up work on the node.
+fn node_dns_lock_key(id: &str) -> String {
+    format!("dns:{id}")
 }
 
-// ---- providers ------------------------------------------------------------------------------
-
-async fn list_providers(
-    AxState(s): AxState<Shared>,
-    caller: Caller,
-) -> ApiResult<Json<Vec<crate::api::DnsProvider>>> {
-    caller.admin()?;
-    let list = s
-        .read(|st| st.dns_providers.iter().map(provider_view).collect())
-        .await?;
-    Ok(Json(list))
-}
-
-async fn create_provider(
-    AxState(s): AxState<Shared>,
-    caller: Caller,
-    Json(spec): Json<DnsProviderSpec>,
-) -> ApiResult<(StatusCode, Json<crate::api::DnsProvider>)> {
-    caller.admin()?;
-    let name = spec.name.trim().to_string();
-    check_name("DNS provider", &name)?;
-    validate_config(&spec.config).map_err(ApiErr::bad_request)?;
-    let record = DnsProviderRecord {
-        id: secrets::new_id(),
-        name,
-        config: spec.config,
-    };
-    let view = provider_view(&record);
-    s.mutate(|st| {
-        st.dns_providers.push(record);
-        Ok(())
+fn provider_view(st: &State) -> Option<crate::api::DnsProvider> {
+    st.dns_provider.as_ref().map(|c| crate::api::DnsProvider {
+        config: c.redacted(),
+        records: st.dns_records(),
     })
-    .await?;
-    Ok((StatusCode::CREATED, Json(view)))
 }
 
-async fn update_provider(
+// ---- the provider ---------------------------------------------------------------------------
+
+async fn get_provider(
     AxState(s): AxState<Shared>,
     caller: Caller,
-    Path(id): Path<String>,
-    Json(spec): Json<DnsProviderSpec>,
+) -> ApiResult<Json<Option<crate::api::DnsProvider>>> {
+    caller.admin()?;
+    Ok(Json(s.read(provider_view).await?))
+}
+
+/// Add the DNS provider, or change it. Secrets left empty keep the stored ones; another kind
+/// replaces the account, which only works while it has no records.
+async fn set_provider(
+    AxState(s): AxState<Shared>,
+    caller: Caller,
+    Json(mut config): Json<DnsConfig>,
 ) -> ApiResult<Json<crate::api::DnsProvider>> {
     caller.admin()?;
-    let name = spec.name.trim().to_string();
-    check_name("DNS provider", &name)?;
     let view = s
         .mutate(|st| {
-            let p = st
-                .dns_providers
-                .iter_mut()
-                .find(|p| p.id == id)
-                .or_404("DNS provider")?;
-            if p.config.kind() != spec.config.kind() {
-                return Err(ApiErr::bad_request(
-                    "a DNS provider can't change its kind; add a new one",
-                ));
+            if let Some(old) = &st.dns_provider {
+                if old.kind() == config.kind() {
+                    config.keep_secrets(old);
+                } else if st.dns_records() > 0 || !st.dns_cleanup.is_empty() {
+                    return Err(ApiErr::conflict(format!(
+                        "records were made at {}: remove them from their nodes and servers before \
+                         switching to {}",
+                        old.label(),
+                        config.label()
+                    )));
+                }
             }
-            let mut config = spec.config;
-            config.keep_secrets(&p.config);
             validate_config(&config).map_err(ApiErr::bad_request)?;
-            p.name = name;
-            p.config = config;
-            Ok(provider_view(p))
+            st.dns_provider = Some(config);
+            provider_view(st).or_404("DNS provider")
         })
         .await?;
     Ok(Json(view))
 }
 
-async fn delete_provider(
-    AxState(s): AxState<Shared>,
-    caller: Caller,
-    Path(id): Path<String>,
-) -> ApiResult<StatusCode> {
+async fn delete_provider(AxState(s): AxState<Shared>, caller: Caller) -> ApiResult<StatusCode> {
     caller.admin()?;
     s.mutate(|st| {
-        st.dns_provider(&id).or_404("DNS provider")?;
-        let in_use = st
-            .cloud_servers
-            .iter()
-            .any(|v| v.server.dns.as_ref().is_some_and(|d| d.provider == id));
-        if in_use {
+        st.dns_provider.as_ref().or_404("DNS provider")?;
+        if st.dns_records() > 0 {
             return Err(ApiErr::conflict(
-                "servers still have DNS records there: delete those first",
+                "nodes or servers still have DNS records there: remove those first",
             ));
         }
-        if st.dns_cleanup.iter().any(|c| c.provider == id) {
+        if !st.dns_cleanup.is_empty() {
             return Err(ApiErr::conflict(
                 "DNS records there are still being deleted; try again in a moment",
             ));
         }
-        st.dns_providers.retain(|p| p.id != id);
+        st.dns_provider = None;
         Ok(())
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The DNS provider with id `id`.
-async fn dns_of(s: &Shared, id: &str) -> ApiResult<std::sync::Arc<dyn DnsProvider>> {
-    let record = s
-        .read(|st| st.dns_provider(id).cloned())
+/// The server's DNS provider.
+async fn dns(s: &Shared) -> ApiResult<Arc<dyn DnsProvider>> {
+    let config = s
+        .read(|st| st.dns_provider.clone())
         .await?
-        .or_404("DNS provider")?;
-    s.providers.dns(&record.config).map_err(ApiErr::internal)
+        .ok_or_else(no_provider)?;
+    s.providers.dns(&config).map_err(ApiErr::internal)
 }
 
-// ---- records --------------------------------------------------------------------------------
+fn no_provider() -> ApiErr {
+    ApiErr::conflict("this server has no DNS provider: add one first (PUT /dns/provider)")
+}
 
-/// The record `spec` asks for, not made yet.
-pub(crate) async fn check_spec(s: &Shared, spec: &DnsRecordSpec) -> ApiResult<DnsRecord> {
+// ---- checking records -----------------------------------------------------------------------
+
+/// The record `spec` asks for, for `owner`, not made yet.
+pub(crate) async fn check_spec(
+    s: &Shared,
+    spec: &DnsRecordSpec,
+    owner: DnsOwner<'_>,
+) -> ApiResult<DnsRecord> {
     let name = normalize_dns_name(&spec.name).map_err(ApiErr::bad_request)?;
     let ttl = spec.ttl.unwrap_or(DEFAULT_DNS_TTL);
     if !DNS_TTL_RANGE.contains(&ttl) {
@@ -163,11 +147,23 @@ pub(crate) async fn check_spec(s: &Shared, spec: &DnsRecordSpec) -> ApiResult<Dn
             DNS_TTL_RANGE.end()
         )));
     }
-    s.read(|st| st.dns_provider(&spec.provider).map(|_| ()))
-        .await?
-        .or_404("DNS provider")?;
+    if matches!(owner, DnsOwner::CloudServer(_)) && spec.ip.is_some() {
+        return Err(ApiErr::bad_request(
+            "a cloud server's record points at the server's own address: leave out ip",
+        ));
+    }
+    let (provider, user) = s
+        .read(|st| (st.dns_provider.is_some(), st.dns_name_user(&name, owner)))
+        .await?;
+    if !provider {
+        return Err(no_provider());
+    }
+    if let Some(user) = user {
+        return Err(ApiErr::conflict(format!(
+            "{name} is the DNS record of {user} already"
+        )));
+    }
     Ok(DnsRecord {
-        provider: spec.provider.clone(),
         name,
         ttl,
         ip: None,
@@ -175,16 +171,208 @@ pub(crate) async fn check_spec(s: &Shared, spec: &DnsRecordSpec) -> ApiResult<Dn
     })
 }
 
-/// Point a server's A record at it (now, or once it has an address), replacing the record
-/// it had. Nothing changes if the DNS provider refuses.
-async fn set_record(
+/// The IPv4 address node `node`'s record `name` points at: `ip`, or else the node's public
+/// address or host if one is an IPv4 address, or else what one of those names resolves to
+/// (not `name` itself: it may still point somewhere else).
+async fn node_address(node: &NodeRecord, ip: Option<&str>, name: &str) -> ApiResult<String> {
+    if let Some(ip) = state::trimmed(ip) {
+        return ip
+            .parse::<Ipv4Addr>()
+            .map(|a| a.to_string())
+            .map_err(|_| ApiErr::bad_request(format!("{ip:?} is not an IPv4 address")));
+    }
+    let host = (node.kind == NodeKind::Ssh).then_some(node.host.as_str());
+    let candidates: Vec<&str> = [state::trimmed(node.public_host.as_deref()), host]
+        .into_iter()
+        .flatten()
+        .map(vpn_api::bare_host)
+        .filter(|h| !h.is_empty())
+        .collect();
+    if let Some(ip) = candidates.iter().find_map(|h| h.parse::<Ipv4Addr>().ok()) {
+        return Ok(ip.to_string());
+    }
+    for h in candidates
+        .iter()
+        .filter(|h| h.parse::<IpAddr>().is_err() && !h.eq_ignore_ascii_case(name))
+    {
+        let Ok(addrs) = tokio::net::lookup_host((*h, 0)).await else {
+            continue;
+        };
+        let v4 = addrs
+            .filter_map(|a| match a.ip() {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            })
+            .next();
+        if let Some(ip) = v4 {
+            return Ok(ip.to_string());
+        }
+    }
+    Err(ApiErr::bad_request(format!(
+        "node {:?} has no IPv4 address to point {name} at: give the record's address",
+        node.name
+    )))
+}
+
+/// The record `spec` asks for at `node` (a node being added, or one there is), checked, and
+/// the address it is to point at.
+pub(crate) async fn plan_node_record(
+    s: &Shared,
+    node: &NodeRecord,
+    spec: &DnsRecordSpec,
+) -> ApiResult<(DnsRecord, String)> {
+    let record = check_spec(s, spec, DnsOwner::Node(&node.id)).await?;
+    let ip = node_address(node, spec.ip.as_deref(), &record.name).await?;
+    Ok((record, ip))
+}
+
+// ---- node records ---------------------------------------------------------------------------
+
+/// Make node `id`'s record, asked for and not made yet, point at `ip`. A failure is kept in
+/// the record (`error`), not returned: the node is fine without it.
+pub(crate) async fn make_node_record(s: &Shared, id: &str, ip: String) {
+    let _guard = s.lock_node(&node_dns_lock_key(id)).await;
+    let Ok(Some(record)) = s.read(|st| st.node(id).and_then(|n| n.dns.clone())).await else {
+        return;
+    };
+    let made = match dns(s).await {
+        Ok(dns) => dns.set_a(&record.name, &ip, record.ttl).await,
+        Err(e) => Err(e.body.message),
+    };
+    if let Err(e) = &made {
+        eprintln!("vpn-server: node {id}: making its DNS record failed: {e}");
+    }
+    let cleanup = s
+        .mutate(|st| {
+            let made_record = DnsRecord {
+                ip: Some(ip.clone()),
+                ..record.clone()
+            };
+            let Some(node) = st
+                .node_mut(id)
+                .filter(|n| n.dns.as_ref().is_some_and(|d| d.name == record.name))
+            else {
+                // Removed or changed meanwhile: the record made here is nobody's.
+                let gone = made
+                    .as_ref()
+                    .ok()
+                    .and_then(|data| DnsCleanup::of(Some(made_record), data.clone()));
+                return Ok(st.queue_dns_cleanup(gone));
+            };
+            let d = node.dns.as_mut().or_404("DNS record")?;
+            match &made {
+                Ok(data) => {
+                    d.ip = Some(ip.clone());
+                    d.error = None;
+                    node.dns_data = data.clone();
+                }
+                Err(e) => d.error = Some(e.clone()),
+            }
+            Ok(Vec::new())
+        })
+        .await;
+    if let Ok(ids) = cleanup {
+        spawn_cleanup(s, ids);
+    }
+}
+
+/// Point a node's A record at it, replacing the record it had. Nothing changes if the DNS
+/// provider refuses.
+async fn set_node_record(
+    AxState(s): AxState<Shared>,
+    caller: Caller,
+    Path(id): Path<String>,
+    Json(spec): Json<DnsRecordSpec>,
+) -> ApiResult<Json<Node>> {
+    caller.admin()?;
+    let _guard = s.lock_node(&node_dns_lock_key(&id)).await;
+    let node = s.read(|st| st.node(&id).cloned()).await?.or_404("node")?;
+    let (mut record, ip) = plan_node_record(&s, &node, &spec).await?;
+    let data = dns(&s)
+        .await?
+        .set_a(&record.name, &ip, record.ttl)
+        .await
+        .map_err(|e| provider_failed(format!("making the DNS record: {e}")))?;
+    record.ip = Some(ip);
+    let (view, cleanup) = s
+        .mutate(|st| {
+            let Some(node) = st.node_mut(&id) else {
+                let gone = DnsCleanup::of(Some(record), data);
+                return Ok((None, st.queue_dns_cleanup(gone)));
+            };
+            // The old record goes, unless the new one took its place.
+            let replaced = node.dns.as_ref().is_some_and(|d| d.name == record.name);
+            let old = if replaced { None } else { node.take_dns() };
+            node.dns = Some(record);
+            node.dns_data = data;
+            let view = node.view(true);
+            Ok((Some(view), st.queue_dns_cleanup(old)))
+        })
+        .await?;
+    spawn_cleanup(&s, cleanup);
+    Ok(Json(view.or_404("node")?))
+}
+
+/// Delete a node's A record at the DNS provider and forget it.
+async fn delete_node_record(
+    AxState(s): AxState<Shared>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    caller.admin()?;
+    let _guard = s.lock_node(&node_dns_lock_key(&id)).await;
+    let node = s.read(|st| st.node(&id).cloned()).await?.or_404("node")?;
+    let record = node.dns.clone().or_404("DNS record")?;
+    delete_now(&s, &record, &node.dns_data).await?;
+    s.mutate(|st| {
+        if let Some(node) = st.node_mut(&id) {
+            node.dns = None;
+            node.dns_data = serde_json::Value::Null;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Delete `record` at the provider, if it was made (and there is a provider to delete it
+/// with).
+async fn delete_now(s: &Shared, record: &DnsRecord, data: &serde_json::Value) -> ApiResult<()> {
+    let Some(ip) = &record.ip else {
+        return Ok(());
+    };
+    if s.read(|st| st.dns_provider.is_none()).await? {
+        return Ok(());
+    }
+    dns(s)
+        .await?
+        .delete_a(&record.name, ip, data)
+        .await
+        .map_err(|e| provider_failed(format!("deleting the DNS record: {e}")))
+}
+
+// ---- cloud server records -------------------------------------------------------------------
+
+fn is_a_node_now(server: &CloudServer) -> ApiResult<()> {
+    match &server.node {
+        Some(node) => Err(ApiErr::conflict(format!(
+            "the server is a node now, which has its DNS record: use /nodes/{node}/dns"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Point a cloud server's A record at it (now, or once it has an address), replacing the
+/// record it had. Nothing changes if the DNS provider refuses. Once the server is a node,
+/// its record is the node's.
+async fn set_server_record(
     AxState(s): AxState<Shared>,
     caller: Caller,
     Path(id): Path<String>,
     Json(spec): Json<DnsRecordSpec>,
 ) -> ApiResult<Json<CloudServer>> {
     caller.admin()?;
-    let mut record = check_spec(&s, &spec).await?;
+    let mut record = check_spec(&s, &spec, DnsOwner::CloudServer(&id)).await?;
     let _guard = s.lock_node(&cloud_lock_key(&id)).await;
     let v = s
         .read(|st| st.cloud_server(&id).cloned())
@@ -193,10 +381,11 @@ async fn set_record(
     if v.server.status == CloudServerStatus::Deleting {
         return Err(ApiErr::conflict("the server is being deleted"));
     }
+    is_a_node_now(&v.server)?;
     let mut data = serde_json::Value::Null;
     if let Some(ip) = v.server.public_ip.clone() {
-        let dns = dns_of(&s, &record.provider).await?;
-        data = dns
+        data = dns(&s)
+            .await?
             .set_a(&record.name, &ip, record.ttl)
             .await
             .map_err(|e| provider_failed(format!("making the DNS record: {e}")))?;
@@ -206,26 +395,20 @@ async fn set_record(
         .mutate(|st| {
             let v = st.cloud_server_mut(&id).or_404("server")?;
             // The old record goes, unless the new one took its place.
-            let replaced = v
-                .server
-                .dns
-                .as_ref()
-                .is_some_and(|d| d.provider == record.provider && d.name == record.name);
+            let replaced = v.server.dns.as_ref().is_some_and(|d| d.name == record.name);
             let old = if replaced { None } else { v.take_dns() };
             v.server.dns = Some(record);
             v.dns_data = data;
             let server = v.server.clone();
-            let cleanup: Vec<String> = old.iter().map(|c| c.id.clone()).collect();
-            st.dns_cleanup.extend(old);
-            Ok((server, cleanup))
+            Ok((server, st.queue_dns_cleanup(old)))
         })
         .await?;
     spawn_cleanup(&s, cleanup);
     Ok(Json(server))
 }
 
-/// Delete a server's A record at the DNS provider and forget it.
-async fn delete_record(
+/// Delete a cloud server's A record at the DNS provider and forget it.
+async fn delete_server_record(
     AxState(s): AxState<Shared>,
     caller: Caller,
     Path(id): Path<String>,
@@ -236,13 +419,9 @@ async fn delete_record(
         .read(|st| st.cloud_server(&id).cloned())
         .await?
         .or_404("server")?;
+    is_a_node_now(&v.server)?;
     let record = v.server.dns.clone().or_404("DNS record")?;
-    if let Some(ip) = &record.ip {
-        let dns = dns_of(&s, &record.provider).await?;
-        dns.delete_a(&record.name, ip, &v.dns_data)
-            .await
-            .map_err(|e| provider_failed(format!("deleting the DNS record: {e}")))?;
-    }
+    delete_now(&s, &record, &v.dns_data).await?;
     s.mutate(|st| {
         let v = st.cloud_server_mut(&id).or_404("server")?;
         v.server.dns = None;
@@ -267,7 +446,7 @@ pub(crate) async fn ensure_record(s: &Shared, id: &str) {
     if record.ip.as_deref() == Some(ip.as_str()) || v.server.status == CloudServerStatus::Deleting {
         return;
     }
-    let made = match dns_of(s, &record.provider).await {
+    let made = match dns(s).await {
         Ok(dns) => dns.set_a(&record.name, &ip, record.ttl).await,
         Err(e) => Err(e.body.message),
     };
@@ -280,9 +459,7 @@ pub(crate) async fn ensure_record(s: &Shared, id: &str) {
                 return Ok(());
             };
             // Changed or removed meanwhile: leave the new one alone.
-            if v.server.dns.as_ref().map(|d| (&d.provider, &d.name))
-                != Some((&record.provider, &record.name))
-            {
+            if v.server.dns.as_ref().map(|d| &d.name) != Some(&record.name) {
                 return Ok(());
             }
             let d = v.server.dns.as_mut().or_404("DNS record")?;
@@ -330,22 +507,21 @@ async fn cleanup(s: &Shared, id: &str) -> Result<(), String> {
     let t = s.cloud_timings;
     let deadline = Instant::now() + t.delete;
     let err = |e: ApiErr| e.body.message;
-    let Some(entry): Option<DnsCleanup> = s
-        .read(|st| st.dns_cleanup.iter().find(|c| c.id == id).cloned())
+    let Some((entry, config)) = s
+        .read(|st| {
+            let entry = st.dns_cleanup.iter().find(|c| c.id == id).cloned()?;
+            Some((entry, st.dns_provider.clone()))
+        })
         .await
         .map_err(err)?
     else {
         return Ok(());
     };
-    let provider = s
-        .read(|st| st.dns_provider(&entry.provider).cloned())
-        .await
-        .map_err(err)?;
-    let result = match provider {
+    let result = match config {
         // The account is gone: nothing to delete it with.
         None => Ok(()),
-        Some(p) => {
-            let dns = s.providers.dns(&p.config)?;
+        Some(config) => {
+            let dns = s.providers.dns(&config)?;
             loop {
                 match dns.delete_a(&entry.name, &entry.ip, &entry.data).await {
                     Ok(()) => break Ok(()),

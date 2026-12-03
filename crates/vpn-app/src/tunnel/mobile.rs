@@ -68,9 +68,15 @@ mod android {
         app: AppHandle,
         cancel: CancellationToken,
         watch: Watch,
+        socks: LocalSocks,
     }
 
     impl Running {
+        /// The VPN leaves out this app's own traffic: through the core's SOCKS inbound.
+        pub fn probe(&self) -> crate::tunnel::check::Probe {
+            crate::tunnel::check::Probe::Socks(self.socks.clone())
+        }
+
         pub async fn stop(self) {
             self.cancel.cancel();
             self.watch.stop(Duration::from_secs(10)).await;
@@ -207,6 +213,7 @@ mod android {
                 app: app.clone(),
                 cancel,
                 watch,
+                socks,
             },
             format!("{name} + Android VPN"),
         ))
@@ -246,6 +253,11 @@ mod ios {
     }
 
     impl Running {
+        /// The app's traffic goes through the VPN like the rest.
+        pub fn probe(&self) -> crate::tunnel::check::Probe {
+            crate::tunnel::check::Probe::Direct
+        }
+
         pub async fn stop(self) {
             self.watch.stop(Duration::from_secs(5)).await;
             let _ = self.app.vpn_tunnel().stop().await;

@@ -1,6 +1,14 @@
 import { useEffect, useState } from "react";
-import { api, type CloudServerItem, type NodeItem, type ProviderItem } from "../api";
+import {
+  api,
+  type CloudServerItem,
+  type DnsView,
+  type NodeItem,
+  type ProtocolItem,
+  type ProviderItem,
+} from "../api";
 import { q, useApp, useSession } from "../context";
+import { DnsRecordDialog } from "../dialogs/DnsRecordDialog";
 import { FirewallEditor } from "../dialogs/FirewallEditor";
 import {
   Action,
@@ -12,6 +20,7 @@ import {
   EmptyState,
   ExtendedFab,
   Hint,
+  IconButton,
   ListItem,
   Page,
   SectionTitle,
@@ -76,6 +85,71 @@ function CloudDeleteDialog({ server, onClose }: { server: CloudServerItem; onClo
   );
 }
 
+/** A protocol picked to remove, with its node. */
+interface Removing {
+  node: NodeItem;
+  protocol: ProtocolItem;
+}
+
+/** What a protocol row says under its name: a custom config file and its users. */
+function protocolText(p: ProtocolItem): string {
+  const users = p.users === 1 ? "1 user" : `${p.users} users`;
+  return p.configPath ? `${p.configPath} · ${users}` : users;
+}
+
+/** Uninstall a protocol from its node, or only forget it here. */
+function ProtocolRemoveDialog({
+  removing: { node, protocol },
+  connectors,
+  onClose,
+  onReport,
+}: {
+  removing: Removing;
+  connectors: number;
+  onClose: () => void;
+  onReport: (title: string, text: string) => void;
+}) {
+  const { run } = useApp();
+  const software = protocol.amneziawg ? "AmneziaWG" : (protocol.label.split("@")[0] ?? protocol.label);
+  const what = protocol.amneziawg ? "interface" : protocol.xray ? "instance" : "service";
+  const go = async (uninstall: boolean) => {
+    onClose();
+    if (!uninstall) {
+      void run(`Forgetting ${protocol.label}…`, () => api.forgetProtocol(node.id, protocol.id));
+      return;
+    }
+    const r = await run(`Uninstalling ${protocol.label} from ${node.name}…`, () =>
+      api.uninstallProtocol(node.id, protocol.id),
+    );
+    if (r.ok) onReport(`${protocol.label} uninstalled from ${node.name}`, r.value);
+  };
+  const users =
+    protocol.users === 0 ? "" : protocol.users === 1 ? " Its user loses access." : ` Its ${protocol.users} users lose access.`;
+  return (
+    <Dialog
+      title={`Uninstall ${protocol.label}`}
+      confirmText="Uninstall"
+      onConfirm={() => void go(true)}
+      onDismiss={onClose}
+    >
+      <Hint>
+        {`Stop the ${protocol.label} ${what} on ${q(node.name)} and delete its config, with its users and connectors?${users} If nothing else on the node uses ${software}, ${software} itself is removed from the node too. This can't be undone.`}
+      </Hint>
+      {connectors > 0 && (
+        <Hint>
+          {`${connectors === 1 ? "A connector ends" : `${connectors} connectors end`} here. Protocols at the other end keep what the connector added to them until they are reinstalled.`}
+        </Hint>
+      )}
+      <Hint>Or only forget it here, and leave it running on the node.</Hint>
+      <Actions start>
+        <Button variant="outlined" onClick={() => void go(false)}>
+          Only forget it
+        </Button>
+      </Actions>
+    </Dialog>
+  );
+}
+
 function CloudAccounts({ providers }: { providers: ProviderItem[] }) {
   const { editProvider, confirmRun } = useApp();
   const remove = (p: ProviderItem) =>
@@ -115,6 +189,49 @@ function CloudAccounts({ providers }: { providers: ProviderItem[] }) {
   );
 }
 
+/** The vpn-server's DNS provider, which registers the nodes' DNS names: one per server. */
+function DnsProvider({ dns }: { dns: DnsView }) {
+  const { editDnsProvider, confirmRun } = useApp();
+  const p = dns.provider;
+  const remove = () =>
+    confirmRun(
+      {
+        title: "Remove DNS provider",
+        text: `Remove ${p?.label ?? "the DNS provider"} from the vpn-server, with its key? Nothing changes at the provider.`,
+        ok: "Remove",
+      },
+      "Removing the DNS provider…",
+      () => api.deleteDnsProvider(),
+    );
+  return (
+    <Card roomy>
+      <SectionTitle>DNS provider</SectionTitle>
+      <Hint>
+        With a DNS provider the vpn-server registers a DNS name for a node when you add it (or later, with DNS on its
+        card), and deletes it with the node.
+      </Hint>
+      {p ? (
+        <ListItem icon="link" avatar="secondary" headline={p.label} supporting={p.subtitle}>
+          <Button icon="edit" onClick={() => editDnsProvider()}>
+            Edit
+          </Button>
+          {p.records === 0 && (
+            <Button icon="delete" destructive onClick={remove}>
+              Remove
+            </Button>
+          )}
+        </ListItem>
+      ) : (
+        <Actions start>
+          <Button variant="tonal" icon="add" onClick={() => editDnsProvider()}>
+            Add Cloudflare or Namecheap
+          </Button>
+        </Actions>
+      )}
+    </Card>
+  );
+}
+
 export function NodesPage({ hidden }: { hidden: boolean }) {
   const session = useSession();
   const { run, confirmRun, attempt, setView, busy, editNode } = useApp();
@@ -124,6 +241,9 @@ export function NodesPage({ hidden }: { hidden: boolean }) {
   const [tool, setTool] = useState<Tool>("none");
   const [firewall, setFirewall] = useState<CloudServerItem | null>(null);
   const [deleting, setDeleting] = useState<CloudServerItem | null>(null);
+  const [removing, setRemoving] = useState<Removing | null>(null);
+  const [naming, setNaming] = useState<NodeItem | null>(null);
+  const [report, setReport] = useState<{ title: string; text: string } | null>(null);
   // Kept here so the forms survive switching nodes and pages.
   const install = useInstallState();
   const connector = useConnectorState();
@@ -207,6 +327,14 @@ export function NodesPage({ hidden }: { hidden: boolean }) {
         return (
           <Card key={node.id} roomy>
             <ListItem icon="dns" headline={node.name} supporting={node.subtitle} tags={tags} />
+            {node.dns && (
+              <ListItem
+                icon={node.dns.error ? "error" : "link"}
+                avatar={node.dns.error ? "tertiary" : "secondary"}
+                headline={node.dns.name}
+                supporting={node.dns.subtitle}
+              />
+            )}
             <Actions>
               <Action
                 narrow={narrow}
@@ -221,6 +349,11 @@ export function NodesPage({ hidden }: { hidden: boolean }) {
                   Firewall
                 </Action>
               )}
+              {(node.dns || session.dns?.provider) && (
+                <Action narrow={narrow} icon="link" label="DNS name" onClick={() => setNaming(node)}>
+                  DNS
+                </Action>
+              )}
               <Action narrow={narrow} icon="edit" onClick={() => editNode(node)}>
                 Edit
               </Action>
@@ -228,6 +361,20 @@ export function NodesPage({ hidden }: { hidden: boolean }) {
                 Delete
               </Action>
             </Actions>
+            {node.protocols.length > 0 && (
+              <div className="stack tight">
+                {node.protocols.map((p) => (
+                  <ListItem key={p.id} icon="vpnLock" avatar="secondary" headline={p.label} supporting={protocolText(p)}>
+                    <IconButton
+                      icon="delete"
+                      label={`Uninstall ${p.label} from ${node.name}`}
+                      disabled={busy}
+                      onClick={() => setRemoving({ node, protocol: p })}
+                    />
+                  </ListItem>
+                ))}
+              </div>
+            )}
             <SegmentedButton
               label={`Tools for ${node.name}`}
               options={narrow ? ["Install", "Connect"] : ["Install protocol", "Add connector"]}
@@ -249,9 +396,28 @@ export function NodesPage({ hidden }: { hidden: boolean }) {
           </Card>
         );
       })}
+      {session.dns && <DnsProvider dns={session.dns} />}
       {cloud && <CloudAccounts providers={cloud.providers} />}
       {firewall && <FirewallEditor server={firewall} onClose={() => setFirewall(null)} />}
+      {naming && <DnsRecordDialog node={naming} onClose={() => setNaming(null)} />}
       {deleting && <CloudDeleteDialog server={deleting} onClose={() => setDeleting(null)} />}
+      {removing && (
+        <ProtocolRemoveDialog
+          removing={removing}
+          connectors={
+            session.connectors.filter((c) =>
+              [c.a, c.b].some((e) => e.node === removing.node.id && e.protocol === removing.protocol.id),
+            ).length
+          }
+          onClose={() => setRemoving(null)}
+          onReport={(title, text) => setReport({ title, text })}
+        />
+      )}
+      {report && (
+        <Dialog title={report.title} dismissText="Close" onDismiss={() => setReport(null)}>
+          <Hint className="pre-line">{report.text}</Hint>
+        </Dialog>
+      )}
     </Page>
   );
 }

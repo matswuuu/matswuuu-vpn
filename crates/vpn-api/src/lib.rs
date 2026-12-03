@@ -39,8 +39,8 @@ pub use singbox::DEFAULT_CONFIG_PATH as DEFAULT_SINGBOX_CONFIG_PATH;
 pub mod amneziawg {
     pub use vpn_core::backend::amneziawg::{
         interface_config_path, AmneziaWgClientConfig, AmneziaWgClientOptions,
-        AmneziaWgServerSettings, ParamValue, CONFIG_DIR, DEFAULT_ADDRESS, DEFAULT_ALLOWED_IPS,
-        DEFAULT_CONFIG_PATH, DEFAULT_INTERFACE, DEFAULT_LISTEN_PORT,
+        AmneziaWgServerSettings, AwgVersion, ParamValue, CONFIG_DIR, DEFAULT_ADDRESS,
+        DEFAULT_ALLOWED_IPS, DEFAULT_CONFIG_PATH, DEFAULT_INTERFACE, DEFAULT_LISTEN_PORT,
     };
 }
 pub use amneziawg::DEFAULT_CONFIG_PATH as DEFAULT_AMNEZIAWG_CONFIG_PATH;
@@ -472,6 +472,17 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
         }
     }
 
+    /// Remove the `protocol` instance from this server: its unit, config, users and
+    /// connectors, and the backend's software once nothing else uses it. Returns what was done,
+    /// one line per step.
+    pub async fn uninstall(&self, protocol: Protocol) -> Result<String, ApiError> {
+        Ok(match protocol {
+            Protocol::Xray => self.xray.uninstall().await?,
+            Protocol::SingBox => self.singbox.uninstall().await?,
+            Protocol::AmneziaWg => self.amneziawg.uninstall().await?,
+        })
+    }
+
     /// Make the `protocol` instance on this server play `side` of `connector`.
     pub async fn apply_connector(
         &self,
@@ -495,6 +506,39 @@ mod tests {
     use vpn_core::test_support::{example_config, FakeRunner};
 
     use super::*;
+
+    #[tokio::test]
+    async fn uninstall_dispatches_to_the_protocol_instance() {
+        let runner = FakeRunner::new(vec![]);
+        let handle = runner.clone();
+        let config = ManagerConfig {
+            xray: XrayConfig {
+                instance: Some("relay".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let m = VpnManager::with_runner(config, runner).unwrap();
+        m.uninstall(Protocol::Xray).await.unwrap();
+        m.uninstall(Protocol::SingBox).await.unwrap();
+        m.uninstall(Protocol::AmneziaWg).await.unwrap();
+        let args: Vec<Vec<String>> = handle
+            .calls()
+            .into_iter()
+            .map(|(_, a)| a[3..].to_vec())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                vec![
+                    "xray@relay".to_string(),
+                    "/usr/local/etc/xray/relay.json".into()
+                ],
+                vec![DEFAULT_SINGBOX_CONFIG_PATH.to_string()],
+                vec!["awg0".to_string(), DEFAULT_AMNEZIAWG_CONFIG_PATH.into()],
+            ]
+        );
+    }
 
     /// Manager whose xray and sing-box configs both live at `config_path` (tests use one).
     fn manager(config_path: &Path, host: Option<&str>) -> VpnManager<FakeRunner> {

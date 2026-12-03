@@ -33,7 +33,9 @@ use vpn_server::api::{
     NodeSpec, OracleConfig, OracleShapes, ProtocolUser, ProviderConfig,
 };
 
-use crate::cloud::{CloudDeployForm, CloudServerForm, FirewallForm, ProviderForm};
+use crate::cloud::{
+    CloudDeployForm, CloudServerForm, DnsProviderForm, DnsRecordForm, FirewallForm, ProviderForm,
+};
 use crate::forms::{
     AccountForm, AddUserForm, ConnectorForm, DeployForm, DeployPlan, InstallForm, NodeForm,
 };
@@ -516,6 +518,7 @@ async fn deploy(app: AppHandle, state: State<'_, App>, form: DeployForm) -> CmdR
         auth: None,
         sudo: false,
         public_host: machine.link_host(),
+        dns: None,
     });
     let deployed = ops::deploy_server(&machine, &known, &options, progress).await?;
     // The server is installed now: whatever happens next, keep its key.
@@ -638,6 +641,7 @@ async fn deploy_cloud(
         auth: None,
         sudo: false,
         public_host: Some(ip.clone()),
+        dns: None,
     });
     // vpn-server is installed now: whatever happens next, keep the server and its key.
     let login = first_login(&deployed, node).await;
@@ -808,7 +812,45 @@ async fn save_node(
             }
         })
         .await?;
-    Ok(state.done(node.id, format!("node {name:?} saved"), error))
+    // The node is added even when its DNS record is refused: say so.
+    let dns_error = node.dns.as_ref().and_then(|d| {
+        let e = d.error.as_ref()?;
+        Some(format!(
+            "node {name:?} saved, but making its DNS record {} failed: {e}. Try again with DNS \
+             on its card.",
+            d.name
+        ))
+    });
+    Ok(state.done(node.id, format!("node {name:?} saved"), dns_error.or(error)))
+}
+
+/// Point a node's DNS record at it (a new name replaces the old record).
+#[tauri::command]
+async fn set_node_dns(
+    state: State<'_, App>,
+    id: String,
+    form: DnsRecordForm,
+) -> CmdResult<Done<()>> {
+    let spec = form.spec()?;
+    let name = node_name(&state, &id)?;
+    let (node, error) = state
+        .remote(|c| async move { c.set_node_dns(&id, &spec).await })
+        .await?;
+    let info = match node.dns.and_then(|d| d.ip.map(|ip| (d.name, ip))) {
+        Some((record, ip)) => format!("{record} points at {name} ({ip})"),
+        None => format!("DNS record of {name} saved"),
+    };
+    Ok(state.done((), info, error))
+}
+
+/// Delete a node's DNS record at the provider.
+#[tauri::command]
+async fn delete_node_dns(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
+    let name = node_name(&state, &id)?;
+    let ((), error) = state
+        .remote(|c| async move { c.delete_node_dns(&id).await })
+        .await?;
+    Ok(state.done((), format!("DNS record of {name} deleted"), error))
 }
 
 #[tauri::command]
@@ -840,6 +882,51 @@ async fn delete_node(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
         .remote(|c| async move { c.delete_node(&id).await })
         .await?;
     Ok(state.done((), format!("node {name:?} deleted"), error))
+}
+
+/// `node`'s name and the label of its protocol `protocol`.
+fn protocol_name(state: &App, node: &str, protocol: &str) -> CmdResult<(String, String)> {
+    state
+        .session(|s| {
+            let n = s.snapshot.nodes.iter().find(|n| n.id == node)?;
+            let p = n.protocols.iter().find(|p| p.id == protocol)?;
+            Some((n.name.clone(), p.label()))
+        })?
+        .ok_or_else(|| "that protocol is gone".into())
+}
+
+/// Remove a protocol from its node: its service, config, users and connectors, and the
+/// backend's software once nothing else on the node uses it.
+#[tauri::command]
+async fn uninstall_protocol(
+    state: State<'_, App>,
+    node: String,
+    protocol: String,
+) -> CmdResult<Done<String>> {
+    let (name, label) = protocol_name(&state, &node, &protocol)?;
+    let (done, error) = state
+        .remote(|c| async move { c.uninstall_protocol(&node, &protocol).await })
+        .await?;
+    let mut details = done.report;
+    if !done.leftovers.is_empty() {
+        details.push_str("\n\nConnectors left on other protocols:\n");
+        details.push_str(&done.leftovers.join("\n"));
+    }
+    Ok(state.done(details, format!("{label} uninstalled from {name}"), error))
+}
+
+/// Forget a protocol and its users on the vpn-server (nothing changes on the node).
+#[tauri::command]
+async fn forget_protocol(
+    state: State<'_, App>,
+    node: String,
+    protocol: String,
+) -> CmdResult<Done<()>> {
+    let (name, label) = protocol_name(&state, &node, &protocol)?;
+    let ((), error) = state
+        .remote(|c| async move { c.forget_protocol(&node, &protocol).await })
+        .await?;
+    Ok(state.done((), format!("{label} on {name} forgotten"), error))
 }
 
 // ---- cloud accounts and servers -----------------------------------------------------------
@@ -895,6 +982,33 @@ async fn delete_provider(state: State<'_, App>, id: String) -> CmdResult<Done<()
         .remote(|c| async move { c.delete_provider(&id).await })
         .await?;
     Ok(state.done((), "cloud account deleted".to_string(), error))
+}
+
+/// Add the server's DNS provider, or change it.
+#[tauri::command]
+async fn save_dns_provider(state: State<'_, App>, form: DnsProviderForm) -> CmdResult<Done<()>> {
+    // An empty secret keeps the stored one, if the provider stays the same kind.
+    let stored = state.session(|s| {
+        s.snapshot
+            .dns
+            .as_ref()
+            .and_then(|d| d.provider.as_ref())
+            .map(|p| p.config.kind())
+    })?;
+    let config = form.config(stored == Some(form.kind.name()))?;
+    let label = config.label();
+    let (_, error) = state
+        .remote(|c| async move { c.set_dns_provider(&config).await })
+        .await?;
+    Ok(state.done((), format!("DNS provider {label} saved"), error))
+}
+
+#[tauri::command]
+async fn delete_dns_provider(state: State<'_, App>) -> CmdResult<Done<()>> {
+    let ((), error) = state
+        .remote(|c| async move { c.delete_dns_provider().await })
+        .await?;
+    Ok(state.done((), "DNS provider removed".to_string(), error))
 }
 
 /// Rent a new server through the vpn-server, which adds it as a node once it is set up.
@@ -1289,10 +1403,16 @@ pub fn run() {
             create_cloud_server,
             delete_cloud_server,
             set_firewall,
+            save_dns_provider,
+            delete_dns_provider,
             save_node,
+            set_node_dns,
+            delete_node_dns,
             forget_host_key,
             check_node,
             delete_node,
+            uninstall_protocol,
+            forget_protocol,
             check_install,
             install,
             check_connector,

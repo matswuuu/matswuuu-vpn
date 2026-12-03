@@ -31,6 +31,35 @@ export interface SessionView {
   cloud: CloudView | null;
   /** Installed connectors, for the network map; empty for non-admins. */
   connectors: ConnectorItem[];
+  /** DNS records; admins of servers that make them only. */
+  dns: DnsView | null;
+}
+
+export interface DnsView {
+  /** The server's DNS provider (one at most); null until one is added. */
+  provider: DnsProviderItem | null;
+}
+
+export interface DnsProviderItem {
+  /** `Cloudflare`, `Namecheap`. */
+  label: string;
+  subtitle: string;
+  /** Nodes and servers with a record there: while any do, it can't go or change its kind. */
+  records: number;
+  /** The editor's fields; secrets are never sent back, so they are empty. */
+  form: DnsProviderForm;
+}
+
+/** A node's or cloud server's A record. */
+export interface DnsItem {
+  name: string;
+  /** The address it points at, once made. */
+  ip: string | null;
+  ttl: number;
+  /** Why making it failed. */
+  error: string | null;
+  /** `→ 203.0.113.10 · TTL 300`. */
+  subtitle: string;
 }
 
 /** A protocol on a node: one end of a connector. */
@@ -103,6 +132,8 @@ export interface CloudServerItem {
   sshSources: string;
   /** The provider has a firewall of its own in front of the server. */
   networkRules: boolean;
+  /** Its DNS record, until it is a node (then the node has it). */
+  dns: DnsItem | null;
 }
 
 export interface NodeItem {
@@ -116,11 +147,17 @@ export interface NodeItem {
   users: number;
   /** The cloud server it is, if it was rented from a provider. */
   cloud: string | null;
+  /** Its DNS record; admins only. */
+  dns: DnsItem | null;
 }
 
 export interface ProtocolItem {
   id: string;
   label: string;
+  /** The config file, when it isn't the backend's default. */
+  configPath: string | null;
+  /** How many VPN users the vpn-server knows on it. */
+  users: number;
   xray: boolean;
   amneziawg: boolean;
 }
@@ -317,6 +354,35 @@ export interface CloudServerForm {
   sshSources: string;
   /** Rules besides SSH, one per line: `tcp 443`, `udp 51820-51830 from 203.0.113.0/24 # wg`. */
   firewall: string;
+  /** Register a DNS name for the server. */
+  dns: boolean;
+  dnsName: string;
+}
+
+export type DnsKind = "cloudflare" | "namecheap";
+
+/** The server's DNS provider: one form for every kind. */
+export interface DnsProviderForm {
+  kind: DnsKind;
+  /** Cloudflare; empty keeps the stored one when editing. */
+  apiToken: string;
+  zoneId: string;
+  /** Namecheap. */
+  apiUser: string;
+  /** Empty keeps the stored one when editing. */
+  apiKey: string;
+  username: string;
+  clientIp: string;
+  sandbox: boolean;
+}
+
+/** A node's A record. */
+export interface DnsRecordForm {
+  name: string;
+  /** Empty: the node's address. */
+  ip: string;
+  /** Empty: the default. */
+  ttl: string;
 }
 
 export interface FirewallForm {
@@ -353,6 +419,11 @@ export interface NodeForm {
   password: string;
   sudo: boolean;
   publicHost: string;
+  /** Register a DNS name for a new node. */
+  dns: boolean;
+  dnsName: string;
+  /** The address the record points at; empty for the node's. */
+  dnsIp: string;
 }
 
 export interface InstallForm {
@@ -420,11 +491,20 @@ export const api = {
   /** Delete a cloud server at its provider, or with `forget` only forget it. */
   deleteCloudServer: (id: string, forget: boolean) => invoke<Done<null>>("delete_cloud_server", { id, forget }),
   setFirewall: (id: string, form: FirewallForm) => invoke<Done<null>>("set_firewall", { id, form }),
+  saveDnsProvider: (form: DnsProviderForm) => invoke<Done<null>>("save_dns_provider", { form }),
+  deleteDnsProvider: () => invoke<Done<null>>("delete_dns_provider"),
 
   saveNode: (id: string | null, form: NodeForm) => invoke<Done<string>>("save_node", { id, form }),
   forgetHostKey: (id: string) => invoke<Done<null>>("forget_host_key", { id }),
+  /** Point a node's DNS record at it; a new name replaces the old record. */
+  setNodeDns: (id: string, form: DnsRecordForm) => invoke<Done<null>>("set_node_dns", { id, form }),
+  deleteNodeDns: (id: string) => invoke<Done<null>>("delete_node_dns", { id }),
   checkNode: (id: string) => invoke<Done<null>>("check_node", { id }),
   deleteNode: (id: string) => invoke<Done<null>>("delete_node", { id }),
+  /** Remove a protocol from its node; the value is what the node reports having done. */
+  uninstallProtocol: (node: string, protocol: string) =>
+    invoke<Done<string>>("uninstall_protocol", { node, protocol }),
+  forgetProtocol: (node: string, protocol: string) => invoke<Done<null>>("forget_protocol", { node, protocol }),
   checkInstall: (form: InstallForm) => invoke<string>("check_install", { form }),
   install: (node: string, form: InstallForm) => invoke<Done<null>>("install", { node, form }),
   checkConnector: (form: ConnectorForm) => invoke<null>("check_connector", { form }),

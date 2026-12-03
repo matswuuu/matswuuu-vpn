@@ -16,6 +16,7 @@
 //! | `POST`   | `/nodes/{id}/protocols` ([`InstallSpec`])   | admin                   |
 //! | `DELETE` | `/nodes/{id}/protocols/{pid}`               | admin                   |
 //! | `POST`   | `/nodes/{id}/protocols/{pid}/remove-user` ([`RemoveByName`]) | admin  |
+//! | `POST`   | `/nodes/{id}/protocols/{pid}/uninstall` → [`ProtocolUninstalled`] | admin |
 //! | `GET`    | `/users?node=&account=`                     | anyone (own users only) |
 //! | `POST`   | `/users` ([`NewProtocolUser`])              | admin, or for oneself   |
 //! | `DELETE` | `/users/{id}`                               | admin, or its owner     |
@@ -39,12 +40,13 @@
 //! | `DELETE` | `/cloud/servers/{id}?forget=`               | admin                   |
 //! | `GET`    | `/cloud/servers/{id}/firewall`              | admin                   |
 //! | `PUT`    | `/cloud/servers/{id}/firewall` ([`FirewallSpec`]) | admin               |
-//! | `PUT`    | `/cloud/servers/{id}/dns` ([`DnsRecordSpec`]) | admin                   |
-//! | `DELETE` | `/cloud/servers/{id}/dns`                   | admin                   |
-//! | `GET`    | `/dns/providers`                            | admin                   |
-//! | `POST`   | `/dns/providers` ([`DnsProviderSpec`])      | admin                   |
-//! | `PUT`    | `/dns/providers/{id}` ([`DnsProviderSpec`]) | admin                   |
-//! | `DELETE` | `/dns/providers/{id}`                       | admin                   |
+//! | `PUT`    | `/cloud/servers/{id}/dns` ([`DnsRecordSpec`]) | admin (until it is a node) |
+//! | `DELETE` | `/cloud/servers/{id}/dns`                   | admin (until it is a node) |
+//! | `PUT`    | `/nodes/{id}/dns` ([`DnsRecordSpec`])       | admin                   |
+//! | `DELETE` | `/nodes/{id}/dns`                           | admin                   |
+//! | `GET`    | `/dns/provider` → `Option<`[`DnsProvider`]`>` | admin                 |
+//! | `PUT`    | `/dns/provider` ([`DnsConfig`])             | admin                   |
+//! | `DELETE` | `/dns/provider`                             | admin                   |
 
 use std::net::IpAddr;
 
@@ -184,10 +186,16 @@ pub struct NodeSpec {
     /// Run commands with `sudo -n`.
     #[serde(default)]
     pub sudo: bool,
-    /// Address put into client links; defaults to `host`. Required for a local node unless
-    /// every protocol user sets an address.
+    /// Address put into client links; defaults to the node's DNS name once its record is
+    /// made, then to `host`. Required for a local node without a DNS record unless every
+    /// protocol user sets an address.
     #[serde(default)]
     pub public_host: Option<String>,
+    /// An A record to point at the node, made right after it is added. `POST` only: change
+    /// it with `PUT /nodes/{id}/dns`. If the DNS provider refuses, the node is added anyway
+    /// and its record keeps the `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsRecordSpec>,
 }
 
 pub fn default_ssh_port() -> u16 {
@@ -221,6 +229,9 @@ pub struct Node {
     /// Admins only.
     #[serde(default)]
     pub connection: Option<NodeConnection>,
+    /// Its DNS A record; admins only. Deleted when the node is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsRecord>,
 }
 
 /// A backend installed on a node through this server.
@@ -280,6 +291,18 @@ pub struct CheckResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveByName {
     pub name: String,
+}
+
+/// What uninstalling a protocol did. The protocol is forgotten with its users and connectors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolUninstalled {
+    /// What the node reports having done, one line per step.
+    pub report: String,
+    /// Connectors whose other end, on another protocol, still has what the connector added to
+    /// it (an outbound to this protocol, or an inbound for it), one line each. Reinstalling that
+    /// protocol removes it.
+    #[serde(default)]
+    pub leftovers: Vec<String>,
 }
 
 /// A VPN user on one protocol of a node. Owned by an account, it is one of that account's
@@ -662,7 +685,8 @@ pub struct CloudServerSpec {
     /// user's key (the one returned) to manage the node.
     #[serde(default = "yes")]
     pub add_node: bool,
-    /// An A record to point at the server once it has its address.
+    /// An A record to point at the server once it has its address (its `ip` must be left
+    /// out). It moves to the node when the server becomes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<DnsRecordSpec>,
 }
@@ -719,7 +743,8 @@ pub struct CloudServer {
     pub verified: bool,
     /// Unix time it was created.
     pub created: u64,
-    /// Its DNS A record. Deleted with the server, and when its node is removed.
+    /// Its DNS A record, until it becomes a node: then the record is the node's
+    /// ([`Node::dns`]). Deleted with the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<DnsRecord>,
 }
@@ -794,10 +819,10 @@ pub struct Firewall {
     pub applied: Vec<String>,
 }
 
-// ---- DNS providers and the records that point at cloud servers ---------------------------------
+// ---- The DNS provider and the records that point at nodes and cloud servers ------------------
 
-/// An account at a DNS provider, where A records for cloud servers are made. Tagged by
-/// `kind`.
+/// The account at a DNS provider where A records for nodes and cloud servers are made; a
+/// server has at most one. Tagged by `kind`. `PUT /dns/provider` takes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum DnsConfig {
@@ -810,6 +835,14 @@ impl DnsConfig {
         match self {
             Self::Cloudflare(_) => "cloudflare",
             Self::Namecheap(_) => "namecheap",
+        }
+    }
+
+    /// What the provider is called: `Cloudflare`, `Namecheap`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Cloudflare(_) => "Cloudflare",
+            Self::Namecheap(_) => "Namecheap",
         }
     }
 
@@ -871,51 +904,46 @@ pub struct NamecheapConfig {
     pub sandbox: bool,
 }
 
-/// Add a DNS provider account, or change one. On `PUT`, secrets left empty keep the stored
-/// ones.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DnsProviderSpec {
-    pub name: String,
-    pub config: DnsConfig,
-}
-
+/// The server's DNS provider, as `GET /dns/provider` shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsProvider {
-    pub id: String,
-    pub name: String,
-    /// Without secrets.
+    /// Without secrets. On `PUT`, secrets left empty keep the stored ones (same kind only).
     pub config: DnsConfig,
+    /// How many nodes and cloud servers have a record there. While any do, the provider
+    /// can't be removed or switched to another kind.
+    pub records: usize,
 }
 
-/// Point an A record at a cloud server. A record of the same name that is there already
-/// is replaced.
+/// Point an A record at a node or cloud server, at the server's DNS provider. A record of
+/// the same name that is there already is replaced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsRecordSpec {
-    /// [`DnsProvider::id`].
-    pub provider: String,
     /// Fully qualified name, e.g. `vpn.example.com`.
     pub name: String,
     /// Seconds; defaults to [`DEFAULT_DNS_TTL`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<u32>,
+    /// IPv4 address it points at. For a node it defaults to the node's address: its public
+    /// address or host if that is an IPv4 address, else what that name resolves to. Cloud
+    /// servers always use their own address, so it must be left out for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
 }
 
 pub const DEFAULT_DNS_TTL: u32 = 300;
 /// TTLs every provider takes.
 pub const DNS_TTL_RANGE: std::ops::RangeInclusive<u32> = 60..=86400;
 
-/// A cloud server's A record.
+/// A node's or cloud server's A record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsRecord {
-    /// [`DnsProvider::id`].
-    pub provider: String,
     pub name: String,
     pub ttl: u32,
     /// The address it points at; `None` until it is made (the server has no address yet,
     /// or making it failed: see `error`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
-    /// Why making it failed last time. `PUT /cloud/servers/{id}/dns` tries again.
+    /// Why making it failed last time. Setting the record again tries again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

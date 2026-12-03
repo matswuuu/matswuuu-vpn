@@ -13,6 +13,8 @@ import type {
   CloudView,
   ConnectorItem,
   ConnectorKind,
+  DnsItem,
+  DnsView,
   Done,
   InitData,
   NodeItem,
@@ -39,8 +41,8 @@ const nodes: NodeItem[] = [
     summary: "Xray · 2 inbounds",
     local: false,
     protocols: [
-      { id: "vless-reality", label: "VLESS Reality", xray: true, amneziawg: false },
-      { id: "vless-ws", label: "VLESS WS", xray: true, amneziawg: false },
+      { id: "vless-reality", label: "VLESS Reality", configPath: null, users: 2, xray: true, amneziawg: false },
+      { id: "vless-ws", label: "VLESS WS", configPath: "/usr/local/etc/xray/ws.json", users: 0, xray: true, amneziawg: false },
     ],
     connection: {
       host: "fra.example.com",
@@ -53,6 +55,7 @@ const nodes: NodeItem[] = [
     },
     users: 2,
     cloud: "c1",
+    dns: dnsItem("fra.vpn.example.com", "198.51.100.9"),
   },
   {
     id: "n2",
@@ -60,7 +63,7 @@ const nodes: NodeItem[] = [
     subtitle: "deploy@ams.example.com:2222",
     summary: "AmneziaWG",
     local: false,
-    protocols: [{ id: "awg", label: "AmneziaWG", xray: false, amneziawg: true }],
+    protocols: [{ id: "awg", label: "AmneziaWG", configPath: null, users: 1, xray: false, amneziawg: true }],
     connection: {
       host: "ams.example.com",
       port: 2222,
@@ -72,6 +75,11 @@ const nodes: NodeItem[] = [
     },
     users: 1,
     cloud: null,
+    dns: {
+      ...dnsItem("ams.vpn.example.com", null),
+      error: "no zone of this Cloudflare account holds ams.vpn.example.com",
+      subtitle: "failed: no zone of this Cloudflare account holds ams.vpn.example.com · TTL 300",
+    },
   },
   {
     id: "n3",
@@ -79,12 +87,34 @@ const nodes: NodeItem[] = [
     subtitle: "local",
     summary: "sing-box · 1 inbound",
     local: true,
-    protocols: [{ id: "hy2", label: "Hysteria2", xray: false, amneziawg: false }],
+    protocols: [{ id: "hy2", label: "Hysteria2", configPath: null, users: 0, xray: false, amneziawg: false }],
     connection: null,
     users: 0,
     cloud: null,
+    dns: null,
   },
 ];
+
+function dnsItem(name: string, ip: string | null, ttl = 300): DnsItem {
+  return { name, ip, ttl, error: null, subtitle: `${ip ? `→ ${ip}` : "made once the server has its address"} · TTL ${ttl}` };
+}
+
+const dns: DnsView = {
+  provider: {
+    label: "Cloudflare",
+    subtitle: "Cloudflare · zones found by name · 2 record(s)",
+    records: 2,
+    form: { kind: "cloudflare", apiToken: "", zoneId: "", apiUser: "", apiKey: "", username: "", clientIp: "", sandbox: false },
+  },
+};
+const dnsRecords = () => nodes.filter((n) => n.dns).length + cloud.servers.filter((s) => s.dns).length;
+function updateDnsProvider() {
+  const p = dns.provider;
+  if (p) {
+    p.records = dnsRecords();
+    p.subtitle = p.subtitle.replace(/\d+ record\(s\)$/, `${p.records} record(s)`);
+  }
+}
 
 const sizes = [
   { size: "minimal" as const, label: "Minimal: VM.Standard.E2.1.Micro (1 OCPU, 1 GB)" },
@@ -109,6 +139,7 @@ function cloudServer(id: string, name: string, node: string | null, status: stri
     firewall: "tcp 443 # xray",
     sshSources: "",
     networkRules: true,
+    dns: null,
   };
 }
 
@@ -216,11 +247,15 @@ function login(remoteId: string) {
     users: me.admin ? users : users.filter((u) => u.account === me.id),
     cloud: me.admin ? cloud : null,
     connectors: me.admin ? connectors : [],
+    dns: me.admin ? dns : null,
   };
 }
 if (params.get("state") === "in") login("r1");
 
-const view = (): AppView => structuredClone({ remotes, session });
+const view = (): AppView => {
+  updateDnsProvider();
+  return structuredClone({ remotes, session });
+};
 const done = <T>(value: T, info: string | null = null): Done<T> => ({ view: view(), value, info, error: null });
 const failed = (message: string) => ({ kind: "failed", message });
 
@@ -344,9 +379,10 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "refresh":
       if (++refreshes >= 2)
         for (const s of cloud.servers.filter((s) => s.busy && !s.deleting)) {
-          const n = { id: id(), name: s.name, subtitle: "vpnadmin@198.51.100.9:40022 · key · sudo", summary: "nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: s.id };
+          const record = s.dns && { ...s.dns, ip: "198.51.100.9", subtitle: `→ 198.51.100.9 · TTL ${s.dns.ttl}` };
+          const n = { id: id(), name: s.name, subtitle: "vpnadmin@198.51.100.9:40022 · key · sudo", summary: "nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: s.id, dns: record };
           nodes.push(n);
-          Object.assign(s, { status: "Ready", busy: false, node: n.id, subtitle: "oci · minimal · vpnadmin@198.51.100.9:40022" });
+          Object.assign(s, { status: "Ready", busy: false, node: n.id, subtitle: "oci · minimal · vpnadmin@198.51.100.9:40022", dns: null });
         }
       cloud.servers = cloud.servers.filter((s) => !s.deleting);
       return view();
@@ -362,7 +398,10 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       cloud.providers = cloud.providers.filter((p) => p.id !== a.id);
       return done(null);
     case "create_cloud_server":
-      cloud.servers.push(cloudServer(id(), a.form.name || "edge", null, "Starting"));
+      cloud.servers.push({
+        ...cloudServer(id(), a.form.name || "edge", null, "Starting"),
+        dns: a.form.dns ? dnsItem(String(a.form.dnsName).toLowerCase(), null) : null,
+      });
       refreshes = 0;
       return done(sshKey(a.form.name || "edge"), "Starting");
     case "delete_cloud_server": {
@@ -381,7 +420,10 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "save_node": {
       const f = a.form;
       let n = nodes.find((n) => n.id === a.id);
-      if (!n) nodes.push((n = { id: id(), name: "", subtitle: "", summary: "Nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: null }));
+      if (!n) {
+        nodes.push((n = { id: id(), name: "", subtitle: "", summary: "Nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: null, dns: null }));
+        if (f.dns) n.dns = dnsItem(String(f.dnsName).toLowerCase(), f.dnsIp || (f.local ? null : f.host) || "198.51.100.20");
+      }
       n.name = f.name;
       n.local = f.local;
       n.subtitle = f.local ? "local" : `${f.user}@${f.host}:${f.port || 22}`;
@@ -390,6 +432,27 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
         : { host: f.host, port: Number(f.port) || 22, user: f.user, password: f.auth === "password", sudo: f.sudo, publicHost: f.publicHost || null, hostKey: null };
       return done(n.id, "Saved");
     }
+    case "set_node_dns": {
+      const n = nodes.find((n) => n.id === a.id)!;
+      if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(String(a.form.name).trim())) throw failed(`${JSON.stringify(a.form.name)} is not a fully qualified host name (like vpn.example.com)`);
+      n.dns = dnsItem(String(a.form.name).trim().toLowerCase(), a.form.ip || n.dns?.ip || n.connection?.host || "198.51.100.20", Number(a.form.ttl) || 300);
+      return done(null, `${n.dns.name} points at ${n.name}`);
+    }
+    case "delete_node_dns":
+      nodes.find((n) => n.id === a.id)!.dns = null;
+      return done(null, "DNS record deleted");
+    case "save_dns_provider": {
+      const f = a.form;
+      const label = f.kind === "cloudflare" ? "Cloudflare" : "Namecheap";
+      if (dns.provider && dns.provider.form.kind !== f.kind && dnsRecords() > 0)
+        throw failed(`records were made at ${dns.provider.label}: remove them from their nodes and servers before switching to ${label}`);
+      const detail = f.kind === "cloudflare" ? (f.zoneId ? `zone ${f.zoneId}` : "zones found by name") : `${f.username || f.apiUser} · calls from ${f.clientIp}`;
+      dns.provider = { label, subtitle: `${label} · ${detail} · 0 record(s)`, records: 0, form: { ...f, apiToken: "", apiKey: "" } };
+      return done(null, `DNS provider ${label} saved`);
+    }
+    case "delete_dns_provider":
+      dns.provider = null;
+      return done(null, "DNS provider removed");
     case "forget_host_key":
       nodes.find((n) => n.id === a.id)!.connection!.hostKey = null;
       return done(null);
@@ -401,6 +464,19 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       for (let i = connectors.length - 1; i >= 0; i--)
         if (connectors[i]!.a.node === a.id || connectors[i]!.b.node === a.id) connectors.splice(i, 1);
       return done(null);
+    case "uninstall_protocol":
+    case "forget_protocol": {
+      const n = nodes.find((n) => n.id === a.node)!;
+      n.protocols.splice(n.protocols.findIndex((p) => p.id === a.protocol), 1);
+      for (let i = connectors.length - 1; i >= 0; i--) {
+        const c = connectors[i]!;
+        if ((c.a.node === a.node && c.a.protocol === a.protocol) || (c.b.node === a.node && c.b.protocol === a.protocol))
+          connectors.splice(i, 1);
+      }
+      if (cmd === "forget_protocol") return done(null, "Forgotten");
+      await progress("Stopping the service…", "Deleting the config…");
+      return done("stopped and disabled xray\ndeleted /usr/local/etc/xray/config.json\nremoved xray: nothing else on this machine used it", "Uninstalled");
+    }
     case "check_install":
       return `Will install ${a.form.backend} as ${a.form.instance || "default"}`;
     case "install":
@@ -458,6 +534,8 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       const t: TunnelStatus = { state: "connecting", user: u.id, label: u.label, step: "Starting the core…" };
       void (async () => {
         await sleep(1500);
+        await setTunnel({ state: "connecting", user: u.id, label: u.label, step: "Checking that traffic goes through…" });
+        await sleep(1000);
         await setTunnel({ state: "on", user: u.id, label: u.label, since: Math.floor(Date.now() / 1000), detail: "10.8.0.2 · mock" });
       })();
       tunnel = t;

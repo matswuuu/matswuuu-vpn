@@ -21,8 +21,8 @@ use vpn_api::{AddUserRequest, ConnectorSettings, ConnectorSide, Link, Protocol};
 use crate::api::{
     codes, valid_user_name, Account, AccountSpec, CheckResult, ConnectorResult, ConnectorSpec,
     ErrorBody, HostKey, InstallSpec, InstalledConnector, Me, NewAccount, NewKey, NewProtocolUser,
-    Node, NodeKind, NodeProtocol, NodeSpec, ProtocolUser, RemoveByName, ServerInfo, API_PREFIX,
-    SUBSCRIPTION_PREFIX, USER_NAME_CHARS,
+    Node, NodeKind, NodeProtocol, NodeSpec, ProtocolUninstalled, ProtocolUser, RemoveByName,
+    ServerInfo, API_PREFIX, SUBSCRIPTION_PREFIX, USER_NAME_CHARS,
 };
 use crate::cloud::{self, Providers, RealProviders, Timings};
 use crate::nodes::{self, Connector, NodeConn, NodeError};
@@ -424,6 +424,10 @@ pub fn router(server: Shared) -> Router {
         .route("/nodes/{id}/protocols", post(install))
         .route("/nodes/{id}/protocols/{pid}", delete(delete_protocol))
         .route(
+            "/nodes/{id}/protocols/{pid}/uninstall",
+            post(uninstall_protocol),
+        )
+        .route(
             "/nodes/{id}/protocols/{pid}/remove-user",
             post(remove_by_name),
         )
@@ -568,13 +572,16 @@ fn apply_node_spec(node: &mut NodeRecord, spec: NodeSpec) {
     }
 }
 
+/// Add a node, and make the DNS record it asks for. The node is added even if the DNS
+/// provider refuses the record: the record then keeps the error.
 async fn create_node(
     AxState(s): AxState<Shared>,
     caller: Caller,
-    Json(spec): Json<NodeSpec>,
+    Json(mut spec): Json<NodeSpec>,
 ) -> ApiResult<(StatusCode, Json<Node>)> {
     caller.admin()?;
     check_node_spec(&spec, None)?;
+    let dns = spec.dns.take();
     let mut node = NodeRecord {
         id: secrets::new_id(),
         name: String::new(),
@@ -587,14 +594,31 @@ async fn create_node(
         public_host: None,
         host_key: None,
         protocols: Vec::new(),
+        dns: None,
+        dns_data: serde_json::Value::Null,
     };
     apply_node_spec(&mut node, spec);
-    let view = node.view(true);
+    let ip = match &dns {
+        Some(spec) => {
+            let (record, ip) = cloud::dns::routes::plan_node_record(&s, &node, spec).await?;
+            node.dns = Some(record);
+            Some(ip)
+        }
+        None => None,
+    };
+    let id = node.id.clone();
     s.mutate(|st| {
         st.nodes.push(node);
         Ok(())
     })
     .await?;
+    if let Some(ip) = ip {
+        cloud::dns::routes::make_node_record(&s, &id, ip).await;
+    }
+    let view = s
+        .read(|st| st.node(&id).map(|n| n.view(true)))
+        .await?
+        .or_404("node")?;
     Ok((StatusCode::CREATED, Json(view)))
 }
 
@@ -605,6 +629,11 @@ async fn update_node(
     Json(spec): Json<NodeSpec>,
 ) -> ApiResult<Json<Node>> {
     caller.admin()?;
+    if spec.dns.is_some() {
+        return Err(ApiErr::bad_request(format!(
+            "a node's DNS record changes with PUT /nodes/{id}/dns"
+        )));
+    }
     let view = s
         .mutate(|st| {
             let node = st.node_mut(&id).or_404("node")?;
@@ -616,8 +645,8 @@ async fn update_node(
     Ok(Json(view))
 }
 
-/// Forget the node, its protocols and protocol users. Nothing changes on the node; if it is
-/// a cloud server, the server's DNS record is deleted (in the background).
+/// Forget the node, its protocols and protocol users. Nothing changes on the node; its DNS
+/// record is deleted (in the background).
 async fn delete_node(
     AxState(s): AxState<Shared>,
     caller: Caller,
@@ -761,6 +790,35 @@ async fn delete_protocol(
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Uninstall a protocol from its node (see [`vpn_api::VpnManager::uninstall`]), then forget it
+/// with its users and connectors. Nothing is forgotten if the node fails.
+async fn uninstall_protocol(
+    AxState(s): AxState<Shared>,
+    caller: Caller,
+    Path((id, pid)): Path<(String, String)>,
+) -> ApiResult<Json<ProtocolUninstalled>> {
+    caller.admin()?;
+    let (_guard, node) = s.locked_node(&id).await?;
+    let protocol = protocol_of(&node, &pid)?;
+    let report = s
+        .on_node(&node, async |conn| {
+            nodes::uninstall(conn, &node, &protocol).await
+        })
+        .await?;
+    let leftovers = s
+        .mutate(|st| {
+            let leftovers = st.connector_leftovers(&id, &pid);
+            if let Some(node) = st.node_mut(&id) {
+                node.protocols.retain(|p| p.id != pid);
+            }
+            st.users.retain(|u| !(u.node == id && u.protocol == pid));
+            st.forget_connectors_on(&id, Some(&pid));
+            Ok(leftovers)
+        })
+        .await?;
+    Ok(Json(ProtocolUninstalled { report, leftovers }))
 }
 
 /// Remove a user by name, also one this server didn't add.

@@ -4,11 +4,12 @@
 use serde::Serialize;
 use vpn_api::{AddUserResponse, ClientConfig, Protocol};
 use vpn_server::api::{
-    Account, CloudServer, CloudServerStatus, ConnectorEndSpec, ConnectorType, InstalledConnector,
-    Node, NodeKind, NodeProtocol, ProtocolUser, Provider, ProviderConfig, ServerSize, SizeInfo,
+    Account, CloudServer, CloudServerStatus, ConnectorEndSpec, ConnectorType, DnsConfig, DnsRecord,
+    InstalledConnector, Node, NodeKind, NodeProtocol, ProtocolUser, Provider, ProviderConfig,
+    ServerSize, SizeInfo,
 };
 
-use crate::cloud::format_rules;
+use crate::cloud::{format_rules, DnsProviderForm};
 use crate::qr;
 use crate::remote::{ServerUrl, Snapshot};
 use crate::store::{RemoteServer, Store};
@@ -72,7 +73,7 @@ impl Session {
                             .iter()
                             .find(|s| s.node.as_deref() == Some(n.id.as_str()))
                     });
-                    node_item(n, users_of(&|u| u.node == n.id), cloud)
+                    node_item(n, &snap.users, cloud)
                 })
                 .collect(),
             cloud: snap.cloud.as_ref().map(|c| CloudView {
@@ -120,6 +121,12 @@ impl Session {
                 .iter()
                 .map(|c| self.connector_item(c))
                 .collect(),
+            dns: snap.dns.as_ref().map(|d| DnsView {
+                provider: d
+                    .provider
+                    .as_ref()
+                    .map(|p| dns_provider_item(&p.config, p.records)),
+            }),
         }
     }
 
@@ -284,6 +291,42 @@ fn provider_item(p: &Provider, servers: usize) -> ProviderItem {
     }
 }
 
+fn dns_provider_item(config: &DnsConfig, records: usize) -> DnsProviderItem {
+    let detail = match config {
+        DnsConfig::Cloudflare(c) => c.zone_id.as_ref().map_or_else(
+            || "zones found by name".to_string(),
+            |z| format!("zone {z}"),
+        ),
+        DnsConfig::Namecheap(c) => format!(
+            "{}{} · calls from {}",
+            c.username.as_deref().unwrap_or(&c.api_user),
+            if c.sandbox { " (sandbox)" } else { "" },
+            c.client_ip
+        ),
+    };
+    DnsProviderItem {
+        label: config.label().into(),
+        subtitle: format!("{} · {detail} · {records} record(s)", config.label()),
+        records,
+        form: DnsProviderForm::of(config),
+    }
+}
+
+fn dns_item(d: &DnsRecord) -> DnsItem {
+    let status = match (&d.ip, &d.error) {
+        (_, Some(e)) => format!("failed: {e}"),
+        (Some(ip), None) => format!("→ {ip}"),
+        (None, None) => "made once the server has its address".into(),
+    };
+    DnsItem {
+        name: d.name.clone(),
+        ip: d.ip.clone(),
+        ttl: d.ttl,
+        error: d.error.clone(),
+        subtitle: format!("{status} · TTL {}", d.ttl),
+    }
+}
+
 fn status_label(status: CloudServerStatus) -> &'static str {
     match status {
         CloudServerStatus::Provisioning => "Starting",
@@ -299,6 +342,9 @@ fn cloud_server_item(s: &CloudServer, provider: Option<&Provider>, local: bool) 
     parts.push(size_name(s.size).to_lowercase());
     if let Some(ip) = &s.public_ip {
         parts.push(format!("{}@{}", s.user, vpn_api::endpoint(ip, s.ssh_port)));
+    }
+    if let Some(d) = &s.dns {
+        parts.push(d.name.clone());
     }
     if let Some(m) = &s.message {
         parts.push(m.clone());
@@ -327,10 +373,18 @@ fn cloud_server_item(s: &CloudServer, provider: Option<&Provider>, local: bool) 
         firewall: format_rules(&s.firewall),
         ssh_sources: s.ssh_sources.join(", "),
         network_rules: provider.is_some_and(|p| p.network_rules),
+        dns: s.dns.as_ref().map(dns_item),
     }
 }
 
-fn node_item(n: &Node, users: usize, cloud: Option<&CloudServer>) -> NodeItem {
+fn node_item(n: &Node, all_users: &[ProtocolUser], cloud: Option<&CloudServer>) -> NodeItem {
+    let users_on = |protocol: Option<&str>| {
+        all_users
+            .iter()
+            .filter(|u| u.node == n.id && protocol.is_none_or(|p| u.protocol == p))
+            .count()
+    };
+    let users = users_on(None);
     let summary = protocols_summary(n);
     let local = n
         .connection
@@ -361,6 +415,8 @@ fn node_item(n: &Node, users: usize, cloud: Option<&CloudServer>) -> NodeItem {
             .map(|p| ProtocolItem {
                 id: p.id.clone(),
                 label: p.label(),
+                config_path: p.config_path.clone(),
+                users: users_on(Some(&p.id)),
                 xray: p.protocol == Protocol::Xray,
                 amneziawg: p.protocol == Protocol::AmneziaWg,
             })
@@ -374,6 +430,7 @@ fn node_item(n: &Node, users: usize, cloud: Option<&CloudServer>) -> NodeItem {
             public_host: c.public_host.clone(),
             host_key: c.host_key.clone(),
         }),
+        dns: n.dns.as_ref().map(dns_item),
     }
 }
 
@@ -432,6 +489,41 @@ pub struct SessionView {
     pub cloud: Option<CloudView>,
     /// Installed connectors, for the network map; empty for non-admins.
     pub connectors: Vec<ConnectorItem>,
+    /// DNS records; admins of servers that make them only.
+    pub dns: Option<DnsView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsView {
+    /// The server's DNS provider (one at most); `None` until one is added.
+    pub provider: Option<DnsProviderItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsProviderItem {
+    /// `Cloudflare`, `Namecheap`.
+    pub label: String,
+    pub subtitle: String,
+    /// Nodes and servers with a record there.
+    pub records: usize,
+    /// The editor's fields; secrets are never sent back, so they are empty.
+    pub form: DnsProviderForm,
+}
+
+/// A node's or cloud server's A record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsItem {
+    pub name: String,
+    /// The address it points at, once made.
+    pub ip: Option<String>,
+    pub ttl: u32,
+    /// Why making it failed.
+    pub error: Option<String>,
+    /// `→ 203.0.113.10 · TTL 300`.
+    pub subtitle: String,
 }
 
 /// A connector between two protocols: traffic leaving `a` goes on to `b`.
@@ -534,6 +626,8 @@ pub struct CloudServerItem {
     pub ssh_sources: String,
     /// The provider has a firewall of its own in front of the server.
     pub network_rules: bool,
+    /// Its DNS record, until it is a node (then the node has it).
+    pub dns: Option<DnsItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -553,6 +647,8 @@ pub struct NodeItem {
     pub users: usize,
     /// The cloud server it is, if it was rented from a provider.
     pub cloud: Option<String>,
+    /// Its DNS record; admins only.
+    pub dns: Option<DnsItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -561,6 +657,10 @@ pub struct ProtocolItem {
     pub id: String,
     /// `xray`, `xray@relay`, `sing-box`, `amneziawg`.
     pub label: String,
+    /// The config file, when it isn't the backend's default.
+    pub config_path: Option<String>,
+    /// How many VPN users the vpn-server knows on it.
+    pub users: usize,
     pub xray: bool,
     pub amneziawg: bool,
 }
@@ -750,6 +850,12 @@ pub(crate) mod tests {
                 public_host: None,
                 host_key: Some("SHA256:node".into()),
             }),
+            dns: Some(DnsRecord {
+                name: "vpn.example.com".into(),
+                ttl: 300,
+                ip: Some("203.0.113.10".into()),
+                error: None,
+            }),
         };
         let user = ProtocolUser {
             id: "u1".into(),
@@ -783,6 +889,7 @@ pub(crate) mod tests {
             users: vec![user],
             accounts: vec![admin, account("a2", "alice", false, &["n1"])],
             cloud: None,
+            dns: None,
             connectors: vec![InstalledConnector {
                 id: "c1".into(),
                 name: "x-to-sb".into(),
@@ -835,6 +942,10 @@ pub(crate) mod tests {
         let c = node.connection.as_ref().unwrap();
         assert_eq!(c.host_key.as_deref(), Some("SHA256:node"));
         assert!(!c.password);
+        let dns = node.dns.as_ref().unwrap();
+        assert_eq!(dns.name, "vpn.example.com");
+        assert_eq!(dns.subtitle, "→ 203.0.113.10 · TTL 300");
+        assert!(v.dns.is_none());
 
         let c = &v.connectors[0];
         assert_eq!(c.label, "socks5 · x-to-sb");
@@ -930,6 +1041,47 @@ pub(crate) mod tests {
         );
         assert!(starting.busy);
         assert_eq!(starting.status, "Setting up");
+    }
+
+    #[test]
+    fn dns_provider_in_the_view() {
+        use vpn_server::api::{CloudflareConfig, DnsProvider, NamecheapConfig};
+        let mut s = session();
+        s.snapshot.dns = Some(crate::remote::Dns { provider: None });
+        assert_eq!(s.view().dns.unwrap().provider, None);
+        s.snapshot.dns = Some(crate::remote::Dns {
+            provider: Some(DnsProvider {
+                config: DnsConfig::Cloudflare(CloudflareConfig {
+                    api_token: String::new(),
+                    zone_id: None,
+                }),
+                records: 1,
+            }),
+        });
+        let p = s.view().dns.unwrap().provider.unwrap();
+        assert_eq!(p.subtitle, "Cloudflare · zones found by name · 1 record(s)");
+        let nc = dns_provider_item(
+            &DnsConfig::Namecheap(NamecheapConfig {
+                api_user: "me".into(),
+                api_key: String::new(),
+                username: None,
+                client_ip: "203.0.113.1".into(),
+                sandbox: true,
+            }),
+            0,
+        );
+        assert_eq!(
+            nc.subtitle,
+            "Namecheap · me (sandbox) · calls from 203.0.113.1 · 0 record(s)"
+        );
+        assert_eq!(nc.form.client_ip, "203.0.113.1");
+        let failed = dns_item(&DnsRecord {
+            name: "a.example.com".into(),
+            ttl: 60,
+            ip: None,
+            error: Some("no such zone".into()),
+        });
+        assert_eq!(failed.subtitle, "failed: no such zone · TTL 60");
     }
 
     #[test]

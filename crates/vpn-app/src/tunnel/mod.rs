@@ -8,6 +8,7 @@
 //!
 //! The connection belongs to the app, not to the open vpn-server: logging out keeps it.
 
+mod check;
 pub mod config;
 #[cfg(desktop)]
 mod desktop;
@@ -142,6 +143,20 @@ impl Tunnel {
                 let progress = |s: &str| self.set(app, step(s));
                 let on_end = ended(app.clone(), generation);
                 platform::start(app, config, server, &progress, on_end).await
+            }
+            Err(e) => Err(e),
+        };
+        // Up is not connected yet: only once traffic goes through.
+        let result = match result {
+            Ok((handle, detail)) => {
+                self.set(app, step("Checking that traffic goes through…"));
+                match check::traffic(&handle.probe()).await {
+                    Ok(()) => Ok((handle, detail)),
+                    Err(e) => {
+                        handle.stop().await;
+                        Err(e)
+                    }
+                }
             }
             Err(e) => Err(e),
         };

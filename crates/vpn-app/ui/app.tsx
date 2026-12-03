@@ -25,6 +25,7 @@ import { Navigation, Snackbar, Spinner, useLayout, type Destination } from "./m3
 import { AccountEditor } from "./dialogs/AccountEditor";
 import { BusyDialog, ConfirmDialog, TrustDialog, type Confirm } from "./dialogs/common";
 import { NodeEditor } from "./dialogs/NodeEditor";
+import { DnsProviderEditor } from "./dialogs/DnsProviderEditor";
 import { ProviderEditor } from "./dialogs/ProviderEditor";
 import { ResultDialog } from "./dialogs/ResultDialog";
 import { AccountsPage } from "./pages/AccountsPage";
@@ -85,6 +86,7 @@ function Shell({ init }: { init: InitData }) {
     provider: ProviderItem | null;
     onAdded?: (id: string) => void;
   } | null>(null);
+  const [dnsEditor, setDnsEditor] = useState<{ onSaved?: () => void } | null>(null);
   const [tunnel, setTunnel] = useState<TunnelStatus>(init.tunnel);
   const toastTimer = useRef<number | undefined>(undefined);
 
@@ -220,6 +222,7 @@ function Shell({ init }: { init: InitData }) {
       editNode: (node) => setNodeEditor({ node }),
       editAccount: (account) => setAccountEditor({ account }),
       editProvider: (provider, onAdded) => setProviderEditor({ provider, onAdded }),
+      editDnsProvider: (onSaved) => setDnsEditor({ onSaved }),
       tunnel,
       connect,
       disconnect,
@@ -282,6 +285,14 @@ function Shell({ init }: { init: InitData }) {
           onClose={(added) => {
             setProviderEditor(null);
             if (added) providerEditor.onAdded?.(added);
+          }}
+        />
+      )}
+      {dnsEditor && (
+        <DnsProviderEditor
+          onClose={(saved) => {
+            setDnsEditor(null);
+            if (saved) dnsEditor.onSaved?.();
           }}
         />
       )}

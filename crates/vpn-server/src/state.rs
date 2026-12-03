@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use vpn_api::SshAuth;
 
 use crate::api::{
-    self, CloudServer, DnsConfig, InstalledConnector, NodeConnection, NodeKind, NodeProtocol,
-    ProtocolUser, ProviderConfig,
+    self, CloudServer, DnsConfig, DnsRecord, InstalledConnector, NodeConnection, NodeKind,
+    NodeProtocol, ProtocolUser, ProviderConfig,
 };
 use crate::secrets;
 
@@ -82,18 +82,35 @@ pub struct NodeRecord {
     pub host_key: Option<String>,
     #[serde(default)]
     pub protocols: Vec<NodeProtocol>,
+    /// Its A record at the DNS provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsRecord>,
+    /// What the DNS provider needs to find the record again; `null` until it is made.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub dns_data: serde_json::Value,
 }
 
 impl NodeRecord {
-    /// Address put into client links.
+    /// Address put into client links: the public address, else the DNS name (once its
+    /// record is made), else the host.
     pub fn link_host(&self) -> Option<String> {
-        let host = match (trimmed(self.public_host.as_deref()), self.kind) {
+        let dns = self
+            .dns
+            .as_ref()
+            .filter(|d| d.ip.is_some())
+            .map(|d| d.name.as_str());
+        let host = match (trimmed(self.public_host.as_deref()).or(dns), self.kind) {
             (Some(h), _) => h,
             (None, NodeKind::Ssh) => self.host.as_str(),
             (None, NodeKind::Local) => return None,
         };
         let host = vpn_api::bare_host(host);
         (!host.is_empty()).then(|| host.to_string())
+    }
+
+    /// Take its DNS record away, for [`State::dns_cleanup`] if it was made.
+    pub fn take_dns(&mut self) -> Option<DnsCleanup> {
+        DnsCleanup::of(self.dns.take(), std::mem::take(&mut self.dns_data))
     }
 
     pub fn protocol(&self, id: &str) -> Option<&NodeProtocol> {
@@ -116,6 +133,7 @@ impl NodeRecord {
                 public_host: self.public_host.clone(),
                 host_key: self.host_key.clone(),
             }),
+            dns: self.dns.clone().filter(|_| admin),
         }
     }
 }
@@ -149,38 +167,40 @@ pub struct CloudServerRecord {
 impl CloudServerRecord {
     /// Take its DNS record away, for [`State::dns_cleanup`] if it was made.
     pub fn take_dns(&mut self) -> Option<DnsCleanup> {
-        let record = self.server.dns.take()?;
-        let data = std::mem::take(&mut self.dns_data);
-        let ip = record.ip.clone()?;
-        Some(DnsCleanup {
-            id: secrets::new_id(),
-            provider: record.provider,
-            name: record.name,
-            ip,
-            data,
-        })
+        DnsCleanup::of(self.server.dns.take(), std::mem::take(&mut self.dns_data))
     }
 }
 
-/// A DNS provider account, with its credentials.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DnsProviderRecord {
-    pub id: String,
-    pub name: String,
-    pub config: DnsConfig,
-}
-
-/// An A record to delete: its server or node is gone. Kept until the provider deleted it.
+/// An A record to delete at the DNS provider: its server or node is gone, or it was
+/// replaced. Kept until the provider deleted it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsCleanup {
     pub id: String,
-    /// [`DnsProviderRecord::id`].
-    pub provider: String,
     pub name: String,
     /// It is only deleted while it still points here.
     pub ip: String,
     #[serde(default)]
     pub data: serde_json::Value,
+}
+
+impl DnsCleanup {
+    /// `record`, made with `data`, to delete; `None` if it was never made.
+    pub fn of(record: Option<DnsRecord>, data: serde_json::Value) -> Option<Self> {
+        let record = record?;
+        Some(Self {
+            id: secrets::new_id(),
+            ip: record.ip?,
+            name: record.name,
+            data,
+        })
+    }
+}
+
+/// What a DNS record belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsOwner<'a> {
+    Node(&'a str),
+    CloudServer(&'a str),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,8 +215,9 @@ pub struct State {
     pub providers: Vec<ProviderRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cloud_servers: Vec<CloudServerRecord>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dns_providers: Vec<DnsProviderRecord>,
+    /// The DNS provider account, with its credentials: one per server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_provider: Option<DnsConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_cleanup: Vec<DnsCleanup>,
     /// Connectors installed through this server, for the network map.
@@ -291,8 +312,45 @@ impl State {
         self.cloud_servers.iter_mut().find(|v| v.server.id == id)
     }
 
-    pub fn dns_provider(&self, id: &str) -> Option<&DnsProviderRecord> {
-        self.dns_providers.iter().find(|p| p.id == id)
+    /// How many nodes and cloud servers have a DNS record.
+    pub fn dns_records(&self) -> usize {
+        let nodes = self.nodes.iter().filter(|n| n.dns.is_some()).count();
+        let servers = self
+            .cloud_servers
+            .iter()
+            .filter(|v| v.server.dns.is_some())
+            .count();
+        nodes + servers
+    }
+
+    /// What has the DNS record `name`, other than `except`: `node "x"` or `server "y"`.
+    pub fn dns_name_user(&self, name: &str, except: DnsOwner<'_>) -> Option<String> {
+        let node = self.nodes.iter().find(|n| {
+            except != DnsOwner::Node(&n.id) && n.dns.as_ref().is_some_and(|d| d.name == name)
+        });
+        if let Some(n) = node {
+            return Some(format!("node {:?}", n.name));
+        }
+        self.cloud_servers
+            .iter()
+            .find(|v| {
+                except != DnsOwner::CloudServer(&v.server.id)
+                    && v.server.dns.as_ref().is_some_and(|d| d.name == name)
+            })
+            .map(|v| format!("server {:?}", v.server.name))
+    }
+
+    /// Queue `cleanup` for deleting; returns the ids queued.
+    pub fn queue_dns_cleanup(
+        &mut self,
+        cleanup: impl IntoIterator<Item = DnsCleanup>,
+    ) -> Vec<String> {
+        let start = self.dns_cleanup.len();
+        self.dns_cleanup.extend(cleanup);
+        self.dns_cleanup[start..]
+            .iter()
+            .map(|c| c.id.clone())
+            .collect()
     }
 
     /// Forget node `id`, its protocols and protocol users. The cloud server it is stops
@@ -306,8 +364,10 @@ impl State {
                 cleanup.extend(v.take_dns());
             }
         }
-        let ids = cleanup.iter().map(|c| c.id.clone()).collect();
-        self.dns_cleanup.extend(cleanup);
+        if let Some(node) = self.node_mut(id) {
+            cleanup.extend(node.take_dns());
+        }
+        let ids = self.queue_dns_cleanup(cleanup);
         self.nodes.retain(|n| n.id != id);
         self.users.retain(|u| u.node != id);
         self.forget_connectors_on(id, None);
@@ -326,6 +386,38 @@ impl State {
     /// Forget the connectors with an end on `protocol` of `node` (any protocol with `None`).
     pub fn forget_connectors_on(&mut self, node: &str, protocol: Option<&str>) {
         self.connectors.retain(|c| !c.touches(node, protocol));
+    }
+
+    /// What connectors with one end on `protocol` of `node` left on their other end, which
+    /// removing this protocol doesn't undo: an outbound to it (that protocol's traffic then goes
+    /// nowhere) or an inbound for it. One line per connector.
+    pub fn connector_leftovers(&self, node: &str, protocol: &str) -> Vec<String> {
+        let here = |end: &api::ConnectorEndSpec| end.node == node && end.protocol == protocol;
+        let name = |end: &api::ConnectorEndSpec| {
+            let n = self.node(&end.node)?;
+            Some(format!(
+                "{} ({})",
+                n.name,
+                n.protocol(&end.protocol)?.label()
+            ))
+        };
+        self.connectors
+            .iter()
+            .filter_map(|c| match (here(&c.a), here(&c.b)) {
+                (false, true) => Some(format!(
+                    "{}: {} still sends its traffic here, which now goes nowhere; reinstall it",
+                    c.name,
+                    name(&c.a)?
+                )),
+                (true, false) => Some(format!(
+                    "{}: {} keeps its inbound{}; reinstall it to close it",
+                    c.name,
+                    name(&c.b)?,
+                    c.port.map(|p| format!(" on port {p}")).unwrap_or_default()
+                )),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -395,6 +487,8 @@ impl NodeRecord {
             public_host: None,
             host_key: None,
             protocols: vec![],
+            dns: None,
+            dns_data: serde_json::Value::Null,
         }
     }
 }
@@ -508,6 +602,45 @@ mod tests {
     }
 
     #[test]
+    fn connector_leftovers_name_the_other_ends() {
+        let mut state = State::default();
+        let protocol = |id: &str, protocol| NodeProtocol {
+            id: id.into(),
+            protocol,
+            instance: None,
+            config_path: None,
+        };
+        for (id, name) in [("a", "edge"), ("b", "exit")] {
+            state.nodes.push(NodeRecord {
+                id: id.into(),
+                name: name.into(),
+                protocols: vec![
+                    protocol("x", vpn_api::Protocol::Xray),
+                    protocol("s", vpn_api::Protocol::SingBox),
+                ],
+                ..NodeRecord::test_ssh("203.0.113.10")
+            });
+        }
+        state.record_connector(connector("ab", ("a", "x"), ("b", "x")));
+        state.record_connector(connector("bb", ("b", "s"), ("b", "x")));
+        state.record_connector(connector("self", ("b", "x"), ("b", "x")));
+        state.record_connector(connector("other", ("a", "s"), ("b", "s")));
+
+        assert_eq!(
+            state.connector_leftovers("b", "x"),
+            [
+                "ab: edge (xray) still sends its traffic here, which now goes nowhere; reinstall it",
+                "bb: exit (sing-box) still sends its traffic here, which now goes nowhere; reinstall it",
+            ]
+        );
+        assert_eq!(
+            state.connector_leftovers("a", "x"),
+            ["ab: exit (xray) keeps its inbound on port 1080; reinstall it to close it"]
+        );
+        assert!(state.connector_leftovers("a", "nope").is_empty());
+    }
+
+    #[test]
     fn views() {
         let (account, _) = AccountRecord::new("alice", false, vec!["n".into()]);
         let view = account.view(Some("https://vpn.example.com/"));
@@ -532,5 +665,59 @@ mod tests {
             ..node
         };
         assert_eq!(local.link_host(), None);
+    }
+
+    #[test]
+    fn dns_records_name_links_and_go_with_their_node() {
+        let record = |ip: Option<&str>| DnsRecord {
+            name: "vpn.example.com".into(),
+            ttl: 300,
+            ip: ip.map(str::to_string),
+            error: None,
+        };
+        let mut node = NodeRecord {
+            dns: Some(record(None)),
+            ..NodeRecord::test_ssh("203.0.113.10")
+        };
+        // Not made yet: links keep the host.
+        assert_eq!(node.link_host().as_deref(), Some("203.0.113.10"));
+        node.dns = Some(record(Some("203.0.113.10")));
+        node.dns_data = serde_json::json!({ "id": 1 });
+        assert_eq!(node.link_host().as_deref(), Some("vpn.example.com"));
+        assert!(node.view(true).dns.is_some() && node.view(false).dns.is_none());
+        // A public address wins over it.
+        let public = NodeRecord {
+            public_host: Some("edge.example.org".into()),
+            ..node.clone()
+        };
+        assert_eq!(public.link_host().as_deref(), Some("edge.example.org"));
+        // It names a local node too.
+        let local = NodeRecord {
+            kind: NodeKind::Local,
+            ..node.clone()
+        };
+        assert_eq!(local.link_host().as_deref(), Some("vpn.example.com"));
+
+        let mut state = State::default();
+        state.nodes.push(node);
+        assert_eq!(state.dns_records(), 1);
+        assert_eq!(
+            state.dns_name_user("vpn.example.com", DnsOwner::CloudServer("x")),
+            Some("node \"vps\"".into())
+        );
+        assert_eq!(
+            state.dns_name_user("vpn.example.com", DnsOwner::Node("n")),
+            None
+        );
+        let ids = state.remove_node("n");
+        assert_eq!(ids.len(), 1);
+        let queued = &state.dns_cleanup[0];
+        assert_eq!(
+            (queued.name.as_str(), queued.ip.as_str()),
+            ("vpn.example.com", "203.0.113.10")
+        );
+        assert_eq!(queued.data["id"], 1);
+        // A record that was never made has nothing to delete.
+        assert!(DnsCleanup::of(Some(record(None)), serde_json::Value::Null).is_none());
     }
 }

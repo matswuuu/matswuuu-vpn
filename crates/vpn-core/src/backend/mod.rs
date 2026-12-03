@@ -148,6 +148,10 @@ pub trait VpnBackend: Send + Sync {
         options: &Self::ClientOptions,
     ) -> Result<Self::ClientConfig, BackendError>;
     async fn remove_user(&self, user: &str) -> Result<(), BackendError>;
+    /// Stop and disable this instance and delete its config, with its users and connectors.
+    /// The backend's software goes too once no other instance on the server uses it. Returns
+    /// what was done, one line per step. Safe to run again, or on a server without it.
+    async fn uninstall(&self) -> Result<String, BackendError>;
     /// Edit the current server config so this instance plays `side` of `connector`, then apply
     /// it. Applying a connector with the same id again replaces what the earlier one added.
     async fn apply_connector(
@@ -194,6 +198,9 @@ mod tests {
         }
         async fn remove_user(&self, _user: &str) -> Result<(), BackendError> {
             Ok(())
+        }
+        async fn uninstall(&self) -> Result<String, BackendError> {
+            Ok(String::new())
         }
         async fn apply_connector(
             &self,

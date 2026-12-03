@@ -1,4 +1,4 @@
-//! DNS providers: A records that point a name at a cloud server.
+//! DNS providers: A records that point a name at a node or a cloud server.
 //!
 //! A [`DnsProvider`] makes or replaces the A record of a name, and deletes it again. Records
 //! are deleted only while they still point at the address they were made for, so a name

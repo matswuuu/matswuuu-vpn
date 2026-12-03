@@ -216,6 +216,11 @@ pub struct NodeForm {
     pub password: String,
     pub sudo: bool,
     pub public_host: String,
+    /// Register a DNS name for a new node.
+    pub dns: bool,
+    pub dns_name: String,
+    /// The address the record points at; empty for the node's.
+    pub dns_ip: String,
 }
 
 impl NodeForm {
@@ -256,6 +261,9 @@ impl NodeForm {
             auth: (!self.local && !keep_auth).then_some(auth),
             sudo: machine.sudo,
             public_host: opt(&self.public_host),
+            dns: (is_new && self.dns)
+                .then(|| crate::cloud::dns_record(&self.dns_name, &self.dns_ip, ""))
+                .transpose()?,
         })
     }
 }
@@ -549,6 +557,26 @@ mod tests {
         let spec = local.spec(true).unwrap();
         assert_eq!(spec.kind, NodeKind::Local);
         assert_eq!(spec.public_host.as_deref(), Some("vpn.example.com"));
+        assert_eq!(spec.dns, None);
+        // A DNS record goes with a new node only.
+        let named = NodeForm {
+            dns: true,
+            dns_name: "Here.Example.com".into(),
+            dns_ip: "198.51.100.7".into(),
+            ..local
+        };
+        let dns = named.spec(true).unwrap().dns.unwrap();
+        assert_eq!(
+            (dns.name.as_str(), dns.ip.as_deref()),
+            ("here.example.com", Some("198.51.100.7"))
+        );
+        assert_eq!(named.spec(false).unwrap().dns, None);
+        assert!(NodeForm {
+            dns_name: String::new(),
+            ..named
+        }
+        .spec(true)
+        .is_err());
         assert!(NodeForm {
             host: String::new(),
             ..form.clone()

@@ -184,6 +184,18 @@ xray run -config carol.json      # on carol's machine
 Removes `USER` from every inbound and restarts xray. Removing a user that does
 not exist does nothing.
 
+### `xray uninstall`
+
+Stops and disables the instance's unit (`xray`, or `xray@NAME` with
+`--instance`) and deletes its config, with its users and the connectors in it.
+When no other xray unit on the server is running or enabled, xray itself goes
+too, as the official installer's `remove --purge` does: the binary, the units,
+`/usr/local/etc/xray`, the geo data and the logs. It prints what it did and is
+safe to run again. `sing-box uninstall` and `amneziawg uninstall` do the same for
+their backends (see [sing-box](#sing-box) and [AmneziaWG](#amneziawg)).
+Connectors on other instances that point here keep their outbound until those
+instances are installed again.
+
 ### `connector install`
 
 Chains server A to server B: traffic leaving A goes on to B and exits there.
@@ -491,6 +503,10 @@ Examples in `configs/sing-box/` (no certificates or domain needed):
 | `split-ru.json`             | the same split rules for use with connectors: socks5 on `127.0.0.1:1080`, the rest to whichever outbound a connector adds (see [the relay chain](#example-split-tunneling-through-a-relay-chain)) |
 | `socks5-to-vless-reality.json` | no inbounds (add one with a connector), everything out to an xray VLESS + REALITY vision server; fill the outbound from that server's `xray add-user --output json` |
 
+`sing-box uninstall` stops and disables `sing-box`, deletes the config and, unless a
+`sing-box@` unit still runs or is enabled, removes the sing-box package with
+`/etc/sing-box` and `/var/lib/sing-box`.
+
 ### Split tunneling (Russian sites direct, the rest through server B)
 
 `split-ru-socks5.json` goes on server A and `socks5-exit.json` on server B:
@@ -540,6 +556,7 @@ matswuuu-vpn --ssh root@203.0.113.10 amneziawg install --settings configs/amnezi
 matswuuu-vpn --ssh root@203.0.113.10 amneziawg add-user alice --output qr
 matswuuu-vpn --ssh root@203.0.113.10 amneziawg add-user bob --allowed-ips 10.8.0.0/24 > bob.conf
 matswuuu-vpn --ssh root@203.0.113.10 amneziawg remove-user alice
+matswuuu-vpn --ssh root@203.0.113.10 amneziawg --interface awg1 uninstall
 ```
 
 | Flag               | Env                          | Default              |
@@ -568,19 +585,64 @@ and every field is optional, so `{}` works:
 | `mtu`          | awg-quick's choice  | server and client MTU |
 | `dns`          | `1.1.1.1`, `1.0.0.1`| DNS servers put into client configs |
 | `nat`          | `true`              | masquerade client traffic and turn on IPv4 forwarding while the interface is up |
-| `obfuscation`  | kept, or generated  | AmneziaWG parameters, copied into the server and every client config as given |
+| `version`      | unset               | `"1.0"` or `"3.1"`: generate random parameters for that AmneziaWG version |
+| `obfuscation`  | kept, or generated  | AmneziaWG parameters, copied into the server and every client config as given; with `version`, overrides of single generated parameters |
 
-Without `obfuscation`, the first install generates random `Jc`, `Jmin`,
-`Jmax`, `S1`, `S2` and `H1`-`H4` in the ranges Amnezia recommends. Every
-AmneziaWG version understands these. Newer parameters (`S3`/`S4`, `H1`-`H4`
-ranges, `I1`-`I5` signature packets, and the 3.x ones) can be set in
-`obfuscation`, but only clients of a version that knows them can connect.
-String values there may be placeholders, e.g. `"{{RANDOM_BASE64_32}}"` for
-3.x's `HeaderProtectionKey`.
+With neither `version` nor `obfuscation`, the first install generates
+`version` 1.0 parameters, and reinstalls keep whatever the config has. The
+generated values follow the AmneziaWG docs
+([amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go#configuration)):
 
-Reinstalling keeps the peers. When the settings leave out `private_key` or
-`obfuscation`, it also keeps the server key and the parameters, so existing
-client configs keep working.
+| Parameter                | `1.0`                               | `3.1` |
+|--------------------------|-------------------------------------|-------|
+| `Jc` / `Jmin` / `Jmax`   | 4-12 / 8 / 80                       | the same |
+| `S1`-`S4`                | `S1`, `S2` 15-150, `S1 + 56 != S2`  | one value of 15-32 for all four: equal paddings are what the docs advise with random trailers, header protection needs at least 12, and `S4` pads every data packet |
+| `H1`-`H4`                | distinct numbers in 5-2^31-1        | random ranges in 5-2^31-1 that don't overlap |
+| `HeaderProtectionKey`    | -                                   | a new key (like `awg genkey`) |
+| `RandomTrailers`         | -                                   | `1` |
+
+Every AmneziaWG version understands 1.0 parameters. Only clients of
+AmneziaWG 3.1 or newer can connect to a 3.1 server. 3.1 leaves out a few
+parameters on purpose. `DisableCookies` also turns off the protection against
+handshake floods. `ContentPaddingAddition` would replace the random trailers
+on data packets. The timings keep WireGuard's defaults. Set any of them in
+`obfuscation` if you want them. The version is stored as a
+`# AwgVersion = ...` comment in the interface config. A reinstall with the same
+`version` keeps the generated values, so client configs keep working. If an
+override changed one of them, the reinstall keeps the overridden value. A
+different `version` generates new ones, and every user then needs a new config
+from `add-user`. Since `S4` pads every data packet, a 3.1 server should get an
+`mtu` a bit below awg-quick's usual 1420, e.g. 1380, so full-size packets
+aren't fragmented.
+
+```json
+{ "version": "3.1", "mtu": 1380, "obfuscation": { "I1": "<b 0xc000><r 16>" } }
+```
+
+Without `version`, `obfuscation` is the complete parameter set, written
+exactly as given. Besides `Jc`/`Jmin`/`Jmax`, `S1`-`S4`, `H1`-`H4` and the
+`I1`-`I5` signature packets, it takes the 3.x parameters:
+`HeaderProtectionKey` (a 32-byte base64 key), `RandomTrailers` and
+`DisableCookies` (`true`/`false`, written as `1`/`0`), and the 16-bit ranges
+`ContentPaddingAddition`, `RekeyAfterTime`, `RekeyTimeout`, `RejectAfterTime`,
+`KeepaliveTimeout` and `MaxHandshakeAttempts` (`x` or `x-y`, at most 65535).
+Values are checked before anything is written. The checks catch combinations
+AmneziaWG would refuse when the interface comes up: `Jmin` above `Jmax`,
+overlapping `H1`-`H4` ranges, and a `HeaderProtectionKey` with any of `S1`-`S4`
+below 12 (an unset padding counts as 0). String values may be placeholders,
+e.g. `"{{RANDOM_BASE64_32}}"` for `HeaderProtectionKey`. Only clients of a
+version that knows a parameter can connect.
+
+Reinstalling keeps the peers. When the settings leave out `private_key`, or
+both `version` and `obfuscation`, it also keeps the server key or the
+parameters, so existing client configs keep working.
+
+`uninstall` stops and disables `awg-quick@NAME` (its `PostDown` undoes the NAT
+rules) and deletes the interface's config with its peers. Once no other
+interface is configured, up or enabled, AmneziaWG itself goes too: the kernel
+module, the packages and the repository `install` added (or the tools it built
+from source), and `/etc/amnezia`. The source repositories `install` enabled for
+the DKMS build and iptables stay.
 
 `add-user` adds a `[Peer]` named by a `# Name = USER` comment, with the next
 free address and a preshared key. The client's keys are generated locally, and
@@ -607,6 +669,8 @@ Examples in `configs/amneziawg/`:
 |---------------------|-|
 | `basic.json`        | the defaults written out, with generated parameters |
 | `awg2-ranges.json`  | AmneziaWG 2.0 parameters: `S3`/`S4` and `H1`-`H4` ranges, MTU 1280. Change the values before using it, since a published set is easier to fingerprint. |
+| `awg3-random.json`  | `version` 3.1: random 3.1 parameters with header protection and random trailers, MTU 1380 |
+| `awg3.1-ranges.json`| AmneziaWG 3.1 parameters written out: equal `S1`-`S4`, `H1`-`H4` ranges, a `HeaderProtectionKey` generated on the first install, `RandomTrailers`, MTU 1380. Change the values before using it, since a published set is easier to fingerprint. |
 
 ## vpn-server (several people, one place)
 
@@ -672,7 +736,7 @@ commands take `--data-dir DIR` (`VPN_SERVER_DATA_DIR`, default
 | File          | Contents |
 |---------------|----------|
 | `config.json` | `listen`, `tls`, `public_url`, `subscription_listen` |
-| `state.json`  | accounts (key hashes), nodes with their SSH credentials, protocols, protocol users, cloud provider accounts with their API keys and the servers rented from them. Mode 0600. |
+| `state.json`  | accounts (key hashes), nodes with their SSH credentials, protocols, protocol users, cloud provider accounts with their API keys and the servers rented from them, the DNS provider with its key and the nodes' DNS records. Mode 0600. |
 | `tls/`        | the self-signed certificate and its key |
 
 `tls` is `{"mode": "self-signed"}` (the default), `{"mode": "files", "cert":
@@ -710,6 +774,12 @@ which also holds the request and response types. Some behaviour to know about:
   removed from the node first.
 - Forgetting a node or a protocol does not change the node. Its users keep
   working until they are removed there.
+- `POST /nodes/{id}/protocols/{pid}/uninstall` removes the protocol from the
+  node, like `xray uninstall`, then forgets it with its users and connectors
+  (nothing is forgotten if the node fails). The answer has the node's `report`
+  and `leftovers`: connectors whose other end, on another protocol, still has
+  an outbound to it or an inbound for it, which reinstalling that protocol
+  removes.
 - `POST /connectors` chains two protocols of its nodes, like `matswuuu-vpn
   connector install`: `{"type": "socks5", "settings": {...}, "a": {"node",
   "protocol"}, "b": {"node", "protocol"}}`, with protocol ids from the nodes
@@ -791,6 +861,7 @@ curl ... -X POST https://localhost:8443/api/v1/cloud/servers -d '{
 | `ssh_sources` | anywhere; addresses or CIDR blocks SSH may come from |
 | `firewall`    | nothing; `{"protocol": "tcp"\|"udp", "port", "to_port", "sources", "description"}` rules for what else may come in |
 | `add_node`    | `true`: add the server as a node when it is ready |
+| `dns`         | none; `{"name": "edge.example.com", "ttl"}` registers a DNS name for the server once it has its address (see [DNS names](#dns-names-for-nodes)) |
 
 The answer (`201`) has `ssh_private_key`, the admin user's ed25519 key. **It is shown only
 this once:** vpn-server does not keep it, so save it right away (`chmod 600`). The call returns
@@ -843,6 +914,54 @@ changed like any other's. vpn-server can't delete the machine it runs on (`409`)
 The providers' clients and the first-boot script are in the crate's `cloud` feature too
 (without the routes), which the app uses to rent a server before there is a vpn-server.
 
+### DNS names for nodes
+
+vpn-server can register a DNS name for each node: an A record at its DNS provider that points
+at the node. **Each vpn-server has one DNS provider**, Cloudflare or Namecheap. All of it is for
+admins (types in `crates/vpn-server/src/api.rs`).
+
+**Set the provider** with `PUT /api/v1/dns/provider`; `GET` shows it (or `null`), without its
+secret:
+
+```sh
+curl ... -X PUT https://localhost:8443/api/v1/dns/provider -d '{"kind": "cloudflare", "api_token": "..."}'
+curl ... -X PUT https://localhost:8443/api/v1/dns/provider -d '{
+  "kind": "namecheap", "api_user": "me", "api_key": "...", "client_ip": "203.0.113.10"
+}'
+```
+
+| Provider     | Fields |
+|--------------|--------|
+| `cloudflare` | `api_token`: a token with *Zone → DNS → Edit*, and *Zone → Zone → Read* unless you give `zone_id`. `zone_id` (optional) puts every record in that zone; otherwise the zone is found by the record's name. |
+| `namecheap`  | `api_user`, `api_key` (*Profile → Tools → Namecheap API Access*), `client_ip`: the vpn-server's public IPv4 address, which must be on the API's whitelist. Optional: `username` (the account the domains are in; defaults to `api_user`), `sandbox: true`. The domains must use Namecheap's own DNS. |
+
+`PUT` again with the secret left out keeps the stored one. Another kind replaces the provider,
+and so does `DELETE /dns/provider`, but only while no node or server has a record there: those
+records can only be deleted through the account that made them.
+
+**Register a name** when you add a node: `POST /nodes` with `"dns": {"name":
+"vpn.example.com"}`, or for a cloud server `POST /cloud/servers` with the same `dns` (the record
+is made once the server has its address and becomes its node's). Later, `PUT
+/nodes/{id}/dns` sets or renames a node's record and `DELETE /nodes/{id}/dns` deletes it.
+
+| Field  | Default |
+|--------|---------|
+| `name` | required: the full name, in a zone of the provider's account |
+| `ttl`  | `300` seconds (60-86400) |
+| `ip`   | the node's address: its public address or host if that is an IPv4 address, else what that name resolves to. The vpn-server machine itself (a `local` node) needs it unless its public address is set. Not for cloud servers, which always use their own address. |
+
+- A record of the same name that is there already is replaced. A name belongs to one node.
+- New client links use the name, unless the node has a public address of its own (which still
+  wins). Links already given out keep their address.
+- If the provider refuses the record when a node is added, the node is added anyway: its
+  record shows the `error`, and `PUT /nodes/{id}/dns` tries again. A refused `PUT` changes
+  nothing.
+- Renaming deletes the old record; removing the node (or deleting its cloud server) deletes
+  the record too, in the background, and again after a restart if it failed. Records are only
+  deleted while they still point at the node, so a name moved elsewhere meanwhile stays.
+- The record doesn't follow the node's address by itself: after changing the node's host, `PUT`
+  its record again.
+
 ## GUI app (Android, iOS, Windows, macOS, Linux)
 
 `crates/vpn-app` is a [Tauri](https://tauri.app) app: a React frontend
@@ -866,7 +985,10 @@ Nothing works until a vpn-server is open. The *Workspace* page offers:
 - **Log in to a server**: its URL (e.g. `https://203.0.113.10:8443`) and an API
   key. Admins get *Nodes*, *Install*, *Users*, *Connectors* and *Accounts*.
   *Accounts* creates accounts, chooses which nodes each may use, issues keys,
-  and shows or replaces subscription URLs. Other accounts get *Subscriptions*:
+  and shows or replaces subscription URLs. On *Nodes*, admins can add the server's DNS
+  provider (Cloudflare or Namecheap) and register a DNS name for a node when they add it,
+  whether it is an existing machine or a new cloud server, or later with *DNS* on its card
+  (see [DNS names](#dns-names-for-nodes)). Other accounts get *Subscriptions*:
   their subscription URL (with a QR code), and subscribing to or unsubscribing
   from the protocols of their nodes.
 - **Create a new server**: sets up vpn-server on a Linux machine with systemd,
@@ -985,6 +1107,12 @@ back: when you edit a node, empty fields keep the stored ones. The first time
 the server connects to a node, the app shows the node's host key fingerprint
 and asks whether to trust it. The server then keeps the trusted key, and
 *Forget host key* in the node's settings removes it.
+
+Each node card lists its protocols, with their users and any custom config path.
+The delete button next to one offers *Uninstall*, which removes it from the node
+(the service, the config, its users and connectors, and the software once nothing
+else on the node uses it, as `xray uninstall` does) and shows what the node did,
+or *Only forget it*, which leaves the node as it is.
 
 *Add node → New cloud server* has the vpn-server rent a server from one of its cloud
 accounts and add it as a node once it is set up (`POST /cloud/servers`). The accounts are
@@ -1133,3 +1261,7 @@ quoting, exit codes, large stdin, and the remote file operations.
 | `crates/tauri-plugin-vpn-tunnel` | the system VPN for Connect on Android (VpnService, Kotlin) and iOS (Network Extension, Swift) |
 
 Run the tests with `cargo test --workspace`.
+
+
+# Features
+- Traffic limit per node/user

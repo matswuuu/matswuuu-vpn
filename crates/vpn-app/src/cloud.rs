@@ -10,11 +10,12 @@
 use std::fmt::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use vpn_server::api::{
-    validate_sources, CloudServer, CloudServerSpec, CloudServerStatus, FirewallProtocol,
-    FirewallRule, FirewallSpec, OracleConfig, OracleShapes, ProviderConfig, ProviderSpec,
-    ServerSize, DEFAULT_CLOUD_USER, MAX_FIREWALL_RULES,
+    normalize_dns_name, validate_sources, CloudServer, CloudServerSpec, CloudServerStatus,
+    CloudflareConfig, DnsConfig, DnsRecordSpec, FirewallProtocol, FirewallRule, FirewallSpec,
+    NamecheapConfig, OracleConfig, OracleShapes, ProviderConfig, ProviderSpec, ServerSize,
+    DEFAULT_CLOUD_USER, DNS_TTL_RANGE, MAX_FIREWALL_RULES,
 };
 use vpn_server::cloud::bootstrap::{self, Bootstrap};
 use vpn_server::cloud::oracle::Oracle;
@@ -239,6 +240,9 @@ pub struct CloudServerForm {
     pub ssh_port: String,
     pub ssh_sources: String,
     pub firewall: String,
+    /// Register a DNS name for the server.
+    pub dns: bool,
+    pub dns_name: String,
 }
 
 impl CloudServerForm {
@@ -261,8 +265,148 @@ impl CloudServerForm {
             ssh_sources: parse_sources(&self.ssh_sources)?,
             firewall: parse_rules(&self.firewall)?,
             add_node: true,
-            dns: None,
+            dns: self
+                .dns
+                .then(|| dns_record(&self.dns_name, "", ""))
+                .transpose()?,
         })
+    }
+}
+
+// ---- DNS ------------------------------------------------------------------------------------
+
+/// An A record, as filled in: `ip` and `ttl` may be empty (the node's address, the default
+/// TTL).
+pub fn dns_record(name: &str, ip: &str, ttl: &str) -> Result<DnsRecordSpec, String> {
+    let name = normalize_dns_name(name)?;
+    let ip = opt(ip)
+        .map(|ip| {
+            ip.parse::<std::net::Ipv4Addr>()
+                .map(|a| a.to_string())
+                .map_err(|_| format!("{ip:?} is not an IPv4 address (like 203.0.113.10)"))
+        })
+        .transpose()?;
+    let ttl = opt(ttl)
+        .map(|t| {
+            t.parse::<u32>()
+                .ok()
+                .filter(|t| DNS_TTL_RANGE.contains(t))
+                .ok_or_else(|| {
+                    format!(
+                        "the TTL is {}-{} seconds",
+                        DNS_TTL_RANGE.start(),
+                        DNS_TTL_RANGE.end()
+                    )
+                })
+        })
+        .transpose()?;
+    Ok(DnsRecordSpec { name, ttl, ip })
+}
+
+/// A node's A record, as its dialog has it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DnsRecordForm {
+    pub name: String,
+    /// Empty: the node's address.
+    pub ip: String,
+    /// Empty: the default.
+    pub ttl: String,
+}
+
+impl DnsRecordForm {
+    pub fn spec(&self) -> Result<DnsRecordSpec, String> {
+        dns_record(&self.name, &self.ip, &self.ttl)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsKind {
+    #[default]
+    Cloudflare,
+    Namecheap,
+}
+
+impl DnsKind {
+    /// As [`DnsConfig::kind`] says it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "cloudflare",
+            Self::Namecheap => "namecheap",
+        }
+    }
+}
+
+/// The server's DNS provider, as filled in: one form for every kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DnsProviderForm {
+    pub kind: DnsKind,
+    /// Cloudflare; empty keeps the stored one when editing.
+    pub api_token: String,
+    pub zone_id: String,
+    /// Namecheap.
+    pub api_user: String,
+    /// Empty keeps the stored one when editing.
+    pub api_key: String,
+    pub username: String,
+    pub client_ip: String,
+    pub sandbox: bool,
+}
+
+impl DnsProviderForm {
+    /// The fields of a stored provider; its secrets never come back, so they are empty.
+    pub fn of(config: &DnsConfig) -> Self {
+        match config {
+            DnsConfig::Cloudflare(c) => Self {
+                kind: DnsKind::Cloudflare,
+                zone_id: c.zone_id.clone().unwrap_or_default(),
+                ..Self::default()
+            },
+            DnsConfig::Namecheap(c) => Self {
+                kind: DnsKind::Namecheap,
+                api_user: c.api_user.clone(),
+                username: c.username.clone().unwrap_or_default(),
+                client_ip: c.client_ip.clone(),
+                sandbox: c.sandbox,
+                ..Self::default()
+            },
+        }
+    }
+
+    /// The config, checked as the server checks it. `keeps_secret` (editing a provider of
+    /// the same kind) lets the secret be empty: the stored one stays.
+    pub fn config(&self, keeps_secret: bool) -> Result<DnsConfig, String> {
+        let config = match self.kind {
+            DnsKind::Cloudflare => DnsConfig::Cloudflare(CloudflareConfig {
+                api_token: self.api_token.trim().to_string(),
+                zone_id: opt(&self.zone_id).map(|z| z.to_ascii_lowercase()),
+            }),
+            DnsKind::Namecheap => DnsConfig::Namecheap(NamecheapConfig {
+                api_user: self.api_user.trim().to_string(),
+                api_key: self.api_key.trim().to_string(),
+                username: opt(&self.username),
+                client_ip: self.client_ip.trim().to_string(),
+                sandbox: self.sandbox,
+            }),
+        };
+        let mut check = config.clone();
+        let secret = match &mut check {
+            DnsConfig::Cloudflare(c) => &mut c.api_token,
+            DnsConfig::Namecheap(c) => &mut c.api_key,
+        };
+        if secret.is_empty() {
+            if !keeps_secret {
+                return Err(match self.kind {
+                    DnsKind::Cloudflare => "paste the Cloudflare API token".into(),
+                    DnsKind::Namecheap => "paste the Namecheap API key".into(),
+                });
+            }
+            "kept".clone_into(secret);
+        }
+        vpn_server::cloud::dns::validate_config(&check)?;
+        Ok(config)
     }
 }
 
@@ -652,6 +796,71 @@ mod tests {
         .is_err());
         assert!(CloudServerForm {
             provider: String::new(),
+            ..form
+        }
+        .spec()
+        .is_err());
+    }
+
+    #[test]
+    fn dns_forms() {
+        let r = dns_record(" VPN.Example.com. ", "", "").unwrap();
+        assert_eq!(
+            (r.name.as_str(), r.ip, r.ttl),
+            ("vpn.example.com", None, None)
+        );
+        let r = dns_record("a.example.com", " 198.51.100.7 ", "120").unwrap();
+        assert_eq!((r.ip.as_deref(), r.ttl), (Some("198.51.100.7"), Some(120)));
+        assert!(dns_record("localhost", "", "").is_err());
+        assert!(dns_record("a.example.com", "2001:db8::1", "").is_err());
+        assert!(dns_record("a.example.com", "", "5").is_err());
+
+        let cf = DnsProviderForm {
+            api_token: " tok ".into(),
+            ..Default::default()
+        };
+        let DnsConfig::Cloudflare(c) = cf.config(false).unwrap() else {
+            panic!("cloudflare")
+        };
+        assert_eq!((c.api_token.as_str(), c.zone_id.as_deref()), ("tok", None));
+        // Editing keeps the token when it is left empty, and still checks the rest.
+        let edit = DnsProviderForm::of(&DnsConfig::Cloudflare(c));
+        assert!(edit.api_token.is_empty());
+        assert!(edit.config(false).is_err());
+        edit.config(true).unwrap();
+        assert!(DnsProviderForm {
+            zone_id: "example.com".into(),
+            ..edit
+        }
+        .config(true)
+        .is_err());
+
+        let nc = DnsProviderForm {
+            kind: DnsKind::Namecheap,
+            api_user: "me".into(),
+            api_key: "k".into(),
+            client_ip: "203.0.113.1".into(),
+            ..Default::default()
+        };
+        assert_eq!(nc.config(false).unwrap().kind(), "namecheap");
+        assert!(DnsProviderForm {
+            client_ip: "nope".into(),
+            ..nc
+        }
+        .config(false)
+        .is_err());
+
+        let form = CloudServerForm {
+            provider: "p1".into(),
+            name: "edge-1".into(),
+            dns_name: "Edge.Example.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(form.spec().unwrap().dns, None);
+        let form = CloudServerForm { dns: true, ..form };
+        assert_eq!(form.spec().unwrap().dns.unwrap().name, "edge.example.com");
+        assert!(CloudServerForm {
+            dns_name: "nope".into(),
             ..form
         }
         .spec()

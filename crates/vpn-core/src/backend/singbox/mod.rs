@@ -35,6 +35,8 @@ const PACKAGE: Package = Package {
     check: "command -v sing-box",
     // Installs curl if a fresh server lacks it, then runs the official sing-box installer.
     install_script: include_str!("../../../resources/sing-box/install.sh"),
+    // Stops sing-box and deletes its config; the package goes once no `sing-box@` unit is used.
+    uninstall_script: include_str!("../../../resources/sing-box/uninstall.sh"),
 };
 
 pub struct SingBoxBackend<R: CommandRunner> {
@@ -361,6 +363,15 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
         self.apply_config(&root).await
     }
 
+    /// Stop and disable the `sing-box` unit and delete the config. The package, with
+    /// `/etc/sing-box` and `/var/lib/sing-box`, is removed unless a `sing-box@` unit runs or is
+    /// enabled.
+    async fn uninstall(&self) -> Result<String, BackendError> {
+        let _guard = self.lock.lock().await;
+        let args = [self.config_path.to_string_lossy().into_owned()];
+        PACKAGE.uninstall(&self.runner, &args).await
+    }
+
     /// Add the connector's inbound/outbound (see `connector::apply`). Like users, these are not
     /// carried over by `install`; apply connectors again after reinstalling.
     async fn apply_connector(
@@ -450,6 +461,25 @@ mod tests {
 
     fn backend(runner: FakeRunner, path: &Path) -> SingBoxBackend<FakeRunner> {
         SingBoxBackend::with_runner(runner, path, "vpn.example.com")
+    }
+
+    #[tokio::test]
+    async fn uninstall_runs_script_with_the_config() {
+        let runner = FakeRunner::new(vec![CommandOutput::ok("removed sing-box\n")]);
+        let handle = runner.clone();
+        let b = backend(runner, Path::new(DEFAULT_CONFIG_PATH));
+        assert_eq!(b.uninstall().await.unwrap(), "removed sing-box");
+        let calls = handle.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "bash");
+        assert_eq!(calls[0].1[1], PACKAGE.uninstall_script);
+        assert_eq!(calls[0].1[2..], ["bash", DEFAULT_CONFIG_PATH]);
+    }
+
+    #[test]
+    fn uninstall_script_is_valid_bash() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/sing-box/uninstall.sh");
+        crate::test_support::assert_command_ok("bash", &["-n"], &path);
     }
 
     #[tokio::test]

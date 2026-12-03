@@ -40,6 +40,8 @@ const PACKAGE: Package = Package {
     check: "command -v xray",
     // Installs curl if a fresh server lacks it, then runs the official XTLS installer.
     install_script: include_str!("../../../resources/xray/install.sh"),
+    // Stops this instance and deletes its config; xray goes once no other unit uses it.
+    uninstall_script: include_str!("../../../resources/xray/uninstall.sh"),
 };
 
 /// Config file of xray instance `name`: what the installer's `xray@<name>` service runs.
@@ -342,6 +344,18 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
         self.apply_config(&root).await
     }
 
+    /// Stop and disable this instance's unit and delete its config. xray itself (binary,
+    /// units, `/usr/local/etc/xray`, geo data, logs) is removed once no other xray unit runs or
+    /// is enabled.
+    async fn uninstall(&self) -> Result<String, BackendError> {
+        let _guard = self.lock.lock().await;
+        let args = [
+            self.service.clone(),
+            self.config_path.to_string_lossy().into_owned(),
+        ];
+        PACKAGE.uninstall(&self.runner, &args).await
+    }
+
     /// Add the connector's inbound/outbound (see `connector::apply`). Like users, these are not
     /// carried over by `install`; apply connectors again after reinstalling.
     async fn apply_connector(
@@ -512,6 +526,40 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("xray is not running after restart"), "{msg}");
         assert!(msg.contains("permission denied"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn uninstall_runs_script_for_the_instance() {
+        let report = "stopped and disabled xray@out\nkept xray: still used by xray\n";
+        let runner = FakeRunner::new(vec![CommandOutput::ok(report)]);
+        let handle = runner.clone();
+        let b = XrayBackend::with_instance(runner, "out", None, "h").unwrap();
+        assert_eq!(b.uninstall().await.unwrap(), report.trim());
+
+        let calls = handle.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "bash");
+        assert_eq!(calls[0].1[0], "-c");
+        assert_eq!(calls[0].1[1], PACKAGE.uninstall_script);
+        assert_eq!(
+            calls[0].1[2..],
+            ["bash", "xray@out", "/usr/local/etc/xray/out.json"]
+        );
+    }
+
+    #[tokio::test]
+    async fn uninstall_reports_script_failure() {
+        let runner = FakeRunner::new(vec![CommandOutput::fail(1, "rm: Permission denied")]);
+        let b = XrayBackend::with_runner(runner, DEFAULT_CONFIG_PATH, "h");
+        let err = b.uninstall().await.unwrap_err().to_string();
+        assert!(err.contains("xray-uninstall"), "{err}");
+        assert!(err.contains("Permission denied"), "{err}");
+    }
+
+    #[test]
+    fn uninstall_script_is_valid_bash() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/xray/uninstall.sh");
+        assert_command_ok("bash", &["-n"], &path);
     }
 
     #[tokio::test]

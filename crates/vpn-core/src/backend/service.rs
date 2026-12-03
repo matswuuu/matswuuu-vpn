@@ -17,6 +17,9 @@ pub(crate) struct Package {
     pub check: &'static str,
     /// `bash` script installing the package.
     pub install_script: &'static str,
+    /// `bash` script removing one instance, and the package once nothing else uses it. It
+    /// prints what it did, one line per step.
+    pub uninstall_script: &'static str,
 }
 
 impl Package {
@@ -50,6 +53,25 @@ impl Package {
             .await?
             .check(format!("{}-install", self.name))?;
         Ok(())
+    }
+
+    /// Run the uninstall script with `args`; returns what it reports having done.
+    pub async fn uninstall<R: CommandRunner + ?Sized>(
+        &self,
+        runner: &R,
+        args: &[String],
+    ) -> Result<String, BackendError> {
+        let mut argv = vec![
+            "-c".to_string(),
+            self.uninstall_script.to_string(),
+            "bash".to_string(),
+        ];
+        argv.extend_from_slice(args);
+        let out = runner
+            .run("bash", &argv)
+            .await?
+            .check(format!("{}-uninstall", self.name))?;
+        Ok(out.stdout.trim().to_string())
     }
 }
 

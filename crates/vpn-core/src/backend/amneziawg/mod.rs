@@ -24,7 +24,7 @@ use crate::runner::{CommandOutput, CommandRunner, SystemRunner};
 
 pub use client::{AmneziaWgClientConfig, PERSISTENT_KEEPALIVE};
 pub use settings::{
-    AmneziaWgClientOptions, AmneziaWgServerSettings, ParamValue, DEFAULT_ADDRESS,
+    AmneziaWgClientOptions, AmneziaWgServerSettings, AwgVersion, ParamValue, DEFAULT_ADDRESS,
     DEFAULT_ALLOWED_IPS, DEFAULT_LISTEN_PORT,
 };
 
@@ -44,6 +44,8 @@ const PACKAGE: Package = Package {
     name: NAME,
     check: "command -v awg >/dev/null && command -v awg-quick >/dev/null",
     install_script: include_str!("../../../resources/amneziawg/install.sh"),
+    // Stops the interface and deletes its config; AmneziaWG goes once no interface is left.
+    uninstall_script: include_str!("../../../resources/amneziawg/uninstall.sh"),
 };
 /// Applies peer changes without dropping other peers' sessions: `awg syncconf` when the
 /// interface is up, otherwise (re)start it. `$1` interface, `$2` config file, `$3` service.
@@ -349,6 +351,16 @@ impl<R: CommandRunner + 'static> VpnBackend for AmneziaWgBackend<R> {
         self.apply(&conf, Some(&bytes), false).await
     }
 
+    /// Stop and disable `awg-quick@<interface>` and delete its config. AmneziaWG itself (the
+    /// module, the packages and their repository, or the tools built from source) is removed
+    /// once no other interface is configured, up or enabled.
+    async fn uninstall(&self) -> Result<String, BackendError> {
+        let interface = self.interface()?;
+        let _guard = self.lock.lock().await;
+        let args = [interface, self.config_path.to_string_lossy().into_owned()];
+        PACKAGE.uninstall(&self.runner, &args).await
+    }
+
     /// AmneziaWG has no inbounds or outbounds to add. To send xray or sing-box traffic
     /// through an AmneziaWG tunnel, apply an interface connector with outbound `awg0` to
     /// that instance instead.
@@ -384,6 +396,37 @@ mod tests {
 
     fn backend(runner: FakeRunner, path: &Path) -> AmneziaWgBackend<FakeRunner> {
         AmneziaWgBackend::with_runner(runner, path, "vpn.example.com")
+    }
+
+    #[tokio::test]
+    async fn uninstall_runs_script_for_the_interface() {
+        let runner = FakeRunner::new(vec![CommandOutput::ok("kept AmneziaWG\n")]);
+        let handle = runner.clone();
+        let b = backend(runner, Path::new("/etc/amnezia/amneziawg/awg2.conf"));
+        assert_eq!(b.uninstall().await.unwrap(), "kept AmneziaWG");
+        let calls = handle.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "bash");
+        assert_eq!(calls[0].1[1], PACKAGE.uninstall_script);
+        assert_eq!(
+            calls[0].1[2..],
+            ["bash", "awg2", "/etc/amnezia/amneziawg/awg2.conf"]
+        );
+    }
+
+    #[tokio::test]
+    async fn uninstall_rejects_a_config_not_named_after_an_interface() {
+        let runner = FakeRunner::new(vec![]);
+        let handle = runner.clone();
+        let b = backend(runner, Path::new("/etc/amnezia/amneziawg/awg2.txt"));
+        assert!(b.uninstall().await.is_err());
+        assert!(handle.calls().is_empty());
+    }
+
+    #[test]
+    fn uninstall_script_is_valid_bash() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/amneziawg/uninstall.sh");
+        crate::test_support::assert_command_ok("bash", &["-n"], &path);
     }
 
     fn read(path: &Path) -> Conf {

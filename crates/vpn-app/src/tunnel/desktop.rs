@@ -47,6 +47,11 @@ pub fn support() -> TunnelSupport {
 pub struct Running(Watch);
 
 impl Running {
+    /// The app's traffic goes through the TUN like the rest.
+    pub fn probe(&self) -> super::check::Probe {
+        super::check::Probe::Direct
+    }
+
     pub async fn stop(self) {
         self.0.stop(Duration::from_secs(20)).await;
     }

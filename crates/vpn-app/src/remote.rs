@@ -24,9 +24,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use vpn_server::api::{
     codes, Account, AccountSpec, CheckResult, CloudServer, CloudServerImport, CloudServerSpec,
-    ConnectorResult, ConnectorSpec, ErrorBody, Firewall, FirewallSpec, HostKey, InstallSpec,
-    InstalledConnector, Me, NewAccount, NewCloudServer, NewKey, NewProtocolUser, Node,
-    NodeProtocol, NodeSpec, ProtocolUser, Provider, ProviderSpec, API_PREFIX,
+    ConnectorResult, ConnectorSpec, DnsConfig, DnsProvider, DnsRecordSpec, ErrorBody, Firewall,
+    FirewallSpec, HostKey, InstallSpec, InstalledConnector, Me, NewAccount, NewCloudServer, NewKey,
+    NewProtocolUser, Node, NodeProtocol, NodeSpec, ProtocolUninstalled, ProtocolUser, Provider,
+    ProviderSpec, API_PREFIX,
 };
 
 use crate::ops::OpError;
@@ -249,6 +250,14 @@ pub struct Snapshot {
     /// The connectors the server installed; empty for non-admins, and for servers too old to
     /// remember them.
     pub connectors: Vec<InstalledConnector>,
+    /// The DNS provider; `None` for non-admins, and for servers too old to make DNS records.
+    pub dns: Option<Dns>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dns {
+    /// `None` until an admin adds one.
+    pub provider: Option<DnsProvider>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -437,7 +446,7 @@ impl Client {
     pub async fn snapshot(&self) -> Result<Snapshot, RemoteError> {
         let me = self.me().await?;
         let admin = me.account.admin;
-        let (nodes, users, accounts, cloud, connectors) = tokio::try_join!(
+        let (nodes, users, accounts, cloud, connectors, dns) = tokio::try_join!(
             self.get::<Vec<Node>>("/nodes"),
             self.get::<Vec<ProtocolUser>>("/users"),
             async {
@@ -460,6 +469,13 @@ impl Client {
                 } else {
                     Ok(Vec::new())
                 }
+            },
+            async {
+                if admin {
+                    self.dns().await
+                } else {
+                    Ok(None)
+                }
             }
         )?;
         Ok(Snapshot {
@@ -469,7 +485,42 @@ impl Client {
             accounts,
             cloud,
             connectors,
+            dns,
         })
+    }
+
+    /// The DNS provider; `None` if the server has no `/dns` endpoints.
+    async fn dns(&self) -> Result<Option<Dns>, RemoteError> {
+        match self.get("/dns/provider").await {
+            Ok(provider) => Ok(Some(Dns { provider })),
+            Err(RemoteError::Api {
+                status: 404 | 405, ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Add the server's DNS provider, or change it (empty secrets keep the stored ones).
+    pub async fn set_dns_provider(&self, config: &DnsConfig) -> Result<DnsProvider, RemoteError> {
+        self.put("/dns/provider", config).await
+    }
+
+    pub async fn delete_dns_provider(&self) -> Result<(), RemoteError> {
+        self.delete("/dns/provider").await
+    }
+
+    /// Point a node's A record at it, replacing the one it had.
+    pub async fn set_node_dns(
+        &self,
+        node: &str,
+        spec: &DnsRecordSpec,
+    ) -> Result<Node, RemoteError> {
+        self.put(&format!("/nodes/{node}/dns"), spec).await
+    }
+
+    /// Delete a node's A record at the DNS provider.
+    pub async fn delete_node_dns(&self, node: &str) -> Result<(), RemoteError> {
+        self.delete(&format!("/nodes/{node}/dns")).await
     }
 
     /// The installed connectors; none if the server doesn't remember them.
@@ -582,6 +633,26 @@ impl Client {
         spec: &InstallSpec,
     ) -> Result<NodeProtocol, RemoteError> {
         self.post(&format!("/nodes/{node}/protocols"), spec).await
+    }
+
+    /// Remove a protocol from its node; the server then forgets it with its users and
+    /// connectors.
+    pub async fn uninstall_protocol(
+        &self,
+        node: &str,
+        protocol: &str,
+    ) -> Result<ProtocolUninstalled, RemoteError> {
+        self.post(
+            &format!("/nodes/{node}/protocols/{protocol}/uninstall"),
+            &(),
+        )
+        .await
+    }
+
+    /// Forget a protocol and its users on the server; nothing changes on the node.
+    pub async fn forget_protocol(&self, node: &str, protocol: &str) -> Result<(), RemoteError> {
+        self.delete(&format!("/nodes/{node}/protocols/{protocol}"))
+            .await
     }
 
     pub async fn install_connector(
@@ -742,6 +813,8 @@ mod tests {
         assert_eq!(snapshot.me.account.name, "admin");
         assert!(snapshot.nodes.is_empty());
         assert_eq!(snapshot.accounts.len(), 1);
+        // A new server makes DNS records, once it has a provider.
+        assert_eq!(snapshot.dns, Some(Dns { provider: None }));
 
         let created = client
             .create_account(&AccountSpec {

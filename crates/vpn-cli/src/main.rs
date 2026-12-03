@@ -286,6 +286,9 @@ enum XrayCommand {
     AddUser(AddUserArgs),
     /// Remove a user from every inbound.
     RemoveUser { user: String },
+    /// Stop and disable this instance and delete its config; xray itself goes too once no
+    /// other xray unit runs or is enabled.
+    Uninstall,
 }
 
 #[derive(Debug, Args)]
@@ -308,6 +311,9 @@ enum SingBoxCommand {
     AddUser(SingBoxAddUserArgs),
     /// Remove a user from every inbound.
     RemoveUser { user: String },
+    /// Stop and disable sing-box, delete its config and remove the package (unless a
+    /// sing-box@ unit still runs).
+    Uninstall,
 }
 
 #[derive(Debug, Args)]
@@ -336,6 +342,9 @@ enum AmneziaWgCommand {
     AddUser(AmneziaWgAddUserArgs),
     /// Remove a peer.
     RemoveUser { user: String },
+    /// Stop and disable the interface and delete its config; AmneziaWG itself goes too once
+    /// no other interface is left.
+    Uninstall,
 }
 
 #[derive(Debug, Args)]
@@ -521,6 +530,7 @@ enum Action {
     Install(InstallArgs),
     AddUser(AddUserRequest, Output),
     RemoveUser(String),
+    Uninstall,
 }
 
 impl XrayCommand {
@@ -529,6 +539,7 @@ impl XrayCommand {
             Self::Install(install) => Action::Install(install),
             Self::AddUser(add) => Action::AddUser(add_user_request(&add), add.user.output),
             Self::RemoveUser { user } => Action::RemoveUser(user),
+            Self::Uninstall => Action::Uninstall,
         }
     }
 }
@@ -539,6 +550,7 @@ impl SingBoxCommand {
             Self::Install(install) => Action::Install(install),
             Self::AddUser(add) => Action::AddUser(singbox_add_user_request(&add), add.user.output),
             Self::RemoveUser { user } => Action::RemoveUser(user),
+            Self::Uninstall => Action::Uninstall,
         }
     }
 }
@@ -549,6 +561,7 @@ impl AmneziaWgCommand {
             Self::Install(install) => Action::Install(install),
             Self::AddUser(add) => Action::AddUser(amneziawg_add_user_request(&add), add.output),
             Self::RemoveUser { user } => Action::RemoveUser(user),
+            Self::Uninstall => Action::Uninstall,
         }
     }
 }
@@ -577,6 +590,9 @@ async fn execute(
             manager
                 .remove_user(&RemoveUserRequest { protocol, user })
                 .await?;
+        }
+        Action::Uninstall => {
+            eprintln!("{}", manager.uninstall(protocol).await?);
         }
     }
     Ok(())

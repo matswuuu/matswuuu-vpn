@@ -32,6 +32,9 @@ function initial(node: NodeItem | null): NodeForm {
     password: "",
     sudo: c?.sudo ?? false,
     publicHost: c?.publicHost ?? "",
+    dns: false,
+    dnsName: "",
+    dnsIp: "",
   };
 }
 
@@ -43,6 +46,8 @@ const CLOUD_DEFAULTS: CloudServerForm = {
   sshPort: "",
   sshSources: "",
   firewall: "tcp 443",
+  dns: false,
+  dnsName: "",
 };
 
 type Mode = "existing" | "cloud";
@@ -50,6 +55,81 @@ const MODES: { value: Mode; label: string }[] = [
   { value: "existing", label: "Existing machine" },
   { value: "cloud", label: "New cloud server" },
 ];
+
+/**
+ * The option to register a DNS name for a new node, at the vpn-server's DNS provider (or a
+ * way to add one). `ip` is the record's address, for nodes whose own address won't do.
+ */
+function DnsFields({
+  on,
+  setOn,
+  name,
+  setName,
+  ip,
+}: {
+  on: boolean;
+  setOn: (on: boolean) => void;
+  name: string;
+  setName: (name: string) => void;
+  ip?: { value: string; set: (ip: string) => void; required: boolean };
+}) {
+  const { view, editDnsProvider } = useApp();
+  const dns = view.session?.dns;
+  if (!dns) return null;
+  if (!dns.provider) {
+    return (
+      <>
+        <Divider />
+        <Hint>
+          To register a DNS name for the node, add a DNS provider (Cloudflare or Namecheap) to the vpn-server first.
+        </Hint>
+        <Actions start>
+          <Button variant="text" icon="add" onClick={() => editDnsProvider(() => setOn(true))}>
+            Add DNS provider
+          </Button>
+        </Actions>
+      </>
+    );
+  }
+  return (
+    <>
+      <Divider />
+      <SwitchItem
+        text="Register a DNS name"
+        supporting={`An A record at ${dns.provider.label} pointing at the node; client links then use the name`}
+        checked={on}
+        onChange={setOn}
+      />
+      {on && (
+        <>
+          <TextField
+            label="DNS name"
+            required
+            value={name}
+            onChange={setName}
+            placeholder="vpn.example.com"
+            hint="The full name, in a domain the provider has"
+          />
+          {ip && (
+            <TextField
+              label="Record address"
+              required={ip.required}
+              inputMode="numeric"
+              value={ip.value}
+              onChange={ip.set}
+              placeholder={ip.required ? "203.0.113.10" : "the node's address"}
+              hint={
+                ip.required
+                  ? "The vpn-server machine's public IPv4 address"
+                  : "IPv4; leave empty for the node's address"
+              }
+            />
+          )}
+        </>
+      )}
+    </>
+  );
+}
 
 /** A new server rented through the vpn-server, which adds it as a node once it is set up. */
 function CloudServerFields({ form, set }: { form: CloudServerForm; set: FieldSetter<CloudServerForm> }) {
@@ -89,6 +169,12 @@ function CloudServerFields({ form, set }: { form: CloudServerForm; set: FieldSet
       <TextField label="Name" required value={form.name} onChange={(v) => set("name", v)} placeholder="edge-1" autoFocus />
       <Select label="Size" value={form.size} options={sizeChoices(provider.sizes)} onChange={(v) => set("size", v)} />
       <FirewallField value={form.firewall} onChange={(v) => set("firewall", v)} />
+      <DnsFields
+        on={form.dns}
+        setOn={(v) => set("dns", v)}
+        name={form.dnsName}
+        setName={(v) => set("dnsName", v)}
+      />
       <div>
         <Button icon={more ? "expandLess" : "expandMore"} onClick={() => setMore(!more)}>
           {more ? "Fewer options" : "More options"}
@@ -193,6 +279,23 @@ export function NodeEditor({ node, onClose }: { node: NodeItem | null; onClose: 
                 </Card>
               )}
             </>
+          )}
+          {isNew && (
+            <DnsFields
+              on={form.dns}
+              setOn={(v) => set("dns", v)}
+              name={form.dnsName}
+              setName={(v) => set("dnsName", v)}
+              ip={{
+                value: form.dnsIp,
+                set: (v) => set("dnsIp", v),
+                // The vpn-server machine has no address of its own here: its public address (or
+                // what it resolves to) is all there is, and the name itself won't do.
+                required:
+                  form.local &&
+                  ["", form.dnsName.trim().toLowerCase()].includes(form.publicHost.trim().toLowerCase()),
+              }}
+            />
           )}
         </>
       )}

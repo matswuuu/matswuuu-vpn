@@ -199,6 +199,17 @@ pub async fn remove_user(
     Ok(manager(conn, node, protocol)?.remove_user(&request).await?)
 }
 
+/// Remove `protocol` from `node`; returns what the node reports having done.
+pub async fn uninstall(
+    conn: &NodeConn,
+    node: &NodeRecord,
+    protocol: &NodeProtocol,
+) -> Result<String, NodeError> {
+    Ok(manager(conn, node, protocol)?
+        .uninstall(protocol.protocol)
+        .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

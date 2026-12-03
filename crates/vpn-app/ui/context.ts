@@ -58,6 +58,8 @@ export interface AppContext {
   editAccount(account: AccountItem | null): void;
   /** Edit a cloud account, or add one (`null`); `onAdded` gets a new one's id. */
   editProvider(provider: ProviderItem | null, onAdded?: (id: string) => void): void;
+  /** Add or change the server's DNS provider; `onSaved` runs once it is saved. */
+  editDnsProvider(onSaved?: () => void): void;
   /** This device's VPN connection. */
   tunnel: TunnelStatus;
   /** Connect this device through a protocol user (after asking, when it replaces another). */
