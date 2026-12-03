@@ -546,7 +546,7 @@ async fn deploy(app: AppHandle, state: State<'_, App>, form: DeployForm) -> CmdR
                 "vpn-server was installed at {}, but logging in failed: {e}. The login is saved \
                  on the Workspace page; open the port in the firewall and press Open.{}",
                 deployed.url,
-                save_error.map(|e| format!(" ({e})")).unwrap_or_default()
+                save_error.map_or_else(String::new, |e| format!(" ({e})"))
             );
             state.done((), None, Some(error))
         }
@@ -662,7 +662,7 @@ async fn deploy_cloud(
                 "vpn-server was installed at {}, but logging in failed: {e}. The login is saved \
                  on the Workspace page; press Open to try again.{}",
                 deployed.url,
-                save_error.map(|e| format!(" ({e})")).unwrap_or_default()
+                save_error.map_or_else(String::new, |e| format!(" ({e})"))
             );
             return Ok(state.done(shown, None, Some(error)));
         }

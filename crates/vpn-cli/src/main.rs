@@ -246,8 +246,7 @@ async fn install_connector(args: &ConnectorInstallArgs) -> CliResult<()> {
         let instance = step
             .instance
             .as_ref()
-            .map(|i| format!(" (instance {i})"))
-            .unwrap_or_default();
+            .map_or_else(String::new, |i| format!(" (instance {i})"));
         eprintln!(
             "connector {:?}: {:?} side applied on {server}{instance}",
             plan.connector.id, step.side

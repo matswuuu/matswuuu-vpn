@@ -413,7 +413,7 @@ impl State {
                     "{}: {} keeps its inbound{}; reinstall it to close it",
                     c.name,
                     name(&c.b)?,
-                    c.port.map(|p| format!(" on port {p}")).unwrap_or_default()
+                    c.port.map_or_else(String::new, |p| format!(" on port {p}"))
                 )),
                 _ => None,
             })

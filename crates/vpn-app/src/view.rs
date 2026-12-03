@@ -140,7 +140,7 @@ impl Session {
             format!("{node} ({})", self.protocol_label(&e.node, &e.protocol))
         };
         let kind = connector_kind(c.kind);
-        let port = c.port.map(|p| format!(" · port {p}")).unwrap_or_default();
+        let port = c.port.map_or_else(String::new, |p| format!(" · port {p}"));
         let subtitle = format!("{} → {}{port}", place(&c.a), place(&c.b));
         ConnectorItem {
             id: c.id.clone(),
@@ -286,7 +286,7 @@ fn provider_item(p: &Provider, servers: usize) -> ProviderItem {
             availability_domain: opt(&c.availability_domain),
             image: opt(&c.image),
             ubuntu_version: opt(&c.ubuntu_version),
-            boot_volume_gb: c.boot_volume_gb.map(|g| g.to_string()).unwrap_or_default(),
+            boot_volume_gb: c.boot_volume_gb.map_or_else(String::new, |g| g.to_string()),
         },
     }
 }

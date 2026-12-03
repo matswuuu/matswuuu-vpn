@@ -587,14 +587,11 @@ impl Oracle {
                 None,
             )
             .await?;
-        let names: Vec<String> = list
-            .as_array()
-            .map(|l| {
-                l.iter()
-                    .filter_map(|a| a["name"].as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let names: Vec<String> = list.as_array().map_or_else(Vec::new, |l| {
+            l.iter()
+                .filter_map(|a| a["name"].as_str().map(str::to_string))
+                .collect()
+        });
         if names.is_empty() {
             return Err(OciError::local("the region has no availability domains"));
         }
