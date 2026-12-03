@@ -18,26 +18,29 @@ XRAY_VERSION=26.11.9
 SINGBOX_VERSION=1.14.6
 LIBXRAY_VERSION=26.11.9
 
-# SHA-256 of every release asset used (GitHub's asset digests).
-declare -A SHA256=(
-  [Xray-linux-64.zip]=b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
-  [Xray-linux-arm64-v8a.zip]=64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be
-  [Xray-macos-64.zip]=488963e676e06f5e48547f9dd38116aaca8de4234959b4272ae8f284e658dfd0
-  [Xray-macos-arm64-v8a.zip]=233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26
-  [Xray-windows-64.zip]=1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d
-  [Xray-windows-arm64-v8a.zip]=9fdd48ff890e54ffdc37f92df9037c940fe4d4f914755b70cc644b97e9678a83
-  [Xray-android-arm64-v8a.zip]=edcefc25b9b3195b11e18624c8269a969d6aabc39c6298a9a5ab29de15d46f3b
-  [Xray-android-amd64.zip]=48c266cdb9660dade968814e2f91d84e6aff534b7c3762ca3e385fb8aa475bd8
-  [sing-box-1.14.6-linux-amd64.tar.gz]=273e16c1c7881bee94d71e2e38f5bbb5e14971995fd8dd4e145394bf6d23311b
-  [sing-box-1.14.6-linux-arm64.tar.gz]=7c38264607307de3d2d715f231833b329d84720da4cfd820400ff7ec7ca0d5ea
-  [sing-box-1.14.6-darwin-amd64.tar.gz]=7613bc6d825c402a56fcce8ea00ac3abd31aacfaf85980c071a990e26f6d9c79
-  [sing-box-1.14.6-darwin-arm64.tar.gz]=86846438c4e4f1ae15dacf3567fe8cedbc33381162d0a474d921755683aa8174
-  [sing-box-1.14.6-windows-amd64.zip]=c298c9c295d320ac838aa284a36121cd6f1450feb6768b56fa4ed59f0d24517b
-  [sing-box-1.14.6-windows-arm64.zip]=1c74feb669e3f1e8d75589739ab4a7f33d8035f48b16ad980ac91078d871a840
-  [sing-box-1.14.6-android-arm64.tar.gz]=9546a19b387173321b86a165099bed3f8d0f77302c1339e4dfd01e3fed9387f6
-  [sing-box-1.14.6-android-amd64.tar.gz]=249f9804583c82e26775e020b561363b7fdcb42c2cca11534a80b05743bebb86
-  [libxray-apple-cgo.zip]=7c58346709f1856782a48d8f9926fb815c8ad1bbaf9e5d9dec4ee0cd1f41ed6f
-)
+# SHA-256 of every release asset used (GitHub's asset digests). A function, not an
+# associative array: macOS ships bash 3.2.
+pinned_sha256() {
+  case "$1" in
+    Xray-linux-64.zip) echo b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82 ;;
+    Xray-linux-arm64-v8a.zip) echo 64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be ;;
+    Xray-macos-64.zip) echo 488963e676e06f5e48547f9dd38116aaca8de4234959b4272ae8f284e658dfd0 ;;
+    Xray-macos-arm64-v8a.zip) echo 233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26 ;;
+    Xray-windows-64.zip) echo 1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d ;;
+    Xray-windows-arm64-v8a.zip) echo 9fdd48ff890e54ffdc37f92df9037c940fe4d4f914755b70cc644b97e9678a83 ;;
+    Xray-android-arm64-v8a.zip) echo edcefc25b9b3195b11e18624c8269a969d6aabc39c6298a9a5ab29de15d46f3b ;;
+    Xray-android-amd64.zip) echo 48c266cdb9660dade968814e2f91d84e6aff534b7c3762ca3e385fb8aa475bd8 ;;
+    sing-box-1.14.6-linux-amd64.tar.gz) echo 273e16c1c7881bee94d71e2e38f5bbb5e14971995fd8dd4e145394bf6d23311b ;;
+    sing-box-1.14.6-linux-arm64.tar.gz) echo 7c38264607307de3d2d715f231833b329d84720da4cfd820400ff7ec7ca0d5ea ;;
+    sing-box-1.14.6-darwin-amd64.tar.gz) echo 7613bc6d825c402a56fcce8ea00ac3abd31aacfaf85980c071a990e26f6d9c79 ;;
+    sing-box-1.14.6-darwin-arm64.tar.gz) echo 86846438c4e4f1ae15dacf3567fe8cedbc33381162d0a474d921755683aa8174 ;;
+    sing-box-1.14.6-windows-amd64.zip) echo c298c9c295d320ac838aa284a36121cd6f1450feb6768b56fa4ed59f0d24517b ;;
+    sing-box-1.14.6-windows-arm64.zip) echo 1c74feb669e3f1e8d75589739ab4a7f33d8035f48b16ad980ac91078d871a840 ;;
+    sing-box-1.14.6-android-arm64.tar.gz) echo 9546a19b387173321b86a165099bed3f8d0f77302c1339e4dfd01e3fed9387f6 ;;
+    sing-box-1.14.6-android-amd64.tar.gz) echo 249f9804583c82e26775e020b561363b7fdcb42c2cca11534a80b05743bebb86 ;;
+    libxray-apple-cgo.zip) echo 7c58346709f1856782a48d8f9926fb815c8ad1bbaf9e5d9dec4ee0cd1f41ed6f ;;
+  esac
+}
 
 usage() {
   cat <<EOF
@@ -85,7 +88,8 @@ sha256() {
 
 # fetch ASSET URL: the asset, downloaded (or cached) and checked; prints its path.
 fetch() {
-  local name="$1" url="$2" want="${SHA256[$1]:-}"
+  local name="$1" url="$2" want
+  want="$(pinned_sha256 "$1")"
   [[ -n "$want" ]] || die "no checksum pinned for $name"
   local file="$cache/$name"
   if [[ ! -f "$file" ]] || [[ "$(sha256 "$file")" != "$want" ]]; then
@@ -176,7 +180,8 @@ desktop() {
   singbox_core "$singbox" "$bin/matswuuu-vpn-sing-box-$target$exe"
 }
 
-for target in "${targets[@]}"; do
+# (bash < 4.4 calls an empty "${targets[@]}" unbound under set -u)
+for target in ${targets[@]+"${targets[@]}"}; do
   desktop "$target"
 done
 
