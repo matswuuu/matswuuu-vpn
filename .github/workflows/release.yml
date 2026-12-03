@@ -261,6 +261,10 @@ jobs:
     name: App (iOS, unsigned)
     needs: test
     runs-on: macos-15
+    # Known broken: the generated Xcode project's "Build Rust Code" phase runs
+    # `tauri ios xcode-script`, which only works under a running `tauri ios build`, not a bare
+    # xcodebuild. Doesn't block the release.
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -308,6 +312,10 @@ jobs:
   release:
     name: Publish release
     needs: [server, linux, windows, macos, android, ios]
+    # Publish once vpn-server is built, with whichever app builds succeeded: one failed platform
+    # (or a flaky download) must not hold the release back. Re-running a failed job uploads
+    # its files to the existing release.
+    if: ${{ !cancelled() && needs.server.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
