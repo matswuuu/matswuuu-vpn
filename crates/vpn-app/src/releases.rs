@@ -10,14 +10,14 @@ use hyper::Request;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use rustls::RootCertStore;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-/// The GitHub repository the releases come from.
-pub const REPO: &str = "matswuuu/matswuuu-vpn";
+pub use vpn_server::release::{
+    archive_name, download_url, is_valid_tag, ARCHES, DOWNLOAD_SCRIPT, REPO,
+};
+
 const API_HOST: &str = "api.github.com";
 const TIMEOUT: Duration = Duration::from_secs(20);
-/// Architectures `release.yml` builds vpn-server for, as `uname -m` names them.
-pub const ARCHES: [&str; 2] = ["x86_64", "aarch64"];
 
 /// A release with a vpn-server build.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -29,59 +29,14 @@ pub struct ServerRelease {
     pub current: bool,
 }
 
-/// The release archive for `tag` and `arch` (`release.yml`'s "Package" step).
-pub fn archive_name(tag: &str, arch: &str) -> String {
-    format!("vpn-server-{tag}-{arch}-linux-musl")
-}
-
-/// Where a file of release `tag` is downloaded from.
-pub fn download_url(tag: &str, file: &str) -> String {
-    format!("https://github.com/{REPO}/releases/download/{tag}/{file}")
-}
-
-/// A git tag that can go into a URL and a shell argument as is.
-pub fn is_valid_tag(tag: &str) -> bool {
-    !tag.is_empty()
-        && tag.len() <= 100
-        && !tag.starts_with(['-', '.'])
-        && tag
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
-}
-
-#[derive(Deserialize)]
-struct GhRelease {
-    tag_name: String,
-    #[serde(default)]
-    draft: bool,
-    #[serde(default)]
-    prerelease: bool,
-    #[serde(default)]
-    assets: Vec<GhAsset>,
-}
-
-#[derive(Deserialize)]
-struct GhAsset {
-    name: String,
-}
-
 /// Releases that have a vpn-server build, newest first, from the GitHub API's answer.
 fn parse(json: &[u8]) -> Result<Vec<ServerRelease>, String> {
-    let releases: Vec<GhRelease> =
-        serde_json::from_slice(json).map_err(|e| format!("unexpected answer from GitHub: {e}"))?;
     let own = format!("v{}", env!("CARGO_PKG_VERSION"));
-    Ok(releases
+    Ok(vpn_server::release::parse_releases(json)?
         .into_iter()
-        .filter(|r| !r.draft && is_valid_tag(&r.tag_name))
-        .filter(|r| {
-            ARCHES.iter().any(|arch| {
-                let name = format!("{}.tar.gz", archive_name(&r.tag_name, arch));
-                r.assets.iter().any(|a| a.name == name)
-            })
-        })
         .map(|r| ServerRelease {
-            current: r.tag_name == own,
-            tag: r.tag_name,
+            current: r.tag == own,
+            tag: r.tag,
             prerelease: r.prerelease,
         })
         .collect())
@@ -137,17 +92,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tags() {
-        assert!(is_valid_tag("v0.1.0"));
-        assert!(is_valid_tag("v1.0.0-rc.1"));
-        assert!(!is_valid_tag(""));
-        assert!(!is_valid_tag("-x"));
-        assert!(!is_valid_tag("v1/../x"));
-        assert!(!is_valid_tag("v1 x"));
-        assert!(!is_valid_tag("v1;rm"));
-    }
-
-    #[test]
     fn parses_releases() {
         let own = format!("v{}", env!("CARGO_PKG_VERSION"));
         let json = format!(
@@ -179,19 +123,5 @@ mod tests {
             ]
         );
         assert!(parse(b"{}").is_err());
-    }
-
-    #[test]
-    fn urls() {
-        assert_eq!(
-            download_url(
-                "v1.0.0",
-                &format!("{}.tar.gz", archive_name("v1.0.0", "x86_64"))
-            ),
-            format!(
-                "https://github.com/{REPO}/releases/download/v1.0.0/\
-                 vpn-server-v1.0.0-x86_64-linux-musl.tar.gz"
-            )
-        );
     }
 }

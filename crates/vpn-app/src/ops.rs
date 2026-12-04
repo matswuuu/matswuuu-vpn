@@ -191,25 +191,6 @@ fn release_arch(uname: &str) -> Option<&'static str> {
     }
 }
 
-/// Downloads the archive (`$2`) and `SHA256SUMS.txt` (`$3`), checks the archive's sum, and
-/// extracts `$4/vpn-server` from it to `$1`.
-const DOWNLOAD_SCRIPT: &str = r#"set -e
-dir="$(mktemp -d)"
-trap 'rm -rf "$dir"' EXIT
-get() {
-  if command -v curl >/dev/null 2>&1; then curl -fsSL --proto '=https' -o "$1" "$2"
-  elif command -v wget >/dev/null 2>&1; then wget -q -O "$1" "$2"
-  else echo "neither curl nor wget is installed" >&2; exit 1; fi
-}
-get "$dir/archive.tar.gz" "$2" || { echo "downloading $2 failed" >&2; exit 1; }
-get "$dir/SHA256SUMS.txt" "$3" || { echo "downloading $3 failed" >&2; exit 1; }
-expected="$(awk -v f="$4.tar.gz" '$2 == f || $2 == "*" f { print $1 }' "$dir/SHA256SUMS.txt")"
-[ -n "$expected" ] || { echo "$4.tar.gz is not in the release's SHA256SUMS.txt" >&2; exit 1; }
-actual="$(sha256sum "$dir/archive.tar.gz" | cut -d' ' -f1)"
-[ "$actual" = "$expected" ] || { echo "$4.tar.gz: SHA-256 mismatch" >&2; exit 1; }
-mkdir -p "$(dirname "$1")"
-tar -xzf "$dir/archive.tar.gz" -O "$4/vpn-server" > "$1""#;
-
 /// Downloads `$2` and, if `$3` is not empty, checks that its SHA-256 is `$3`. Then puts it at
 /// `$1`: as is when `$4` is `binary`, else the first `vpn-server` file in the `.tar.gz`.
 const DOWNLOAD_URL_SCRIPT: &str = r#"set -e
@@ -232,6 +213,40 @@ else
   tar -xzf "$dir/download" -O "$member" > "$1"
 fi"#;
 
+/// Opens TCP port `$1` in the machine's own firewall, if one is active: ufw, firewalld, or
+/// iptables rules that reject what they don't allow (as Oracle Cloud's images have). Prints
+/// what it opened the port in, one per line; prints nothing when no firewall is in the way.
+const OPEN_PORT_SCRIPT: &str = r#"p="$1"
+managed=""
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+  managed=1
+  ufw allow "$p/tcp" >/dev/null && echo ufw
+fi
+if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+  managed=1
+  firewall-cmd --permanent --add-port="$p/tcp" >/dev/null && firewall-cmd --reload >/dev/null && echo firewalld
+fi
+# ufw and firewalld keep iptables' rules themselves.
+[ -n "$managed" ] && exit 0
+saved=""
+for t in iptables ip6tables; do
+  command -v "$t" >/dev/null 2>&1 || continue
+  rules="$("$t" -S INPUT 2>/dev/null)" || continue
+  printf '%s\n' "$rules" | grep -Eq '^-P INPUT DROP|^-A INPUT -j (REJECT|DROP)' || continue
+  "$t" -C INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null || "$t" -I INPUT 1 -p tcp --dport "$p" -j ACCEPT || continue
+  echo "$t"
+  saved=1
+done
+if [ -n "$saved" ]; then
+  if command -v netfilter-persistent >/dev/null 2>&1; then netfilter-persistent save >/dev/null 2>&1
+  elif [ -d /etc/iptables ]; then
+    iptables-save > /etc/iptables/rules.v4 2>/dev/null
+    command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save > /etc/iptables/rules.v6 2>/dev/null
+  elif command -v service >/dev/null 2>&1; then service iptables save >/dev/null 2>&1
+  fi
+fi
+exit 0"#;
+
 fn systemd_unit() -> String {
     format!(
         "[Unit]\nDescription=matswuuu-vpn server\nAfter=network-online.target\n\
@@ -250,6 +265,51 @@ async fn script(runner: &Runner, script: &str, args: &[&str]) -> OpResult<String
         return Err(failed(out.error_text()));
     }
     Ok(out.stdout)
+}
+
+/// Download vpn-server from `source` to `new` on the machine (not checked to run yet).
+async fn download(
+    runner: &Runner,
+    source: &ServerSource,
+    new: &str,
+    progress: &impl Fn(String),
+) -> OpResult<()> {
+    let uname = script(runner, "uname -m", &[]).await?;
+    match source {
+        ServerSource::Release(tag) => {
+            let arch = release_arch(&uname).ok_or_else(|| {
+                failed(format!(
+                    "there is no vpn-server build for {} machines (only {})",
+                    uname.trim(),
+                    releases::ARCHES.join(", ")
+                ))
+            })?;
+            let tag = tag.trim();
+            let name = releases::archive_name(tag, arch);
+            let url = releases::download_url(tag, &format!("{name}.tar.gz"));
+            let sums = releases::download_url(tag, "SHA256SUMS.txt");
+            progress(format!("downloading vpn-server {tag} ({arch})"));
+            script(
+                runner,
+                releases::DOWNLOAD_SCRIPT,
+                &[new, &url, &sums, &name],
+            )
+            .await?;
+        }
+        ServerSource::Url { url, sha256 } => {
+            let arch = release_arch(&uname).unwrap_or(uname.trim());
+            let url = url.replace(ARCH_PLACEHOLDER, arch);
+            let kind = if is_archive_url(&url) {
+                "archive"
+            } else {
+                "binary"
+            };
+            let sum = sha256.as_deref().unwrap_or_default().to_ascii_lowercase();
+            progress(format!("downloading vpn-server from {url}"));
+            script(runner, DOWNLOAD_URL_SCRIPT, &[new, &url, &sum, kind]).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Install `vpn-server` on `machine` as a systemd service, (re)initialize it with a new key
@@ -280,36 +340,7 @@ async fn deploy_steps(
         &[],
     )
     .await?;
-    let uname = script(runner, "uname -m", &[]).await?;
-    match &options.source {
-        ServerSource::Release(tag) => {
-            let arch = release_arch(&uname).ok_or_else(|| {
-                failed(format!(
-                    "there is no vpn-server build for {} machines (only {})",
-                    uname.trim(),
-                    releases::ARCHES.join(", ")
-                ))
-            })?;
-            let tag = tag.trim();
-            let name = releases::archive_name(tag, arch);
-            let url = releases::download_url(tag, &format!("{name}.tar.gz"));
-            let sums = releases::download_url(tag, "SHA256SUMS.txt");
-            progress(format!("downloading vpn-server {tag} ({arch})"));
-            script(runner, DOWNLOAD_SCRIPT, &[&new, &url, &sums, &name]).await?;
-        }
-        ServerSource::Url { url, sha256 } => {
-            let arch = release_arch(&uname).unwrap_or(uname.trim());
-            let url = url.replace(ARCH_PLACEHOLDER, arch);
-            let kind = if is_archive_url(&url) {
-                "archive"
-            } else {
-                "binary"
-            };
-            let sum = sha256.as_deref().unwrap_or_default().to_ascii_lowercase();
-            progress(format!("downloading vpn-server from {url}"));
-            script(runner, DOWNLOAD_URL_SCRIPT, &[&new, &url, &sum, kind]).await?;
-        }
-    }
+    download(runner, &options.source, &new, progress).await?;
     script(
         runner,
         r#"set -e
@@ -377,12 +408,79 @@ systemctl is-active --quiet vpn-server || { journalctl -u vpn-server -n 20 --no-
         &[],
     )
     .await?;
+    // Clients reach it from outside: let them through the machine's own firewall. A firewall
+    // at the provider (security group, cloud firewall) is out of reach from here.
+    let port = options.port.to_string();
+    match script(runner, OPEN_PORT_SCRIPT, &[&port]).await {
+        Ok(out) => {
+            let opened: Vec<&str> = out
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !opened.is_empty() {
+                progress(format!("opened TCP port {port} in {}", opened.join(", ")));
+            }
+        }
+        Err(e) => progress(format!(
+            "opening TCP port {port} in the firewall failed: {e}"
+        )),
+    }
     let host = host.unwrap_or_else(|| "127.0.0.1".into());
     Ok(Deployed {
         url: format!("{scheme}://{}", vpn_api::endpoint(&host, options.port)),
         key,
         fingerprint,
     })
+}
+
+/// Prints the binary the `vpn-server` systemd service runs (`$1` if it doesn't say); fails if
+/// there is no such service.
+const FIND_SERVER_SCRIPT: &str = r#"command -v systemctl >/dev/null 2>&1 || { echo 'vpn-server needs systemd' >&2; exit 1; }
+systemctl cat vpn-server >/dev/null 2>&1 || { echo 'there is no vpn-server service on this machine: is this where the server runs?' >&2; exit 1; }
+bin="$(systemctl show -p ExecStart --value vpn-server | sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -n 1)"
+printf '%s\n' "${bin:-$1}""#;
+
+/// Puts the new binary `$1` in place of `$2` (keeping the old one as `$2.previous`), restarts
+/// the service and prints the version that runs now.
+const REPLACE_SERVER_SCRIPT: &str = r#"set -e
+chmod 755 "$1"
+"$1" --version >/dev/null 2>&1 || { echo "the vpn-server binary does not run on this machine ($(uname -m))" >&2; rm -f "$1"; exit 1; }
+rm -f "$2.previous"
+ln "$2" "$2.previous" 2>/dev/null || true
+mv -f "$1" "$2"
+systemctl restart vpn-server
+sleep 1
+systemctl is-active --quiet vpn-server || { journalctl -u vpn-server -n 20 --no-pager >&2; exit 1; }
+"$2" --version"#;
+
+/// Replace the vpn-server binary on `machine` with the one from `source` and restart the
+/// service: for servers too old to update themselves. Its data (keys, certificate, everything
+/// it keeps) stays as it is. Returns what the new binary says its version is.
+pub async fn upgrade_server(
+    machine: &SshMachine,
+    known_hosts: &BTreeMap<String, String>,
+    source: &ServerSource,
+    progress: impl Fn(String),
+) -> OpResult<String> {
+    let runner = connect(machine, known_hosts).await?;
+    let result = async {
+        let binary = script(&runner, FIND_SERVER_SCRIPT, &[SERVER_BINARY]).await?;
+        let binary = binary.trim();
+        if !binary.starts_with('/') || binary.contains(char::is_whitespace) {
+            return Err(failed(format!(
+                "the vpn-server service runs {binary:?}, not a binary this app can replace"
+            )));
+        }
+        let new = format!("{binary}.new");
+        download(&runner, source, &new, &progress).await?;
+        progress("restarting the vpn-server service".into());
+        let version = script(&runner, REPLACE_SERVER_SCRIPT, &[&new, binary]).await?;
+        Ok(version.trim().to_string())
+    }
+    .await;
+    runner.shell().close().await;
+    result
 }
 
 #[cfg(test)]
@@ -461,6 +559,24 @@ mod tests {
         let unit = systemd_unit();
         assert!(unit
             .contains("ExecStart=/usr/local/bin/vpn-server --data-dir /var/lib/vpn-server serve"));
+    }
+
+    #[test]
+    #[ignore = "needs sh"]
+    fn scripts_are_valid_sh() {
+        for script in [
+            DOWNLOAD_URL_SCRIPT,
+            OPEN_PORT_SCRIPT,
+            FIND_SERVER_SCRIPT,
+            REPLACE_SERVER_SCRIPT,
+        ] {
+            let ok = std::process::Command::new("sh")
+                .args(["-n", "-c", script])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{script}");
+        }
     }
 
     #[tokio::test]

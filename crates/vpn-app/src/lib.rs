@@ -29,15 +29,16 @@ use tauri::{AppHandle, Emitter, State};
 use vpn_api::runner::ssh_client::ConnectError;
 use vpn_api::{AddUserRequest, ConnectorType, Protocol};
 use vpn_server::api::{
-    default_ssh_port, default_ssh_user, Account, CloudServerImport, NewProtocolUser, NodeKind,
-    NodeSpec, OracleConfig, OracleShapes, ProtocolUser, ProviderConfig,
+    default_ssh_port, default_ssh_user, Account, CloudServerImport, MigrationImport,
+    NewProtocolUser, NodeKind, NodeSpec, OracleConfig, OracleShapes, ProtocolUser, ProviderConfig,
 };
 
 use crate::cloud::{
     CloudDeployForm, CloudServerForm, DnsProviderForm, DnsRecordForm, FirewallForm, ProviderForm,
 };
 use crate::forms::{
-    AccountForm, AddUserForm, ConnectorForm, DeployForm, DeployPlan, InstallForm, NodeForm,
+    AccountForm, AddUserForm, ConnectorForm, DeployForm, DeployPlan, InstallForm, MigrateForm,
+    NodeForm,
 };
 use crate::ops::OpError;
 use crate::remote::{Client, RemoteError, ServerUrl, Snapshot};
@@ -559,22 +560,7 @@ async fn first_login(
     deployed: &ops::Deployed,
     node: Option<NodeSpec>,
 ) -> Result<Snapshot, OpError> {
-    let mut certs = BTreeMap::new();
-    if let Some(fp) = &deployed.fingerprint {
-        certs.insert(ServerUrl::parse(&deployed.url)?.endpoint(), fp.clone());
-    }
-    let client = Client::new(&deployed.url, &deployed.key, &certs)?;
-    let mut attempt = 0;
-    let snapshot = loop {
-        match client.snapshot().await {
-            Ok(s) => break s,
-            Err(RemoteError::Other(_)) if attempt < 15 => {
-                attempt += 1;
-                tokio::time::sleep(Duration::from_millis(700)).await;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    };
+    let (client, snapshot) = wait_until_up(deployed).await?;
     let has_local = snapshot.nodes.iter().any(|n| {
         n.connection
             .as_ref()
@@ -587,6 +573,432 @@ async fn first_login(
         }
         _ => Ok(snapshot),
     }
+}
+
+/// The certificate a freshly set up server has (read over SSH), to trust it without asking.
+fn deployed_certs(deployed: &ops::Deployed) -> Result<BTreeMap<String, String>, OpError> {
+    let mut certs = BTreeMap::new();
+    if let Some(fp) = &deployed.fingerprint {
+        certs.insert(ServerUrl::parse(&deployed.url)?.endpoint(), fp.clone());
+    }
+    Ok(certs)
+}
+
+/// Wait for a freshly started server to answer; a client for it with its admin key, and what
+/// it has.
+async fn wait_until_up(deployed: &ops::Deployed) -> Result<(Client, Snapshot), OpError> {
+    let client = Client::new(&deployed.url, &deployed.key, &deployed_certs(deployed)?)?;
+    let (mut attempt, mut timeouts) = (0, 0);
+    loop {
+        match client.snapshot().await {
+            Ok(s) => return Ok((client, s)),
+            // A server still starting refuses connections; one that times out is behind a
+            // firewall, and waiting longer won't change that.
+            Err(RemoteError::Other(e)) if attempt < 15 && timeouts < 2 => {
+                attempt += 1;
+                if timed_out(&e) {
+                    timeouts += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+            Err(RemoteError::Other(e)) if timed_out(&e) => {
+                let port = ServerUrl::parse(&deployed.url).map_or(0, |u| u.port);
+                return Err(OpError::Failed(format!(
+                    "{e}: vpn-server runs, but a firewall drops connections to TCP port {port}. \
+                     Allow incoming TCP {port} at the hosting provider (security group, cloud \
+                     firewall) and in the machine's own firewall"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Whether connecting failed by timing out (ours, or the system's `ETIMEDOUT`).
+fn timed_out(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("timed out")
+}
+
+// ---- moving a server to another machine ---------------------------------------------------
+
+/// Move the open vpn-server to another machine: install vpn-server there over SSH (as "Create a
+/// new server" does), freeze the old one and hand everything it keeps over, then record on the
+/// old one where it went and point this app's logins to it at the new address.
+#[tauri::command]
+async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> CmdResult<Done<()>> {
+    let (old, admin, has_local) = state.session(|s| {
+        (
+            s.server.clone(),
+            s.snapshot.me.account.admin,
+            s.has_local_node(),
+        )
+    })?;
+    if !admin {
+        return Err("only admins can move the server".into());
+    }
+    let plan = form.parse(has_local)?;
+    let old_url = ServerUrl::parse(&old.url)?;
+    if vpn_api::bare_host(&plan.machine.host).eq_ignore_ascii_case(&old_url.host) {
+        return Err(format!(
+            "{} is where the server runs now: pick another machine",
+            plan.machine.host
+        )
+        .into());
+    }
+    let (old_client, _) = state.client()?;
+    // Don't set up a new machine for a server that can't be moved.
+    let me = old_client.me().await?;
+    if let Some(to) = me
+        .server
+        .migration
+        .as_ref()
+        .and_then(|m| m.moved_to.as_ref())
+    {
+        return Err(format!("this server has moved to {to} already").into());
+    }
+
+    let known = lock(&state.known_hosts).clone();
+    let progress = move |msg: String| {
+        let _ = app.emit(PROGRESS_EVENT, msg);
+    };
+    let deployed = deploy_over_ssh(&plan.machine, &known, &plan.options, &progress).await?;
+    let (new_client, _) = wait_until_up(&deployed).await.map_err(|e| {
+        format!(
+            "vpn-server was installed on {}, but this app can't reach it at {}: {e}. Nothing \
+             changed on the old server; move again once it can be reached.",
+            plan.machine.host, deployed.url
+        )
+    })?;
+
+    progress(format!(
+        "freezing {} and exporting what it keeps",
+        old_url.host
+    ));
+    let bundle = old_client.export_migration().await?;
+    progress("handing everything over to the new server".into());
+    let import = MigrationImport {
+        bundle,
+        local_node: plan.local_node.clone(),
+        replace: plan.replace,
+    };
+    let imported = match new_client.import_migration(&import).await {
+        Ok(imported) => imported,
+        Err(e) => {
+            let undo = match old_client.cancel_migration().await {
+                Ok(()) => "The old server manages everything again.".to_string(),
+                Err(c) => format!(
+                    "Unfreezing the old server failed too ({}): try again, or cancel the move on \
+                     the Workspace page.",
+                    OpError::from(c)
+                ),
+            };
+            return Err(format!(
+                "handing over to {} failed: {}. {undo}",
+                deployed.url,
+                OpError::from(e)
+            )
+            .into());
+        }
+    };
+    drop(import);
+
+    // The new server has everything now, with the old keys: the rest only reports problems.
+    let mut problems = Vec::new();
+    let completed = match old_client.complete_migration(&deployed.url).await {
+        Ok(_) => true,
+        Err(e) => {
+            problems.push(format!(
+                "recording the new address on the old server failed ({}); it stays frozen{}",
+                OpError::from(e),
+                if plan.remove_old {
+                    " and was not removed from its machine"
+                } else {
+                    ""
+                }
+            ));
+            false
+        }
+    };
+    // Clear the old server off its machine (and that machine's protocols, if nothing uses
+    // them anymore).
+    let mut removed = None;
+    if completed && plan.remove_old {
+        progress(format!("removing vpn-server from {}", old_url.host));
+        match old_client
+            .uninstall_migrated(plan.remove_old_protocols())
+            .await
+        {
+            Ok(u) => removed = Some(u),
+            Err(e) => problems.push(format!(
+                "removing vpn-server from the old machine failed ({}); it stays there, \
+                 read-only: remove it by hand",
+                OpError::from(e)
+            )),
+        }
+    }
+    let certs = deployed_certs(&deployed)?;
+    let client = Client::new(&deployed.url, &old.key, &certs)?;
+    if plan.add_node {
+        let host = plan.machine.link_host();
+        let spec = NodeSpec {
+            name: host.clone().unwrap_or_else(|| plan.machine.host.clone()),
+            kind: NodeKind::Local,
+            host: String::new(),
+            port: default_ssh_port(),
+            user: default_ssh_user(),
+            auth: None,
+            sudo: false,
+            public_host: host,
+            dns: None,
+        };
+        if let Err(e) = client.create_node(&spec).await {
+            problems.push(format!(
+                "adding the new machine as a node failed ({}); add it on the Nodes page",
+                OpError::from(e)
+            ));
+        }
+    }
+    {
+        let mut store = lock(&state.store);
+        if let (Some(fp), Ok(url)) = (&deployed.fingerprint, ServerUrl::parse(&deployed.url)) {
+            store.known_certs.insert(url.endpoint(), fp.clone());
+        }
+        store.repoint(&old.url, &deployed.url);
+    }
+    let remote = state
+        .saved_remote(&old.id)
+        .unwrap_or_else(|_| RemoteServer {
+            url: deployed.url.clone(),
+            ..old.clone()
+        });
+    let old_fate = match &removed {
+        Some(u) => {
+            let protocols = if plan.remove_old_protocols() {
+                "Its machine's VPN protocols were uninstalled; "
+            } else {
+                ""
+            };
+            format!(
+                "{protocols}vpn-server is being removed from the old machine: {}. Tell the other \
+                 accounts the new address.",
+                u.removing.join(", ")
+            )
+        }
+        None => "The old server answers read-only and serves the old subscriptions until you \
+                 stop it there (systemctl disable --now vpn-server)."
+            .to_string(),
+    };
+    let mut info = format!(
+        "vpn-server moved to {} with {} account(s), {} node(s) and {} VPN user(s); the same keys \
+         log in there. Subscription URLs now start with the new address: subscribers import theirs \
+         again. {old_fate} Open TCP port {} on the new machine if clients can't reach it.",
+        deployed.url, imported.accounts, imported.nodes, imported.users, plan.options.port
+    );
+    if let Some(u) = &removed {
+        for line in &u.leftovers {
+            info.push(' ');
+            info.push_str(line.trim_end_matches('.'));
+            info.push('.');
+        }
+    }
+    for note in &imported.notes {
+        info.push(' ');
+        info.push_str(note.trim_end_matches('.'));
+        info.push('.');
+    }
+    let snapshot = match client.snapshot().await {
+        Ok(s) => s,
+        Err(e) => {
+            *lock(&state.session) = None;
+            lock(&state.store).workspace = None;
+            let save_error = state.save();
+            problems.push(format!(
+                "opening it failed: {}. The login now points there; press Open on the Workspace page{}",
+                OpError::from(e),
+                save_error.map_or_else(String::new, |e| format!(" ({e})"))
+            ));
+            return Ok(state.done((), info, Some(problems.join("; "))));
+        }
+    };
+    let mut done = state.enter(remote, snapshot);
+    done.info = Some(info);
+    if !problems.is_empty() {
+        done.error = Some(format!("{}.", problems.join("; ")));
+    }
+    Ok(done)
+}
+
+/// The open server moved to another machine: point its logins to the new address and open it
+/// there (the keys are the same).
+#[tauri::command]
+async fn follow_move(state: State<'_, App>) -> CmdResult<Done<()>> {
+    let (old, moved_to) = state.session(|s| (s.server.clone(), s.moved_to()))?;
+    let moved_to = moved_to.ok_or("this server has not moved")?;
+    let client = Client::new(&moved_to, &old.key, &lock(&state.store).known_certs)?;
+    let snapshot = client.snapshot().await?;
+    lock(&state.store).repoint(&old.url, &moved_to);
+    let remote = state.saved_remote(&old.id)?;
+    let mut done = state.enter(remote, snapshot);
+    done.info = Some(format!(
+        "the server moved to {moved_to}: this login opens it there from now on"
+    ));
+    Ok(done)
+}
+
+/// Unfreeze the open server after a move that didn't finish: it manages everything again.
+#[tauri::command]
+async fn cancel_migration(state: State<'_, App>) -> CmdResult<Done<()>> {
+    let ((), error) = state
+        .remote(|c| async move { c.cancel_migration().await })
+        .await?;
+    Ok(state.done(
+        (),
+        "the move was cancelled: this server manages everything again".to_string(),
+        error,
+    ))
+}
+
+// ---- updating the server ------------------------------------------------------------------
+
+/// How long a server that restarts into a new version gets to answer again.
+const RESTART_WAIT: Duration = Duration::from_secs(90);
+
+/// Wait for a server restarting into a new version to answer with one other than `old`
+/// (with any version, without `old`); the version it runs then.
+async fn wait_for_restart(client: &Client, old: Option<&str>) -> Result<String, String> {
+    let start = tokio::time::Instant::now();
+    loop {
+        let why = match client.me().await {
+            Ok(me) if old != Some(me.server.version.as_str()) => return Ok(me.server.version),
+            Ok(me) => format!("it still runs {}", me.server.version),
+            Err(e) => OpError::from(e).to_string(),
+        };
+        if start.elapsed() > RESTART_WAIT {
+            return Err(why);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// The open server, which the caller must be an admin of.
+fn admin_client(state: &App, what: &str) -> CmdResult<(Client, String)> {
+    if !state.session(|s| s.snapshot.me.account.admin)? {
+        return Err(format!("only admins can {what}").into());
+    }
+    state.client()
+}
+
+/// Update the open vpn-server to the newest release: it installs it and restarts into it.
+#[tauri::command]
+async fn update_server(app: AppHandle, state: State<'_, App>) -> CmdResult<Done<()>> {
+    let (client, id) = admin_client(&state, "update the server")?;
+    let progress = move |msg: String| {
+        let _ = app.emit(PROGRESS_EVENT, msg);
+    };
+    progress("downloading and checking the new version on the server".into());
+    let started = client.update_server(None).await?;
+    progress(format!("restarting into {}", started.to));
+    let waited = wait_for_restart(&client, Some(&started.from)).await;
+    let reload = state.reload(&client, &id, "updated").await;
+    Ok(match waited {
+        Ok(version) => state.done(
+            (),
+            format!("vpn-server was updated from {} to {version}", started.from),
+            reload,
+        ),
+        Err(e) => state.done(
+            (),
+            None,
+            Some(format!(
+                "{} was installed, but the server did not come back with it ({e}): look at \
+                 journalctl -u vpn-server on the server",
+                started.to
+            )),
+        ),
+    })
+}
+
+/// Look for a new vpn-server release now.
+#[tauri::command]
+async fn check_server_update(state: State<'_, App>) -> CmdResult<Done<()>> {
+    admin_client(&state, "update the server")?;
+    let (status, reload) = state
+        .remote(|c| async move { c.check_update().await })
+        .await?;
+    let (info, error) = match (&status.latest, &status.error) {
+        (_, Some(e)) => (None, Some(e.clone())),
+        (Some(latest), None) if status.available => (
+            Some(format!(
+                "vpn-server {latest} is out (this server runs {})",
+                status.version
+            )),
+            None,
+        ),
+        _ => (
+            Some(format!("vpn-server {} is up to date", status.version)),
+            None,
+        ),
+    };
+    Ok(state.done((), info, error.or(reload)))
+}
+
+/// Turn automatic updates of the open vpn-server on or off.
+#[tauri::command]
+async fn set_auto_update(state: State<'_, App>, auto: bool) -> CmdResult<Done<()>> {
+    admin_client(&state, "change how the server updates")?;
+    let (_, reload) = state
+        .remote(|c| async move { c.set_auto_update(auto).await })
+        .await?;
+    let info = if auto {
+        "automatic updates are on: the server looks for a new release every hour and installs \
+         it right away"
+    } else {
+        "automatic updates are off"
+    };
+    Ok(state.done((), info.to_string(), reload))
+}
+
+/// Update a vpn-server too old to update itself: replace its binary over SSH and restart it.
+/// Its data stays; from then on it updates itself.
+#[tauri::command]
+async fn update_over_ssh(
+    app: AppHandle,
+    state: State<'_, App>,
+    form: DeployForm,
+) -> CmdResult<Done<()>> {
+    let (client, id) = admin_client(&state, "update the server")?;
+    let (machine, options) = form.parse()?;
+    let old = state.session(|s| s.snapshot.me.server.version.clone())?;
+    let known = lock(&state.known_hosts).clone();
+    let progress = move |msg: String| {
+        let _ = app.emit(PROGRESS_EVENT, msg);
+    };
+    let printed = ops::upgrade_server(&machine, &known, &options.source, &progress).await?;
+    progress("waiting for the server to answer".into());
+    // The same version again is fine too: whatever answers runs the new binary.
+    let waited = wait_for_restart(&client, None).await;
+    let reload = state.reload(&client, &id, "updated").await;
+    Ok(match waited {
+        Ok(version) => {
+            let mut info = format!("vpn-server was updated from {old} to {version}");
+            let supports = state
+                .session(|s| s.snapshot.update.is_some())
+                .unwrap_or(false);
+            if supports {
+                info.push_str("; from now on it can update itself");
+            }
+            state.done((), info, reload)
+        }
+        Err(e) => state.done(
+            (),
+            None,
+            Some(format!(
+                "{printed} was installed on {} and its service restarted, but the server does \
+                 not answer ({e})",
+                machine.host
+            )),
+        ),
+    })
 }
 
 /// Rent a server from Oracle Cloud, protected on its first boot, install vpn-server on it
@@ -1396,6 +1808,13 @@ pub fn run() {
             check_deploy,
             deploy,
             deploy_cloud,
+            migrate,
+            follow_move,
+            cancel_migration,
+            update_server,
+            check_server_update,
+            set_auto_update,
+            update_over_ssh,
             trust,
             refresh,
             save_provider,

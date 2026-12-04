@@ -9,7 +9,7 @@
 
 pub mod bootstrap;
 pub mod dns;
-mod https;
+pub(crate) mod https;
 pub mod oracle;
 #[cfg(feature = "server")]
 pub mod routes;

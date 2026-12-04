@@ -115,6 +115,8 @@ pub async fn serve(data: DataDir) -> Result<(), String> {
     )?);
     // Servers being created or deleted at a cloud provider when the server last stopped.
     crate::cloud::routes::resume(&server);
+    // New releases: looked for every hour, installed at once with auto-update on.
+    crate::update::spawn_checks(server.clone());
 
     if let Some(addr) = config.subscription_listen {
         let listener = tokio::net::TcpListener::bind(addr)

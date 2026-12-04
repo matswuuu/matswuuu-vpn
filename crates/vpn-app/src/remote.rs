@@ -25,9 +25,11 @@ use sha2::{Digest, Sha256};
 use vpn_server::api::{
     codes, Account, AccountSpec, CheckResult, CloudServer, CloudServerImport, CloudServerSpec,
     ConnectorResult, ConnectorSpec, DnsConfig, DnsProvider, DnsRecordSpec, ErrorBody, Firewall,
-    FirewallSpec, HostKey, InstallSpec, InstalledConnector, Me, NewAccount, NewCloudServer, NewKey,
-    NewProtocolUser, Node, NodeProtocol, NodeSpec, ProtocolUninstalled, ProtocolUser, Provider,
-    ProviderSpec, API_PREFIX,
+    FirewallSpec, HostKey, InstallSpec, InstalledConnector, Me, Migration, MigrationBundle,
+    MigrationComplete, MigrationImport, MigrationImported, MigrationUninstall,
+    MigrationUninstalled, NewAccount, NewCloudServer, NewKey, NewProtocolUser, Node, NodeProtocol,
+    NodeSpec, ProtocolUninstalled, ProtocolUser, Provider, ProviderSpec, UpdateRequest,
+    UpdateSettings, UpdateStarted, UpdateStatus, API_PREFIX,
 };
 
 use crate::ops::OpError;
@@ -252,6 +254,9 @@ pub struct Snapshot {
     pub connectors: Vec<InstalledConnector>,
     /// The DNS provider; `None` for non-admins, and for servers too old to make DNS records.
     pub dns: Option<Dns>,
+    /// Its version and updates; `None` for non-admins, and for servers too old to update
+    /// themselves.
+    pub update: Option<UpdateStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,7 +451,7 @@ impl Client {
     pub async fn snapshot(&self) -> Result<Snapshot, RemoteError> {
         let me = self.me().await?;
         let admin = me.account.admin;
-        let (nodes, users, accounts, cloud, connectors, dns) = tokio::try_join!(
+        let (nodes, users, accounts, cloud, connectors, dns, update) = tokio::try_join!(
             self.get::<Vec<Node>>("/nodes"),
             self.get::<Vec<ProtocolUser>>("/users"),
             async {
@@ -476,6 +481,13 @@ impl Client {
                 } else {
                     Ok(None)
                 }
+            },
+            async {
+                if admin {
+                    self.update_status().await
+                } else {
+                    Ok(None)
+                }
             }
         )?;
         Ok(Snapshot {
@@ -486,7 +498,34 @@ impl Client {
             cloud,
             connectors,
             dns,
+            update,
         })
+    }
+
+    /// Its version and updates; `None` if the server can't update itself.
+    pub async fn update_status(&self) -> Result<Option<UpdateStatus>, RemoteError> {
+        match self.get("/server/update").await {
+            Ok(status) => Ok(Some(status)),
+            Err(RemoteError::Api {
+                status: 404 | 405, ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Look for a new vpn-server release now.
+    pub async fn check_update(&self) -> Result<UpdateStatus, RemoteError> {
+        self.post("/server/update/check", &()).await
+    }
+
+    /// Turn installing new releases as soon as they are out on or off.
+    pub async fn set_auto_update(&self, auto: bool) -> Result<UpdateStatus, RemoteError> {
+        self.put("/server/update", &UpdateSettings { auto }).await
+    }
+
+    /// Install release `tag` (or the newest) on the server, which then restarts into it.
+    pub async fn update_server(&self, tag: Option<String>) -> Result<UpdateStarted, RemoteError> {
+        self.post("/server/update", &UpdateRequest { tag }).await
     }
 
     /// The DNS provider; `None` if the server has no `/dns` endpoints.
@@ -694,6 +733,65 @@ impl Client {
         self.post(&format!("/accounts/{account}/subscription-token"), &())
             .await
     }
+
+    /// Freeze the server for moving it to another machine, and get everything it keeps.
+    pub async fn export_migration(&self) -> Result<MigrationBundle, RemoteError> {
+        self.post("/migration/export", &())
+            .await
+            .map_err(|e| too_old(e, "the open vpn-server", UPDATE_HINT))
+    }
+
+    /// Take over what another server exported.
+    pub async fn import_migration(
+        &self,
+        spec: &MigrationImport,
+    ) -> Result<MigrationImported, RemoteError> {
+        self.post("/migration/import", spec).await.map_err(|e| {
+            too_old(
+                e,
+                "the vpn-server on the new machine",
+                "install a newer version there",
+            )
+        })
+    }
+
+    /// Record that the server moved to `moved_to`.
+    pub async fn complete_migration(&self, moved_to: &str) -> Result<Migration, RemoteError> {
+        let spec = MigrationComplete {
+            moved_to: moved_to.to_string(),
+        };
+        self.post("/migration/complete", &spec).await
+    }
+
+    /// Unfreeze a server that was exported.
+    pub async fn cancel_migration(&self) -> Result<(), RemoteError> {
+        self.post("/migration/cancel", &()).await
+    }
+
+    /// Clear a server that moved away off its machine; with `protocols`, the protocols of its
+    /// own machine's node first.
+    pub async fn uninstall_migrated(
+        &self,
+        protocols: bool,
+    ) -> Result<MigrationUninstalled, RemoteError> {
+        self.post("/migration/uninstall", &MigrationUninstall { protocols })
+            .await
+            .map_err(|e| too_old(e, "the old vpn-server", UPDATE_HINT))
+    }
+}
+
+/// How to update the open server, for messages saying it is too old.
+const UPDATE_HINT: &str =
+    "update it first (Workspace page: Update vpn-server, or Update over SSH for old servers)";
+
+/// A 404 from a `/migration` endpoint: `server` is too old to have it; `fix` says what to do.
+fn too_old(e: RemoteError, server: &str, fix: &str) -> RemoteError {
+    match e {
+        RemoteError::Api { status: 404, body } if body.error == codes::NOT_FOUND => {
+            RemoteError::Other(format!("{server} is too old to move servers: {fix}"))
+        }
+        other => other,
+    }
 }
 
 pub(crate) async fn send<I>(
@@ -839,5 +937,94 @@ mod tests {
             bad.to_string().starts_with("the server rejected the key"),
             "{bad}"
         );
+    }
+
+    /// A real `vpn-server` on a free localhost port, answering; its URL, admin key and
+    /// certificate pin.
+    async fn real_server(dir: &std::path::Path) -> (String, String, BTreeMap<String, String>) {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let data = vpn_server::config::DataDir(dir.to_path_buf());
+        let init = vpn_server::daemon::init(
+            &data,
+            &vpn_server::daemon::InitOptions {
+                listen: Some(format!("127.0.0.1:{port}").parse().unwrap()),
+                hosts: vec!["127.0.0.1".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tokio::spawn(vpn_server::daemon::serve(data));
+        let url = format!("https://127.0.0.1:{port}");
+        let known = BTreeMap::from([(format!("127.0.0.1:{port}"), init.fingerprint.unwrap())]);
+        let key = init.key.unwrap();
+        for _ in 0..50 {
+            match Client::new(&url, &key, &known).unwrap().me().await {
+                Err(RemoteError::Other(_)) => tokio::time::sleep(Duration::from_millis(100)).await,
+                _ => break,
+            }
+        }
+        (url, key, known)
+    }
+
+    /// What the app's "Move to another machine" does once vpn-server runs on the new machine.
+    #[tokio::test]
+    async fn moves_between_real_servers() {
+        use vpn_server::api::{MigrationImport, MigrationState};
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (old_url, old_key, mut known) = real_server(a.path()).await;
+        let (new_url, new_key, new_known) = real_server(b.path()).await;
+        known.extend(new_known);
+        let old = Client::new(&old_url, &old_key, &known).unwrap();
+        let new = Client::new(&new_url, &new_key, &known).unwrap();
+        let alice = old
+            .create_account(&AccountSpec {
+                name: "alice".into(),
+                admin: false,
+                nodes: vec![],
+            })
+            .await
+            .unwrap();
+
+        let bundle = old.export_migration().await.unwrap();
+        let me = old.me().await.unwrap();
+        assert_eq!(
+            me.server.migration.map(|m| m.state),
+            Some(MigrationState::Migrating)
+        );
+        let frozen = old.delete_account(&alice.account.id).await.unwrap_err();
+        assert!(
+            matches!(&frozen, RemoteError::Api { status: 409, body } if body.error == codes::MOVED),
+            "{frozen}"
+        );
+        // A failed import leaves the old server to be unfrozen.
+        let mut broken = bundle.clone();
+        broken.state = serde_json::json!({ "accounts": [] });
+        let spec = |bundle| MigrationImport {
+            bundle,
+            local_node: None,
+            replace: false,
+        };
+        assert!(new.import_migration(&spec(broken)).await.is_err());
+        old.cancel_migration().await.unwrap();
+        assert_eq!(old.me().await.unwrap().server.migration, None);
+
+        let bundle = old.export_migration().await.unwrap();
+        let imported = new.import_migration(&spec(bundle)).await.unwrap();
+        assert_eq!(imported.accounts, 2);
+        old.complete_migration(&new_url).await.unwrap();
+        let moved = old.me().await.unwrap().server.migration.unwrap();
+        assert_eq!(moved.moved_to.as_deref(), Some(new_url.as_str()));
+        // The old keys open the new server.
+        let snapshot = old.with_key(&old_key).snapshot().await.unwrap();
+        assert!(snapshot.me.server.migration.is_some());
+        let there = Client::new(&new_url, &old_key, &known).unwrap();
+        assert_eq!(there.snapshot().await.unwrap().accounts.len(), 2);
+        assert!(new.me().await.is_err(), "its own key is gone");
+        let alice_there = Client::new(&new_url, &alice.key, &known).unwrap();
+        assert_eq!(alice_there.me().await.unwrap().account.name, "alice");
     }
 }

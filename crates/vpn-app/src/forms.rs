@@ -10,7 +10,7 @@ use vpn_api::{
 };
 use vpn_server::api::{
     default_ssh_port, default_ssh_user, ConnectorEndSpec, ConnectorSpec, InstallSpec, NodeKind,
-    NodeProtocol, NodeSpec,
+    NodeProtocol, NodeSpec, OldLocalNode,
 };
 
 use crate::ops::{DeployOptions, ServerSource, NAME_RULE};
@@ -196,6 +196,102 @@ impl DeployForm {
             user: machine.user.clone(),
             endpoint: machine.endpoint(),
             port: options.port,
+        })
+    }
+}
+
+/// What becomes of the machine the open server runs on, once it moved away.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OldMachineMode {
+    /// The new server manages it over SSH, with its protocols and users.
+    #[default]
+    Ssh,
+    Forget,
+}
+
+/// How the new server reaches the old machine, when it keeps managing it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OldMachineForm {
+    pub mode: OldMachineMode,
+    pub host: String,
+    pub ssh_port: String,
+    pub user: String,
+    pub auth: AuthKind,
+    pub private_key: String,
+    pub passphrase: String,
+    pub password: String,
+    pub sudo: bool,
+}
+
+/// Move the open vpn-server to another machine.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MigrateForm {
+    /// The new machine and the vpn-server to install there, as for a new server; `add_node`
+    /// adds the new machine as a node.
+    pub target: DeployForm,
+    /// Only used when the open server manages its own machine as a node.
+    pub old: OldMachineForm,
+    /// Replace what a vpn-server on the new machine has already.
+    pub replace: bool,
+    /// Once moved, clear the old server off its machine (and its machine's protocols, when
+    /// the new server forgets that node).
+    pub remove_old: bool,
+}
+
+/// A checked [`MigrateForm`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigratePlan {
+    pub machine: SshMachine,
+    pub options: DeployOptions,
+    pub add_node: bool,
+    pub local_node: Option<OldLocalNode>,
+    pub replace: bool,
+    pub remove_old: bool,
+}
+
+impl MigratePlan {
+    /// Whether clearing the old server also uninstalls its machine's protocols: only when
+    /// nothing uses them anymore, the new server forgetting that node.
+    pub fn remove_old_protocols(&self) -> bool {
+        self.remove_old && self.local_node == Some(OldLocalNode::Forget)
+    }
+}
+
+impl MigrateForm {
+    /// `has_local`: whether the open server manages its own machine as a node.
+    pub fn parse(&self, has_local: bool) -> Result<MigratePlan, String> {
+        let (machine, options) = self.target.parse()?;
+        let o = &self.old;
+        let local_node = match (has_local, o.mode) {
+            (false, _) => None,
+            (true, OldMachineMode::Forget) => Some(OldLocalNode::Forget),
+            (true, OldMachineMode::Ssh) => {
+                let auth = auth_of(o.auth, &o.private_key, &o.passphrase, &o.password);
+                let old = ssh_machine(&o.host, &o.ssh_port, &o.user, auth, o.sudo)?;
+                old.validate().map_err(|e| format!("old machine: {e}"))?;
+                if old.endpoint() == machine.endpoint() {
+                    return Err("the old and the new machine are the same".into());
+                }
+                Some(OldLocalNode::Ssh {
+                    host: old.host,
+                    port: old.port,
+                    user: old.user,
+                    auth: old.auth,
+                    sudo: old.sudo,
+                    host_key: None,
+                })
+            }
+        };
+        Ok(MigratePlan {
+            machine,
+            options,
+            add_node: self.target.add_node,
+            local_node,
+            replace: self.replace,
+            remove_old: self.remove_old,
         })
     }
 }
@@ -642,6 +738,81 @@ mod tests {
         }
         .plan()
         .is_err());
+    }
+
+    #[test]
+    fn migrate_form() {
+        let target = DeployForm {
+            host: "198.51.100.7".into(),
+            password: "pw".into(),
+            auth: AuthKind::Password,
+            version: "v0.1.0".into(),
+            add_node: true,
+            ..Default::default()
+        };
+        let form = MigrateForm {
+            target,
+            old: OldMachineForm::default(),
+            replace: false,
+            remove_old: true,
+        };
+        // Without a local node the old machine doesn't matter.
+        let plan = form.parse(false).unwrap();
+        assert_eq!((plan.local_node.clone(), plan.add_node), (None, true));
+        assert!(plan.remove_old && !plan.remove_old_protocols());
+        // With one, it needs a login unless it is forgotten.
+        assert!(form.parse(true).is_err());
+        let forget = MigrateForm {
+            old: OldMachineForm {
+                mode: OldMachineMode::Forget,
+                ..Default::default()
+            },
+            ..form.clone()
+        };
+        let plan = forget.parse(true).unwrap();
+        assert_eq!(plan.local_node, Some(OldLocalNode::Forget));
+        // A forgotten machine's protocols go with the old server; kept ones serve the new.
+        assert!(plan.remove_old_protocols());
+        let keep = MigrateForm {
+            remove_old: false,
+            ..forget
+        };
+        assert!(!keep.parse(true).unwrap().remove_old_protocols());
+        let old = OldMachineForm {
+            host: " 203.0.113.10 ".into(),
+            ssh_port: "2222".into(),
+            auth: AuthKind::Key,
+            private_key: "-----BEGIN OPENSSH PRIVATE KEY-----".into(),
+            sudo: true,
+            ..Default::default()
+        };
+        let ssh = MigrateForm {
+            old: old.clone(),
+            ..form.clone()
+        };
+        let Some(OldLocalNode::Ssh {
+            host,
+            port,
+            user,
+            sudo,
+            ..
+        }) = ssh.parse(true).unwrap().local_node
+        else {
+            panic!("expected an SSH login")
+        };
+        assert_eq!(
+            (host.as_str(), port, user.as_str(), sudo),
+            ("203.0.113.10", 2222, "root", true)
+        );
+        let same = MigrateForm {
+            old: OldMachineForm {
+                host: "198.51.100.7".into(),
+                ssh_port: String::new(),
+                ..old
+            },
+            ..form
+        };
+        assert!(same.parse(true).is_err());
     }
 
     #[test]

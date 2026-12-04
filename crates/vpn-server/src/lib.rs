@@ -22,10 +22,15 @@ pub mod daemon;
 #[cfg(feature = "server")]
 pub mod http;
 #[cfg(feature = "server")]
+pub mod migration;
+#[cfg(feature = "server")]
 pub mod nodes;
+pub mod release;
 #[cfg(feature = "server")]
 pub mod secrets;
 #[cfg(feature = "server")]
 pub mod state;
 #[cfg(feature = "server")]
 pub mod tls;
+#[cfg(feature = "server")]
+pub mod update;

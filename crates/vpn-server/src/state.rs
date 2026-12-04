@@ -223,6 +223,12 @@ pub struct State {
     /// Connectors installed through this server, for the network map.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connectors: Vec<InstalledConnector>,
+    /// Set once the server was exported to move to another machine: it changes nothing then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<api::Migration>,
+    /// Install a new stable vpn-server release as soon as the hourly check finds it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_update: bool,
 }
 
 impl State {

@@ -161,6 +161,21 @@ impl Store {
         }
     }
 
+    /// The server at `old_url` moved to `new_url`: point every login to it there. Names made
+    /// from the old address (`admin@<host>`) get the new one.
+    pub fn repoint(&mut self, old_url: &str, new_url: &str) {
+        let host = |url: &str| crate::remote::ServerUrl::parse(url).ok().map(|u| u.host);
+        let (old_host, new_host) = (host(old_url), host(new_url));
+        for r in self.remotes.iter_mut().filter(|r| r.url == old_url) {
+            r.url = new_url.to_string();
+            if let (Some(old), Some(new)) = (&old_host, &new_host) {
+                if let Some(account) = r.name.strip_suffix(&format!("@{old}")) {
+                    r.name = format!("{account}@{new}");
+                }
+            }
+        }
+    }
+
     /// Forget a login, and the certificate of its server once no login uses it.
     pub fn remove_remote(&mut self, id: &str, endpoint: Option<&str>) {
         self.remotes.retain(|r| r.id != id);
@@ -286,6 +301,37 @@ mod tests {
         let store: Store = serde_json::from_str(json).unwrap();
         assert_eq!(store, Store::default());
         assert!(!serde_json::to_string(&store).unwrap().contains("pw"));
+    }
+
+    #[test]
+    fn logins_follow_a_moved_server() {
+        let mut store = Store::default();
+        let remote = |id: &str, name: &str, url: &str| RemoteServer {
+            id: id.into(),
+            name: name.into(),
+            url: url.into(),
+            key: "vpns_x".into(),
+            account_id: id.into(),
+        };
+        store.remotes = vec![
+            remote("a", "admin@203.0.113.10", "https://203.0.113.10:8443"),
+            remote("b", "home", "https://203.0.113.10:8443"),
+            remote("c", "other@203.0.113.10", "https://203.0.113.10:9443"),
+        ];
+        store.repoint("https://203.0.113.10:8443", "https://198.51.100.7:8443");
+        let names: Vec<(&str, &str)> = store
+            .remotes
+            .iter()
+            .map(|r| (r.name.as_str(), r.url.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("admin@198.51.100.7", "https://198.51.100.7:8443"),
+                ("home", "https://198.51.100.7:8443"),
+                ("other@203.0.113.10", "https://203.0.113.10:9443"),
+            ]
+        );
     }
 
     #[test]

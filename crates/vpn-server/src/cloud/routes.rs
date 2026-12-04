@@ -625,22 +625,25 @@ async fn set_firewall(
 
 // ---- background tasks -----------------------------------------------------------------------
 
-/// Pick up provisioning and deleting where they were when the server stopped.
+/// Pick up provisioning, deleting and deleting DNS records where they were when the server
+/// stopped. A server that moved to another machine leaves all of it to the new one.
 pub fn resume(s: &Shared) {
-    super::dns::routes::resume(s);
     let s = s.clone();
     tokio::spawn(async move {
-        let Ok(pending) = s
+        let Ok(Some(pending)) = s
             .read(|st| {
-                st.cloud_servers
-                    .iter()
-                    .map(|v| (v.server.id.clone(), v.server.status))
-                    .collect::<Vec<_>>()
+                st.migration.is_none().then(|| {
+                    st.cloud_servers
+                        .iter()
+                        .map(|v| (v.server.id.clone(), v.server.status))
+                        .collect::<Vec<_>>()
+                })
             })
             .await
         else {
             return;
         };
+        super::dns::routes::resume(&s);
         for (id, status) in pending {
             match status {
                 CloudServerStatus::Provisioning | CloudServerStatus::Configuring => {

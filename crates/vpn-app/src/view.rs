@@ -127,7 +127,38 @@ impl Session {
                     .as_ref()
                     .map(|p| dns_provider_item(&p.config, p.records)),
             }),
+            moving: snap.me.server.migration.is_some(),
+            moved_to: self.moved_to(),
+            version: snap.me.server.version.clone(),
+            update: snap.update.as_ref().map(|u| UpdateView {
+                auto: u.auto,
+                latest: u.latest.clone(),
+                available: u.available,
+                checked: u.checked,
+                error: u.error.clone(),
+                updating: u.updating.clone(),
+                unsupported: u.unsupported.clone(),
+            }),
         }
+    }
+
+    /// Where the server moved to, once it has.
+    pub fn moved_to(&self) -> Option<String> {
+        self.snapshot
+            .me
+            .server
+            .migration
+            .as_ref()
+            .and_then(|m| m.moved_to.clone())
+    }
+
+    /// Whether the server manages the machine it runs on as a node.
+    pub fn has_local_node(&self) -> bool {
+        self.snapshot.nodes.iter().any(|n| {
+            n.connection
+                .as_ref()
+                .is_some_and(|c| c.kind == NodeKind::Local)
+        })
     }
 
     fn connector_item(&self, c: &InstalledConnector) -> ConnectorItem {
@@ -491,6 +522,34 @@ pub struct SessionView {
     pub connectors: Vec<ConnectorItem>,
     /// DNS records; admins of servers that make them only.
     pub dns: Option<DnsView>,
+    /// The server is being moved to another machine, or has moved: it changes nothing.
+    pub moving: bool,
+    /// Where it moved to, once it has.
+    pub moved_to: Option<String>,
+    /// The vpn-server version, like `0.2.0`.
+    pub version: String,
+    /// How it updates itself; admins of servers that do only (older ones are updated over SSH).
+    pub update: Option<UpdateView>,
+}
+
+/// What a vpn-server says about updating itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateView {
+    /// Installs new stable releases as soon as its hourly check finds them.
+    pub auto: bool,
+    /// The newest stable release, like `v0.3.0`, as of the last check.
+    pub latest: Option<String>,
+    /// Whether `latest` is newer than what runs.
+    pub available: bool,
+    /// Unix time of the last check.
+    pub checked: Option<u64>,
+    /// Why the last check or update failed.
+    pub error: Option<String>,
+    /// The release being installed now.
+    pub updating: Option<String>,
+    /// Why it can't update itself, if it can't.
+    pub unsupported: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -883,6 +942,7 @@ pub(crate) mod tests {
                 server: ServerInfo {
                     version: "0.1.0".into(),
                     public_url: None,
+                    migration: None,
                 },
             },
             nodes: vec![node],
@@ -890,6 +950,7 @@ pub(crate) mod tests {
             accounts: vec![admin, account("a2", "alice", false, &["n1"])],
             cloud: None,
             dns: None,
+            update: None,
             connectors: vec![InstalledConnector {
                 id: "c1".into(),
                 name: "x-to-sb".into(),

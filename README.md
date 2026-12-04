@@ -800,6 +800,93 @@ curl --cacert /var/lib/vpn-server/tls/cert.pem https://localhost:8443/api/v1/me 
   -H "Authorization: Bearer $KEY"
 ```
 
+### Moving the server to another machine
+
+Four admin endpoints move a vpn-server, with everything it keeps, to a vpn-server on another
+machine. The app does all of it in one step (see [Workspace](#workspace)):
+
+1. `POST /migration/export` on the old server freezes it, then returns everything in its
+   `state.json`, secrets included (node credentials, provider keys, API key hashes, subscription
+   tokens): `{"format": 1, "version", "exported", "state"}`. Keep it as secret as `state.json`.
+   Operations that were already running finish first. A server with a cloud server still being
+   set up or deleted refuses (`409`) until that is done.
+2. `POST /migration/import` on the new server, with `{"bundle": <the export>, "local_node",
+   "replace"}`, replaces its accounts, nodes, users, connectors, cloud and DNS providers with
+   the export's. Every account keeps its key and its subscription token, and the new server's
+   own key stops working. Without `"replace": true` the new server refuses if it already has
+   anything besides the admin account `init` made. The new server refuses an export from a
+   newer vpn-server.
+3. `POST /migration/complete` on the old server, with `{"moved_to": "https://<new>:8443"}`,
+   records where it went. Or `POST /migration/cancel` lets it manage everything again (do this
+   only if no other server took over).
+4. Optionally, `POST /migration/uninstall` on the old server, with `{}` or `{"protocols":
+   true}`, clears it off its machine once it has moved. It answers `202` with what it will
+   remove, then a transient systemd unit stops and disables its service and deletes the unit
+   file, the binary and the data directory. The data directory holds the state with its secrets,
+   and the self-signed certificate. A unit file outside `/etc/systemd/system`, a binary outside
+   `/usr/local` or `/opt` (from a package or Nix), and `tls` files outside the data directory
+   stay. A server that doesn't run as a systemd service refuses (`409`). With `"protocols":
+   true` it first uninstalls the protocols of its own machine's node, like `POST
+   /nodes/{id}/protocols/{pid}/uninstall`, and reports them (`report`, `leftovers`). Only ask for
+   that if the new server forgot that node: otherwise those protocols serve its VPN users. The
+   machine's firewall and fail2ban stay.
+
+`local_node` says what becomes of the old server's own machine, its `local` node, since `local`
+means the new machine there. It is required when there is such a node:
+
+- `{"mode": "ssh", "host", "port", "user", "auth", "sudo", "host_key"}`: the new server
+  reaches it over SSH, with its protocols and users.
+- `{"mode": "forget"}`: the new server forgets it with its protocols, users and connectors.
+  Nothing changes on the machine, and its DNS record stays. Its cloud server stays, no longer
+  a node, so the new server can still delete it at the provider.
+
+From the export on, the old server changes nothing. It answers every other request with `409`
+`moved`. It still answers reads, and `GET /me` shows `server.migration` (`state`: `migrating` or
+`moved`, `moved_to`). It serves the subscriptions as they were at the export and runs no
+background work (the new server picks that up). Stop it on the old machine once everyone has
+switched, or uninstall it as above. Subscription URLs keep their token but take the new server's address, so subscribers
+import them again (unless `public_url` is a name you point at the new machine). `public_url`,
+`subscription_listen` and TLS are in `config.json`, which does not move: set them on the new
+server.
+
+To move it by hand without the API: stop the old server, copy its `state.json` into the new
+server's data directory, start the new server, and make the old local node an SSH node with
+`PUT /nodes/{id}`.
+
+### Updating vpn-server
+
+vpn-server updates itself to a release from GitHub (the app's *Update* button and *Update
+automatically* switch use this):
+
+- `GET /server/update` returns the running `version`, the `auto` setting, and what the last check
+  found: `latest` (the newest stable release with a build for this machine), `available`,
+  `checked`, `error`, and `updating`. On machines it can't update itself on (not Linux, or no
+  release build for the architecture) it also returns `unsupported`.
+- `POST /server/update/check` looks for a new release right away.
+- `PUT /server/update` with `{"auto": true}` turns automatic updates on. The setting is kept in
+  `state.json`.
+- `POST /server/update` with `{}` installs the newest stable release, if it is newer. With
+  `{"tag": "v0.3.0"}` it installs that release, which may also be an older one.
+
+The server checks GitHub for a new stable release a minute after it starts, then every hour.
+With `auto` on, it installs a new release as soon as it finds it (pre-releases never). To install
+one, it downloads the release's build for its architecture, checks it against the release's
+`SHA256SUMS.txt`, and checks that the binary runs and reports the expected version. It then moves
+the binary over its own and keeps the old one next to it as `vpn-server.previous`. It answers
+`202 {"from", "to"}`, stops taking changes (`503`), lets the operations already running finish,
+and re-executes itself as the new binary. It keeps the same process, so systemd doesn't notice,
+and is back after a few seconds. The machine needs `curl` or `wget`, `sha256sum` and `tar`, and
+the binary's directory must be writable (it is for a server set up by the app, which runs as
+root). A server that has moved to another machine doesn't update itself automatically. To go
+back to the previous version, run `mv /usr/local/bin/vpn-server.previous
+/usr/local/bin/vpn-server && systemctl restart vpn-server`.
+
+Servers older than this have no `/server/update`. The app updates them over SSH instead (*Update
+over SSH* on the Workspace page): it replaces the binary the `vpn-server` systemd service runs
+and restarts the service. The data directory, keys and certificate stay as they are. To do the
+same by hand, download a release archive, replace `/usr/local/bin/vpn-server` with the
+`vpn-server` binary in it, and run `systemctl restart vpn-server`.
+
 ### Cloud providers: renting new servers
 
 vpn-server can rent servers from a cloud provider, protect them on their first boot and add
@@ -1019,6 +1106,28 @@ Nothing works until a vpn-server is open. The *Workspace* page offers:
   vpn-server and the machine is imported as its cloud server, so it can rent nodes and change
   this machine's firewall. If anything fails before vpn-server answers, the app deletes the
   server at OCI again.
+- **Move to another machine** (on the open server's card, for admins) moves the vpn-server and
+  everything it keeps to another machine (see [Moving the server](#moving-the-server-to-another-machine)).
+  You enter the new machine's SSH login and the vpn-server version, as for *Create a new
+  server*. If the server manages its own machine as a node, you also choose what happens to
+  that node: the new server either reaches the old machine over SSH (enter that login too), or
+  forgets the node. The app installs vpn-server on the new machine, freezes the old server,
+  hands everything over, and records the new address on the old server. With *Remove vpn-server
+  from the old machine* (the default) the old server then clears itself off its machine
+  (`/migration/uninstall`). If you chose to forget its node, that machine's VPN protocols go
+  too. Then the app points its logins for the old server at the new address and opens it there.
+  If the handover fails, the old server is unfrozen again. When the old server is kept, other
+  people's apps show *This server has moved* when they open it, and *Open at new address* moves
+  their login over with the same key. When it was removed, tell them the new address. *Cancel
+  the move* unfreezes a server whose move didn't finish.
+- **vpn-server card** (for admins) shows the open server's version and whether a newer release
+  is out (see [Updating vpn-server](#updating-vpn-server)). *Update to vX* installs it, and the
+  app waits until the server is back with the new version. *Check for updates* looks right away.
+  *Update automatically* makes the server install each new stable release within the hour it
+  comes out. A server too old to update itself shows *Update over SSH* instead. That page asks
+  for the SSH login of the machine the server runs on, which is used once and not saved, and
+  for the version to install. The app then replaces the server's binary and restarts its
+  service, and the server keeps all its data. From then on the server updates itself.
 
 ### Network map
 

@@ -186,6 +186,11 @@ pub struct Server {
     node_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     pub(crate) providers: Arc<dyn Providers>,
     pub(crate) cloud_timings: Timings,
+    /// Removes the server from its machine once it moved away.
+    pub(crate) self_removal: Arc<dyn crate::migration::SelfRemoval>,
+    /// Installs new vpn-server releases and restarts into them.
+    pub(crate) updater: Arc<dyn crate::update::Updater>,
+    pub(crate) update: StdMutex<crate::update::Runtime>,
 }
 
 pub type Shared = Arc<Server>;
@@ -212,7 +217,35 @@ impl Server {
             node_locks: StdMutex::new(HashMap::new()),
             providers: Arc::new(RealProviders),
             cloud_timings: Timings::default(),
+            self_removal: Arc::new(crate::migration::SystemdSelfRemoval),
+            updater: crate::update::real(),
+            update: StdMutex::default(),
         })
+    }
+
+    /// Install updates with `updater` (tests use a fake).
+    pub fn with_updater(mut self, updater: Arc<dyn crate::update::Updater>) -> Self {
+        self.updater = updater;
+        self
+    }
+
+    /// Run `f` while nothing writes the state file.
+    pub(crate) async fn with_state_at_rest<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _loaded = self.loaded.lock().await;
+        f()
+    }
+
+    /// Remove the server from its machine with `removal` (tests use a fake).
+    pub fn with_self_removal(mut self, removal: Arc<dyn crate::migration::SelfRemoval>) -> Self {
+        self.self_removal = removal;
+        self
+    }
+
+    /// The data directory: where the state file is.
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.state_path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
     }
 
     /// Use `providers` for cloud providers (tests use fakes), waiting as `timings` say.
@@ -252,6 +285,11 @@ impl Server {
         Ok(out)
     }
 
+    /// Everything [`lock_node`](Self::lock_node) has locked so far.
+    pub(crate) fn lock_keys(&self) -> Vec<String> {
+        self.node_locks.lock().unwrap().keys().cloned().collect()
+    }
+
     pub(crate) async fn lock_node(&self, id: &str) -> OwnedMutexGuard<()> {
         let lock = self
             .node_locks
@@ -270,11 +308,12 @@ impl Server {
             .map_err(|e| ApiErr::node(node, e))
     }
 
-    fn info(&self) -> ServerInfo {
-        ServerInfo {
+    async fn info(&self) -> ApiResult<ServerInfo> {
+        Ok(ServerInfo {
             version: env!("CARGO_PKG_VERSION").into(),
             public_url: self.public_url.clone(),
-        }
+            migration: self.read(|st| st.migration.clone()).await?,
+        })
     }
 
     fn account_view(&self, account: &AccountRecord) -> Account {
@@ -286,7 +325,10 @@ impl Server {
     }
 
     /// Lock node `id`, then read it: what operations on one node start with.
-    async fn locked_node(&self, id: &str) -> ApiResult<(OwnedMutexGuard<()>, NodeRecord)> {
+    pub(crate) async fn locked_node(
+        &self,
+        id: &str,
+    ) -> ApiResult<(OwnedMutexGuard<()>, NodeRecord)> {
         let guard = self.lock_node(id).await;
         Ok((guard, self.node_record(id).await?))
     }
@@ -304,7 +346,7 @@ impl Server {
     }
 
     /// [`with_conn`](Self::with_conn) for one operation on the node.
-    async fn on_node<T>(
+    pub(crate) async fn on_node<T>(
         &self,
         node: &NodeRecord,
         op: impl AsyncFnOnce(&NodeConn) -> Result<T, NodeError>,
@@ -444,6 +486,18 @@ pub fn router(server: Shared) -> Router {
         .route("/connectors/{id}", delete(forget_connector))
         .merge(cloud::routes::routes())
         .merge(cloud::dns::routes::routes())
+        // A server that moved away changes nothing: only reads and /migration get through.
+        .route_layer(axum::middleware::from_fn_with_state(
+            server.clone(),
+            crate::migration::refuse_changes_once_moving,
+        ))
+        .merge(crate::migration::routes())
+        // Nothing changes while the server restarts into a new version.
+        .route_layer(axum::middleware::from_fn_with_state(
+            server.clone(),
+            crate::update::refuse_changes_while_restarting,
+        ))
+        .merge(crate::update::routes())
         .fallback(|| async { ApiErr::not_found("endpoint") });
     Router::new()
         .nest(API_PREFIX, api)
@@ -465,11 +519,11 @@ fn subscription_routes() -> Router<Shared> {
 
 // ---- me, subscription -----------------------------------------------------------------------
 
-async fn me(AxState(s): AxState<Shared>, Caller(c): Caller) -> Json<Me> {
-    Json(Me {
+async fn me(AxState(s): AxState<Shared>, Caller(c): Caller) -> ApiResult<Json<Me>> {
+    Ok(Json(Me {
         account: s.account_view(&c),
-        server: s.info(),
-    })
+        server: s.info().await?,
+    }))
 }
 
 /// The account's links, base64-encoded one per line: the format v2rayNG, Hiddify, Nekobox,
@@ -521,7 +575,7 @@ async fn list_nodes(AxState(s): AxState<Shared>, Caller(c): Caller) -> ApiResult
 }
 
 /// Check `spec`; `stored` is the auth kept when the spec has none.
-fn check_node_spec(spec: &NodeSpec, stored: Option<&vpn_api::SshAuth>) -> ApiResult<()> {
+pub(crate) fn check_node_spec(spec: &NodeSpec, stored: Option<&vpn_api::SshAuth>) -> ApiResult<()> {
     if spec.name.trim().is_empty() {
         return Err(ApiErr::bad_request("node name is required"));
     }

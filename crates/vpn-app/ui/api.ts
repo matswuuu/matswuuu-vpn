@@ -33,6 +33,32 @@ export interface SessionView {
   connectors: ConnectorItem[];
   /** DNS records; admins of servers that make them only. */
   dns: DnsView | null;
+  /** The server is being moved to another machine, or has moved: it changes nothing. */
+  moving: boolean;
+  /** Where it moved to, once it has. */
+  movedTo: string | null;
+  /** The vpn-server version, like 0.2.0. */
+  version: string;
+  /** How it updates itself; admins of servers that do only (older ones are updated over SSH). */
+  update: UpdateView | null;
+}
+
+/** What a vpn-server says about updating itself. */
+export interface UpdateView {
+  /** Installs new stable releases as soon as its hourly check finds them. */
+  auto: boolean;
+  /** The newest stable release, like v0.3.0, as of the last check. */
+  latest: string | null;
+  /** Whether `latest` is newer than what runs. */
+  available: boolean;
+  /** Unix time of the last check. */
+  checked: number | null;
+  /** Why the last check or update failed. */
+  error: string | null;
+  /** The release being installed now. */
+  updating: string | null;
+  /** Why it can't update itself, if it can't. */
+  unsupported: string | null;
 }
 
 export interface DnsView {
@@ -407,6 +433,33 @@ export interface CloudDeployForm {
   addNode: boolean;
 }
 
+export type OldMachineMode = "ssh" | "forget";
+
+/** How the new server reaches the machine the open server runs on now, or that it forgets it. */
+export interface OldMachineForm {
+  mode: OldMachineMode;
+  host: string;
+  sshPort: string;
+  user: string;
+  auth: AuthKind;
+  privateKey: string;
+  passphrase: string;
+  password: string;
+  sudo: boolean;
+}
+
+/** Move the open vpn-server to another machine. */
+export interface MigrateForm {
+  /** The new machine and the vpn-server to install there; `addNode` adds it as a node. */
+  target: DeployForm;
+  /** Only used when the open server manages its own machine as a node. */
+  old: OldMachineForm;
+  /** Replace what a vpn-server on the new machine has already. */
+  replace: boolean;
+  /** Once moved, clear the old server off its machine (and that machine's protocols, if forgotten). */
+  removeOld: boolean;
+}
+
 export interface NodeForm {
   name: string;
   local: boolean;
@@ -479,6 +532,20 @@ export const api = {
   deploy: (form: DeployForm) => invoke<Done<null>>("deploy", { form }),
   /** Rent a server from Oracle Cloud and set up vpn-server on it; shows its SSH key. */
   deployCloud: (form: CloudDeployForm) => invoke<Done<Shown>>("deploy_cloud", { form }),
+  /** Move the open vpn-server to another machine; this login then opens it there. */
+  migrate: (form: MigrateForm) => invoke<Done<null>>("migrate", { form }),
+  /** The open server moved: point its logins to the new address and open it there. */
+  followMove: () => invoke<Done<null>>("follow_move"),
+  /** Unfreeze the open server after a move that didn't finish. */
+  cancelMigration: () => invoke<Done<null>>("cancel_migration"),
+  /** Update the open vpn-server to the newest release; it restarts into it. */
+  updateServer: () => invoke<Done<null>>("update_server"),
+  /** Look for a new vpn-server release now. */
+  checkServerUpdate: () => invoke<Done<null>>("check_server_update"),
+  /** Turn installing new releases as soon as they are out on or off. */
+  setAutoUpdate: (auto: boolean) => invoke<Done<null>>("set_auto_update", { auto }),
+  /** Update a vpn-server too old to update itself, over SSH; the port and node fields are unused. */
+  updateOverSsh: (form: DeployForm) => invoke<Done<null>>("update_over_ssh", { form }),
   trust: ({ trust, endpoint, fingerprint, node }: TrustError) =>
     invoke<Done<null>>("trust", { trust, endpoint, fingerprint, node }),
 

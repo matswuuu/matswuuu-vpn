@@ -21,8 +21,10 @@ use vpn_server::cloud::{CloudProvider, CreateRequest, InstanceState, Phase, Prov
 use vpn_server::config::DataDir;
 use vpn_server::daemon::{self, InitOptions};
 use vpn_server::http::{router, Server};
+use vpn_server::migration::SelfRemoval;
 use vpn_server::nodes::{Connector, NodeConn, NodeError};
 use vpn_server::state::NodeRecord;
+use vpn_server::update::Updater;
 
 /// A cloud provider that creates servers instantly, records what it is asked, and whose
 /// servers report a finished first boot on their console.
@@ -151,9 +153,72 @@ impl Connector for FakeConnector {
     }
 }
 
+/// Records which data directories it was asked to remove; refuses once `refuse` is set.
+#[derive(Clone, Default)]
+struct FakeSelfRemoval {
+    removed: Arc<Mutex<Vec<std::path::PathBuf>>>,
+    refuse: Arc<Mutex<bool>>,
+}
+
+impl SelfRemoval for FakeSelfRemoval {
+    fn schedule(&self, data_dir: &Path) -> Result<Vec<String>, String> {
+        if *self.refuse.lock().unwrap() {
+            return Err("not a systemd service".into());
+        }
+        self.removed.lock().unwrap().push(data_dir.to_path_buf());
+        Ok(vec![data_dir.display().to_string()])
+    }
+}
+
+/// Releases that are whatever the test says; records what it installs and restarts into.
+#[derive(Clone)]
+struct FakeUpdater {
+    latest: Arc<Mutex<String>>,
+    fail_install: Arc<Mutex<bool>>,
+    installed: Arc<Mutex<Vec<String>>>,
+    restarts: Arc<Mutex<usize>>,
+}
+
+impl Default for FakeUpdater {
+    fn default() -> Self {
+        Self {
+            latest: Arc::new(Mutex::new(format!("v{}", env!("CARGO_PKG_VERSION")))),
+            fail_install: Arc::default(),
+            installed: Arc::default(),
+            restarts: Arc::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl Updater for FakeUpdater {
+    fn unsupported(&self) -> Option<String> {
+        None
+    }
+
+    async fn latest(&self) -> Result<String, String> {
+        Ok(self.latest.lock().unwrap().clone())
+    }
+
+    async fn install(&self, tag: &str) -> Result<(), String> {
+        if *self.fail_install.lock().unwrap() {
+            return Err("SHA-256 mismatch".into());
+        }
+        self.installed.lock().unwrap().push(tag.to_string());
+        Ok(())
+    }
+
+    fn restart(&self) -> Result<(), String> {
+        *self.restarts.lock().unwrap() += 1;
+        Ok(())
+    }
+}
+
 struct Api {
     app: Router,
     admin_key: String,
+    removal: FakeSelfRemoval,
+    updater: FakeUpdater,
 }
 
 impl Api {
@@ -260,9 +325,16 @@ fn api_with(dir: &Path, providers: FakeProviders) -> Api {
             delete: long,
         },
     );
+    let removal = FakeSelfRemoval::default();
+    let updater = FakeUpdater::default();
+    let server = server
+        .with_self_removal(Arc::new(removal.clone()))
+        .with_updater(Arc::new(updater.clone()));
     Api {
         app: router(Arc::new(server)),
         admin_key: init.key.unwrap(),
+        removal,
+        updater,
     }
 }
 
@@ -1717,4 +1789,399 @@ async fn dns_records_follow_cloud_servers() {
     wait_logged(&fake, &format!("dns delete last.example.com {FAKE_IP}")).await;
     wait_for(&api, &id, |status, _| status == StatusCode::NOT_FOUND).await;
     remove_dns_provider(&api).await;
+}
+
+#[tokio::test]
+async fn the_server_moves_to_another_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = api(&dir.path().join("old"));
+    let new = api(&dir.path().join("new"));
+
+    // The old server manages its own machine and another one, with a subscriber.
+    let (status, local) = old
+        .create_node(json!({ "name": "self", "kind": "local", "public_host": "203.0.113.10" }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{local}");
+    let local = local["id"].as_str().unwrap().to_string();
+    let (node, protocol) = node_with_xray(&old, dir.path(), "203.0.113.20").await;
+    let (_, alice) = old
+        .create_account(json!({ "name": "alice", "nodes": [node] }))
+        .await;
+    let alice_key = alice["key"].as_str().unwrap().to_string();
+    let (status, sub) = old
+        .add_user(
+            &alice_key,
+            &node,
+            &protocol,
+            json!({ "protocol": "xray", "user": "" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sub}");
+    let (_, me) = old.call("GET", "/me", Some(&alice_key), None).await;
+    let sub_path = me["account"]["subscription_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, links) = old.raw("GET", &sub_path, None, None).await;
+    assert!(me["server"]["migration"].is_null());
+
+    // Only admins export; exporting freezes the old server, which still answers reads.
+    let (status, _) = old
+        .call("POST", "/migration/export", Some(&alice_key), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, bundle) = old.admin("POST", "/migration/export", None).await;
+    assert_eq!(status, StatusCode::OK, "{bundle}");
+    assert_eq!(bundle["format"], 1);
+    assert!(bundle.to_string().contains("hunter2"), "secrets go along");
+    let (status, err) = old.create_account(json!({ "name": "bob" })).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::CONFLICT, Some("moved"))
+    );
+    let (status, _) = old
+        .call(
+            "DELETE",
+            &format!("/users/{}", sub["id"].as_str().unwrap()),
+            Some(&alice_key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, nodes) = old.admin("GET", "/nodes", None).await;
+    assert_eq!(
+        (status, nodes.as_array().unwrap().len()),
+        (StatusCode::OK, 2)
+    );
+    let (_, me) = old.admin("GET", "/me", None).await;
+    assert_eq!(me["server"]["migration"]["state"], "migrating");
+    assert_eq!(old.raw("GET", &sub_path, None, None).await.1, links);
+    // Exporting again gives the same.
+    let (_, again) = old.admin("POST", "/migration/export", None).await;
+    assert_eq!(again["state"], bundle["state"]);
+
+    // The new server needs to know what becomes of the old machine.
+    let import = |local_node: Value, replace: bool| json!({ "bundle": bundle.clone(), "local_node": local_node, "replace": replace });
+    let (status, err) = new
+        .admin(
+            "POST",
+            "/migration/import",
+            Some(json!({ "bundle": bundle.clone() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    let mut newer = bundle.clone();
+    newer["version"] = json!("999.0.0");
+    let (status, _) = new
+        .admin(
+            "POST",
+            "/migration/import",
+            Some(json!({ "bundle": newer, "local_node": { "mode": "forget" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let ssh = json!({
+        "mode": "ssh", "host": "203.0.113.10", "port": 2222,
+        "auth": { "type": "password", "password": "old-machine" }
+    });
+    let (status, imported) = new
+        .admin(
+            "POST",
+            "/migration/import",
+            Some(import(ssh.clone(), false)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(
+        (
+            imported["accounts"].as_u64(),
+            imported["nodes"].as_u64(),
+            imported["users"].as_u64()
+        ),
+        (Some(2), Some(2), Some(1))
+    );
+    assert_eq!(imported["notes"].as_array().unwrap().len(), 1, "{imported}");
+
+    // The old keys and subscription URLs work there; the new server's own key doesn't.
+    let (status, _) = new.admin("GET", "/me", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, me) = new.call("GET", "/me", Some(&old.admin_key), None).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert!(me["server"]["migration"].is_null());
+    let (status, _) = new.call("GET", "/me", Some(&alice_key), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(new.raw("GET", &sub_path, None, None).await.1, links);
+    let (_, nodes) = new.call("GET", "/nodes", Some(&old.admin_key), None).await;
+    let moved = nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == local.as_str())
+        .unwrap();
+    assert_eq!(moved["connection"]["kind"], "ssh");
+    assert_eq!(moved["connection"]["port"], 2222);
+    // ... and it manages everything again.
+    let (status, _) = new
+        .call(
+            "POST",
+            "/accounts",
+            Some(&old.admin_key),
+            Some(json!({ "name": "bob" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    // Importing again would replace that: only when asked.
+    let again = |body| {
+        new.call(
+            "POST",
+            "/migration/import",
+            Some(&old.admin_key),
+            Some(body),
+        )
+    };
+    let (status, _) = again(import(json!({ "mode": "forget" }), false)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, imported) = again(import(json!({ "mode": "forget" }), true)).await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(
+        (imported["nodes"].as_u64(), imported["accounts"].as_u64()),
+        (Some(1), Some(2))
+    );
+
+    // The old server records where it went, and can be unfrozen.
+    let (status, _) = old
+        .admin(
+            "POST",
+            "/migration/complete",
+            Some(json!({ "moved_to": "not a url" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, done) = old
+        .admin(
+            "POST",
+            "/migration/complete",
+            Some(json!({ "moved_to": "https://203.0.113.30:8443" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let (_, me) = old.call("GET", "/me", Some(&alice_key), None).await;
+    assert_eq!(me["server"]["migration"]["state"], "moved");
+    assert_eq!(
+        me["server"]["migration"]["moved_to"],
+        "https://203.0.113.30:8443"
+    );
+    // A moving server takes no imports itself.
+    let (status, _) = old
+        .admin(
+            "POST",
+            "/migration/import",
+            Some(import(json!({ "mode": "forget" }), true)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = old.admin("POST", "/migration/cancel", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = old.create_account(json!({ "name": "bob" })).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = old
+        .admin(
+            "POST",
+            "/migration/complete",
+            Some(json!({ "moved_to": "https://203.0.113.30:8443" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "only after an export");
+}
+
+#[tokio::test]
+async fn a_moved_server_clears_itself_off_its_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = api(dir.path());
+    let (_, local) = old
+        .create_node(json!({ "name": "self", "kind": "local", "public_host": "203.0.113.10" }))
+        .await;
+    let local = local["id"].as_str().unwrap().to_string();
+    let (status, protocol) = old
+        .install(&local, xray_install(dir.path().join("self.json")))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{protocol}");
+    let uninstall = |protocols: bool| {
+        old.admin(
+            "POST",
+            "/migration/uninstall",
+            Some(json!({ "protocols": protocols })),
+        )
+    };
+
+    // Only once it moved away.
+    let (status, _) = uninstall(true).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    old.admin("POST", "/migration/export", None).await;
+    let (status, _) = uninstall(true).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = old
+        .admin(
+            "POST",
+            "/migration/complete",
+            Some(json!({ "moved_to": "https://203.0.113.30:8443" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A machine where it can't remove itself says so; its protocols are gone by then.
+    *old.removal.refuse.lock().unwrap() = true;
+    let (status, err) = uninstall(true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["message"], "not a systemd service");
+    let (_, nodes) = old.admin("GET", "/nodes", None).await;
+    assert_eq!(nodes[0]["protocols"], json!([]));
+
+    *old.removal.refuse.lock().unwrap() = false;
+    let (status, done) = uninstall(false).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{done}");
+    assert_eq!(done["report"], json!([]));
+    let removed = old.removal.removed.lock().unwrap().clone();
+    assert_eq!(removed, [dir.path().join("data")]);
+    assert_eq!(
+        done["removing"][0],
+        dir.path().join("data").display().to_string()
+    );
+}
+
+#[tokio::test]
+async fn uninstalling_a_moved_server_removes_its_protocols_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = api(dir.path());
+    let (_, local) = old
+        .create_node(json!({ "name": "self", "kind": "local" }))
+        .await;
+    let local = local["id"].as_str().unwrap().to_string();
+    old.install(&local, xray_install(dir.path().join("self.json")))
+        .await;
+    old.admin("POST", "/migration/export", None).await;
+    old.admin(
+        "POST",
+        "/migration/complete",
+        Some(json!({ "moved_to": "https://203.0.113.30:8443" })),
+    )
+    .await;
+    let (status, done) = old
+        .admin(
+            "POST",
+            "/migration/uninstall",
+            Some(json!({ "protocols": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{done}");
+    let (_, nodes) = old.admin("GET", "/nodes", None).await;
+    assert_eq!(nodes[0]["protocols"], json!([]));
+    assert_eq!(old.removal.removed.lock().unwrap().len(), 1);
+}
+
+/// Waits until `done` holds, for a few seconds.
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..100 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn the_server_updates_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(dir.path());
+    let own = env!("CARGO_PKG_VERSION");
+    let fake = api.updater.clone();
+
+    let (status, update) = api.admin("GET", "/server/update", None).await;
+    assert_eq!(status, StatusCode::OK, "{update}");
+    assert_eq!(update["version"], own);
+    assert_eq!(update["auto"], false);
+    assert_eq!(update["available"], false);
+    assert!(update.get("latest").is_none(), "nothing checked yet");
+
+    let (_, alice) = api
+        .create_account(json!({ "name": "alice", "admin": false }))
+        .await;
+    let alice_key = alice["key"].as_str().unwrap();
+    for (method, path) in [
+        ("GET", "/server/update"),
+        ("POST", "/server/update"),
+        ("POST", "/server/update/check"),
+    ] {
+        let (status, _) = api.call(method, path, Some(alice_key), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+
+    // Up to date: nothing to install.
+    let (status, checked) = api.admin("POST", "/server/update/check", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(checked["latest"], format!("v{own}"));
+    assert_eq!(checked["available"], false);
+    assert!(checked["checked"].as_u64().is_some());
+    let (status, body) = api.admin("POST", "/server/update", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // A new release whose download fails: reported, nothing restarts.
+    *fake.latest.lock().unwrap() = "v99.0.0".into();
+    *fake.fail_install.lock().unwrap() = true;
+    let (status, body) = api.admin("POST", "/server/update", None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let (_, update) = api.admin("GET", "/server/update", None).await;
+    assert_eq!(update["available"], true);
+    assert!(update["error"]
+        .as_str()
+        .unwrap()
+        .contains("SHA-256 mismatch"));
+    assert!(update.get("updating").is_none());
+
+    // Installed, then restarted into.
+    *fake.fail_install.lock().unwrap() = false;
+    let (status, started) = api.admin("POST", "/server/update", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    assert_eq!(started, json!({ "from": own, "to": "v99.0.0" }));
+    assert_eq!(*fake.installed.lock().unwrap(), ["v99.0.0"]);
+    eventually("the restart", || *fake.restarts.lock().unwrap() == 1).await;
+
+    // Any release on request, older ones too; not just anything.
+    let (status, body) = api
+        .admin(
+            "POST",
+            "/server/update",
+            Some(json!({ "tag": "v1;reboot" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _) = api
+        .admin("POST", "/server/update", Some(json!({ "tag": "v0.0.1" })))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    eventually("the second restart", || *fake.restarts.lock().unwrap() == 2).await;
+
+    // Auto-update is kept in the state, and turning it on looks for a release at once.
+    let (status, update) = api
+        .admin("PUT", "/server/update", Some(json!({ "auto": true })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{update}");
+    assert_eq!(update["auto"], true);
+    assert_eq!(
+        read_json(dir.path().join("data/state.json"))["auto_update"],
+        true
+    );
+    eventually("the automatic update", || {
+        fake.installed.lock().unwrap().len() == 3 && *fake.restarts.lock().unwrap() == 3
+    })
+    .await;
+    assert_eq!(fake.installed.lock().unwrap()[2], "v99.0.0");
+    let (_, update) = api
+        .admin("PUT", "/server/update", Some(json!({ "auto": false })))
+        .await;
+    assert_eq!(update["auto"], false);
+    assert!(read_json(dir.path().join("data/state.json"))
+        .get("auto_update")
+        .is_none());
 }

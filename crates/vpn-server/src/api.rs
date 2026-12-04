@@ -47,6 +47,26 @@
 //! | `GET`    | `/dns/provider` → `Option<`[`DnsProvider`]`>` | admin                 |
 //! | `PUT`    | `/dns/provider` ([`DnsConfig`])             | admin                   |
 //! | `DELETE` | `/dns/provider`                             | admin                   |
+//! | `POST`   | `/migration/export` → [`MigrationBundle`]   | admin                   |
+//! | `POST`   | `/migration/import` ([`MigrationImport`]) → [`MigrationImported`] | admin |
+//! | `POST`   | `/migration/complete` ([`MigrationComplete`]) → [`Migration`] | admin   |
+//! | `POST`   | `/migration/cancel`                         | admin                   |
+//! | `POST`   | `/migration/uninstall` ([`MigrationUninstall`]) → [`MigrationUninstalled`] | admin |
+//! | `GET`    | `/server/update` → [`UpdateStatus`]         | admin                   |
+//! | `PUT`    | `/server/update` ([`UpdateSettings`]) → [`UpdateStatus`] | admin      |
+//! | `POST`   | `/server/update/check` → [`UpdateStatus`]   | admin                   |
+//! | `POST`   | `/server/update` ([`UpdateRequest`]) → [`UpdateStarted`] | admin      |
+//!
+//! Updating: the server installs a vpn-server release from GitHub in place of its own binary
+//! and restarts into it (`202`; it answers again a few seconds later). It checks for a new
+//! stable release every hour, and with `auto` on installs it right away. Servers too old to
+//! have `/server/update` are updated by replacing their binary over SSH.
+//!
+//! Moving the server to another machine: `export` freezes this server (from then on it changes
+//! nothing; see [`codes::MOVED`]) and returns everything it keeps, secrets included. `import`
+//! on a new server takes that over; then `complete` on the old one records where it went (or
+//! `cancel` unfreezes it). Every account's key and subscription token work on the new server.
+//! Once moved, `uninstall` clears the old server off its machine.
 
 use std::net::IpAddr;
 
@@ -76,6 +96,9 @@ pub mod codes {
     pub const NODE_FAILED: &str = "node_failed";
     /// A cloud provider refused a request or could not be reached.
     pub const PROVIDER_FAILED: &str = "provider_failed";
+    /// The server is moving, or has moved, to another machine (see [`super::Migration`]): it
+    /// only answers reads and serves subscriptions.
+    pub const MOVED: &str = "moved";
     pub const INTERNAL: &str = "internal";
 }
 
@@ -101,6 +124,9 @@ pub struct ServerInfo {
     /// Public base URL of the server, if configured; subscription URLs use it.
     #[serde(default)]
     pub public_url: Option<String>,
+    /// Set while the server moves to another machine, and after it moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<Migration>,
 }
 
 /// `GET /me`: who the key belongs to.
@@ -971,9 +997,227 @@ pub fn normalize_dns_name(name: &str) -> Result<String, String> {
     }
 }
 
+// ---- Moving the server to another machine ------------------------------------------------------
+
+/// Version of the [`MigrationBundle`] format this server writes and reads.
+pub const MIGRATION_FORMAT: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MigrationState {
+    /// Exported: frozen until the move is completed or cancelled.
+    Migrating,
+    /// Taken over by the server at [`Migration::moved_to`].
+    Moved,
+}
+
+/// Where a server is in moving to another machine. While it is set, the server changes
+/// nothing: every request but reads and the `/migration` endpoints gets [`codes::MOVED`], and
+/// the server runs no background work (the new server does it). Subscriptions are still
+/// served, as they were when it was exported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Migration {
+    pub state: MigrationState,
+    /// Unix time of the first export.
+    pub started: u64,
+    /// The new server's URL, once moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
+}
+
+/// Everything a server keeps, secrets included (node credentials, provider keys, API key
+/// hashes, subscription tokens): keep it as secret as the server's `state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationBundle {
+    /// [`MIGRATION_FORMAT`] of the server that exported it.
+    pub format: u32,
+    /// Version of the vpn-server that exported it; a server older than that refuses it.
+    pub version: String,
+    /// Unix time.
+    pub exported: u64,
+    /// The server's `state.json`.
+    pub state: serde_json::Value,
+}
+
+/// What becomes of the old server's own machine (its `local` node) on the new server, where
+/// `local` would mean the new machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum OldLocalNode {
+    /// Keep managing it, over SSH, with its protocols and users. The first connection asks to
+    /// trust its host key unless `host_key` is given.
+    Ssh {
+        host: String,
+        #[serde(default = "default_ssh_port")]
+        port: u16,
+        #[serde(default = "default_ssh_user")]
+        user: String,
+        auth: SshAuth,
+        #[serde(default)]
+        sudo: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_key: Option<String>,
+    },
+    /// Forget it with its protocols, users and connectors (nothing changes on the machine,
+    /// and its DNS record stays). A cloud server it is stays, no longer a node, so it can be
+    /// deleted at its provider from the new server.
+    Forget,
+}
+
+/// Take over what another server exported. The accounts, nodes and everything else replace
+/// this server's, so the key this request is made with stops working unless the bundle has it:
+/// use the old server's keys from now on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationImport {
+    pub bundle: MigrationBundle,
+    /// Required when the bundle has a `local` node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_node: Option<OldLocalNode>,
+    /// Replace what this server has: without it, a server with nodes, users, accounts besides
+    /// its first admin, cloud or DNS providers refuses the import.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationImported {
+    pub accounts: usize,
+    pub nodes: usize,
+    pub users: usize,
+    pub cloud_servers: usize,
+    /// What changed on the way, one line each (e.g. what became of the old machine's node).
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// The move is done: the new server answers at `moved_to`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationComplete {
+    pub moved_to: String,
+}
+
+/// Clear a server that moved away off its machine: its service, binary and data directory
+/// (with its secrets).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationUninstall {
+    /// First uninstall the protocols of its own machine's node, like
+    /// `POST /nodes/{id}/protocols/{pid}/uninstall`. Only when the new server forgot that node
+    /// (`local_node: forget`): otherwise they serve its VPN users.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protocols: bool,
+}
+
+/// What uninstalling a moved server did, and what goes once the answer is out (`202`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationUninstalled {
+    /// What the protocols' uninstalls report, one line per step.
+    #[serde(default)]
+    pub report: Vec<String>,
+    /// Connectors whose other end, on another node, still points at the removed protocols.
+    #[serde(default)]
+    pub leftovers: Vec<String>,
+    /// What is removed in a moment, when the server has stopped: one item each.
+    pub removing: Vec<String>,
+}
+
+// ---- Updating the server -------------------------------------------------------------------
+
+/// `GET /server/update`: the running version, and what the last check for a new one found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatus {
+    /// The running version, like `0.2.0`.
+    pub version: String,
+    /// Install a new stable release as soon as the hourly check finds it.
+    pub auto: bool,
+    /// The newest stable release with a build for this machine, like `v0.3.0`, as of `checked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
+    /// Whether `latest` is newer than `version`.
+    #[serde(default)]
+    pub available: bool,
+    /// Unix time of the last check that got an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<u64>,
+    /// Why the last check or update failed, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The release being installed right now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updating: Option<String>,
+    /// Why this server can't update itself (e.g. no build for its architecture), if it can't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported: Option<String>,
+}
+
+/// `PUT /server/update`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSettings {
+    pub auto: bool,
+}
+
+/// `POST /server/update`: install `tag`, or the newest stable release.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateRequest {
+    /// A release tag, like `v0.3.0`; it may be older than the running version. Without one
+    /// the newest stable release is installed, if it is newer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+}
+
+/// The new binary is in place; the server restarts into it in a moment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStarted {
+    /// The version that was running.
+    pub from: String,
+    /// The release installed.
+    pub to: String,
+}
+
+/// Whether version `a` (`1.2.3`, `v1.2.3-rc.1`) is newer than `b`, by its numbers; pre-release
+/// suffixes are ignored. Versions that don't parse are never newer.
+pub fn version_newer(a: &str, b: &str) -> bool {
+    let parse = |v: &str| -> Option<Vec<u64>> {
+        let v = v.trim().trim_start_matches('v');
+        let core = v.split(['-', '+']).next()?;
+        core.split('.').map(|n| n.parse().ok()).collect()
+    };
+    match (parse(a), parse(b)) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_types() {
+        assert!(version_newer("0.3.0", "0.2.9"));
+        assert!(version_newer("v1.10.0", "1.9.0"));
+        assert!(!version_newer("0.2.0", "0.2.0"));
+        assert!(!version_newer("0.2.0-rc.1", "0.2.0"));
+        assert!(!version_newer("0.1.0", "0.2.0"));
+        assert!(!version_newer("nonsense", "0.1.0"));
+
+        let forget: MigrationImport = serde_json::from_str(
+            r#"{"bundle":{"format":1,"version":"0.1.0","exported":0,"state":{}},"local_node":{"mode":"forget"}}"#,
+        )
+        .unwrap();
+        assert_eq!(forget.local_node, Some(OldLocalNode::Forget));
+        assert!(!forget.replace);
+        let ssh: OldLocalNode = serde_json::from_str(
+            r#"{"mode":"ssh","host":"203.0.113.10","auth":{"type":"password","password":"pw"}}"#,
+        )
+        .unwrap();
+        let OldLocalNode::Ssh { port, user, .. } = ssh else {
+            panic!("{ssh:?}")
+        };
+        assert_eq!((port, user.as_str()), (22, "root"));
+        // Old servers' /me has no migration.
+        let info: ServerInfo = serde_json::from_str(r#"{"version":"0.1.0"}"#).unwrap();
+        assert_eq!(info.migration, None);
+    }
 
     #[test]
     fn user_names() {

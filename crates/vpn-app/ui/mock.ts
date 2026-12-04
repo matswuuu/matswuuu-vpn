@@ -4,6 +4,8 @@
 // URL switches:  ?as=user   log in as a non-admin account
 //                ?state=in  start already logged in
 //                ?fail=1    make every mutating command fail, to see the error UI
+//                ?moved=1   the server opened has moved to another machine
+//                ?old=1     the server opened is too old to update itself
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 import type {
@@ -21,12 +23,20 @@ import type {
   SessionView,
   Shown,
   TunnelStatus,
+  UpdateView,
   UserItem,
 } from "./api";
 
 const params = new URLSearchParams(location.search);
 const asAdmin = params.get("as") !== "user";
 const failAll = params.has("fail");
+/** Where the open server moved to, if it has. */
+let movedTo: string | null = params.has("moved") ? "https://198.51.100.7:8443" : null;
+/** The open server's version, and how it updates itself (`null`: too old to). */
+let serverVersion = params.has("old") ? "0.0.9" : "0.1.0";
+let update: UpdateView | null = params.has("old")
+  ? null
+  : { auto: false, latest: "v0.2.0", available: true, checked: Math.floor(Date.now() / 1000) - 600, error: null, updating: null, unsupported: null };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const id = () => Math.random().toString(36).slice(2, 10);
@@ -248,6 +258,10 @@ function login(remoteId: string) {
     cloud: me.admin ? cloud : null,
     connectors: me.admin ? connectors : [],
     dns: me.admin ? dns : null,
+    moving: movedTo !== null,
+    movedTo,
+    version: serverVersion,
+    update: me.admin ? update : null,
   };
 }
 if (params.get("state") === "in") login("r1");
@@ -375,6 +389,59 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       await progress("Creating vpn-server at Oracle Cloud…", "Waiting for its first-boot setup…", "Downloading vpn-server…", "Starting…");
       login(remotes[0]!.id);
       return done(sshKey(a.form.name || "vpn-server"), "Deployed on Oracle Cloud");
+    case "migrate": {
+      if (a.form.target.host === "trust")
+        throw { kind: "trust", trust: "ssh", endpoint: "trust:22", fingerprint: "SHA256:ee:ff", node: null };
+      await progress(
+        "Downloading vpn-server…",
+        "Starting the vpn-server service…",
+        "Freezing the old server and exporting what it keeps…",
+        "Handing everything over to the new server…",
+        ...(a.form.removeOld ? ["Removing vpn-server from the old machine…"] : []),
+      );
+      const r = remotes.find((r) => r.active)!;
+      r.url = `https://${a.form.target.host}:${a.form.target.port || 8443}`;
+      if (a.form.old.mode === "forget") nodes.splice(0, nodes.length, ...nodes.filter((n) => !n.local));
+      login(r.id);
+      return done(null, `vpn-server moved to ${r.url}; the same keys log in there.`);
+    }
+    case "follow_move": {
+      const r = remotes.find((r) => r.active)!;
+      r.url = movedTo!;
+      movedTo = null;
+      login(r.id);
+      return done(null, `the server moved to ${r.url}: this login opens it there from now on`);
+    }
+    case "cancel_migration":
+      movedTo = null;
+      login(remotes.find((r) => r.active)!.id);
+      return done(null, "the move was cancelled");
+    case "update_server": {
+      const from = serverVersion;
+      await progress("Downloading and checking the new version on the server…", "Restarting into v0.2.0…");
+      serverVersion = "0.2.0";
+      update = { ...update!, available: false };
+      login(remotes.find((r) => r.active)!.id);
+      return done(null, `vpn-server was updated from ${from} to ${serverVersion}`);
+    }
+    case "check_server_update":
+      update = { ...update!, checked: Math.floor(Date.now() / 1000) };
+      login(remotes.find((r) => r.active)!.id);
+      return done(null, update.available ? `vpn-server ${update.latest} is out` : `vpn-server ${serverVersion} is up to date`);
+    case "set_auto_update":
+      update = { ...update!, auto: a.auto };
+      login(remotes.find((r) => r.active)!.id);
+      return done(null, a.auto ? "automatic updates are on" : "automatic updates are off");
+    case "update_over_ssh": {
+      if (a.form.host === "trust")
+        throw { kind: "trust", trust: "ssh", endpoint: "trust:22", fingerprint: "SHA256:ee:ff", node: null };
+      const from = serverVersion;
+      await progress(`Downloading vpn-server ${a.form.version}…`, "Restarting the vpn-server service…", "Waiting for the server to answer…");
+      serverVersion = a.form.version.replace(/^v/, "");
+      update = { auto: false, latest: a.form.version, available: false, checked: Math.floor(Date.now() / 1000), error: null, updating: null, unsupported: null };
+      login(remotes.find((r) => r.active)!.id);
+      return done(null, `vpn-server was updated from ${from} to ${serverVersion}; from now on it can update itself`);
+    }
 
     case "refresh":
       if (++refreshes >= 2)
