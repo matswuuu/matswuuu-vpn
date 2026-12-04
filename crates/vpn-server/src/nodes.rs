@@ -4,8 +4,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use vpn_api::routing::RoutingPlan;
 use vpn_api::runner::ssh_client::{ConnectError, SshLogin, SshSession};
 use vpn_api::runner::{CommandRunner, RemoteRunner, SystemRunner};
+use vpn_api::singbox::SingBoxServerSettings;
 use vpn_api::{
     AddUserRequest, AddUserResponse, AmneziaWgConfig, Connector as VpnConnector, ConnectorSide,
     InstallRequest, ManagerConfig, Protocol, RemoveUserRequest, SingBoxConfig, SshTarget, Target,
@@ -183,6 +185,34 @@ pub async fn apply_connector(
 ) -> Result<(), NodeError> {
     Ok(manager(conn, node, protocol)?
         .apply_connector(protocol.protocol, connector, side)
+        .await?)
+}
+
+/// The node's country, asked from the node itself (see `vpn_api::routing::detect_country`).
+pub async fn detect_country(conn: &NodeConn) -> Result<String, NodeError> {
+    Ok(vpn_api::routing::detect_country(conn.runner.as_ref()).await?)
+}
+
+/// Merge split routing `plan` into the sing-box `protocol` of `node`.
+pub async fn apply_routing(
+    conn: &NodeConn,
+    node: &NodeRecord,
+    protocol: &NodeProtocol,
+    plan: &RoutingPlan,
+) -> Result<(), NodeError> {
+    Ok(manager(conn, node, protocol)?.apply_routing(plan).await?)
+}
+
+/// Install the sing-box `protocol` of `node` with `settings`, split routing `plan` merged in.
+pub async fn install_routed(
+    conn: &NodeConn,
+    node: &NodeRecord,
+    protocol: &NodeProtocol,
+    settings: &SingBoxServerSettings,
+    plan: &RoutingPlan,
+) -> Result<(), NodeError> {
+    Ok(manager(conn, node, protocol)?
+        .install_routed(settings, plan)
         .await?)
 }
 

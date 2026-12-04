@@ -31,6 +31,8 @@ export interface SessionView {
   cloud: CloudView | null;
   /** Installed connectors, for the network map; empty for non-admins. */
   connectors: ConnectorItem[];
+  /** Split routings of sing-box entries; empty for non-admins. */
+  routings: RoutingItem[];
   /** DNS records; admins of servers that make them only. */
   dns: DnsView | null;
   /** The server is being moved to another machine, or has moved: it changes nothing. */
@@ -109,6 +111,36 @@ export interface ConnectorItem {
   b: ConnectorEnd;
 }
 
+/** The split routing of a sing-box entry: Russia direct, the rest through exits by country. */
+export interface RoutingItem {
+  /** The entry. */
+  node: string;
+  protocol: string;
+  /** `node · sing-box`. */
+  label: string;
+  subtitle: string;
+  /** `route.final` as applied, e.g. `exit-auto`. */
+  finalTag: string | null;
+  exits: RoutingExitItem[];
+  /** Why applying it again failed, if it did. */
+  error: string | null;
+  warnings: string[];
+  /** What the editor starts from. */
+  form: RoutingForm;
+}
+
+/** An exit as applied. */
+export interface RoutingExitItem {
+  /** Outbound tag on the entry, `exit-<name>`. */
+  tag: string;
+  country: string | null;
+  /** The exit node's name, or `connector <name>`. */
+  label: string;
+  node: string | null;
+  protocol: string | null;
+  connector: string | null;
+}
+
 export interface CloudView {
   providers: ProviderItem[];
   servers: CloudServerItem[];
@@ -175,6 +207,12 @@ export interface NodeItem {
   cloud: string | null;
   /** Its DNS record; admins only. */
   dns: DnsItem | null;
+  /** ISO 3166-1 alpha-2: set by hand, else detected on the node. */
+  country: string | null;
+  /** The country set by hand; admins only. */
+  countryOverride: string | null;
+  /** The country the node reported. */
+  detectedCountry: string | null;
 }
 
 export interface ProtocolItem {
@@ -186,6 +224,8 @@ export interface ProtocolItem {
   users: number;
   xray: boolean;
   amneziawg: boolean;
+  /** sing-box, which can be a split-routing entry. */
+  singbox: boolean;
 }
 
 export interface ConnectionItem {
@@ -477,6 +517,30 @@ export interface NodeForm {
   dnsName: string;
   /** The address the record points at; empty for the node's. */
   dnsIp: string;
+  /** ISO 3166-1 alpha-2 set by hand; empty for the one detected on the node. */
+  country: string;
+}
+
+export interface RoutingExitForm {
+  kind: "node" | "connector";
+  node: string;
+  protocol: string;
+  connector: string;
+  /** For connectors: the country, when not their other end's. */
+  country: string;
+}
+
+export interface RoutingForm {
+  exits: RoutingExitForm[];
+  /** `auto`, `node:<id>`, `connector:<id>` or `country:<CC>`. */
+  default: string;
+  /** One rule per line: `openai, anthropic = US, NL`. */
+  services: string;
+  /** `local` or an IP address. */
+  dnsDirect: string;
+  dnsRemote: string;
+  /** Resolve domains on the entry so geoip rules see them; off, domains pass to the exits. */
+  resolve: boolean;
 }
 
 export interface InstallForm {
@@ -578,6 +642,15 @@ export const api = {
   installConnector: (form: ConnectorForm) => invoke<Done<null>>("install_connector", { form }),
   /** Forget a connector on the vpn-server; the nodes keep what it added. */
   forgetConnector: (id: string) => invoke<Done<null>>("forget_connector", { id }),
+  checkRouting: (form: RoutingForm) => invoke<null>("check_routing", { form }),
+  /** Set and apply the split routing of a sing-box entry. */
+  setRouting: (node: string, protocol: string, form: RoutingForm) =>
+    invoke<Done<null>>("set_routing", { node, protocol, form }),
+  /** Take the split routing off its entry, or with `forget` only forget it. */
+  removeRouting: (node: string, protocol: string, forget: boolean) =>
+    invoke<Done<null>>("remove_routing", { node, protocol, forget }),
+  /** Ask a node which country it is in, from the node itself. */
+  detectCountry: (id: string) => invoke<Done<string | null>>("detect_country", { id }),
 
   addUser: (form: AddUserForm) => invoke<Done<Shown>>("add_user", { form }),
   subscribe: (node: string, protocol: string) => invoke<Done<Shown>>("subscribe", { node, protocol }),
@@ -602,7 +675,19 @@ export function onTunnel(handler: (status: TunnelStatus) => void): Promise<Unlis
   return listen<TunnelStatus>("tunnel", (e) => handler(e.payload));
 }
 
-/** Progress messages of a running deploy. */
-export function onProgress(handler: (message: string) => void): Promise<UnlistenFn> {
-  return listen<string>("progress", (e) => handler(e.payload));
+/** One report of a running command (see src/progress.rs). */
+export interface ProgressEvent {
+  /** What the step does, or a note about it. */
+  message: string;
+  /** The step running now, from 1. */
+  step: number;
+  /** How many steps there are, as far as is known (never below `step`). */
+  total: number;
+  /** `message` is a note about step `step`, not the step itself. */
+  note: boolean;
+}
+
+/** The steps of a running command. */
+export function onProgress(handler: (event: ProgressEvent) => void): Promise<UnlistenFn> {
+  return listen<ProgressEvent>("progress", (e) => handler(e.payload));
 }

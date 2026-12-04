@@ -1,6 +1,7 @@
 mod client;
 mod connector;
 mod link;
+pub mod routing;
 mod settings;
 mod template;
 
@@ -20,6 +21,7 @@ use crate::error::{config_err, BackendError};
 use crate::runner::{CommandRunner, SystemRunner};
 
 pub use client::{ClientSecurity, Credentials, SingBoxClientConfig};
+pub use routing::{DefaultExit, DnsSettings, ExitOutbound, RoutingExit, RoutingPlan, ServiceRule};
 pub use settings::{
     InboundProtocol, InboundSettings, RealitySettings, Security, SingBoxClientOptions, TlsSettings,
     Transport,
@@ -96,6 +98,84 @@ impl<R: CommandRunner> SingBoxBackend<R> {
         service::replace_file(&self.runner, &target, &tmp, &data, &target, Some(check)).await?;
         service::systemctl(&self.runner, "restart", NAME).await?;
         check_running(&self.runner, NAME).await
+    }
+
+    /// Install sing-box if needed and write `settings` (see [`VpnBackend::install`]), with
+    /// `plan` merged in when given before the config goes live: one check and one restart, so
+    /// an entry never runs, even briefly, with its exits gone and everything leaving through
+    /// its first outbound.
+    async fn install_with(
+        &self,
+        settings: &SingBoxServerSettings,
+        plan: Option<&RoutingPlan>,
+    ) -> Result<(), BackendError> {
+        settings.validate()?;
+        if let Some(plan) = plan {
+            plan.validate()?;
+        }
+        PACKAGE.install(&self.runner).await?;
+        let _guard = self.lock.lock().await;
+
+        let existing = self.read_config_if_exists().await?;
+        let mut config = settings.resolve(existing.as_ref())?;
+        if let Some(existing) = &existing {
+            carry_users(&mut config, existing)?;
+        }
+        if let Some(plan) = plan {
+            routing::apply(&mut config, plan)?;
+        }
+        service::systemctl(&self.runner, "enable", NAME).await?;
+        self.apply_config(&config).await
+    }
+
+    /// Install `settings` as [`VpnBackend::install`] does, with split routing `plan` merged in
+    /// (see [`routing::apply`]).
+    pub async fn install_routed(
+        &self,
+        settings: &SingBoxServerSettings,
+        plan: &RoutingPlan,
+    ) -> Result<(), BackendError> {
+        self.install_with(settings, Some(plan)).await
+    }
+
+    /// Merge split routing `plan` into the installed config (see [`routing::apply`]) and
+    /// restart. Applying the same plan again changes nothing; an empty plan removes what an
+    /// earlier one added.
+    pub async fn apply_routing(&self, plan: &RoutingPlan) -> Result<(), BackendError> {
+        plan.validate()?;
+        PACKAGE.ensure_installed(&self.runner).await?;
+        let _guard = self.lock.lock().await;
+        let mut root = self.read_config().await?;
+        let before = root.clone();
+        routing::apply(&mut root, plan)?;
+        if root == before {
+            return Ok(());
+        }
+        self.apply_config(&root).await
+    }
+
+    /// The exit outbounds (`exit-*`, without the groups) of the installed config; none when
+    /// there is no config yet. Re-running split routing reuses their credentials.
+    pub async fn exit_outbounds(&self) -> Result<Vec<Value>, BackendError> {
+        let Some(config) = self.read_config_if_exists().await? else {
+            return Ok(Vec::new());
+        };
+        Ok(config
+            .get("outbounds")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|o| {
+                o.get("tag")
+                    .and_then(Value::as_str)
+                    .is_some_and(routing::is_generated_tag)
+                    && !matches!(
+                        o.get("type").and_then(Value::as_str),
+                        Some("urltest" | "selector")
+                    )
+            })
+            .cloned()
+            .collect())
     }
 
     fn client_security(
@@ -285,17 +365,7 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
     /// replaced. Values a placeholder had in the previous config (same inbound tag) are reused,
     /// and users of inbounds whose tag and type are unchanged are kept.
     async fn install(&self, settings: &SingBoxServerSettings) -> Result<(), BackendError> {
-        settings.validate()?;
-        PACKAGE.install(&self.runner).await?;
-        let _guard = self.lock.lock().await;
-
-        let existing = self.read_config_if_exists().await?;
-        let mut config = settings.resolve(existing.as_ref())?;
-        if let Some(existing) = &existing {
-            carry_users(&mut config, existing)?;
-        }
-        service::systemctl(&self.runner, "enable", NAME).await?;
-        self.apply_config(&config).await
+        self.install_with(settings, None).await
     }
 
     async fn add_user(
@@ -875,6 +945,170 @@ mod tests {
 
     fn sing_box_check(path: &Path) {
         assert_command_ok("sing-box", &["check", "-c"], path);
+    }
+
+    fn split_settings() -> SingBoxServerSettings {
+        let path = crate::test_support::example_config("sing-box/split-ru-multi.json");
+        SingBoxServerSettings::from_json(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Exits of every kind: a REALITY user of another node, a socks5 server, two exits in
+    /// one country, a connector, and a service rule.
+    fn split_plan() -> RoutingPlan {
+        // Fixed, so the same plan is the same outbound (a real key: sing-box checks it).
+        let public_key =
+            keys::reality_public_key("8J0AHx2lchneVeIWODG233W6jt2C9OiRkzr01mUJqlk").unwrap();
+        let reality_user = SingBoxClientConfig {
+            name: "exit-a".into(),
+            inbound: "vless-reality".into(),
+            credentials: Credentials::Vless {
+                uuid: "0dd0f606-c6ee-4733-9d88-a8802aa47bf1".into(),
+                flow: Some(crate::backend::xray::VISION_FLOW.into()),
+            },
+            transport: Transport::Tcp,
+            security: ClientSecurity::Reality {
+                server_name: "www.microsoft.com".into(),
+                fingerprint: "chrome".into(),
+                public_key,
+                short_id: Some("abcd".into()),
+            },
+            address: "nl1.example.com".into(),
+            port: 443,
+            remark: "exit-a".into(),
+        };
+        let socks = json!({
+            "type": "socks", "server": "203.0.113.30", "server_port": 10800,
+            "version": "5", "username": "chain", "password": "p"
+        });
+        RoutingPlan {
+            exits: vec![
+                RoutingExit {
+                    tag: "exit-nl1".into(),
+                    country: Some("NL".into()),
+                    outbound: ExitOutbound::Outbound(reality_user.outbound("x")),
+                },
+                RoutingExit {
+                    tag: "exit-nl2".into(),
+                    country: Some("NL".into()),
+                    outbound: ExitOutbound::Outbound(socks),
+                },
+                RoutingExit {
+                    tag: "exit-relay".into(),
+                    country: Some("US".into()),
+                    outbound: ExitOutbound::Existing("connector-relay-out".into()),
+                },
+            ],
+            default: DefaultExit::Auto,
+            services: vec![ServiceRule {
+                geosite: vec!["openai".into()],
+                countries: vec!["US".into()],
+            }],
+            dns: DnsSettings::default(),
+        }
+    }
+
+    /// An entry installed from `split-ru-multi.json` with a connector to a relay and
+    /// `split_plan()`.
+    async fn routed_entry() -> (tempfile::TempDir, PathBuf) {
+        let (dir, path) = temp_config("{}");
+        let b = backend(FakeRunner::new(vec![]), &path);
+        b.install(&split_settings()).await.unwrap();
+        let relay = Connector::new(
+            "relay",
+            Socks5::new("127.0.0.1", 10802),
+            Socks5::new("127.0.0.1", 10802),
+        );
+        b.apply_connector(&relay, ConnectorSide::Outbound)
+            .await
+            .unwrap();
+        b.apply_routing(&split_plan()).await.unwrap();
+        (dir, path)
+    }
+
+    #[tokio::test]
+    async fn split_routing_installs_and_reapplies_idempotently() {
+        let (_d, path) = routed_entry().await;
+        let routed = read_json(&path);
+        assert_eq!(routed["route"]["final"], "exit-auto");
+        assert_eq!(routed["dns"]["final"], "dns-remote");
+        assert_eq!(routed["outbounds"][0]["tag"], "connector-relay-out");
+
+        // The same plan again: nothing changes, sing-box isn't restarted.
+        let runner = FakeRunner::new(vec![]);
+        let handle = runner.clone();
+        let b = backend(runner, &path);
+        b.apply_routing(&split_plan()).await.unwrap();
+        assert_eq!(read_json(&path), routed);
+        assert!(!handle
+            .calls()
+            .iter()
+            .any(|(_, a)| a.first().map(String::as_str) == Some("restart")));
+
+        // The connector can be applied again on the routed entry; the default stays.
+        let relay = Connector::new(
+            "relay",
+            Socks5::new("127.0.0.1", 10802),
+            Socks5::new("127.0.0.1", 10802),
+        );
+        b.apply_connector(&relay, ConnectorSide::Outbound)
+            .await
+            .unwrap();
+        assert_eq!(read_json(&path)["route"]["final"], "exit-auto");
+
+        let exits = b.exit_outbounds().await.unwrap();
+        let tags: Vec<&str> = exits.iter().map(|o| o["tag"].as_str().unwrap()).collect();
+        assert_eq!(tags, ["exit-nl1", "exit-nl2"]);
+
+        // Reinstalling the settings file with a plan keeps users and puts the routing back in
+        // one write; the connector's outbound is gone, so the plan can't name it any more.
+        let mut config = read_json(&path);
+        config["inbounds"][0]["users"] = json!([{ "name": "alice", "uuid": "u1" }]);
+        std::fs::write(&path, config.to_string()).unwrap();
+        assert!(b
+            .install_routed(&split_settings(), &split_plan())
+            .await
+            .is_err());
+        let mut plan = split_plan();
+        plan.exits.pop();
+        plan.services.clear();
+        b.install_routed(&split_settings(), &plan).await.unwrap();
+        let reinstalled = read_json(&path);
+        assert_eq!(reinstalled["inbounds"][0]["users"][0]["name"], "alice");
+        assert_eq!(reinstalled["route"]["final"], "exit-auto");
+        assert!(!reinstalled.to_string().contains("exit-relay"));
+
+        // No exits: the settings file again (with its users).
+        b.apply_routing(&RoutingPlan::default()).await.unwrap();
+        let cleared = read_json(&path);
+        assert!(cleared.get("dns").is_none());
+        assert!(cleared["route"].get("final").is_none());
+        assert_eq!(
+            cleared["route"]["rules"],
+            split_settings().config()["route"]["rules"]
+        );
+    }
+
+    /// The generated split routing passes `sing-box check`: `cargo test -p vpn-core --
+    /// --ignored` with `sing-box` in PATH.
+    #[tokio::test]
+    #[ignore = "needs a sing-box binary in PATH"]
+    async fn split_routing_passes_sing_box_check() {
+        let (_d, path) = routed_entry().await;
+        sing_box_check(&path);
+
+        // Without resolving, with a fixed default and a plain UDP resolver.
+        let mut plan = split_plan();
+        plan.default = DefaultExit::Exit("exit-relay".into());
+        plan.dns = DnsSettings {
+            direct: "77.88.8.8".into(),
+            remote: "8.8.8.8".into(),
+            resolve: false,
+        };
+        backend(FakeRunner::new(vec![]), &path)
+            .apply_routing(&plan)
+            .await
+            .unwrap();
+        sing_box_check(&path);
     }
 
     /// Checks the examples, with a user in every inbound, and every client config made for

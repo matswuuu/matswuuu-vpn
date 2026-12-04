@@ -491,6 +491,8 @@ async fn delete_server(
         })
         .await?;
     super::dns::routes::spawn_cleanup(&s, cleanup);
+    // Its node may have been a split-routing exit.
+    crate::routing::reconcile_soon(&s, None);
     if start {
         spawn_delete(&s, id);
     }
@@ -825,6 +827,8 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
         protocols: Vec::new(),
         dns: None,
         dns_data: serde_json::Value::Null,
+        country: None,
+        detected_country: None,
     };
     let deadline = Instant::now() + t.setup;
     loop {

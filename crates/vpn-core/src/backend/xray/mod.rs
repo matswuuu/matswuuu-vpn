@@ -1,5 +1,6 @@
 mod client;
 mod connector;
+pub mod discover;
 mod link;
 mod settings;
 mod template;
@@ -26,9 +27,9 @@ pub use settings::{
 };
 use template::USERS;
 pub use template::{
-    resolve_placeholder, XrayServerSettings, PLACEHOLDERS, RANDOM_BASE64_16, RANDOM_BASE64_32,
-    RANDOM_HEX, RANDOM_PASSWORD, RANDOM_PATH, RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID,
-    RANDOM_UUID,
+    resolve_placeholder, XrayServerSettings, AUTO_REALITY_SERVER_NAME, AUTO_REALITY_TARGET,
+    PLACEHOLDERS, RANDOM_BASE64_16, RANDOM_BASE64_32, RANDOM_HEX, RANDOM_PASSWORD, RANDOM_PATH,
+    RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID, RANDOM_UUID, XRAY_DISCOVERED,
 };
 
 pub const DEFAULT_CONFIG_PATH: &str = "/usr/local/etc/xray/config.json";
@@ -267,14 +268,18 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
 
     /// Install xray if needed and write `settings` as the server config, with placeholders
     /// replaced. Values a placeholder had in the previous config (same inbound tag) are reused,
-    /// and users of inbounds whose tag and protocol are unchanged are kept.
+    /// and users of inbounds whose tag and protocol are unchanged are kept. A REALITY target
+    /// left to [`AUTO_REALITY_TARGET`] is picked by probing sites from the server (see
+    /// [`discover`]).
     async fn install(&self, settings: &XrayServerSettings) -> Result<(), BackendError> {
         settings.validate()?;
         PACKAGE.install(&self.runner).await?;
         let _guard = self.lock.lock().await;
 
         let existing = self.read_config_if_exists().await?;
-        let mut config = settings.resolve(existing.as_ref())?;
+        let mut template = settings.config().clone();
+        discover::fill_auto_targets(&self.runner, &mut template, existing.as_ref()).await?;
+        let mut config = XrayServerSettings::from_value(template).resolve(existing.as_ref())?;
         if let Some(existing) = &existing {
             carry_clients(&mut config, existing)?;
         }
@@ -469,6 +474,39 @@ mod tests {
         assert_eq!(calls[3].1, ["restart", "xray"]);
         assert_eq!(calls[4].1[2..], ["sh", "xray"]);
         assert!(!path.with_extension("tmp.json").exists());
+    }
+
+    #[tokio::test]
+    async fn install_discovers_reality_target_on_the_server() {
+        let mut inbound = reality_inbound();
+        inbound["streamSettings"]["realitySettings"]["target"] = json!(AUTO_REALITY_TARGET);
+        inbound["streamSettings"]["realitySettings"]["serverNames"] =
+            json!([AUTO_REALITY_SERVER_NAME]);
+        let settings = XrayServerSettings::from_value(server_config(vec![inbound]));
+        let probes = "www.apple.com 2 0.02\nwww.apple.com 2 0.03\nwww.apple.com 2 0.02\n";
+        let runner = FakeRunner::new(vec![
+            CommandOutput::ok("/usr/bin/xray"),
+            CommandOutput::ok(probes),
+        ]);
+        let handle = runner.clone();
+        let (_d, path) = temp_config("{}");
+        let b = backend(runner, &path);
+        b.install(&settings).await.unwrap();
+
+        let reality = &read_json(&path)["inbounds"][0]["streamSettings"]["realitySettings"];
+        assert_eq!(reality["target"], "www.apple.com:443");
+        assert_eq!(reality["serverNames"], json!(["www.apple.com"]));
+        let programs: Vec<String> = handle.calls().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(
+            programs,
+            ["sh", "sh", "systemctl", "xray", "systemctl", "sh"]
+        );
+
+        // Reinstalling keeps the site (and client links) without probing again.
+        b.install(&settings).await.unwrap();
+        let again = &read_json(&path)["inbounds"][0]["streamSettings"]["realitySettings"];
+        assert_eq!(again["target"], "www.apple.com:443");
+        assert_eq!(handle.calls().len(), 6 + 5);
     }
 
     #[tokio::test]

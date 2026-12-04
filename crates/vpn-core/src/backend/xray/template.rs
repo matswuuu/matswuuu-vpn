@@ -4,8 +4,9 @@
 use crate::backend::template::{json_server_settings, UserLayout};
 
 pub use crate::backend::template::{
-    resolve_placeholder, PLACEHOLDERS, RANDOM_BASE64_16, RANDOM_BASE64_32, RANDOM_HEX,
-    RANDOM_PASSWORD, RANDOM_PATH, RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID, RANDOM_UUID,
+    resolve_placeholder, AUTO_REALITY_SERVER_NAME, AUTO_REALITY_TARGET, PLACEHOLDERS,
+    RANDOM_BASE64_16, RANDOM_BASE64_32, RANDOM_HEX, RANDOM_PASSWORD, RANDOM_PATH,
+    RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID, RANDOM_UUID, XRAY_DISCOVERED,
 };
 
 /// Clients are matched by email.
@@ -16,11 +17,12 @@ pub(super) const USERS: UserLayout = UserLayout {
 
 json_server_settings!(
     /// Server settings for `XrayBackend::install`: a complete xray server `config.json`,
-    /// optionally containing placeholders (see [`PLACEHOLDERS`]). xray itself checks the
-    /// config (`xray run -test`) before it goes live.
+    /// optionally containing placeholders (see [`PLACEHOLDERS`] and [`XRAY_DISCOVERED`]).
+    /// xray itself checks the config (`xray run -test`) before it goes live.
     XrayServerSettings,
     "xray",
-    USERS
+    USERS,
+    &XRAY_DISCOVERED
 );
 
 #[cfg(test)]

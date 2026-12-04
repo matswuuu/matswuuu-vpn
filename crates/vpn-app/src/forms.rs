@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use vpn_api::amneziawg::AmneziaWgClientOptions;
+use vpn_api::routing::{normalize_country, DnsSettings, ServiceRule};
 use vpn_api::singbox::SingBoxClientOptions;
 use vpn_api::{
     AddUserRequest, ConnectorSettings, ConnectorType, Flow, InstallRequest, Protocol,
@@ -10,7 +11,7 @@ use vpn_api::{
 };
 use vpn_server::api::{
     default_ssh_port, default_ssh_user, ConnectorEndSpec, ConnectorSpec, InstallSpec, NodeKind,
-    NodeProtocol, NodeSpec, OldLocalNode,
+    NodeProtocol, NodeSpec, OldLocalNode, RoutingDefault, RoutingExitSpec, RoutingSpec,
 };
 
 use crate::ops::{DeployOptions, ServerSource, NAME_RULE};
@@ -317,6 +318,8 @@ pub struct NodeForm {
     pub dns_name: String,
     /// The address the record points at; empty for the node's.
     pub dns_ip: String,
+    /// ISO 3166-1 alpha-2 code set by hand; empty for the one detected on the node.
+    pub country: String,
 }
 
 impl NodeForm {
@@ -360,6 +363,165 @@ impl NodeForm {
             dns: (is_new && self.dns)
                 .then(|| crate::cloud::dns_record(&self.dns_name, &self.dns_ip, ""))
                 .transpose()?,
+            // Always sent: empty goes back to the detected country.
+            country: Some(
+                opt(&self.country)
+                    .map(|c| normalize_country(&c).map_err(|e| e.to_string()))
+                    .transpose()?,
+            ),
+        })
+    }
+}
+
+/// One exit in the split routing editor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RoutingExitForm {
+    /// `node` or `connector`.
+    pub kind: String,
+    pub node: String,
+    pub protocol: String,
+    pub connector: String,
+    /// For connectors: the country, when not their other end's.
+    pub country: String,
+}
+
+/// The split routing editor of a sing-box entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RoutingForm {
+    pub exits: Vec<RoutingExitForm>,
+    /// `auto`, `node:<id>`, `connector:<id>` or `country:<CC>`.
+    pub default: String,
+    /// One service rule per line: `openai, anthropic = US, NL`.
+    pub services: String,
+    /// `local` or an IP address.
+    pub dns_direct: String,
+    pub dns_remote: String,
+    pub resolve: bool,
+}
+
+impl Default for RoutingForm {
+    fn default() -> Self {
+        Self::from_spec(&RoutingSpec::default())
+    }
+}
+
+fn list(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+impl RoutingForm {
+    /// The form showing `spec`.
+    pub fn from_spec(spec: &RoutingSpec) -> Self {
+        let exits = spec
+            .exits
+            .iter()
+            .map(|e| match e {
+                RoutingExitSpec::Node { node, protocol, .. } => RoutingExitForm {
+                    kind: "node".into(),
+                    node: node.clone(),
+                    protocol: protocol.clone(),
+                    ..Default::default()
+                },
+                RoutingExitSpec::Connector { connector, country } => RoutingExitForm {
+                    kind: "connector".into(),
+                    connector: connector.clone(),
+                    country: country.clone().unwrap_or_default(),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let default = match &spec.default {
+            RoutingDefault::Auto => "auto".to_string(),
+            RoutingDefault::Node(n) => format!("node:{n}"),
+            RoutingDefault::Connector(c) => format!("connector:{c}"),
+            RoutingDefault::Country(c) => format!("country:{c}"),
+        };
+        let services = spec
+            .services
+            .iter()
+            .map(|s| format!("{} = {}", s.geosite.join(", "), s.countries.join(", ")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Self {
+            exits,
+            default,
+            services,
+            dns_direct: spec.dns.direct.clone(),
+            dns_remote: spec.dns.remote.clone(),
+            resolve: spec.dns.resolve,
+        }
+    }
+
+    /// The spec this form asks for. The server checks the rest (which nodes exist, the rule
+    /// sets), so this only catches what is wrong on its face.
+    pub fn spec(&self) -> Result<RoutingSpec, String> {
+        let exits = self
+            .exits
+            .iter()
+            .map(|e| match e.kind.as_str() {
+                "connector" if !e.connector.is_empty() => Ok(RoutingExitSpec::Connector {
+                    connector: e.connector.clone(),
+                    country: opt(&e.country)
+                        .map(|c| normalize_country(&c).map_err(|e| e.to_string()))
+                        .transpose()?,
+                }),
+                "node" if !e.node.is_empty() && !e.protocol.is_empty() => {
+                    Ok(RoutingExitSpec::Node {
+                        node: e.node.clone(),
+                        protocol: e.protocol.clone(),
+                        inbound: None,
+                    })
+                }
+                _ => Err("choose a node and protocol (or a connector) for every exit".to_string()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let default = match self.default.trim().split_once(':') {
+            None if matches!(self.default.trim(), "" | "auto") => RoutingDefault::Auto,
+            Some(("node", id)) => RoutingDefault::Node(id.to_string()),
+            Some(("connector", id)) => RoutingDefault::Connector(id.to_string()),
+            Some(("country", code)) => {
+                RoutingDefault::Country(normalize_country(code).map_err(|e| e.to_string())?)
+            }
+            _ => return Err(format!("unknown default exit {:?}", self.default)),
+        };
+        let mut services = Vec::new();
+        for line in self
+            .services
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            let (lists, countries) = line.split_once('=').ok_or_else(|| {
+                format!("service rule {line:?}: expected geosite lists = countries")
+            })?;
+            let countries = list(countries)
+                .iter()
+                .map(|c| normalize_country(c).map_err(|e| format!("service rule {line:?}: {e}")))
+                .collect::<Result<Vec<_>, _>>()?;
+            let geosite = list(lists);
+            if geosite.is_empty() || countries.is_empty() {
+                return Err(format!(
+                    "service rule {line:?}: expected geosite lists = countries"
+                ));
+            }
+            services.push(ServiceRule { geosite, countries });
+        }
+        let defaults = DnsSettings::default();
+        Ok(RoutingSpec {
+            exits,
+            default,
+            services,
+            dns: DnsSettings {
+                direct: opt(&self.dns_direct).unwrap_or(defaults.direct),
+                remote: opt(&self.dns_remote).unwrap_or(defaults.remote),
+                resolve: self.resolve,
+            },
         })
     }
 }
@@ -681,10 +843,87 @@ mod tests {
         .is_err());
         assert!(NodeForm {
             port: "0".into(),
+            ..form.clone()
+        }
+        .spec(false)
+        .is_err());
+
+        // The country: empty is the detected one, anything else must be a code.
+        assert_eq!(form.spec(false).unwrap().country, Some(None));
+        let nl = NodeForm {
+            country: " nl ".into(),
+            ..form.clone()
+        };
+        assert_eq!(nl.spec(false).unwrap().country, Some(Some("NL".into())));
+        assert!(NodeForm {
+            country: "Netherlands".into(),
             ..form
         }
         .spec(false)
         .is_err());
+    }
+
+    #[test]
+    fn routing_form() {
+        let form = RoutingForm {
+            exits: vec![
+                RoutingExitForm {
+                    kind: "node".into(),
+                    node: "n2".into(),
+                    protocol: "p1".into(),
+                    ..Default::default()
+                },
+                RoutingExitForm {
+                    kind: "connector".into(),
+                    connector: "c1".into(),
+                    country: "us".into(),
+                    ..Default::default()
+                },
+            ],
+            default: "country:de".into(),
+            services: "openai, anthropic = US, NL\n\n netflix=us ".into(),
+            ..Default::default()
+        };
+        let spec = form.spec().unwrap();
+        assert_eq!(spec.default, RoutingDefault::Country("DE".into()));
+        assert_eq!(
+            spec.exits[1],
+            RoutingExitSpec::Connector {
+                connector: "c1".into(),
+                country: Some("US".into())
+            }
+        );
+        assert_eq!(spec.services.len(), 2);
+        assert_eq!(spec.services[0].geosite, ["openai", "anthropic"]);
+        assert_eq!(spec.services[1].countries, ["US"]);
+        assert_eq!(spec.dns, DnsSettings::default());
+        // What the editor shows for a spec gives that spec back.
+        assert_eq!(RoutingForm::from_spec(&spec).spec().unwrap(), spec);
+        assert_eq!(RoutingForm::default().default, "auto");
+
+        for bad in [
+            RoutingForm {
+                default: "somewhere".into(),
+                ..Default::default()
+            },
+            RoutingForm {
+                services: "openai".into(),
+                ..Default::default()
+            },
+            RoutingForm {
+                services: "openai = USA".into(),
+                ..Default::default()
+            },
+            RoutingForm {
+                exits: vec![RoutingExitForm {
+                    kind: "node".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.spec().is_err(), "{bad:?}");
+        }
     }
 
     #[test]

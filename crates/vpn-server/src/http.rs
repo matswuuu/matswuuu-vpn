@@ -16,7 +16,7 @@ use base64::Engine;
 use serde::Deserialize;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use vpn_api::runner::ssh_client::ConnectError;
-use vpn_api::{AddUserRequest, ConnectorSettings, ConnectorSide, Link, Protocol};
+use vpn_api::{AddUserRequest, ConnectorSettings, ConnectorSide, InstallRequest, Link, Protocol};
 
 use crate::api::{
     codes, valid_user_name, Account, AccountSpec, CheckResult, ConnectorResult, ConnectorSpec,
@@ -150,7 +150,7 @@ impl<T> OrNotFound<T> for Option<T> {
     }
 }
 
-fn protocol_of(node: &NodeRecord, id: &str) -> ApiResult<NodeProtocol> {
+pub(crate) fn protocol_of(node: &NodeRecord, id: &str) -> ApiResult<NodeProtocol> {
     node.protocol(id).cloned().or_404("protocol")
 }
 
@@ -320,7 +320,7 @@ impl Server {
         account.view(self.public_url.as_deref())
     }
 
-    async fn node_record(&self, id: &str) -> ApiResult<NodeRecord> {
+    pub(crate) async fn node_record(&self, id: &str) -> ApiResult<NodeRecord> {
         self.read(|s| s.node(id).cloned()).await?.or_404("node")
     }
 
@@ -334,7 +334,7 @@ impl Server {
     }
 
     /// Connect to `node`, run `op` and close the connection, whatever `op` returned.
-    async fn with_conn<T>(
+    pub(crate) async fn with_conn<T>(
         &self,
         node: &NodeRecord,
         op: impl AsyncFnOnce(&NodeConn) -> ApiResult<T>,
@@ -359,7 +359,7 @@ impl Server {
 
     /// Remove `users` from their nodes, forgetting each one that is gone. Stops at the first
     /// failure.
-    async fn revoke(&self, users: Vec<ProtocolUser>) -> ApiResult<()> {
+    pub(crate) async fn revoke(&self, users: Vec<ProtocolUser>) -> ApiResult<()> {
         let mut by_node: Vec<(String, Vec<ProtocolUser>)> = Vec::new();
         for user in users {
             match by_node.iter_mut().find(|(n, _)| *n == user.node) {
@@ -484,6 +484,7 @@ pub fn router(server: Shared) -> Router {
         )
         .route("/connectors", get(list_connectors).post(install_connector))
         .route("/connectors/{id}", delete(forget_connector))
+        .merge(crate::routing::routes())
         .merge(cloud::routes::routes())
         .merge(cloud::dns::routes::routes())
         // A server that moved away changes nothing: only reads and /migration get through.
@@ -579,6 +580,12 @@ pub(crate) fn check_node_spec(spec: &NodeSpec, stored: Option<&vpn_api::SshAuth>
     if spec.name.trim().is_empty() {
         return Err(ApiErr::bad_request("node name is required"));
     }
+    if let Some(Some(country)) = &spec.country {
+        if !country.trim().is_empty() {
+            vpn_api::routing::normalize_country(country)
+                .map_err(|e| ApiErr::bad_request(e.to_string()))?;
+        }
+    }
     if spec.kind == NodeKind::Local {
         return Ok(());
     }
@@ -616,6 +623,10 @@ fn apply_node_spec(node: &mut NodeRecord, spec: NodeSpec) {
     node.user = spec.user.trim().to_string();
     node.sudo = spec.sudo;
     node.public_host = trimmed(spec.public_host);
+    // Checked by `check_node_spec`; left out, the stored one stays.
+    if let Some(country) = spec.country {
+        node.country = trimmed(country).and_then(|c| vpn_api::routing::normalize_country(&c).ok());
+    }
     match spec.kind {
         NodeKind::Local => node.auth = None,
         NodeKind::Ssh => {
@@ -650,6 +661,8 @@ async fn create_node(
         protocols: Vec::new(),
         dns: None,
         dns_data: serde_json::Value::Null,
+        country: None,
+        detected_country: None,
     };
     apply_node_spec(&mut node, spec);
     let ip = match &dns {
@@ -696,6 +709,8 @@ async fn update_node(
             Ok(node.view(true))
         })
         .await?;
+    // A new country or name changes the split routings it is an exit of.
+    crate::routing::reconcile_soon(&s, None);
     Ok(Json(view))
 }
 
@@ -714,19 +729,42 @@ async fn delete_node(
         })
         .await?;
     cloud::dns::routes::spawn_cleanup(&s, cleanup);
+    crate::routing::reconcile_soon(&s, None);
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Report the node's OS and backends. The first successful check also asks the node which
+/// country it is in (from the node itself), unless that is known; failing to tell is no error.
 async fn check_node(
     AxState(s): AxState<Shared>,
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Json<CheckResult>> {
     caller.admin()?;
-    let (_guard, node) = s.locked_node(&id).await?;
-    let info = s
-        .on_node(&node, async |conn| nodes::check(conn).await)
+    let (guard, node) = s.locked_node(&id).await?;
+    let detect = node.detected_country.is_none();
+    let (info, country) = s
+        .on_node(&node, async |conn| {
+            let info = nodes::check(conn).await?;
+            let country = if detect {
+                nodes::detect_country(conn).await.ok()
+            } else {
+                None
+            };
+            Ok((info, country))
+        })
         .await?;
+    if let Some(code) = country {
+        s.mutate(|st| {
+            if let Some(n) = st.node_mut(&id) {
+                n.detected_country = Some(code);
+            }
+            Ok(())
+        })
+        .await?;
+        drop(guard);
+        crate::routing::reconcile_soon(&s, None);
+    }
     Ok(Json(CheckResult { info }))
 }
 
@@ -791,7 +829,7 @@ async fn install(
             }
         }
     }
-    let (_guard, node) = s.locked_node(&id).await?;
+    let (guard, node) = s.locked_node(&id).await?;
     let new = NodeProtocol {
         id: secrets::new_id(),
         protocol,
@@ -804,23 +842,56 @@ async fn install(
         .find(|p| p.same_install(&new))
         .cloned()
         .unwrap_or(new);
-    s.on_node(&node, async |conn| {
-        nodes::install(conn, &node, &entry, &spec.install).await
+    // A split-routing entry is reinstalled with its routing merged in, so it never runs
+    // without its exits; that needs every exit user on record, else it is applied afterwards.
+    let routed = match &spec.install {
+        InstallRequest::SingBox { config } => s
+            .read(|st| crate::routing::plan_for_reinstall(st, &id, &entry.id))
+            .await?
+            .map(|(routing, plan)| (config, routing, plan)),
+        _ => None,
+    };
+    s.on_node(&node, async |conn| match &routed {
+        Some((settings, _, plan)) => {
+            nodes::install_routed(conn, &node, &entry, settings, plan).await
+        }
+        None => nodes::install(conn, &node, &entry, &spec.install).await,
     })
     .await?;
     let saved = entry.clone();
-    s.mutate(|st| {
-        let node = st.node_mut(&id).or_404("node")?;
-        let same = |p: &NodeProtocol| p.id == saved.id || p.same_install(&saved);
-        if !node.protocols.iter().any(same) {
-            node.protocols.push(saved);
-        } else {
-            // The new config replaced the old one, with what connectors added to it.
-            st.forget_connectors_on(&id, Some(&saved.id));
-        }
-        Ok(())
-    })
-    .await?;
+    let routed_install = routed.is_some();
+    let (is_entry, is_exit) = s
+        .mutate(|st| {
+            // First, so forgetting the connectors below prunes its connector exits.
+            if let Some((_, routing, _)) = routed {
+                crate::routing::save(st, routing);
+            }
+            let node = st.node_mut(&id).or_404("node")?;
+            let same = |p: &NodeProtocol| p.id == saved.id || p.same_install(&saved);
+            if !node.protocols.iter().any(same) {
+                node.protocols.push(saved);
+            } else {
+                // The new config replaced the old one, with what connectors added to it.
+                st.forget_connectors_on(&id, Some(&saved.id));
+            }
+            let is_entry = st.routing(&id, &entry.id).is_some();
+            let is_exit = st
+                .routings
+                .iter()
+                .any(|r| r.spec.exits.iter().any(|e| e.on(&id, Some(&entry.id))));
+            Ok((is_entry, is_exit))
+        })
+        .await?;
+    drop(guard);
+    let this = Some((id.clone(), Some(entry.id.clone())));
+    if is_exit || (is_entry && !routed_install) {
+        // An exit's connectors are gone (its users stay, but apply again to be sure); an entry
+        // installed without its routing needs it back even though its plan is unchanged.
+        crate::routing::reconcile_soon(&s, this);
+    } else if is_entry {
+        // Its connector exits went with the old config.
+        crate::routing::reconcile_soon(&s, None);
+    }
     Ok(Json(entry))
 }
 
@@ -843,6 +914,7 @@ async fn delete_protocol(
         Ok(())
     })
     .await?;
+    crate::routing::reconcile_soon(&s, None);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -854,7 +926,7 @@ async fn uninstall_protocol(
     Path((id, pid)): Path<(String, String)>,
 ) -> ApiResult<Json<ProtocolUninstalled>> {
     caller.admin()?;
-    let (_guard, node) = s.locked_node(&id).await?;
+    let (guard, node) = s.locked_node(&id).await?;
     let protocol = protocol_of(&node, &pid)?;
     let report = s
         .on_node(&node, async |conn| {
@@ -872,6 +944,8 @@ async fn uninstall_protocol(
             Ok(leftovers)
         })
         .await?;
+    drop(guard);
+    crate::routing::reconcile_soon(&s, None);
     Ok(Json(ProtocolUninstalled { report, leftovers }))
 }
 
@@ -923,9 +997,11 @@ async fn forget_connector(
         if st.connectors.len() == before {
             return Err(ApiErr::not_found("connector"));
         }
+        st.prune_routings();
         Ok(())
     })
     .await?;
+    crate::routing::reconcile_soon(&s, None);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1006,6 +1082,8 @@ async fn install_connector(
     })
     .await?;
     drop(guards);
+    // It may have replaced a connector a split routing goes through.
+    crate::routing::reconcile_soon(&s, None);
     Ok(Json(ConnectorResult {
         id: connector.id.clone(),
         steps,
@@ -1205,9 +1283,14 @@ async fn delete_user(
         .await?
         .filter(|u| c.admin || u.owned_by(&c.id))
         .or_404("user")?;
+    // Users of no account may be split-routing exits: those get a new user.
+    let unowned = user.account.is_none();
     s.revoke(vec![user])
         .await
         .map_err(|e| e.for_caller(c.admin))?;
+    if unowned {
+        crate::routing::reconcile_soon(&s, None);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1254,7 +1337,7 @@ fn keep_an_admin(st: &State, account: &AccountRecord, spec: Option<&AccountSpec>
     }))
 }
 
-fn sorted_unique(mut ids: Vec<String>) -> Vec<String> {
+pub(crate) fn sorted_unique(mut ids: Vec<String>) -> Vec<String> {
     ids.sort();
     ids.dedup();
     ids

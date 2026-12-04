@@ -29,6 +29,10 @@
 //! | `GET`    | `/connectors`                               | admin                   |
 //! | `POST`   | `/connectors` ([`ConnectorSpec`])           | admin                   |
 //! | `DELETE` | `/connectors/{id}`                          | admin                   |
+//! | `POST`   | `/nodes/{id}/detect-country` → [`Node`]     | admin                   |
+//! | `GET`    | `/routings` → `Vec<`[`Routing`]`>`          | admin                   |
+//! | `PUT`    | `/nodes/{id}/protocols/{pid}/routing` ([`RoutingSpec`]) → [`Routing`] | admin |
+//! | `DELETE` | `/nodes/{id}/protocols/{pid}/routing?forget=` | admin                 |
 //! | `GET`    | `/cloud/providers`                          | admin                   |
 //! | `POST`   | `/cloud/providers` ([`ProviderSpec`])       | admin                   |
 //! | `PUT`    | `/cloud/providers/{id}` ([`ProviderSpec`])  | admin                   |
@@ -62,6 +66,12 @@
 //! stable release every hour, and with `auto` on installs it right away. Servers too old to
 //! have `/server/update` are updated by replacing their binary over SSH.
 //!
+//! Split routing: a sing-box protocol (the entry, usually in Russia) sends Russian destinations
+//! out directly and the rest through exits, other nodes' xray or sing-box protocols, chosen by
+//! the destination's country (see [`RoutingSpec`]). Each exit gets a protocol user the entry
+//! connects as. The server keeps the routing and applies it again whenever an exit is
+//! forgotten, reinstalled or changes country, and when the entry is reinstalled.
+//!
 //! Moving the server to another machine: `export` freezes this server (from then on it changes
 //! nothing; see [`codes::MOVED`]) and returns everything it keeps, secrets included. `import`
 //! on a new server takes that over; then `complete` on the old one records where it went (or
@@ -70,9 +80,20 @@
 
 use std::net::IpAddr;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+pub use vpn_api::routing::{DnsSettings, ServiceRule};
 use vpn_api::{AddUserRequest, AddUserResponse, ClientConfig, InstallRequest, Protocol};
 pub use vpn_api::{ConnectorType, SshAuth};
+
+/// For `Option<Option<T>>` fields: a missing field is `None` (keep what is stored), `null` is
+/// `Some(None)` (clear it) and a value is `Some(Some(value))`.
+fn double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(de).map(Some)
+}
 
 pub const API_PREFIX: &str = "/api/v1";
 /// Subscriptions are served at `SUBSCRIPTION_PREFIX/<token>`.
@@ -222,6 +243,15 @@ pub struct NodeSpec {
     /// and its record keeps the `error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<DnsRecordSpec>,
+    /// The node's country (ISO 3166-1 alpha-2), set by hand; split routing picks exits by it.
+    /// `null` or `""` goes back to the detected one (see `POST /nodes/{id}/detect-country`).
+    /// Left out, the stored setting stays.
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub country: Option<Option<String>>,
 }
 
 pub fn default_ssh_port() -> u16 {
@@ -258,6 +288,15 @@ pub struct Node {
     /// Its DNS A record; admins only. Deleted when the node is removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<DnsRecord>,
+    /// Country (ISO 3166-1 alpha-2): the one an admin set, else the detected one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// The country an admin set, if any; admins only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_override: Option<String>,
+    /// The country the node itself reported (see `POST /nodes/{id}/detect-country`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_country: Option<String>,
 }
 
 /// A backend installed on a node through this server.
@@ -426,6 +465,131 @@ impl InstalledConnector {
     pub fn replaced_by(&self, newer: &Self) -> bool {
         self.name == newer.name && (self.a == newer.a || self.b == newer.b)
     }
+}
+
+/// Split routing on a sing-box protocol (the entry): private addresses and Russian sites (TLDs,
+/// `geosite-category-ru`, `geoip-ru`) go out directly, as in the entry's settings file; the
+/// rest goes to the exit in the destination's country, else to `default`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingSpec {
+    pub exits: Vec<RoutingExitSpec>,
+    #[serde(default)]
+    pub default: RoutingDefault,
+    /// sing-geosite lists that go to the first listed country with an exit, e.g. `openai` →
+    /// `US`. None by default.
+    #[serde(default)]
+    pub services: Vec<ServiceRule>,
+    /// Russian domains are resolved by the entry (or `dns.direct`), the rest over DoH through
+    /// the default exit.
+    #[serde(default)]
+    pub dns: DnsSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum RoutingExitSpec {
+    /// An xray or sing-box protocol of another node. It gets a protocol user, named
+    /// `exit-<entry node>` and owned by no account, that the entry connects as; it is kept
+    /// while the exit is, so its secrets stay the same. Its country is the node's.
+    Node {
+        node: String,
+        protocol: String,
+        /// Inbound of the exit to add the user to; the first user inbound by default. It must
+        /// be one sing-box can reach (not XHTTP).
+        #[serde(default)]
+        inbound: Option<String>,
+    },
+    /// A connector installed through this server ([`InstalledConnector::id`]) whose output
+    /// (`a`) is the entry: traffic goes through it to its other end.
+    Connector {
+        connector: String,
+        /// Defaults to the country of the connector's other end (`b`).
+        #[serde(default)]
+        country: Option<String>,
+    },
+}
+
+impl RoutingExitSpec {
+    /// Whether this exit is `protocol` of `node` (any protocol of it with `None`).
+    pub fn on(&self, node: &str, protocol: Option<&str>) -> bool {
+        match self {
+            Self::Node {
+                node: n,
+                protocol: p,
+                ..
+            } => n == node && protocol.is_none_or(|protocol| p == protocol),
+            Self::Connector { .. } => false,
+        }
+    }
+}
+
+/// Where traffic no rule picks an exit for goes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoutingDefault {
+    /// The fastest exit (a urltest over all of them).
+    #[default]
+    Auto,
+    /// The (first) exit on this node.
+    Node(String),
+    /// The exit through this connector.
+    Connector(String),
+    /// The exit, or the fastest exit, in this country.
+    Country(String),
+}
+
+/// The split routing of one entry and what its last application did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Routing {
+    /// The entry: a sing-box protocol of a node.
+    pub node: String,
+    pub protocol: String,
+    pub spec: RoutingSpec,
+    /// The exits as last applied, in the order of `spec.exits`.
+    #[serde(default)]
+    pub exits: Vec<RoutingExit>,
+    /// `route.final` as last applied.
+    #[serde(default, rename = "final", skip_serializing_if = "Option::is_none")]
+    pub final_tag: Option<String>,
+    /// Why applying it again (after an exit changed) failed, if it did. Cleared by the next
+    /// successful application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// What didn't stop it but may need attention, e.g. an exit whose country is unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Hash of the configuration last applied, so it is only applied again when it changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<String>,
+}
+
+impl Routing {
+    /// Whether one of its exits, or its entry, is `protocol` of `node` (any with `None`).
+    pub fn touches(&self, node: &str, protocol: Option<&str>) -> bool {
+        let entry = self.node == node && protocol.is_none_or(|p| self.protocol == p);
+        entry || self.spec.exits.iter().any(|e| e.on(node, protocol))
+    }
+}
+
+/// One exit as applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingExit {
+    /// Its outbound tag on the entry, `exit-<name>`.
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// For node exits: the node, the protocol and the [`ProtocolUser::id`] the entry
+    /// connects as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// For connector exits: the [`InstalledConnector::id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<String>,
 }
 
 /// Valid account and protocol user names: what the backends accept as user names.

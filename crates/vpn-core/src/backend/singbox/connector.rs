@@ -74,8 +74,11 @@ fn is_loop_rule(rule: &Value, in_tag: &str) -> bool {
 /// - Inbound: adds the inbound; its traffic follows the config's routing like any other.
 /// - Outbound: adds the outbound as the first one, which makes it sing-box's default route
 ///   (so `route.final` must not be set), so traffic not matched by a rule goes through it.
+///   On a split-routed entry (`route.final` is an `exit-*` tag, see `routing`) the outbound is
+///   added but the default stays; name the connector as an exit to route traffic to it.
 /// - Both: as above, plus a routing rule sending the connector inbound's traffic to the
-///   outbound that was the default before, so it doesn't loop back into the connector.
+///   outbound that was the default before (or the split-routing `route.final`), so it doesn't
+///   loop back into the connector.
 pub(crate) fn apply(
     config: &mut Value,
     connector: &Connector,
@@ -102,20 +105,31 @@ pub(crate) fn apply(
         array_mut(root, "inbounds")?.push(inbound);
     }
     if side.has_outbound() {
-        if let Some(fin) = root
+        // A route.final set by split routing (an `exit-*` tag) stays the default: the
+        // connector's outbound is then one more outbound that split routing can name as an
+        // exit. Any other route.final would silently keep the connector from being the
+        // default, so it is refused.
+        let routed_final = match root
             .get("route")
             .and_then(|r| r.get("final"))
             .and_then(Value::as_str)
         {
-            return Err(config_err(format!(
-                "route.final is {fin:?}, so the connector outbound would not be the default; \
-                 remove route.final (the first outbound is then the default)"
-            )));
-        }
+            Some(fin) if super::routing::is_generated_tag(fin) => Some(fin.to_string()),
+            Some(fin) => {
+                return Err(config_err(format!(
+                    "route.final is {fin:?}, so the connector outbound would not be the \
+                     default; remove route.final (the first outbound is then the default)"
+                )))
+            }
+            None => None,
+        };
         let outbound = outbound(connector.outbound.as_ref(), &out_tag)?;
         let outbounds = array_mut(root, "outbounds")?;
         let target = (side == ConnectorSide::Both)
-            .then(|| default_outbound_tag(outbounds))
+            .then(|| match &routed_final {
+                Some(fin) => Ok(fin.clone()),
+                None => default_outbound_tag(outbounds),
+            })
             .transpose()?;
         outbounds.insert(0, outbound);
 
@@ -223,6 +237,24 @@ mod tests {
         assert!(apply(&mut empty, &socks_connector(), ConnectorSide::Both).is_err());
         let mut untagged = json!({ "inbounds": [], "outbounds": [{ "type": "direct" }] });
         assert!(apply(&mut untagged, &socks_connector(), ConnectorSide::Both).is_err());
+    }
+
+    #[test]
+    fn outbound_side_accepts_a_split_routing_final() {
+        let mut routed = base();
+        routed["route"] = json!({ "final": "exit-auto" });
+        apply(&mut routed, &socks_connector(), ConnectorSide::Outbound).unwrap();
+        assert_eq!(routed["outbounds"][0]["tag"], "connector-a-b-out");
+        assert_eq!(routed["route"]["final"], "exit-auto");
+
+        // Both sides: the connector's own traffic follows route.final, not the first outbound.
+        let mut routed = base();
+        routed["route"] = json!({ "final": "exit-b", "rules": [] });
+        apply(&mut routed, &socks_connector(), ConnectorSide::Both).unwrap();
+        assert_eq!(
+            routed["route"]["rules"][0],
+            json!({ "inbound": ["connector-a-b-in"], "outbound": "exit-b" })
+        );
     }
 
     #[test]

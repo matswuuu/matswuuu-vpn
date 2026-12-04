@@ -1144,6 +1144,12 @@ button {
   place-items: center;
   padding: 24px;
 }
+.graph-empty-content {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: min(560px, 100%);
+}
 
 /* Colors of the connector types. */
 .kind-socks5 {
@@ -1157,6 +1163,17 @@ button {
 }
 .kind-interface {
   --edge: var(--graph-amber);
+}
+/* Split routing, from a sing-box entry to its exits: dashed, solid to the default exit. */
+.kind-routing {
+  --edge: var(--md-secondary);
+}
+.graph-edge.kind-routing .line {
+  stroke-dasharray: 8 6;
+  opacity: 0.7;
+}
+.graph-edge.kind-routing.default .line {
+  stroke-dasharray: none;
 }
 
 /* Arrows: a faint line, dashes flowing along it in the traffic's direction, and a wide
@@ -1232,6 +1249,7 @@ button {
 }
 .graph-node-head {
   box-sizing: border-box;
+  border-radius: var(--md-shape-md) var(--md-shape-md) 0 0;
   height: 56px;
   display: flex;
   align-items: center;
@@ -1239,6 +1257,13 @@ button {
   padding: 0 14px;
   border-bottom: 1px solid var(--md-outline-variant);
   cursor: grab;
+}
+.graph-node-head:hover {
+  background: color-mix(in srgb, var(--md-on-surface) 6%, transparent);
+}
+.graph-node-head:focus-visible {
+  outline: 2px solid var(--md-primary);
+  outline-offset: -2px;
 }
 .graph.panning .graph-node-head {
   cursor: grabbing;
@@ -1414,13 +1439,28 @@ button {
   background: var(--md-secondary-container);
   color: var(--md-on-secondary-container);
 }
-/* Top left, clear of the toolbar and of snackbars. */
-.graph-panel {
+/* Top left, clear of the toolbar and of snackbars: cloud servers being set up, and the
+   selected connector. */
+.graph-side {
   position: absolute;
   left: 12px;
   top: 12px;
   box-sizing: border-box;
   width: min(520px, calc(100% - 92px));
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: default;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.graph-side > .card {
+  box-shadow: var(--md-elevation-2);
+}
+.graph-panel {
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1496,6 +1536,10 @@ button {
   animation: spinner-rotate 1.4s linear infinite;
   color: var(--md-primary);
 }
+.spinner.small {
+  width: 20px;
+  height: 20px;
+}
 .spinner circle {
   fill: none;
   stroke: currentColor;
@@ -1522,6 +1566,54 @@ button {
   100% {
     stroke-dasharray: 90 200;
     stroke-dashoffset: -124;
+  }
+}
+
+/* Linear: a track with the done part filled, or a bar sliding along it while unknown. */
+.linear-progress {
+  position: relative;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--md-secondary-container);
+  overflow: hidden;
+}
+.linear-progress-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 2px;
+  background: var(--md-primary);
+  transition: width var(--md-medium) var(--md-easing);
+}
+/* A step that runs a while still looks alive. */
+.linear-progress:not(.indeterminate) .linear-progress-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--md-on-primary) 35%, transparent), transparent);
+  animation: linear-progress-shine 1.8s ease-in-out infinite;
+}
+/* What a progress indicator in a card shows. */
+.progress-caption {
+  color: var(--md-on-surface-variant);
+}
+.linear-progress.indeterminate .linear-progress-bar {
+  width: 40%;
+  animation: linear-progress-slide 1.6s var(--md-easing) infinite;
+}
+@keyframes linear-progress-shine {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+@keyframes linear-progress-slide {
+  from {
+    left: -40%;
+  }
+  to {
+    left: 100%;
   }
 }
 
@@ -1562,6 +1654,71 @@ button {
   flex: 1;
   min-width: 0;
   margin: 0;
+  overflow-wrap: anywhere;
+}
+/* With steps: the title, the bar, then the steps so far. */
+.busy-dialog.with-steps {
+  flex-direction: column;
+  align-items: stretch;
+  width: min(480px, 100%);
+}
+.busy-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: -8px;
+  color: var(--md-on-surface-variant);
+  font-variant-numeric: tabular-nums;
+}
+.busy-elapsed {
+  flex: none;
+  color: var(--md-on-surface-variant);
+  font-variant-numeric: tabular-nums;
+}
+.busy-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: min(40vh, 320px);
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.busy-step {
+  display: grid;
+  grid-template-columns: 20px 1fr;
+  column-gap: 12px;
+  align-items: start;
+  animation: fade-in var(--md-short) linear;
+}
+.busy-step-mark {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+}
+.busy-step.done .busy-step-mark {
+  border-radius: 50%;
+  background: var(--md-primary);
+}
+.busy-step.done .busy-step-mark .icon {
+  width: 16px;
+  height: 16px;
+  background-color: var(--md-on-primary);
+}
+.busy-step.done .busy-step-text {
+  color: var(--md-on-surface-variant);
+}
+.busy-step-text {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.busy-step-note {
+  grid-column: 2;
+  margin: 2px 0 0;
+  color: var(--md-on-surface-variant);
   overflow-wrap: anywhere;
 }
 .dialog-header {

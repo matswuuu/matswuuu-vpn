@@ -8,6 +8,7 @@ use vpn_api::runner::ssh_client::{ConnectError, SshSession};
 use vpn_api::runner::{CommandRunner, RemoteRunner};
 use vpn_api::{ApiError, BackendError};
 
+use crate::progress::Progress;
 use crate::releases;
 use crate::store::SshMachine;
 
@@ -78,6 +79,11 @@ pub async fn connect(
     let session = SshSession::connect(machine.login(), trusted).await?;
     Ok(RemoteRunner::new(session, machine.sudo))
 }
+
+/// The steps [`deploy_server`] reports: connect, download, initialize, start.
+pub const DEPLOY_STEPS: u32 = 4;
+/// The steps [`upgrade_server`] reports: connect, download, restart.
+pub const UPGRADE_STEPS: u32 = 3;
 
 /// Where `deploy_server` puts things on the machine.
 pub const SERVER_BINARY: &str = "/usr/local/bin/vpn-server";
@@ -272,7 +278,7 @@ async fn download(
     runner: &Runner,
     source: &ServerSource,
     new: &str,
-    progress: &impl Fn(String),
+    progress: &Progress,
 ) -> OpResult<()> {
     let uname = script(runner, "uname -m", &[]).await?;
     match source {
@@ -288,7 +294,7 @@ async fn download(
             let name = releases::archive_name(tag, arch);
             let url = releases::download_url(tag, &format!("{name}.tar.gz"));
             let sums = releases::download_url(tag, "SHA256SUMS.txt");
-            progress(format!("downloading vpn-server {tag} ({arch})"));
+            progress.step(format!("Downloading vpn-server {tag} ({arch})"));
             script(
                 runner,
                 releases::DOWNLOAD_SCRIPT,
@@ -305,7 +311,7 @@ async fn download(
                 "binary"
             };
             let sum = sha256.as_deref().unwrap_or_default().to_ascii_lowercase();
-            progress(format!("downloading vpn-server from {url}"));
+            progress.step(format!("Downloading vpn-server from {url}"));
             script(runner, DOWNLOAD_URL_SCRIPT, &[new, &url, &sum, kind]).await?;
         }
     }
@@ -313,16 +319,17 @@ async fn download(
 }
 
 /// Install `vpn-server` on `machine` as a systemd service, (re)initialize it with a new key
-/// for its `admin` account, and start it. Reports each step through `progress`.
+/// for its `admin` account, and start it. Reports its [`DEPLOY_STEPS`] steps through `progress`.
 pub async fn deploy_server(
     machine: &SshMachine,
     known_hosts: &BTreeMap<String, String>,
     options: &DeployOptions,
-    progress: impl Fn(String),
+    progress: &Progress,
 ) -> OpResult<Deployed> {
     options.validate()?;
+    progress.step(format!("Connecting to {} over SSH", machine.endpoint()));
     let runner = connect(machine, known_hosts).await?;
-    let result = deploy_steps(&runner, machine, options, &progress).await;
+    let result = deploy_steps(&runner, machine, options, progress).await;
     runner.shell().close().await;
     result
 }
@@ -331,7 +338,7 @@ async fn deploy_steps(
     runner: &Runner,
     machine: &SshMachine,
     options: &DeployOptions,
-    progress: &impl Fn(String),
+    progress: &Progress,
 ) -> OpResult<Deployed> {
     let new = format!("{SERVER_BINARY}.new");
     script(
@@ -352,7 +359,7 @@ mv -f "$1" "$2""#,
     )
     .await?;
 
-    progress("initializing vpn-server".into());
+    progress.step("Initializing vpn-server");
     let host = machine.link_host();
     let listen = format!("0.0.0.0:{}", options.port);
     let mut args: Vec<String> = vec![
@@ -384,7 +391,7 @@ mv -f "$1" "$2""#,
         "http"
     };
 
-    progress("starting the vpn-server service".into());
+    progress.step("Starting the vpn-server service");
     let out = runner
         .run_with_stdin(
             "sh",
@@ -419,10 +426,10 @@ systemctl is-active --quiet vpn-server || { journalctl -u vpn-server -n 20 --no-
                 .filter(|l| !l.is_empty())
                 .collect();
             if !opened.is_empty() {
-                progress(format!("opened TCP port {port} in {}", opened.join(", ")));
+                progress.note(format!("Opened TCP port {port} in {}", opened.join(", ")));
             }
         }
-        Err(e) => progress(format!(
+        Err(e) => progress.note(format!(
             "opening TCP port {port} in the firewall failed: {e}"
         )),
     }
@@ -461,8 +468,9 @@ pub async fn upgrade_server(
     machine: &SshMachine,
     known_hosts: &BTreeMap<String, String>,
     source: &ServerSource,
-    progress: impl Fn(String),
+    progress: &Progress,
 ) -> OpResult<String> {
+    progress.step(format!("Connecting to {} over SSH", machine.endpoint()));
     let runner = connect(machine, known_hosts).await?;
     let result = async {
         let binary = script(&runner, FIND_SERVER_SCRIPT, &[SERVER_BINARY]).await?;
@@ -473,8 +481,8 @@ pub async fn upgrade_server(
             )));
         }
         let new = format!("{binary}.new");
-        download(&runner, source, &new, &progress).await?;
-        progress("restarting the vpn-server service".into());
+        download(&runner, source, &new, progress).await?;
+        progress.step("Restarting the vpn-server service");
         let version = script(&runner, REPLACE_SERVER_SCRIPT, &[&new, binary]).await?;
         Ok(version.trim().to_string())
     }

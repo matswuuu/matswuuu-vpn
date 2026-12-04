@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use vpn_api::SshAuth;
+use vpn_api::{Protocol, SshAuth};
 
 use crate::api::{
     self, CloudServer, DnsConfig, DnsRecord, InstalledConnector, NodeConnection, NodeKind,
@@ -88,9 +88,20 @@ pub struct NodeRecord {
     /// What the DNS provider needs to find the record again; `null` until it is made.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub dns_data: serde_json::Value,
+    /// Country an admin set (ISO 3166-1 alpha-2); wins over `detected_country`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// Country the node reported when asked from the node itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_country: Option<String>,
 }
 
 impl NodeRecord {
+    /// The country split routing uses: the one set by hand, else the detected one.
+    pub fn effective_country(&self) -> Option<&str> {
+        self.country.as_deref().or(self.detected_country.as_deref())
+    }
+
     /// Address put into client links: the public address, else the DNS name (once its
     /// record is made), else the host.
     pub fn link_host(&self) -> Option<String> {
@@ -134,6 +145,9 @@ impl NodeRecord {
                 host_key: self.host_key.clone(),
             }),
             dns: self.dns.clone().filter(|_| admin),
+            country: self.effective_country().map(str::to_string),
+            country_override: self.country.clone().filter(|_| admin),
+            detected_country: self.detected_country.clone(),
         }
     }
 }
@@ -229,6 +243,9 @@ pub struct State {
     /// Install a new stable vpn-server release as soon as the hourly check finds it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_update: bool,
+    /// Split routing of sing-box entries, applied again when their exits change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routings: Vec<api::Routing>,
 }
 
 impl State {
@@ -385,13 +402,79 @@ impl State {
 
     /// Record a newly installed connector, forgetting the ones whose config it overwrote.
     pub fn record_connector(&mut self, connector: InstalledConnector) {
+        // A connector installed again from the same entry (same name and output) is the same
+        // outbound there, so split routings going through the old one go through it now.
+        for old in self.connectors.iter().filter(|c| c.replaced_by(&connector)) {
+            if old.a != connector.a {
+                continue;
+            }
+            for r in &mut self.routings {
+                for exit in &mut r.spec.exits {
+                    if let api::RoutingExitSpec::Connector { connector: id, .. } = exit {
+                        if *id == old.id {
+                            id.clone_from(&connector.id);
+                        }
+                    }
+                }
+                if r.spec.default == api::RoutingDefault::Connector(old.id.clone()) {
+                    r.spec.default = api::RoutingDefault::Connector(connector.id.clone());
+                }
+            }
+        }
         self.connectors.retain(|c| !c.replaced_by(&connector));
         self.connectors.push(connector);
+        self.prune_routings();
     }
 
     /// Forget the connectors with an end on `protocol` of `node` (any protocol with `None`).
     pub fn forget_connectors_on(&mut self, node: &str, protocol: Option<&str>) {
         self.connectors.retain(|c| !c.touches(node, protocol));
+        self.prune_routings();
+    }
+
+    /// The split routing whose entry is `protocol` of `node`.
+    pub fn routing(&self, node: &str, protocol: &str) -> Option<&api::Routing> {
+        self.routings
+            .iter()
+            .find(|r| r.node == node && r.protocol == protocol)
+    }
+
+    /// Drop from the split routings what they refer to that is gone: routings whose entry is
+    /// no longer a sing-box protocol, exits whose node, protocol or connector is gone, and a
+    /// default naming such an exit (it falls back to the fastest exit). The nodes change when
+    /// the routing is applied again (see `routing::reconcile_soon`).
+    pub fn prune_routings(&mut self) {
+        let (nodes, connectors) = (&self.nodes, &self.connectors);
+        let is = |node: &str, protocol: &str, kinds: &[Protocol]| {
+            nodes
+                .iter()
+                .find(|n| n.id == node)
+                .and_then(|n| n.protocol(protocol))
+                .is_some_and(|p| kinds.contains(&p.protocol))
+        };
+        self.routings
+            .retain(|r| is(&r.node, &r.protocol, &[Protocol::SingBox]));
+        for r in &mut self.routings {
+            r.spec.exits.retain(|e| match e {
+                api::RoutingExitSpec::Node { node, protocol, .. } => {
+                    is(node, protocol, &[Protocol::Xray, Protocol::SingBox])
+                }
+                api::RoutingExitSpec::Connector { connector, .. } => connectors.iter().any(|c| {
+                    c.id == *connector && c.a.node == r.node && c.a.protocol == r.protocol
+                }),
+            });
+            let exits = &r.spec.exits;
+            let default_exists = match &r.spec.default {
+                api::RoutingDefault::Auto | api::RoutingDefault::Country(_) => true,
+                api::RoutingDefault::Node(node) => exits.iter().any(|e| e.on(node, None)),
+                api::RoutingDefault::Connector(id) => exits.iter().any(|e| {
+                    matches!(e, api::RoutingExitSpec::Connector { connector, .. } if connector == id)
+                }),
+            };
+            if !default_exists {
+                r.spec.default = api::RoutingDefault::Auto;
+            }
+        }
     }
 
     /// What connectors with one end on `protocol` of `node` left on their other end, which
@@ -495,6 +578,8 @@ impl NodeRecord {
             protocols: vec![],
             dns: None,
             dns_data: serde_json::Value::Null,
+            country: None,
+            detected_country: None,
         }
     }
 }

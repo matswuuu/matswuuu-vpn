@@ -38,6 +38,17 @@ pub const PLACEHOLDERS: [&str; 8] = [
     RANDOM_BASE64_32,
 ];
 
+/// xray only: `realitySettings.target` of a REALITY inbound, replaced on install with
+/// `<site>:443` for a site picked by probing candidates from the server (see
+/// `xray::discover`).
+pub const AUTO_REALITY_TARGET: &str = "{{AUTO_REALITY_TARGET}}";
+/// xray only: an entry of `realitySettings.serverNames`, replaced with the site picked for
+/// [`AUTO_REALITY_TARGET`].
+pub const AUTO_REALITY_SERVER_NAME: &str = "{{AUTO_REALITY_SERVER_NAME}}";
+
+/// Placeholders the xray backend fills by probing the server rather than from random values.
+pub const XRAY_DISCOVERED: [&str; 2] = [AUTO_REALITY_TARGET, AUTO_REALITY_SERVER_NAME];
+
 /// Whether `s` looks like a placeholder, known or not.
 pub(crate) fn is_placeholder_like(s: &str) -> bool {
     s.starts_with("{{") && s.ends_with("}}")
@@ -53,9 +64,15 @@ fn unknown_placeholder(s: &str) -> BackendError {
 /// Defines the server settings type of a JSON-configured backend: a complete server
 /// `config.json`, optionally containing placeholders, that `install` resolves.
 ///
-/// `$backend` names the backend in messages and `$users` is its [`UserLayout`].
+/// `$backend` names the backend in messages, `$users` is its [`UserLayout`] and `$extra` lists
+/// placeholders beyond [`PLACEHOLDERS`] that the backend resolves itself before `resolve`.
 macro_rules! json_server_settings {
     ($(#[$meta:meta])* $name:ident, $backend:literal, $users:expr) => {
+        $crate::backend::template::json_server_settings!(
+            $(#[$meta])* $name, $backend, $users, &[]
+        );
+    };
+    ($(#[$meta:meta])* $name:ident, $backend:literal, $users:expr, $extra:expr) => {
         $(#[$meta])*
         #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
         #[serde(transparent)]
@@ -81,7 +98,7 @@ macro_rules! json_server_settings {
             /// Structural checks that don't need the server; the backend itself validates the
             /// rest before the config goes live.
             pub fn validate(&self) -> Result<(), $crate::error::BackendError> {
-                $crate::backend::template::validate(&self.config, $backend)
+                $crate::backend::template::validate(&self.config, $backend, $extra)
             }
 
             /// The config with every placeholder replaced. A placeholder inside an inbound
@@ -134,8 +151,9 @@ pub(crate) struct UserLayout {
 }
 
 /// Structural checks that don't need the server: a JSON object with a non-empty `inbounds`
-/// array, unique inbound tags and only known placeholders. `backend` names it in messages.
-pub(crate) fn validate(config: &Value, backend: &str) -> Result<(), BackendError> {
+/// array, unique inbound tags and only known placeholders ([`PLACEHOLDERS`] and `extra`).
+/// `backend` names it in messages.
+pub(crate) fn validate(config: &Value, backend: &str, extra: &[&str]) -> Result<(), BackendError> {
     if !config.is_object() {
         return Err(config_err(format!(
             "{backend} settings must be a JSON object"
@@ -158,7 +176,7 @@ pub(crate) fn validate(config: &Value, backend: &str) -> Result<(), BackendError
             }
         }
     }
-    check_placeholders(config)
+    check_placeholders(config, extra)
 }
 
 /// `config` with every placeholder replaced. A placeholder inside an inbound reuses the value
@@ -212,13 +230,17 @@ fn old_user<'a>(
         .find(|u| u.get(key).and_then(Value::as_str) == Some(name))
 }
 
-fn check_placeholders(v: &Value) -> Result<(), BackendError> {
+fn check_placeholders(v: &Value, extra: &[&str]) -> Result<(), BackendError> {
     match v {
-        Value::String(s) if is_placeholder_like(s) && !PLACEHOLDERS.contains(&s.as_str()) => {
+        Value::String(s)
+            if is_placeholder_like(s)
+                && !PLACEHOLDERS.contains(&s.as_str())
+                && !extra.contains(&s.as_str()) =>
+        {
             Err(unknown_placeholder(s))
         }
-        Value::Array(items) => items.iter().try_for_each(check_placeholders),
-        Value::Object(map) => map.values().try_for_each(check_placeholders),
+        Value::Array(items) => items.iter().try_for_each(|i| check_placeholders(i, extra)),
+        Value::Object(map) => map.values().try_for_each(|i| check_placeholders(i, extra)),
         _ => Ok(()),
     }
 }

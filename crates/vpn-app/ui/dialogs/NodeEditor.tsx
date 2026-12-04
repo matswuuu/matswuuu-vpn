@@ -35,7 +35,41 @@ function initial(node: NodeItem | null): NodeForm {
     dns: false,
     dnsName: "",
     dnsIp: "",
+    country: node?.countryOverride ?? "",
   };
+}
+
+/**
+ * The node's country, which split routing picks exits by. Empty means the one the node reports
+ * when asked (from the node itself: nothing about it leaves this device or the vpn-server).
+ */
+function CountryField({ node, value, onChange }: { node: NodeItem | null; value: string; onChange: (v: string) => void }) {
+  const { run, view } = useApp();
+  // As of the latest snapshot: detecting updates it.
+  const detected = view.session?.nodes.find((n) => n.id === node?.id)?.detectedCountry ?? null;
+  const detect = () => {
+    if (node) void run(`Asking ${node.name} where it is…`, () => api.detectCountry(node.id));
+  };
+  return (
+    <div className="row split">
+      <TextField
+        label="Country"
+        value={value}
+        onChange={(v) => onChange(v.toUpperCase())}
+        placeholder={detected ?? "detected"}
+        hint={
+          detected
+            ? `ISO code like DE; empty uses the detected ${detected}`
+            : "ISO code like DE; empty uses the one the node reports"
+        }
+      />
+      {node && (
+        <Button variant="text" icon="sync" onClick={detect}>
+          Detect
+        </Button>
+      )}
+    </div>
+  );
 }
 
 const CLOUD_DEFAULTS: CloudServerForm = {
@@ -157,7 +191,7 @@ function CloudServerFields({ form, set }: { form: CloudServerForm; set: FieldSet
     <>
       <Hint>
         The vpn-server rents the server, protects it on its first boot (SSH with keys only on a random port, a
-        firewall, fail2ban) and adds it as a node. That takes a few minutes; it shows on the Nodes page meanwhile.
+        firewall, fail2ban) and adds it as a node. That takes a few minutes; it shows on the Network page meanwhile.
       </Hint>
       <Select
         label="Cloud account"
@@ -263,6 +297,7 @@ export function NodeEditor({ node, onClose }: { node: NodeItem | null; onClose: 
             onChange={(v) => set("publicHost", v)}
             placeholder={form.local ? "vpn.example.com" : "optional"}
           />
+          <CountryField node={node} value={form.country} onChange={(v) => set("country", v)} />
           {!form.local && (
             <>
               <Divider />

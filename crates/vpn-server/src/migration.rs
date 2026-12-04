@@ -133,6 +133,7 @@ fn is_fresh(st: &State) -> bool {
         && st.cloud_servers.is_empty()
         && st.dns_provider.is_none()
         && st.connectors.is_empty()
+        && st.routings.is_empty()
 }
 
 /// Turn the old machine's `local` nodes (normally one) into what `mode` says; one note each.
@@ -181,6 +182,7 @@ fn place_old_machine(st: &mut State, mode: Option<&OldLocalNode>) -> ApiResult<V
                     sudo: *sudo,
                     public_host: node.public_host.clone(),
                     dns: None,
+                    country: None,
                 };
                 check_node_spec(&spec, None).map_err(|e| {
                     ApiErr::bad_request(format!("the old machine: {}", e.body.message))

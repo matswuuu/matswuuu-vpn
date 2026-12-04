@@ -12,7 +12,7 @@ import type {
   UserItem,
 } from "./api";
 
-export type PageName = "workspace" | "nodes" | "network" | "accounts" | "subscriptions";
+export type PageName = "workspace" | "network" | "accounts" | "subscriptions";
 
 export type RunResult<T> = { ok: true; value: T } | { ok: false; error?: string };
 

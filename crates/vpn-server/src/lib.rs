@@ -27,6 +27,8 @@ pub mod migration;
 pub mod nodes;
 pub mod release;
 #[cfg(feature = "server")]
+pub mod routing;
+#[cfg(feature = "server")]
 pub mod secrets;
 #[cfg(feature = "server")]
 pub mod state;

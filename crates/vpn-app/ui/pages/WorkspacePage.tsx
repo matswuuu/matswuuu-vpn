@@ -22,6 +22,7 @@ import {
   Form,
   FormSection,
   Hint,
+  LinearProgress,
   ListItem,
   Page,
   SectionTitle,
@@ -238,13 +239,11 @@ function ServerSection<F extends ServerSourceForm>({
             onChange={(v) => set("version", v)}
             options={list.map((r) => ({ value: r.tag, label: releaseLabel(r) }))}
           />
-          {releases.state === "error" && (
-            <Actions start>
-              <Button variant="outlined" onClick={reloadReleases}>
-                Retry
-              </Button>
-            </Actions>
-          )}
+          <Actions start>
+            <Button variant="outlined" disabled={releases.state === "loading"} onClick={reloadReleases}>
+              {releases.state === "error" ? "Retry" : "Refresh releases"}
+            </Button>
+          </Actions>
         </>
       ) : (
         <>
@@ -274,7 +273,7 @@ function ServerSection<F extends ServerSourceForm>({
           <TextField label="API port" inputMode="numeric" value={form.port} onChange={(v) => set("port", v)} />
           <SwitchItem
             text="Manage this machine as a node"
-            supporting="Add it to Nodes, to install VPN protocols on it"
+            supporting="Add it to the network, to install VPN protocols on it"
             checked={form.addNode}
             onChange={(v) => set("addNode", v)}
           />
@@ -359,7 +358,7 @@ function CloudDeployFormView({ active }: { active: boolean }) {
       <ServerSection form={form} set={set} active={active}>
         <SwitchItem
           text="Keep the Oracle Cloud account on the server"
-          supporting="To rent more servers as nodes from the Nodes page, and to change this machine's firewall"
+          supporting="To rent more servers as nodes from the Network page, and to change this machine's firewall"
           checked={form.keepProvider}
           onChange={(v) => set("keepProvider", v)}
         />
@@ -587,6 +586,7 @@ function ServerVersionCard({ onUpdateOverSsh }: { onUpdateOverSsh: () => void })
         supporting={status}
         tags={u.available ? ["Update available"] : []}
       />
+      {u.updating && <LinearProgress label={`Installing ${u.updating}`} />}
       {u.unsupported ? (
         <Hint>{u.unsupported}</Hint>
       ) : (

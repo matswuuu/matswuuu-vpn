@@ -3,7 +3,8 @@ import { api, type Backend, type InitData, type InstallForm, type NodeItem } fro
 import { q, useApp } from "../context";
 import { startFrom, TemplateEditor, type TemplateChoice } from "../forms";
 import { useForm } from "../hooks";
-import { Actions, Button, Card, SectionTitle, Select, TextField } from "../m3/components";
+import { Actions, Button, Card, SectionTitle, Select, SwitchItem, TextField } from "../m3/components";
+import { autoReality, setAutoReality } from "../reality";
 
 /** The quick-start example from the README. */
 const START = "vless-reality-vision.json";
@@ -16,6 +17,8 @@ export interface InstallState extends TemplateChoice {
   xrayConfig: string;
   singBoxConfig: string;
   awgInterface: string;
+  /** The config before its REALITY site was left to the node, to switch back to. */
+  realityBackup: string;
 }
 
 function templatesOf(init: InitData, backend: Backend) {
@@ -51,6 +54,7 @@ export function useInstallState(): [InstallState, (s: Partial<InstallState>) => 
     xrayConfig: "",
     singBoxConfig: "",
     awgInterface: "",
+    realityBackup: "",
   }));
   return [state, patch];
 }
@@ -67,7 +71,19 @@ export function InstallPanel({
   const { init, confirmRun, attempt } = useApp();
   const awg = s.backend === "amneziawg";
 
-  const selectBackend = (backend: Backend) => set({ backend, ...startFrom(templatesOf(init, backend)[0]) });
+  const selectBackend = (backend: Backend) =>
+    set({ backend, ...startFrom(templatesOf(init, backend)[0]), realityBackup: "" });
+
+  // Only for xray configs with a REALITY inbound.
+  const auto = s.backend === "xray" ? autoReality(s.settings) : undefined;
+  const toggleAuto = (on: boolean) => {
+    if (on) {
+      set({ settings: setAutoReality(s.settings, true, ""), realityBackup: s.settings });
+    } else {
+      const template = templatesOf(init, s.backend).find((t) => t.name === s.template)?.json ?? "";
+      set({ settings: setAutoReality(s.settings, false, s.realityBackup || template), realityBackup: "" });
+    }
+  };
 
   const installNow = async () => {
     const form: InstallForm = {
@@ -128,10 +144,18 @@ export function InstallPanel({
       <TemplateEditor
         templates={templatesOf(init, s.backend)}
         value={s}
-        onChange={set}
+        onChange={(change) => set(change.template !== undefined ? { ...change, realityBackup: "" } : change)}
         label={awg ? "Interface settings (JSON)" : "Server config (JSON)"}
         rows={16}
       />
+      {auto !== undefined && (
+        <SwitchItem
+          text="Pick the REALITY site automatically"
+          supporting="The node tries well-known sites and uses the fastest one that speaks TLS 1.3 and HTTP/2. On reinstall it keeps the site it picked before, so client links stay valid."
+          checked={auto}
+          onChange={toggleAuto}
+        />
+      )}
       <Actions>
         <Button variant="filled" icon="download" disabled={disabled} onClick={installNow}>
           {`Install on ${node.name}`}

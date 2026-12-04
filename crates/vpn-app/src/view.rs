@@ -6,10 +6,11 @@ use vpn_api::{AddUserResponse, ClientConfig, Protocol};
 use vpn_server::api::{
     Account, CloudServer, CloudServerStatus, ConnectorEndSpec, ConnectorType, DnsConfig, DnsRecord,
     InstalledConnector, Node, NodeKind, NodeProtocol, ProtocolUser, Provider, ProviderConfig,
-    ServerSize, SizeInfo,
+    Routing, ServerSize, SizeInfo,
 };
 
 use crate::cloud::{format_rules, DnsProviderForm};
+use crate::forms::RoutingForm;
 use crate::qr;
 use crate::remote::{ServerUrl, Snapshot};
 use crate::store::{RemoteServer, Store};
@@ -121,6 +122,7 @@ impl Session {
                 .iter()
                 .map(|c| self.connector_item(c))
                 .collect(),
+            routings: snap.routings.iter().map(|r| self.routing_item(r)).collect(),
             dns: snap.dns.as_ref().map(|d| DnsView {
                 provider: d
                     .provider
@@ -182,6 +184,63 @@ impl Session {
             port: c.port,
             a: end(&c.a),
             b: end(&c.b),
+        }
+    }
+
+    fn routing_item(&self, r: &Routing) -> RoutingItem {
+        let node_name = |id: &str| self.node(id).map_or("?", |n| n.name.as_str()).to_string();
+        let connector_name = |id: &str| {
+            self.snapshot
+                .connectors
+                .iter()
+                .find(|c| c.id == id)
+                .map_or_else(|| "?".to_string(), |c| c.name.clone())
+        };
+        let exits: Vec<RoutingExitItem> = r
+            .exits
+            .iter()
+            .map(|e| RoutingExitItem {
+                tag: e.tag.clone(),
+                country: e.country.clone(),
+                label: match (&e.node, &e.connector) {
+                    (Some(node), _) => node_name(node),
+                    (None, Some(c)) => format!("connector {}", connector_name(c)),
+                    (None, None) => e.tag.clone(),
+                },
+                node: e.node.clone(),
+                protocol: e.protocol.clone(),
+                connector: e.connector.clone(),
+            })
+            .collect();
+        let countries: Vec<String> = exits
+            .iter()
+            .map(|e| match &e.country {
+                Some(c) => format!("{} ({c})", e.label),
+                None => e.label.clone(),
+            })
+            .collect();
+        let default = r.final_tag.as_deref().unwrap_or("none");
+        RoutingItem {
+            node: r.node.clone(),
+            protocol: r.protocol.clone(),
+            label: format!(
+                "{} · {}",
+                node_name(&r.node),
+                self.protocol_label(&r.node, &r.protocol)
+            ),
+            subtitle: if exits.is_empty() {
+                "no exits: everything goes out directly".into()
+            } else {
+                format!(
+                    "Russia direct · {} · default {default}",
+                    countries.join(", ")
+                )
+            },
+            final_tag: r.final_tag.clone(),
+            exits,
+            error: r.error.clone(),
+            warnings: r.warnings.clone(),
+            form: RoutingForm::from_spec(&r.spec),
         }
     }
 
@@ -450,6 +509,7 @@ fn node_item(n: &Node, all_users: &[ProtocolUser], cloud: Option<&CloudServer>) 
                 users: users_on(Some(&p.id)),
                 xray: p.protocol == Protocol::Xray,
                 amneziawg: p.protocol == Protocol::AmneziaWg,
+                singbox: p.protocol == Protocol::SingBox,
             })
             .collect(),
         connection: n.connection.as_ref().map(|c| ConnectionItem {
@@ -462,6 +522,9 @@ fn node_item(n: &Node, all_users: &[ProtocolUser], cloud: Option<&CloudServer>) 
             host_key: c.host_key.clone(),
         }),
         dns: n.dns.as_ref().map(dns_item),
+        country: n.country.clone(),
+        country_override: n.country_override.clone(),
+        detected_country: n.detected_country.clone(),
     }
 }
 
@@ -520,6 +583,8 @@ pub struct SessionView {
     pub cloud: Option<CloudView>,
     /// Installed connectors, for the network map; empty for non-admins.
     pub connectors: Vec<ConnectorItem>,
+    /// Split routings of sing-box entries; empty for non-admins.
+    pub routings: Vec<RoutingItem>,
     /// DNS records; admins of servers that make them only.
     pub dns: Option<DnsView>,
     /// The server is being moved to another machine, or has moved: it changes nothing.
@@ -583,6 +648,40 @@ pub struct DnsItem {
     pub error: Option<String>,
     /// `→ 203.0.113.10 · TTL 300`.
     pub subtitle: String,
+}
+
+/// The split routing of a sing-box entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingItem {
+    /// The entry.
+    pub node: String,
+    pub protocol: String,
+    /// `node · sing-box`.
+    pub label: String,
+    pub subtitle: String,
+    /// `route.final` as applied.
+    pub final_tag: Option<String>,
+    pub exits: Vec<RoutingExitItem>,
+    /// Why applying it again failed, if it did.
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
+    /// What the editor starts from.
+    pub form: RoutingForm,
+}
+
+/// An exit of a split routing, as applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingExitItem {
+    /// Outbound tag on the entry, `exit-<name>`.
+    pub tag: String,
+    pub country: Option<String>,
+    /// The exit node's name, or the connector's.
+    pub label: String,
+    pub node: Option<String>,
+    pub protocol: Option<String>,
+    pub connector: Option<String>,
 }
 
 /// A connector between two protocols: traffic leaving `a` goes on to `b`.
@@ -708,6 +807,12 @@ pub struct NodeItem {
     pub cloud: Option<String>,
     /// Its DNS record; admins only.
     pub dns: Option<DnsItem>,
+    /// Its country (ISO 3166-1 alpha-2): set by hand, else detected on the node.
+    pub country: Option<String>,
+    /// The country set by hand, for the node editor; admins only.
+    pub country_override: Option<String>,
+    /// The country the node reported.
+    pub detected_country: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -722,6 +827,8 @@ pub struct ProtocolItem {
     pub users: usize,
     pub xray: bool,
     pub amneziawg: bool,
+    /// sing-box, which can be a split-routing entry.
+    pub singbox: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -915,6 +1022,9 @@ pub(crate) mod tests {
                 ip: Some("203.0.113.10".into()),
                 error: None,
             }),
+            country: Some("NL".into()),
+            country_override: None,
+            detected_country: Some("NL".into()),
         };
         let user = ProtocolUser {
             id: "u1".into(),
@@ -965,6 +1075,7 @@ pub(crate) mod tests {
                 },
                 port: Some(1080),
             }],
+            routings: Vec::new(),
         }
     }
 

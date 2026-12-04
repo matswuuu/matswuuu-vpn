@@ -28,8 +28,8 @@ use vpn_server::api::{
     FirewallSpec, HostKey, InstallSpec, InstalledConnector, Me, Migration, MigrationBundle,
     MigrationComplete, MigrationImport, MigrationImported, MigrationUninstall,
     MigrationUninstalled, NewAccount, NewCloudServer, NewKey, NewProtocolUser, Node, NodeProtocol,
-    NodeSpec, ProtocolUninstalled, ProtocolUser, Provider, ProviderSpec, UpdateRequest,
-    UpdateSettings, UpdateStarted, UpdateStatus, API_PREFIX,
+    NodeSpec, ProtocolUninstalled, ProtocolUser, Provider, ProviderSpec, Routing, RoutingSpec,
+    UpdateRequest, UpdateSettings, UpdateStarted, UpdateStatus, API_PREFIX,
 };
 
 use crate::ops::OpError;
@@ -257,6 +257,9 @@ pub struct Snapshot {
     /// Its version and updates; `None` for non-admins, and for servers too old to update
     /// themselves.
     pub update: Option<UpdateStatus>,
+    /// Split routings of sing-box entries; empty for non-admins, and for servers too old to
+    /// have them.
+    pub routings: Vec<Routing>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,7 +454,7 @@ impl Client {
     pub async fn snapshot(&self) -> Result<Snapshot, RemoteError> {
         let me = self.me().await?;
         let admin = me.account.admin;
-        let (nodes, users, accounts, cloud, connectors, dns, update) = tokio::try_join!(
+        let (nodes, users, accounts, cloud, connectors, dns, update, routings) = tokio::try_join!(
             self.get::<Vec<Node>>("/nodes"),
             self.get::<Vec<ProtocolUser>>("/users"),
             async {
@@ -488,6 +491,13 @@ impl Client {
                 } else {
                     Ok(None)
                 }
+            },
+            async {
+                if admin {
+                    self.routings().await
+                } else {
+                    Ok(Vec::new())
+                }
             }
         )?;
         Ok(Snapshot {
@@ -499,7 +509,48 @@ impl Client {
             connectors,
             dns,
             update,
+            routings,
         })
+    }
+
+    /// The split routings; none if the server has no `/routings`.
+    async fn routings(&self) -> Result<Vec<Routing>, RemoteError> {
+        match self.get("/routings").await {
+            Err(RemoteError::Api {
+                status: 404 | 405, ..
+            }) => Ok(Vec::new()),
+            other => other,
+        }
+    }
+
+    /// Set the split routing of sing-box entry `protocol` on `node` and apply it.
+    pub async fn set_routing(
+        &self,
+        node: &str,
+        protocol: &str,
+        spec: &RoutingSpec,
+    ) -> Result<Routing, RemoteError> {
+        self.put(&format!("/nodes/{node}/protocols/{protocol}/routing"), spec)
+            .await
+    }
+
+    /// Take the split routing off its entry (or with `forget`, only forget it).
+    pub async fn delete_routing(
+        &self,
+        node: &str,
+        protocol: &str,
+        forget: bool,
+    ) -> Result<(), RemoteError> {
+        self.delete(&format!(
+            "/nodes/{node}/protocols/{protocol}/routing?forget={forget}"
+        ))
+        .await
+    }
+
+    /// Ask the node which country it is in, from the node itself.
+    pub async fn detect_country(&self, node: &str) -> Result<Node, RemoteError> {
+        self.post(&format!("/nodes/{node}/detect-country"), &())
+            .await
     }
 
     /// Its version and updates; `None` if the server can't update itself.

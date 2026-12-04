@@ -33,7 +33,7 @@ export function DnsRecordDialog({ node, onClose }: { node: NodeItem; onClose: ()
       <Hint>
         {provider
           ? `An A record at ${provider.label} that points at the node. Another name replaces the record; the old one is deleted.`
-          : "The vpn-server has no DNS provider anymore: add one on the Nodes page."}
+          : "The vpn-server has no DNS provider anymore: add one with Cloud and DNS on the Network page."}
       </Hint>
       {record?.error && <FormError>{`Making ${record.name} failed: ${record.error}`}</FormError>}
       <TextField

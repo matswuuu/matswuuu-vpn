@@ -25,6 +25,7 @@ use vpn_server::cloud::{
 };
 
 use crate::ops::{OpError, OpResult};
+use crate::progress::Progress;
 
 fn opt(s: &str) -> Option<String> {
     let s = s.trim();
@@ -535,9 +536,12 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// The steps [`rent`] reports: create, start, first-boot setup.
+pub const RENT_STEPS: u32 = 3;
+
 /// Rent a server, wait until it runs and its first-boot setup is done, and learn its SSH host
 /// key from its console. If anything fails once it exists, it is deleted again.
-pub async fn rent(rent: &Rent, progress: &impl Fn(String)) -> OpResult<Rented> {
+pub async fn rent(rent: &Rent, progress: &Progress) -> OpResult<Rented> {
     let provider = Oracle::new(rent.config.clone())?;
     let key = new_ssh_key(&format!("{}@{}", rent.user, rent.name))?;
     let mut server = CloudServer {
@@ -565,8 +569,8 @@ pub async fn rent(rent: &Rent, progress: &impl Fn(String)) -> OpResult<Rented> {
         authorized_keys: std::slice::from_ref(&key.public),
         rules: &rules,
     });
-    progress(format!(
-        "creating {} at Oracle Cloud ({})",
+    progress.step(format!(
+        "Creating {} at Oracle Cloud ({})",
         rent.name, rent.config.region
     ));
     let data = provider
@@ -602,8 +606,9 @@ pub async fn rent(rent: &Rent, progress: &impl Fn(String)) -> OpResult<Rented> {
 async fn wait_ready(
     provider: &Oracle,
     data: &serde_json::Value,
-    progress: &impl Fn(String),
+    progress: &Progress,
 ) -> Result<(String, String), String> {
+    progress.step("Waiting for the server to start");
     let deadline = Instant::now() + BOOT;
     let ip = loop {
         match provider.state(data).await {
@@ -611,17 +616,17 @@ async fn wait_ready(
                 (Phase::Running, Some(ip)) => break ip,
                 (Phase::Gone, _) => return Err("Oracle Cloud deleted the server".into()),
                 (Phase::Stopped, _) => return Err("the server was stopped at Oracle Cloud".into()),
-                _ => progress("waiting for the server to start".into()),
+                _ => {}
             },
             Err(e) if Instant::now() > deadline => return Err(e),
-            Err(e) => progress(format!("waiting for the server to start ({e})")),
+            Err(e) => progress.note(format!("Still waiting ({e})")),
         }
         if Instant::now() > deadline {
             return Err("the server did not start within 15 minutes".into());
         }
         tokio::time::sleep(POLL).await;
     };
-    progress(format!(
+    progress.step(format!(
         "{ip} is running; waiting for its first-boot setup (SSH, firewall, fail2ban; a few minutes)"
     ));
     let deadline = Instant::now() + SETUP;
@@ -643,7 +648,7 @@ async fn wait_ready(
                 }
             }
             Ok(None) => return Err("Oracle Cloud shows no console for the server".into()),
-            Err(e) => progress(format!("waiting for the first-boot setup ({e})")),
+            Err(e) => progress.note(format!("Still waiting ({e})")),
         }
         if Instant::now() > deadline {
             return Err("the first-boot setup did not finish within 25 minutes".into());
@@ -657,9 +662,10 @@ pub async fn remove_after(
     data: &serde_json::Value,
     id: &str,
     error: impl std::fmt::Display,
-    progress: &impl Fn(String),
+    progress: &Progress,
 ) -> OpError {
-    progress(format!("{error}; deleting the server again"));
+    progress.plan(1);
+    progress.step(format!("{error}; deleting the server again"));
     let deadline = Instant::now() + DELETE;
     let outcome = loop {
         match provider.delete(data).await {

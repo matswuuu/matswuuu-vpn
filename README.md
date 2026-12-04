@@ -374,6 +374,22 @@ be random, write one of these placeholders as the whole string:
 Each occurrence gets its own value. Any other `{{...}}` string is rejected, so a
 typo cannot reach the server.
 
+xray can also pick the site a REALITY inbound borrows its handshake from:
+
+| Placeholder                       | Replaced with                                   | Where                           |
+|-----------------------------------|-------------------------------------------------|---------------------------------|
+| `{{AUTO_REALITY_TARGET}}`         | `<site>:443`                                    | `realitySettings.target`        |
+| `{{AUTO_REALITY_SERVER_NAME}}`    | `<site>`                                        | `realitySettings.serverNames[]` |
+
+Use them together; an empty or missing `serverNames` is filled in too. On install the
+server runs `curl` against a built-in list of well-known sites, three times each. It
+keeps the sites that answered with TLS 1.3 (over X25519 where curl can require it) and
+HTTP/2 in at least two of the three tries. Of those, it picks the one with the fastest
+TLS handshake. If no site passes, the install fails and the live config is left as it
+is. On reinstall, an inbound with the same tag keeps its earlier site without new
+probes, so client links stay valid. In the app, this is the **Pick the REALITY site
+automatically** switch under the server config.
+
 On reinstall, a placeholder takes the value at the same place in the old
 inbound with the same tag. Clients are matched by `email` instead of by their
 position in the list. Values written out literally are always used as written.
@@ -487,6 +503,10 @@ As a connector end, sing-box gets a `socks` inbound / outbound or, for
 `interface`, a `tun` inbound and a `direct` outbound with `bind_interface`.
 The outbound side makes the connector the first outbound, which is only the
 default route when `route.final` is unset, so it refuses configs that set it.
+The one exception is a `route.final` that [split routing through several
+exits](#split-tunneling-through-several-exits) set (an `exit-*` tag): the connector's
+outbound is then added, but the default stays the routing's. To send traffic through
+the connector there, name it as an exit.
 
 Examples in `configs/sing-box/` (no certificates or domain needed):
 
@@ -501,6 +521,7 @@ Examples in `configs/sing-box/` (no certificates or domain needed):
 | `split-ru-socks5.json`      | split tunneling on server A: socks5 in on 1080, Russian sites direct, the rest to server B over socks5 |
 | `socks5-exit.json`          | server B for the above: socks5 in on 10800, everything out directly |
 | `split-ru.json`             | the same split rules for use with connectors: socks5 on `127.0.0.1:1080`, the rest to whichever outbound a connector adds (see [the relay chain](#example-split-tunneling-through-a-relay-chain)) |
+| `split-ru-multi.json`       | an entry for [split routing through several exits](#split-tunneling-through-several-exits): VLESS + REALITY vision on 443 for clients, socks5 on `127.0.0.1:1080` for connectors, the same Russian `direct` rules; the exits are added by `sing-box install-split` or vpn-server |
 | `socks5-to-vless-reality.json` | no inbounds (add one with a connector), everything out to an xray VLESS + REALITY vision server; fill the outbound from that server's `xray add-user --output json` |
 
 `sing-box uninstall` stops and disables `sing-box`, deletes the config and, unless a
@@ -548,6 +569,136 @@ an outbound to A; the `server-b` outbound already does that job.
 `sing-box check` on every example (with a user in each inbound) and on the
 client config made for each user; `cargo test -p vpn-api -- --ignored` checks
 every example connector on sing-box too.
+
+### Split tunneling through several exits
+
+An entry node (usually in Russia) runs sing-box: Russian sites go out directly, and
+everything else goes to one of several exit nodes, chosen by the destination's country. You
+don't write the exits' outbounds by hand. Each exit gets a protocol user, `exit-<entry>`, on
+an inbound it already has, and the entry's sing-box connects as that user (encrypted,
+usually VLESS + REALITY on the exit's port 443, so no new port is opened).
+
+```
+client ─vless─▶ entry (RU): sing-box ─┬─▶ direct              private, Russian TLDs, geosite-category-ru, geoip-ru
+                                      ├─▶ exit-nl1 ┐ exit-country-nl (urltest)   .nl and geoip-nl
+                                      ├─▶ exit-nl2 ┘
+                                      ├─▶ exit-de                                .de, geoip-de, and the default
+                                      └─▶ connector-…-out (through exit-<name>)  a connector named as an exit
+```
+
+From the command line:
+
+```sh
+matswuuu-vpn --ssh root@203.0.113.10 sing-box install-split \
+  --settings configs/sing-box/split-ru-multi.json \
+  --exit nl1=root@203.0.113.21 --exit nl2=root@203.0.113.22 \
+  --exit de=root@203.0.113.30,protocol=sing-box,country=DE \
+  --default country:DE --service openai,anthropic=US,NL
+matswuuu-vpn --ssh root@203.0.113.10 sing-box add-user alice    # client link to the entry
+```
+
+| Flag | Default | |
+|------|---------|-|
+| `--settings FILE` | none: the routing is merged into the installed config | entry settings; the install and the routing go live together, in one write and one restart |
+| `--exit SPEC` | required, repeatable | `NAME=SSH_DESTINATION[,protocol=xray\|sing-box][,instance=NAME][,inbound=TAG][,host=ADDRESS][,country=CC]`, or `NAME=connector:ID[,country=CC]` for a connector already on the entry. The outbound is tagged `exit-NAME` |
+| `--default EXIT` | `auto` | `route.final`: an exit `NAME`, `country:CC` (the fastest exit there), or `auto` (the fastest of all exits) |
+| `--service RULE` | none | `GEOSITE[,…]=CC[,…]`: those sing-geosite lists go to the first listed country that has an exit |
+| `--dns-direct` / `--dns-remote` | `local` / `1.1.1.1` | resolver for Russian domains; DoH server (an IP) for the rest |
+| `--no-resolve` | | don't resolve domains on the entry (see DNS below) |
+| `--entry-name NAME` | the `--ssh` host | the exits' users are called `exit-NAME` |
+| `--remote-sudo` | | `sudo -n` on the exits |
+
+An exit's country is the one you give, or the one the exit itself reports: the CLI runs `curl`
+on the exit against Cloudflare's `/cdn-cgi/trace`, ipinfo.io and ifconfig.co, and keeps the
+answer two of them agree on. Only the exit's own address reaches those services. Nothing is
+sent from the machine running the CLI, the app or vpn-server.
+
+Running `install-split` again is safe. An exit whose `exit-NAME` outbound still points at the
+same server keeps it, with its secrets; only new exits get a new user. Exits left out
+disappear from the entry, along with their country groups, rules and rule sets. sing-box has
+no XHTTP or mKCP, so an exit needs an xray or sing-box inbound over raw TCP (vision), gRPC,
+WebSocket or HTTPUpgrade (or a sing-box shadowsocks/trojan/hysteria2/tuic one). Where TCP to
+the exit stalls, put a [`vless-kcp` connector](#connector-install) behind the entry's xray
+relay and name it as an exit.
+
+**Routing order.** The settings file's own rules come first and stay as they are: sniffing,
+private addresses → `direct`, Russian TLDs → `direct`, `geosite-category-ru` + `geoip-ru` →
+`direct`. After them come:
+
+1. `resolve`: the remaining domains are resolved through `dns-remote` (over the default
+   exit), so the IP rules below see where a site really is;
+2. `geoip-ru` → `direct`: Russian addresses behind non-Russian domains;
+3. service rules: `geosite-<name>` → the first listed country with an exit;
+4. country rules, one pair per country with an exit (Russia excepted): its TLD (`.uk` for GB;
+   none for TLDs used as generic ones, such as `.io` or `.ai`) and `geoip-<cc>` → that
+   country's exit. Several exits in one country share an `exit-country-<cc>` urltest, which
+   picks the fastest;
+5. `route.final`: the default exit, or `exit-auto` (a urltest over all of them).
+
+Only rule sets something refers to are added, as remote `.srs` files from SagerNet's
+sing-geoip / sing-geosite, downloaded directly by the entry (`download_detour: direct`).
+sing-geosite has no per-country lists (`geosite-de` doesn't exist), so countries match by TLD
+and geoip. A service name that sing-geosite lacks keeps sing-box from starting, because its
+rule set can't be downloaded.
+
+**DNS.** Russian domains (the TLDs and `geosite-category-ru`) are resolved by the entry's own
+resolver (`dns-direct`, `type: local`). Everything else goes over DoH to 1.1.1.1 through the
+default exit (`dns-remote`), so lookups of foreign sites neither leak from the entry nor get
+Russian answers, and geoip matches the addresses the exit would reach. `route.default_domain_resolver`
+is `dns-direct`, for exits given by domain name. With `--no-resolve` there is no `resolve`
+rule: domains reach the exits as they are and are resolved there (socks5h style), and geoip
+rules then only match connections to bare addresses.
+
+**What it owns.** Every run first removes what an earlier run added, then adds the new plan:
+outbounds tagged `exit-*`, rules whose outbound is an `exit-*` tag, the `resolve` rule and the
+`geoip-ru` rule after it, `route.final` when it is an `exit-*` tag, the `dns-direct` /
+`dns-remote` servers with their rules, and `geoip-*` / `geosite-*` rule sets nothing refers to
+any more. Inbounds, users, your own rules and outbounds, and connector entries stay. An empty
+plan (vpn-server with no exits left) puts the settings file's routing back.
+
+**Connectors.** A connector's outbound can be an exit (`NAME=connector:ID`). The generated
+config reaches it through a one-member selector, `exit-NAME`, so every generated reference
+stays an `exit-*` tag. `connector install` still works on a split-routed entry: it adds the
+outbound without making it the default (see [sing-box](#sing-box)). Reinstalling the entry
+drops its connectors, as always; apply them again, then the routing.
+
+**With vpn-server** (admins; the app's *Split routing* button on a sing-box protocol does the
+same):
+
+```sh
+curl ... -X PUT https://localhost:8443/api/v1/nodes/$ENTRY/protocols/$SINGBOX/routing -d '{
+  "exits": [
+    { "kind": "node", "node": "'$NL1'", "protocol": "'$XRAY1'" },
+    { "kind": "node", "node": "'$DE'", "protocol": "'$SB'", "inbound": "vless-reality" },
+    { "kind": "connector", "connector": "'$CONNECTOR'", "country": "US" }
+  ],
+  "default": { "country": "DE" },
+  "services": [{ "geosite": ["openai", "anthropic"], "countries": ["US", "NL"] }],
+  "dns": { "direct": "local", "remote": "1.1.1.1", "resolve": true }
+}'
+```
+
+`default` is `"auto"`, `{"node": id}`, `{"connector": id}` or `{"country": "DE"}`. The answer
+(and `GET /routings`) shows the exits as applied, with their tags, countries and users,
+`final`, and any `warnings` (an exit with no country, a default that fell back to `auto`).
+`DELETE …/routing` takes the routing off the entry and removes the exits' users from their
+nodes; `?forget=true` only forgets it. The server keeps the routing in `state.json` and
+applies it again by itself:
+
+- when an exit node, protocol, connector or exit user is forgotten or uninstalled. The exit
+  leaves the routing, and a default that named it falls back to `auto`;
+- when an exit's protocol is reinstalled. Its user is kept, as users always are;
+- when an exit node's country or name changes, or a connector named as an exit is installed
+  again (the routing follows the new one);
+- when the entry is reinstalled: the routing goes in with the install, in the same write.
+
+A re-application only touches the entry when the result differs from what it applied last.
+If one fails (a node is down), the routing's `error` says why until the next one succeeds.
+
+Nodes have a country (ISO 3166-1 alpha-2) for this. Set it in the node editor (`"country"` in
+`PUT /nodes/{id}`; `null` or `""` goes back to the detected one), or have the node report it:
+`POST /nodes/{id}/detect-country`, done automatically on the first successful *Check* and when
+a routing needs an exit's country. Detection runs `curl` on the node, as above.
 
 ## AmneziaWG
 
@@ -736,7 +887,7 @@ commands take `--data-dir DIR` (`VPN_SERVER_DATA_DIR`, default
 | File          | Contents |
 |---------------|----------|
 | `config.json` | `listen`, `tls`, `public_url`, `subscription_listen` |
-| `state.json`  | accounts (key hashes), nodes with their SSH credentials, protocols, protocol users, cloud provider accounts with their API keys and the servers rented from them, the DNS provider with its key and the nodes' DNS records. Mode 0600. |
+| `state.json`  | accounts (key hashes), nodes with their SSH credentials, protocols, protocol users, cloud provider accounts with their API keys and the servers rented from them, the DNS provider with its key and the nodes' DNS records, the nodes' countries and the split routings. Mode 0600. |
 | `tls/`        | the self-signed certificate and its key |
 
 `tls` is `{"mode": "self-signed"}` (the default), `{"mode": "files", "cert":
@@ -787,6 +938,11 @@ which also holds the request and response types. Some behaviour to know about:
   the nodes differ, A reaches B at B's public address, or its host if B has
   none. Installing a protocol again drops its connectors, as on the command
   line.
+- `PUT /nodes/{id}/protocols/{pid}/routing` sets the split routing of a
+  sing-box entry through exits on other nodes, which the server keeps and
+  applies again when they change (see [Split tunneling through several
+  exits](#split-tunneling-through-several-exits)). Nodes have a `country`,
+  set by hand or detected on the node (`POST /nodes/{id}/detect-country`).
 - The server remembers which connectors it installed, without their settings
   or secrets: `GET /connectors` lists them (`id`, `name` from the settings,
   `type`, `a`, `b`, `port`), and the app draws them on its network map.
@@ -1070,11 +1226,11 @@ only renders and calls the backend's commands.
 Nothing works until a vpn-server is open. The *Workspace* page offers:
 
 - **Log in to a server**: its URL (e.g. `https://203.0.113.10:8443`) and an API
-  key. Admins get *Nodes*, *Install*, *Users*, *Connectors* and *Accounts*.
+  key. Admins get *Network* and *Accounts*.
   *Accounts* creates accounts, chooses which nodes each may use, issues keys,
-  and shows or replaces subscription URLs. On *Nodes*, admins can add the server's DNS
+  and shows or replaces subscription URLs. On *Network* (*Cloud and DNS*), admins can add the server's DNS
   provider (Cloudflare or Namecheap) and register a DNS name for a node when they add it,
-  whether it is an existing machine or a new cloud server, or later with *DNS* on its card
+  whether it is an existing machine or a new cloud server, or later with *DNS* in its menu
   (see [DNS names](#dns-names-for-nodes)). Other accounts get *Subscriptions*:
   their subscription URL (with a QR code), and subscribing to or unsubscribing
   from the protocols of their nodes.
@@ -1138,10 +1294,17 @@ named and colored by its type, with dashes flowing the way the traffic goes.
 
 - **Connect**: drag from an output to an input (or click one port, then the other; ports
   also work from the keyboard). The dialog starts from an example of the chosen type, with
-  an `id` made from the node names, and installs it like *Add connector* on the Nodes page.
+  an `id` made from the node names, and installs it like a connector drawn on the *Network* page.
   Connecting a protocol's output to its own input installs a connector within it.
 - **Click an arrow** (or its label) to see it, *Reinstall* it (same type, id and port,
   fresh secrets) or *Forget* it, which takes it off the map but doesn't change the nodes.
+- **Split routing** shows as dashed arrows from a sing-box entry to each exit, labelled
+  with the exit's country (solid to the default exit). Click a label to edit the routing.
+  Set one up from a node's menu: the *Split routing* button on a sing-box protocol picks
+  the exits (xray and sing-box protocols of other nodes, and connectors leaving the entry),
+  the default and the service rules (see [Split tunneling through several
+  exits](#split-tunneling-through-several-exits)). Node cards show their country; set it, or
+  have the node detect it, in the node editor.
 - Drag cards by their header to move them; the places are kept on this device, per server.
   Scroll or drag the background to pan, Ctrl + scroll or pinch to zoom; the toolbar zooms,
   fits the map to the screen, and arranges the cards in columns along the chains.
@@ -1210,14 +1373,15 @@ Logins are saved, and the last one opens on start. *Log out* closes it and
 keeps the login. The app only sends API keys over `https://` (plain `http://`
 only to `localhost`).
 
-Nodes are added on the *Nodes* page with the SSH key or password the
+Nodes are added on the *Network* page (*Add node*) with the SSH key or password the
 *vpn-server* uses to reach them. Node secrets go to the server and never come
 back: when you edit a node, empty fields keep the stored ones. The first time
 the server connects to a node, the app shows the node's host key fingerprint
 and asks whether to trust it. The server then keeps the trusted key, and
 *Forget host key* in the node's settings removes it.
 
-Each node card lists its protocols, with their users and any custom config path.
+Clicking a node on the map opens its menu: *Check*, *Firewall*, *DNS*, *Edit*, *Delete*,
+its protocols and *Install protocol*. The menu lists the protocols with their users and any custom config path.
 The delete button next to one offers *Uninstall*, which removes it from the node
 (the service, the config, its users and connectors, and the software once nothing
 else on the node uses it, as `xray uninstall` does) and shows what the node did,
@@ -1225,8 +1389,8 @@ or *Only forget it*, which leaves the node as it is.
 
 *Add node → New cloud server* has the vpn-server rent a server from one of its cloud
 accounts and add it as a node once it is set up (`POST /cloud/servers`). The accounts are
-listed, added and edited under *Cloud accounts* at the bottom of the *Nodes* page. While a
-server is starting it has a card of its own, and the page reloads every 10 seconds until it is
+listed, added and edited under *Cloud and DNS* (the cloud button in the map's toolbar). While a
+server is starting it has a card of its own over the map, and the page reloads every 10 seconds until it is
 a node. The server's SSH key is shown once, when it is created. Nodes that are cloud servers
 have a *Firewall* action: the ports that may come in, one rule per line (`tcp 443`,
 `udp 51820-51830`, `tcp 8080 from 203.0.113.0/24 # note`), and where SSH may come from.
@@ -1334,7 +1498,10 @@ vpn-server client against a real `vpn-server` on localhost: certificate pinning,
 permissions. `cargo test -p vpn-app -- --ignored`, with `xray` and `sing-box` in `PATH`,
 checks every config Connect builds with both cores, and runs the desktop helper as far as it
 gets without root (xray starts, then sing-box can't open the TUN and that is reported).
-`cargo test -p vpn-server` tests the API end to end with faked nodes.
+`cargo test -p vpn-server` tests the API end to end with faked nodes, split routing included.
+`cargo test -p vpn-core -- --ignored`, with `sing-box` in `PATH`, also runs `sing-box check`
+on the split routing generated for `split-ru-multi.json` (exits of every kind, with and
+without resolving).
 `cargo test -p vpn-core --features russh -- --ignored`, with OpenSSH's `sshd`
 and `ssh-keygen` in `PATH`, also starts a throwaway `sshd` as the current user.
 It then tests the in-process SSH client against it: host-key checks, command

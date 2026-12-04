@@ -20,6 +20,10 @@ import type {
   Done,
   InitData,
   NodeItem,
+  ProgressEvent,
+  RoutingExitItem,
+  RoutingForm,
+  RoutingItem,
   SessionView,
   Shown,
   TunnelStatus,
@@ -51,8 +55,8 @@ const nodes: NodeItem[] = [
     summary: "Xray · 2 inbounds",
     local: false,
     protocols: [
-      { id: "vless-reality", label: "VLESS Reality", configPath: null, users: 2, xray: true, amneziawg: false },
-      { id: "vless-ws", label: "VLESS WS", configPath: "/usr/local/etc/xray/ws.json", users: 0, xray: true, amneziawg: false },
+      { id: "vless-reality", label: "VLESS Reality", configPath: null, users: 2, xray: true, amneziawg: false, singbox: false },
+      { id: "vless-ws", label: "VLESS WS", configPath: "/usr/local/etc/xray/ws.json", users: 0, xray: true, amneziawg: false, singbox: false },
     ],
     connection: {
       host: "fra.example.com",
@@ -66,6 +70,9 @@ const nodes: NodeItem[] = [
     users: 2,
     cloud: "c1",
     dns: dnsItem("fra.vpn.example.com", "198.51.100.9"),
+    country: "DE",
+    countryOverride: null,
+    detectedCountry: "DE",
   },
   {
     id: "n2",
@@ -73,7 +80,7 @@ const nodes: NodeItem[] = [
     subtitle: "deploy@ams.example.com:2222",
     summary: "AmneziaWG",
     local: false,
-    protocols: [{ id: "awg", label: "AmneziaWG", configPath: null, users: 1, xray: false, amneziawg: true }],
+    protocols: [{ id: "awg", label: "AmneziaWG", configPath: null, users: 1, xray: false, amneziawg: true, singbox: false }],
     connection: {
       host: "ams.example.com",
       port: 2222,
@@ -90,6 +97,9 @@ const nodes: NodeItem[] = [
       error: "no zone of this Cloudflare account holds ams.vpn.example.com",
       subtitle: "failed: no zone of this Cloudflare account holds ams.vpn.example.com · TTL 300",
     },
+    country: "NL",
+    countryOverride: "NL",
+    detectedCountry: null,
   },
   {
     id: "n3",
@@ -97,11 +107,14 @@ const nodes: NodeItem[] = [
     subtitle: "local",
     summary: "sing-box · 1 inbound",
     local: true,
-    protocols: [{ id: "hy2", label: "Hysteria2", configPath: null, users: 0, xray: false, amneziawg: false }],
+    protocols: [{ id: "hy2", label: "Hysteria2", configPath: null, users: 0, xray: false, amneziawg: false, singbox: true }],
     connection: null,
     users: 0,
     cloud: null,
     dns: null,
+    country: "RU",
+    countryOverride: null,
+    detectedCountry: "RU",
   },
 ];
 
@@ -235,6 +248,62 @@ function addConnector(kind: ConnectorKind, settings: string, a: ConnectorItem["a
 addConnector("vless", '{ "id": "fra-to-ams", "port": 8443 }', { node: "n1", protocol: "vless-reality" }, { node: "n2", protocol: "awg" });
 addConnector("socks5", '{ "id": "local-exit", "port": 10800 }', { node: "n3", protocol: "hy2" }, { node: "n1", protocol: "vless-ws" });
 
+// As the vpn-server does: one exit per chosen protocol, tagged after its node.
+const routings: RoutingItem[] = [];
+
+function setRouting(node: string, protocol: string, form: RoutingForm) {
+  const entry = nodes.find((n) => n.id === node)!;
+  const exits: RoutingExitItem[] = form.exits.flatMap((e): RoutingExitItem[] => {
+    if (e.kind === "connector") {
+      const c = connectors.find((c) => c.id === e.connector);
+      if (!c) return [];
+      const country = e.country || nodes.find((n) => n.id === c.b.node)?.country || null;
+      return [{ tag: `exit-${c.name}`, country, label: `connector ${c.name}`, node: null, protocol: null, connector: c.id }];
+    }
+    const n = nodes.find((n) => n.id === e.node);
+    if (!n) return [];
+    const tag = `exit-${n.name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")}`;
+    return [{ tag, country: n.country, label: n.name, node: n.id, protocol: e.protocol, connector: null }];
+  });
+  const inCountry = (cc: string) => exits.filter((e) => e.country === cc);
+  const group = (list: RoutingExitItem[], tag: string) => (list.length === 1 ? list[0]!.tag : tag);
+  const [kind, ref] = form.default.split(":") as [string, string | undefined];
+  const finalTag =
+    exits.length === 0
+      ? null
+      : kind === "country" && ref
+        ? group(inCountry(ref), `exit-country-${ref.toLowerCase()}`)
+        : kind === "node"
+          ? (exits.find((e) => e.node === ref)?.tag ?? null)
+          : kind === "connector"
+            ? (exits.find((e) => e.connector === ref)?.tag ?? null)
+            : group(exits, "exit-auto");
+  const countries = exits.map((e) => (e.country ? `${e.label} (${e.country})` : e.label));
+  const item: RoutingItem = {
+    node,
+    protocol,
+    label: `${entry.name} · ${entry.protocols.find((p) => p.id === protocol)?.label ?? "?"}`,
+    subtitle: exits.length ? `Russia direct · ${countries.join(", ")} · default ${finalTag}` : "no exits: everything goes out directly",
+    finalTag,
+    exits,
+    error: null,
+    warnings: exits.filter((e) => !e.country).map((e) => `${e.tag} has no country: it only serves as a default`),
+    form,
+  };
+  const i = routings.findIndex((r) => r.node === node && r.protocol === protocol);
+  if (i >= 0) routings[i] = item;
+  else routings.push(item);
+  return item;
+}
+setRouting("n3", "hy2", {
+  exits: [{ kind: "node", node: "n1", protocol: "vless-reality", connector: "", country: "" }],
+  default: "auto",
+  services: "openai, anthropic = US, DE",
+  dnsDirect: "local",
+  dnsRemote: "1.1.1.1",
+  resolve: true,
+});
+
 const remotes = [
   { id: "r1", name: "main", url: "https://vpn.example.com:8443", active: false },
   { id: "r2", name: "staging", url: "https://staging.example.com:8443", active: false },
@@ -257,6 +326,7 @@ function login(remoteId: string) {
     users: me.admin ? users : users.filter((u) => u.account === me.id),
     cloud: me.admin ? cloud : null,
     connectors: me.admin ? connectors : [],
+    routings: me.admin ? routings : [],
     dns: me.admin ? dns : null,
     moving: movedTo !== null,
     movedTo,
@@ -315,10 +385,16 @@ const template = (name: string) => ({ name, json: JSON.stringify({ inbounds: [{ 
 
 // ---- commands -------------------------------------------------------------------------------
 
+/** Reports `steps` as the backend does (see src/progress.rs); `+text` is a note on the step before. */
 async function progress(...steps: string[]) {
+  const total = steps.filter((s) => !s.startsWith("+")).length;
+  let step = 0;
   for (const s of steps) {
-    await emit("progress", s);
-    await sleep(600);
+    const note = s.startsWith("+");
+    if (!note) step++;
+    const event: ProgressEvent = { message: note ? s.slice(1) : s, step, total, note };
+    await emit("progress", event);
+    await sleep(note ? 900 : 1200);
   }
 }
 
@@ -383,21 +459,26 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "check_deploy":
       return { user: a.form.user || "root", endpoint: `${a.form.host}:${a.form.port || 8443}`, port: Number(a.form.port) || 8443 };
     case "deploy":
-      await progress("Connecting over SSH…", "Downloading vpn-server…", "Writing the systemd unit…", "Starting…");
+      await progress(`Connecting to ${a.form.host}:22 over SSH`, "Downloading vpn-server v0.2.0 (x86_64)", "Initializing vpn-server", "Starting the vpn-server service", "+Opened TCP port 8443 in ufw", "Waiting for vpn-server to answer", ...(a.form.addNode ? ["Adding this machine as a node"] : []));
       return done(null, "Deployed");
     case "deploy_cloud":
-      await progress("Creating vpn-server at Oracle Cloud…", "Waiting for its first-boot setup…", "Downloading vpn-server…", "Starting…");
+      await progress("Creating vpn-server at Oracle Cloud (eu-frankfurt-1)", "Waiting for the server to start", "+Still waiting (429 Too Many Requests)", "203.0.113.10 is running; waiting for its first-boot setup (SSH, firewall, fail2ban; a few minutes)", "Connecting to 203.0.113.10:22 over SSH", "Downloading vpn-server v0.2.0 (aarch64)", "Initializing vpn-server", "Starting the vpn-server service", "Waiting for vpn-server to answer");
       login(remotes[0]!.id);
       return done(sshKey(a.form.name || "vpn-server"), "Deployed on Oracle Cloud");
     case "migrate": {
       if (a.form.target.host === "trust")
         throw { kind: "trust", trust: "ssh", endpoint: "trust:22", fingerprint: "SHA256:ee:ff", node: null };
       await progress(
-        "Downloading vpn-server…",
-        "Starting the vpn-server service…",
-        "Freezing the old server and exporting what it keeps…",
-        "Handing everything over to the new server…",
-        ...(a.form.removeOld ? ["Removing vpn-server from the old machine…"] : []),
+        `Connecting to ${a.form.target.host}:22 over SSH`,
+        "Downloading vpn-server v0.2.0 (x86_64)",
+        "Initializing vpn-server",
+        "Starting the vpn-server service",
+        "Waiting for the new vpn-server to answer",
+        "Freezing vpn.example.com and exporting what it keeps",
+        "Handing everything over to the new server",
+        "Recording the new address on the old server",
+        ...(a.form.removeOld ? ["Removing vpn-server from vpn.example.com"] : []),
+        "Opening the server at its new address",
       );
       const r = remotes.find((r) => r.active)!;
       r.url = `https://${a.form.target.host}:${a.form.target.port || 8443}`;
@@ -418,7 +499,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       return done(null, "the move was cancelled");
     case "update_server": {
       const from = serverVersion;
-      await progress("Downloading and checking the new version on the server…", "Restarting into v0.2.0…");
+      await progress("Downloading and checking the new version on the server", "Restarting into v0.2.0", "Reloading from the server");
       serverVersion = "0.2.0";
       update = { ...update!, available: false };
       login(remotes.find((r) => r.active)!.id);
@@ -436,7 +517,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       if (a.form.host === "trust")
         throw { kind: "trust", trust: "ssh", endpoint: "trust:22", fingerprint: "SHA256:ee:ff", node: null };
       const from = serverVersion;
-      await progress(`Downloading vpn-server ${a.form.version}…`, "Restarting the vpn-server service…", "Waiting for the server to answer…");
+      await progress(`Connecting to ${a.form.host}:22 over SSH`, `Downloading vpn-server ${a.form.version} (x86_64)`, "Restarting the vpn-server service", "Waiting for the server to answer");
       serverVersion = a.form.version.replace(/^v/, "");
       update = { auto: false, latest: a.form.version, available: false, checked: Math.floor(Date.now() / 1000), error: null, updating: null, unsupported: null };
       login(remotes.find((r) => r.active)!.id);
@@ -447,7 +528,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       if (++refreshes >= 2)
         for (const s of cloud.servers.filter((s) => s.busy && !s.deleting)) {
           const record = s.dns && { ...s.dns, ip: "198.51.100.9", subtitle: `→ 198.51.100.9 · TTL ${s.dns.ttl}` };
-          const n = { id: id(), name: s.name, subtitle: "vpnadmin@198.51.100.9:40022 · key · sudo", summary: "nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: s.id, dns: record };
+          const n = { id: id(), name: s.name, subtitle: "vpnadmin@198.51.100.9:40022 · key · sudo", summary: "nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: s.id, dns: record, country: "DE", countryOverride: null, detectedCountry: "DE" };
           nodes.push(n);
           Object.assign(s, { status: "Ready", busy: false, node: n.id, subtitle: "oci · minimal · vpnadmin@198.51.100.9:40022", dns: null });
         }
@@ -488,11 +569,14 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       const f = a.form;
       let n = nodes.find((n) => n.id === a.id);
       if (!n) {
-        nodes.push((n = { id: id(), name: "", subtitle: "", summary: "Nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: null, dns: null }));
+        await progress(`Connecting to "${f.name}" and adding it as a node`, "Reloading from the server");
+        nodes.push((n = { id: id(), name: "", subtitle: "", summary: "Nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: null, dns: null, country: null, countryOverride: null, detectedCountry: null }));
         if (f.dns) n.dns = dnsItem(String(f.dnsName).toLowerCase(), f.dnsIp || (f.local ? null : f.host) || "198.51.100.20");
       }
       n.name = f.name;
       n.local = f.local;
+      n.countryOverride = f.country ? String(f.country).toUpperCase() : null;
+      n.country = n.countryOverride ?? n.detectedCountry;
       n.subtitle = f.local ? "local" : `${f.user}@${f.host}:${f.port || 22}`;
       n.connection = f.local
         ? null
@@ -541,23 +625,44 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
           connectors.splice(i, 1);
       }
       if (cmd === "forget_protocol") return done(null, "Forgotten");
-      await progress("Stopping the service…", "Deleting the config…");
+      await progress("Uninstalling the protocol", "Reloading from the server");
       return done("stopped and disabled xray\ndeleted /usr/local/etc/xray/config.json\nremoved xray: nothing else on this machine used it", "Uninstalled");
     }
     case "check_install":
       return `Will install ${a.form.backend} as ${a.form.instance || "default"}`;
     case "install":
-      await progress("Downloading…", "Writing the config…", "Restarting…");
+      await progress("Installing and configuring the protocol on the node", "Reloading from the server");
       return done(null, "Installed");
     case "check_connector":
       return null;
     case "install_connector":
       addConnector(a.form.kind, a.form.settings, a.form.a, a.form.b);
-      await progress("Configuring both ends…");
+      await progress("Configuring both ends of the connector", "Reloading from the server");
       return done(null, "Connected");
     case "forget_connector":
       connectors.splice(connectors.findIndex((c) => c.id === a.id), 1);
       return done(null, "Forgotten");
+    case "check_routing":
+      return null;
+    case "set_routing": {
+      const lines = String(a.form.services).split("\n").map((l) => l.trim()).filter(Boolean);
+      if (lines.some((l) => !/^[^=]+=[^=]+$/.test(l))) throw failed("service rule: expected geosite lists = countries");
+      await progress("Adding the exit users", "Merging the routing into the entry's sing-box", "Reloading from the server");
+      const r = setRouting(a.node, a.protocol, a.form);
+      return done(null, `split routing on ${r.label}: ${r.exits.length} exit(s), default ${r.finalTag ?? "none"}`);
+    }
+    case "remove_routing": {
+      const i = routings.findIndex((r) => r.node === a.node && r.protocol === a.protocol);
+      if (i >= 0) routings.splice(i, 1);
+      return done(null, a.forget ? "split routing forgotten" : "split routing removed");
+    }
+    case "detect_country": {
+      const n = nodes.find((n) => n.id === a.id)!;
+      if (n.id === "n2") throw failed("could not tell the node's country: the lookup services gave no usable or matching answer; set the country by hand");
+      n.detectedCountry ??= "DE";
+      n.country = n.countryOverride ?? n.detectedCountry;
+      return done(n.detectedCountry, `${n.name} is in ${n.detectedCountry}`);
+    }
 
     case "add_user": {
       const n = nodes.find((n) => n.id === a.form.node)!;

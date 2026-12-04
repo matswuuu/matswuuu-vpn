@@ -1,3 +1,5 @@
+// Managing nodes, opened from the network map: a node's menu, cloud servers being set up, and
+// the cloud and DNS providers.
 import { useEffect, useState } from "react";
 import {
   api,
@@ -10,6 +12,7 @@ import {
 import { q, useApp, useSession } from "../context";
 import { DnsRecordDialog } from "../dialogs/DnsRecordDialog";
 import { FirewallEditor } from "../dialogs/FirewallEditor";
+import { RoutingEditor } from "../dialogs/RoutingEditor";
 import {
   Action,
   Actions,
@@ -17,27 +20,20 @@ import {
   Card,
   Dialog,
   Divider,
-  EmptyState,
-  ExtendedFab,
   Hint,
   IconButton,
+  LinearProgress,
   ListItem,
-  Page,
   SectionTitle,
-  SegmentedButton,
   useLayout,
 } from "../m3/components";
-import { ConnectorPanel, useConnectorState } from "./ConnectorPanel";
-import { InstallPanel, useInstallState } from "./InstallPanel";
-import { TunnelCard } from "./TunnelCard";
-
-type Tool = "none" | "install" | "connector";
+import { InstallPanel, type useInstallState } from "./InstallPanel";
 
 /** How often cloud servers that are starting or being deleted are looked at again. */
 const CLOUD_POLL_MS = 10_000;
 
 /** Reload quietly while a cloud server changes by itself, as long as the page shows. */
-function useCloudPolling(active: boolean) {
+export function useCloudPolling(active: boolean) {
   const { setView, busy } = useApp();
   useEffect(() => {
     if (!active || busy) return;
@@ -49,7 +45,7 @@ function useCloudPolling(active: boolean) {
 }
 
 /** Delete a cloud server at its provider, or only forget it here. */
-function CloudDeleteDialog({ server, onClose }: { server: CloudServerItem; onClose: () => void }) {
+export function CloudDeleteDialog({ server, onClose }: { server: CloudServerItem; onClose: () => void }) {
   const { run } = useApp();
   const go = (forget: boolean) => {
     onClose();
@@ -166,7 +162,7 @@ function CloudAccounts({ providers }: { providers: ProviderItem[] }) {
     <Card roomy>
       <SectionTitle>Cloud accounts</SectionTitle>
       <Hint>
-        With an account the vpn-server rents new servers and adds them as nodes: Add node → New cloud server.
+        With an account the vpn-server rents new servers and adds them as nodes: Add node → New cloud server, on the Network page.
       </Hint>
       {providers.map((p) => (
         <ListItem key={p.id} icon="cloud" avatar="secondary" headline={p.name} supporting={p.subtitle}>
@@ -207,8 +203,8 @@ function DnsProvider({ dns }: { dns: DnsView }) {
     <Card roomy>
       <SectionTitle>DNS provider</SectionTitle>
       <Hint>
-        With a DNS provider the vpn-server registers a DNS name for a node when you add it (or later, with DNS on its
-        card), and deletes it with the node.
+        With a DNS provider the vpn-server registers a DNS name for a node when you add it (or later, with DNS in its
+        menu), and deletes it with the node.
       </Hint>
       {p ? (
         <ListItem icon="link" avatar="secondary" headline={p.label} supporting={p.subtitle}>
@@ -232,33 +228,112 @@ function DnsProvider({ dns }: { dns: DnsView }) {
   );
 }
 
-export function NodesPage({ hidden }: { hidden: boolean }) {
-  const session = useSession();
-  const { run, confirmRun, attempt, setView, busy, editNode } = useApp();
+/** The stages a rented server goes through before it is a node, as its status says. */
+const SETUP_STAGES = ["Starting", "Setting up", "Ready"];
+
+/** How far a cloud server being set up (or deleted) is. */
+function SetupProgress({ server }: { server: CloudServerItem }) {
+  if (server.deleting) return <LinearProgress label={`Deleting ${server.name}`} />;
+  const stage = SETUP_STAGES.indexOf(server.status);
+  if (stage < 0) return <LinearProgress label={`${server.name}: ${server.status}`} />;
+  const label = `Step ${stage + 1} of ${SETUP_STAGES.length}: ${server.status}`;
+  return (
+    <div className="stack tight">
+      <LinearProgress value={(stage + 0.5) / SETUP_STAGES.length} label={label} />
+      <span className="label-medium progress-caption">{label}</span>
+    </div>
+  );
+}
+
+/** A cloud server that is no node (yet): starting, failed, or being deleted. */
+export function PendingServer({ server: s, onDelete }: { server: CloudServerItem; onDelete: () => void }) {
+  const { attempt, setView } = useApp();
   const { narrow } = useLayout();
-  // The node a tool is open on: installs and connectors act on it.
-  const [current, setCurrent] = useState<string | null>(null);
-  const [tool, setTool] = useState<Tool>("none");
+  return (
+    <Card roomy>
+      <ListItem
+        icon="cloud"
+        avatar={s.failed ? "tertiary" : "secondary"}
+        headline={s.name}
+        supporting={s.subtitle}
+        tags={[s.status]}
+      />
+      {s.busy && <SetupProgress server={s} />}
+      {s.busy && !s.deleting && <Hint>It becomes a node once it is set up; this looks again every few seconds.</Hint>}
+      <Actions>
+        <Action narrow={narrow} icon="sync" onClick={() => void attempt(api.refresh).then((r) => r.ok && setView(r.value))}>
+          Reload
+        </Action>
+        <Action narrow={narrow} icon="delete" destructive onClick={onDelete}>
+          {s.deleting ? "Forget" : "Delete"}
+        </Action>
+      </Actions>
+    </Card>
+  );
+}
+
+/** The cloud accounts and the DNS provider: what the vpn-server rents and names nodes with. */
+export function ProvidersDialog({ onClose }: { onClose: () => void }) {
+  const session = useSession();
+  return (
+    <Dialog title="Cloud and DNS" dismissText="Close" fullScreenWhenCompact onDismiss={onClose}>
+      {session?.dns && <DnsProvider dns={session.dns} />}
+      {session?.cloud && <CloudAccounts providers={session.cloud.providers} />}
+      {!session?.dns && !session?.cloud && <Hint>This vpn-server can't use cloud or DNS providers.</Hint>}
+    </Dialog>
+  );
+}
+
+/**
+ * Everything about one node, opened by clicking it on the map: checking, the firewall, its DNS
+ * name, editing and deleting it, its protocols, and installing another one.
+ */
+export function NodeMenu({
+  nodeId,
+  install,
+  onDeleteCloud,
+  onClose,
+}: {
+  nodeId: string;
+  /** Kept by the map so the form survives closing the menu and switching nodes. */
+  install: ReturnType<typeof useInstallState>;
+  onDeleteCloud: (server: CloudServerItem) => void;
+  onClose: () => void;
+}) {
+  const session = useSession();
+  const { run, confirmRun, busy, editNode } = useApp();
+  const { narrow } = useLayout();
   const [firewall, setFirewall] = useState<CloudServerItem | null>(null);
-  const [deleting, setDeleting] = useState<CloudServerItem | null>(null);
-  const [removing, setRemoving] = useState<Removing | null>(null);
   const [naming, setNaming] = useState<NodeItem | null>(null);
+  const [removing, setRemoving] = useState<Removing | null>(null);
   const [report, setReport] = useState<{ title: string; text: string } | null>(null);
-  // Kept here so the forms survive switching nodes and pages.
-  const install = useInstallState();
-  const connector = useConnectorState();
-  const cloud = session?.cloud ?? null;
-  useCloudPolling(!hidden && (cloud?.servers.some((s) => s.busy) ?? false));
-  if (!session) return <Page title="Nodes" hidden={hidden} />;
+  const [installing, setInstalling] = useState(false);
+  const [routing, setRouting] = useState<ProtocolItem | null>(null);
+  const node = session?.nodes.find((n) => n.id === nodeId) ?? null;
 
-  const cloudOf = (node: NodeItem) => cloud?.servers.find((s) => s.id === node.cloud) ?? null;
-  // Cloud servers that are no node (yet): starting, failed, being deleted.
-  const pending = (cloud?.servers ?? []).filter((s) => !session.nodes.some((n) => n.id === s.node));
+  // Deleted (here or elsewhere): nothing left to show.
+  useEffect(() => {
+    if (!node && !report) onClose();
+  }, [node, report, onClose]);
+  if (!session || !node) {
+    return report ? (
+      <Dialog title={report.title} dismissText="Close" onDismiss={onClose}>
+        <Hint className="pre-line">{report.text}</Hint>
+      </Dialog>
+    ) : null;
+  }
 
-  const remove = (node: NodeItem) => {
-    const server = cloudOf(node);
+  const server = session.cloud?.servers.find((s) => s.id === node.cloud) ?? null;
+  const tags = [
+    ...(node.country ? [node.country] : []),
+    ...(node.local ? ["This server"] : []),
+    ...(server ? [server.providerKind] : []),
+  ];
+  const routingOf = (p: ProtocolItem) => session.routings.find((r) => r.node === node.id && r.protocol === p.id);
+
+  const remove = () => {
     if (server) {
-      setDeleting(server);
+      onDeleteCloud(server);
       return;
     }
     confirmRun(
@@ -276,131 +351,92 @@ export function NodesPage({ hidden }: { hidden: boolean }) {
     );
   };
 
-  const tools: Tool[] = ["install", "connector"];
   return (
-    <Page
-      title="Nodes"
-      hidden={hidden}
-      fab={
-        <ExtendedFab icon="add" onClick={() => editNode(null)}>
-          Add node
-        </ExtendedFab>
-      }
-    >
-      <TunnelCard />
-      {session.nodes.length === 0 && pending.length === 0 && (
-        <Card>
-          <EmptyState icon="dns">
-            {cloud
-              ? "No nodes yet. Add a machine you have with its address and an SSH key or password, or rent a new cloud server."
-              : "No nodes yet. Add one with its address and an SSH key or password; the vpn-server connects to it."}
-          </EmptyState>
-        </Card>
-      )}
-      {pending.map((s) => (
-        <Card key={s.id} roomy>
+    <>
+      <Dialog title={node.name} dismissText="Close" fullScreenWhenCompact onDismiss={onClose}>
+        <ListItem icon={node.cloud ? "cloud" : "dns"} headline={node.name} supporting={node.subtitle} tags={tags} />
+        {node.dns && (
           <ListItem
-            icon="cloud"
-            avatar={s.failed ? "tertiary" : "secondary"}
-            headline={s.name}
-            supporting={s.subtitle}
-            tags={[s.status]}
+            icon={node.dns.error ? "error" : "link"}
+            avatar={node.dns.error ? "tertiary" : "secondary"}
+            headline={node.dns.name}
+            supporting={node.dns.subtitle}
           />
-          {s.busy && !s.deleting && (
-            <Hint>It becomes a node once it is set up; this page looks again every few seconds.</Hint>
+        )}
+        <Actions start>
+          <Action
+            narrow={narrow}
+            icon="networkCheck"
+            label="Check connection"
+            onClick={() => void run(`Connecting to ${node.name}…`, () => api.checkNode(node.id))}
+          >
+            Check
+          </Action>
+          {server && (
+            <Action narrow={narrow} icon="settingsEthernet" onClick={() => setFirewall(server)}>
+              Firewall
+            </Action>
           )}
-          <Actions>
-            <Action narrow={narrow} icon="sync" onClick={() => void attempt(api.refresh).then((r) => r.ok && setView(r.value))}>
-              Reload
+          {(node.dns || session.dns?.provider) && (
+            <Action narrow={narrow} icon="link" label="DNS name" onClick={() => setNaming(node)}>
+              DNS
             </Action>
-            <Action narrow={narrow} icon="delete" destructive onClick={() => setDeleting(s)}>
-              {s.deleting ? "Forget" : "Delete"}
-            </Action>
-          </Actions>
-        </Card>
-      ))}
-      {session.nodes.map((node) => {
-        const isCurrent = node.id === current;
-        const open = isCurrent && tool !== "none";
-        const server = cloudOf(node);
-        const tags = [...(node.local ? ["This server"] : []), ...(server ? [server.providerKind] : [])];
-        return (
-          <Card key={node.id} roomy>
-            <ListItem icon="dns" headline={node.name} supporting={node.subtitle} tags={tags} />
-            {node.dns && (
+          )}
+          <Action narrow={narrow} icon="edit" onClick={() => editNode(node)}>
+            Edit
+          </Action>
+          <Action narrow={narrow} icon="delete" destructive onClick={remove}>
+            Delete
+          </Action>
+        </Actions>
+        <Divider />
+        <SectionTitle>Protocols</SectionTitle>
+        {node.protocols.length === 0 && <Hint>Nothing is installed on this node yet.</Hint>}
+        {node.protocols.length > 0 && (
+          <div className="stack tight">
+            {node.protocols.map((p) => (
               <ListItem
-                icon={node.dns.error ? "error" : "link"}
-                avatar={node.dns.error ? "tertiary" : "secondary"}
-                headline={node.dns.name}
-                supporting={node.dns.subtitle}
-              />
-            )}
-            <Actions>
-              <Action
-                narrow={narrow}
-                icon="networkCheck"
-                label="Check connection"
-                onClick={() => void run(`Connecting to ${node.name}…`, () => api.checkNode(node.id))}
+                key={p.id}
+                icon="vpnLock"
+                avatar="secondary"
+                headline={p.label}
+                supporting={routingOf(p)?.subtitle ?? protocolText(p)}
               >
-                Check
-              </Action>
-              {server && (
-                <Action narrow={narrow} icon="settingsEthernet" onClick={() => setFirewall(server)}>
-                  Firewall
-                </Action>
-              )}
-              {(node.dns || session.dns?.provider) && (
-                <Action narrow={narrow} icon="link" label="DNS name" onClick={() => setNaming(node)}>
-                  DNS
-                </Action>
-              )}
-              <Action narrow={narrow} icon="edit" onClick={() => editNode(node)}>
-                Edit
-              </Action>
-              <Action narrow={narrow} icon="delete" destructive onClick={() => remove(node)}>
-                Delete
-              </Action>
-            </Actions>
-            {node.protocols.length > 0 && (
-              <div className="stack tight">
-                {node.protocols.map((p) => (
-                  <ListItem key={p.id} icon="vpnLock" avatar="secondary" headline={p.label} supporting={protocolText(p)}>
-                    <IconButton
-                      icon="delete"
-                      label={`Uninstall ${p.label} from ${node.name}`}
-                      disabled={busy}
-                      onClick={() => setRemoving({ node, protocol: p })}
-                    />
-                  </ListItem>
-                ))}
-              </div>
-            )}
-            <SegmentedButton
-              label={`Tools for ${node.name}`}
-              options={narrow ? ["Install", "Connect"] : ["Install protocol", "Add connector"]}
-              selected={isCurrent ? tools.indexOf(tool) : -1}
-              onSelect={(i) => {
-                const t = tools[i]!;
-                if (isCurrent && tool === t) setTool("none");
-                else {
-                  setCurrent(node.id);
-                  setTool(t);
-                }
-              }}
-            />
-            {open && <Divider />}
-            {open && tool === "install" && <InstallPanel node={node} state={install} disabled={busy} />}
-            {open && tool === "connector" && (
-              <ConnectorPanel node={node} nodes={session.nodes} state={connector} disabled={busy} />
-            )}
-          </Card>
-        );
-      })}
-      {session.dns && <DnsProvider dns={session.dns} />}
-      {cloud && <CloudAccounts providers={cloud.providers} />}
+                {p.singbox && session.admin && (
+                  <IconButton
+                    icon="hub"
+                    label={`Split routing on ${p.label} of ${node.name}`}
+                    disabled={busy}
+                    onClick={() => setRouting(p)}
+                  />
+                )}
+                <IconButton
+                  icon="delete"
+                  label={`Uninstall ${p.label} from ${node.name}`}
+                  disabled={busy}
+                  onClick={() => setRemoving({ node, protocol: p })}
+                />
+              </ListItem>
+            ))}
+          </div>
+        )}
+        {installing || node.protocols.length === 0 ? (
+          <>
+            <Divider />
+            <SectionTitle>Install protocol</SectionTitle>
+            <InstallPanel node={node} state={install} disabled={busy} />
+          </>
+        ) : (
+          <Actions start>
+            <Button variant="tonal" icon="add" onClick={() => setInstalling(true)}>
+              Install protocol
+            </Button>
+          </Actions>
+        )}
+      </Dialog>
       {firewall && <FirewallEditor server={firewall} onClose={() => setFirewall(null)} />}
       {naming && <DnsRecordDialog node={naming} onClose={() => setNaming(null)} />}
-      {deleting && <CloudDeleteDialog server={deleting} onClose={() => setDeleting(null)} />}
+      {routing && <RoutingEditor node={node} protocol={routing} onClose={() => setRouting(null)} />}
       {removing && (
         <ProtocolRemoveDialog
           removing={removing}
@@ -418,6 +454,6 @@ export function NodesPage({ hidden }: { hidden: boolean }) {
           <Hint className="pre-line">{report.text}</Hint>
         </Dialog>
       )}
-    </Page>
+    </>
   );
 }

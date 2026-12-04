@@ -197,7 +197,7 @@ fn transport_json(transport: &Transport) -> Option<Value> {
 }
 
 /// The `proxy` outbound of the client config.
-fn outbound(p: &SingBoxClientConfig) -> Value {
+pub(super) fn outbound(p: &SingBoxClientConfig) -> Value {
     let mut out = Map::new();
     out.insert("type".into(), json!(p.credentials.kind()));
     out.insert("tag".into(), json!("proxy"));

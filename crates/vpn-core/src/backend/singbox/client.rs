@@ -3,7 +3,9 @@ use serde_json::Value;
 
 use super::link;
 use super::settings::Transport;
+use crate::backend::xray::{self, XrayClientConfig};
 use crate::backend::{ClientConfig, Protocol};
+use crate::error::BackendError;
 
 /// Everything a client needs to connect to one sing-box inbound, already resolved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +89,85 @@ impl SingBoxClientConfig {
     pub fn client_json(&self) -> Value {
         link::client_json(self)
     }
+
+    /// The outbound another sing-box uses to connect as this user, tagged `tag` (e.g. an
+    /// entry node's `exit-<name>`).
+    pub fn outbound(&self, tag: &str) -> Value {
+        let mut outbound = link::outbound(self);
+        outbound["tag"] = Value::from(tag);
+        outbound
+    }
+
+    /// The same user as a sing-box client sees it. sing-box has no XHTTP transport, so an
+    /// xray user on an XHTTP inbound has no sing-box form.
+    pub fn from_xray(c: &XrayClientConfig) -> Result<Self, BackendError> {
+        let credentials = match c.inbound_protocol {
+            xray::InboundProtocol::Vless => Credentials::Vless {
+                uuid: c.secret.clone(),
+                flow: c.flow.clone(),
+            },
+            xray::InboundProtocol::Vmess => Credentials::Vmess {
+                uuid: c.secret.clone(),
+            },
+            xray::InboundProtocol::Trojan => Credentials::Trojan {
+                password: c.secret.clone(),
+            },
+        };
+        let transport = match &c.transport {
+            xray::Transport::Tcp => Transport::Tcp,
+            xray::Transport::WebSocket { path, host } => Transport::WebSocket {
+                path: path.clone(),
+                host: host.clone(),
+            },
+            xray::Transport::Grpc { service_name } => Transport::Grpc {
+                service_name: service_name.clone(),
+            },
+            xray::Transport::HttpUpgrade { path, host } => Transport::HttpUpgrade {
+                path: path.clone(),
+                host: host.clone(),
+            },
+            xray::Transport::XHttp { .. } => {
+                return Err(BackendError::Unsupported(format!(
+                    "xray inbound {:?} uses XHTTP, which sing-box can't connect to; use a \
+                     vision, gRPC, WebSocket or HTTPUpgrade inbound",
+                    c.inbound
+                )))
+            }
+        };
+        let security = match &c.security {
+            xray::ClientSecurity::None => ClientSecurity::None,
+            xray::ClientSecurity::Tls {
+                server_name,
+                fingerprint,
+                alpn,
+            } => ClientSecurity::Tls {
+                server_name: server_name.clone(),
+                fingerprint: Some(fingerprint.clone()),
+                alpn: alpn.clone(),
+            },
+            xray::ClientSecurity::Reality {
+                server_name,
+                fingerprint,
+                public_key,
+                short_id,
+            } => ClientSecurity::Reality {
+                server_name: server_name.clone(),
+                fingerprint: fingerprint.clone(),
+                public_key: public_key.clone(),
+                short_id: short_id.clone(),
+            },
+        };
+        Ok(Self {
+            name: c.name.clone(),
+            inbound: c.inbound.clone(),
+            credentials,
+            transport,
+            security,
+            address: c.address.clone(),
+            port: c.port,
+            remark: c.remark.clone(),
+        })
+    }
 }
 
 impl ClientConfig for SingBoxClientConfig {
@@ -101,5 +182,61 @@ impl ClientConfig for SingBoxClientConfig {
     /// Share link (vless://, vmess://, trojan://, ss://, hysteria2://, tuic://).
     fn share_string(&self) -> String {
         link::share_link(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn xray_user(transport: xray::Transport) -> XrayClientConfig {
+        XrayClientConfig {
+            name: "exit-a".into(),
+            inbound: "vless-reality".into(),
+            inbound_protocol: xray::InboundProtocol::Vless,
+            transport,
+            security: xray::ClientSecurity::Reality {
+                server_name: "www.microsoft.com".into(),
+                fingerprint: "chrome".into(),
+                public_key: "pbk".into(),
+                short_id: Some("ab".into()),
+            },
+            address: "b.example.com".into(),
+            port: 443,
+            secret: "u".into(),
+            flow: Some("xtls-rprx-vision".into()),
+            remark: "exit-a".into(),
+        }
+    }
+
+    #[test]
+    fn xray_users_become_sing_box_outbounds() {
+        let c = SingBoxClientConfig::from_xray(&xray_user(xray::Transport::Tcp)).unwrap();
+        assert_eq!(
+            c.outbound("exit-b"),
+            json!({
+                "type": "vless",
+                "tag": "exit-b",
+                "server": "b.example.com",
+                "server_port": 443,
+                "uuid": "u",
+                "flow": "xtls-rprx-vision",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "www.microsoft.com",
+                    "utls": { "enabled": true, "fingerprint": "chrome" },
+                    "reality": { "enabled": true, "public_key": "pbk", "short_id": "ab" }
+                }
+            })
+        );
+        let xhttp = xray_user(xray::Transport::XHttp {
+            path: "/p".into(),
+            host: None,
+            mode: Default::default(),
+        });
+        let err = SingBoxClientConfig::from_xray(&xhttp).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
     }
 }

@@ -71,7 +71,7 @@ function AddUserPanel({ account, nodes }: { account: AccountItem; nodes: NodeIte
       <NodeProtocolSelect
         nodes={nodes}
         {...picked}
-        empty="Nothing is installed on this node yet: install a protocol on the Nodes page."
+        empty="Nothing is installed on this node yet: click the node on the Network page to install a protocol."
       />
       <TextField
         label="User name"

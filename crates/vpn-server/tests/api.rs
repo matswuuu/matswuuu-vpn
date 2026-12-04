@@ -137,6 +137,8 @@ impl CloudProvider for FakeProviders {
 /// Host whose SSH key has to be trusted before it connects.
 const PICKY_HOST: &str = "203.0.113.99";
 const PICKY_KEY: &str = "SHA256:picky";
+/// Host whose first command answers the country probe: it is in Finland.
+const FINNISH_HOST: &str = "203.0.113.77";
 
 struct FakeConnector;
 
@@ -149,7 +151,14 @@ impl Connector for FakeConnector {
                 fingerprint: PICKY_KEY.into(),
             }));
         }
-        Ok(NodeConn::new(Arc::new(FakeRunner::new(vec![]))))
+        let responses = if node.host == FINNISH_HOST {
+            vec![vpn_api::runner::CommandOutput::ok(
+                "cloudflare FI\nipinfo FI\nifconfig FI\n",
+            )]
+        } else {
+            vec![]
+        };
+        Ok(NodeConn::new(Arc::new(FakeRunner::new(responses))))
     }
 }
 
@@ -2184,4 +2193,479 @@ async fn the_server_updates_itself() {
     assert!(read_json(dir.path().join("data/state.json"))
         .get("auto_update")
         .is_none());
+}
+
+// ---- split routing --------------------------------------------------------------------------
+
+/// A node called `name` at `host` with `protocol` installed from the example `config`; its
+/// node and protocol ids.
+async fn node_with(
+    api: &Api,
+    dir: &Path,
+    name: &str,
+    host: &str,
+    protocol: &str,
+    config: &str,
+) -> (String, String) {
+    let (status, node) = api
+        .create_node(json!({
+            "name": name, "kind": "ssh", "host": host,
+            "auth": { "type": "password", "password": "hunter2" }
+        }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{node}");
+    let node_id = node["id"].as_str().unwrap().to_string();
+    let backend = if protocol == "xray" {
+        "xray"
+    } else {
+        "sing-box"
+    };
+    let install = json!({
+        "config_path": dir.join(format!("{name}.json")),
+        "install": { "protocol": protocol, "config": read_json(example_config(&format!("{backend}/{config}"))) }
+    });
+    let (status, installed) = api.install(&node_id, install).await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    (node_id, installed["id"].as_str().unwrap().to_string())
+}
+
+/// Set a node's country by hand.
+async fn set_country(api: &Api, node: &str, name: &str, host: &str, country: Value) -> Value {
+    let (status, view) = api
+        .admin(
+            "PUT",
+            &format!("/nodes/{node}"),
+            Some(json!({ "name": name, "kind": "ssh", "host": host, "country": country })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    view
+}
+
+/// The routings once `done` holds for them.
+async fn routings_when(api: &Api, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..100 {
+        let (_, routings) = api.admin("GET", "/routings", None).await;
+        if done(&routings) {
+            return routings;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn outbound<'a>(config: &'a Value, tag: &str) -> Option<&'a Value> {
+    config["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == tag)
+}
+
+#[tokio::test]
+async fn nodes_have_a_country() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(dir.path());
+    let (node, _) = node_with_xray(&api, dir.path(), "203.0.113.10").await;
+
+    let view = set_country(&api, &node, "vps", "203.0.113.10", json!("nl")).await;
+    assert_eq!(view["country"], "NL");
+    assert_eq!(view["country_override"], "NL");
+    let (status, body) = api
+        .admin(
+            "PUT",
+            &format!("/nodes/{node}"),
+            Some(json!({ "name": "vps", "kind": "ssh", "host": "203.0.113.10", "country": "NLD" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // Left out, the country stays; null goes back to the detected one (none here).
+    let (_, view) = api
+        .admin(
+            "PUT",
+            &format!("/nodes/{node}"),
+            Some(json!({ "name": "vps 2", "kind": "ssh", "host": "203.0.113.10" })),
+        )
+        .await;
+    assert_eq!(view["country"], "NL");
+    let view = set_country(&api, &node, "vps", "203.0.113.10", Value::Null).await;
+    assert!(view.get("country").is_none());
+
+    // Detected on the node itself; an override still wins.
+    let (finn, _) = node_with_xray(&api, dir.path(), FINNISH_HOST).await;
+    let (status, view) = api
+        .admin("POST", &format!("/nodes/{finn}/detect-country"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["detected_country"], "FI");
+    assert_eq!(view["country"], "FI");
+    let view = set_country(&api, &finn, "vps", FINNISH_HOST, json!("SE")).await;
+    assert_eq!(view["country"], "SE");
+    assert_eq!(view["detected_country"], "FI");
+    // A node that can't tell: an error, nothing stored.
+    let (status, _) = api
+        .admin("POST", &format!("/nodes/{node}/detect-country"), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+    // State files from before countries existed still load.
+    let state = dir.path().join("data/state.json");
+    let mut old = read_json(&state);
+    for n in old["nodes"].as_array_mut().unwrap() {
+        n.as_object_mut().unwrap().remove("country");
+        n.as_object_mut().unwrap().remove("detected_country");
+    }
+    std::fs::write(&state, old.to_string()).unwrap();
+    let (status, nodes) = api.admin("GET", "/nodes", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(nodes[0].get("country").is_none());
+}
+
+#[tokio::test]
+async fn split_routing_through_exit_nodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(dir.path());
+    let entry_path = dir.path().join("ru.json");
+    let (ru, sb) = node_with(
+        &api,
+        dir.path(),
+        "ru",
+        "203.0.113.10",
+        "singbox",
+        "split-ru-multi.json",
+    )
+    .await;
+    let (nl1, nl1_x) = node_with(
+        &api,
+        dir.path(),
+        "nl1",
+        "203.0.113.21",
+        "xray",
+        "vless-reality-vision.json",
+    )
+    .await;
+    let (nl2, nl2_x) = node_with(
+        &api,
+        dir.path(),
+        "nl2",
+        "203.0.113.22",
+        "xray",
+        "vless-reality-grpc.json",
+    )
+    .await;
+    let (de, de_sb) = node_with(
+        &api,
+        dir.path(),
+        "de",
+        "203.0.113.30",
+        "singbox",
+        "vless-reality-vision.json",
+    )
+    .await;
+    set_country(&api, &nl1, "nl1", "203.0.113.21", json!("NL")).await;
+    set_country(&api, &nl2, "nl2", "203.0.113.22", json!("NL")).await;
+    set_country(&api, &de, "de", "203.0.113.30", json!("DE")).await;
+
+    let path = format!("/nodes/{ru}/protocols/{sb}/routing");
+    let spec = json!({
+        "exits": [
+            { "kind": "node", "node": nl1, "protocol": nl1_x },
+            { "kind": "node", "node": nl2, "protocol": nl2_x },
+            { "kind": "node", "node": de, "protocol": de_sb }
+        ],
+        "default": { "country": "de" },
+        "services": [{ "geosite": ["openai"], "countries": ["US", "NL"] }]
+    });
+    let (status, routing) = api.admin("PUT", &path, Some(spec.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{routing}");
+    assert_eq!(routing["final"], "exit-de");
+    let tags: Vec<&str> = routing["exits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["tag"].as_str().unwrap())
+        .collect();
+    assert_eq!(tags, ["exit-nl1", "exit-nl2", "exit-de"]);
+    assert_eq!(routing["exits"][0]["country"], "NL");
+    assert!(routing.get("error").is_none());
+
+    // Each exit got a protocol user of no account, which the entry connects as.
+    let (_, users) = api.admin("GET", "/users", None).await;
+    let exit_users: Vec<&Value> = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|u| u["name"] == "exit-ru")
+        .collect();
+    assert_eq!(exit_users.len(), 3);
+    assert!(exit_users.iter().all(|u| u["account"].is_null()));
+    let entry = read_json(&entry_path);
+    let nl1_user = exit_users.iter().find(|u| u["node"] == nl1).unwrap();
+    assert_eq!(
+        outbound(&entry, "exit-nl1").unwrap()["uuid"],
+        nl1_user["config"]["secret"]
+    );
+    assert_eq!(
+        outbound(&entry, "exit-nl1").unwrap()["server"],
+        "203.0.113.21"
+    );
+    assert_eq!(
+        outbound(&entry, "exit-nl2").unwrap()["transport"]["type"],
+        "grpc"
+    );
+    assert_eq!(
+        outbound(&entry, "exit-country-nl").unwrap()["outbounds"],
+        json!(["exit-nl1", "exit-nl2"])
+    );
+    assert_eq!(entry["route"]["final"], "exit-de");
+    assert_eq!(entry["dns"]["servers"][1]["detour"], "exit-de");
+    assert!(entry["route"]["rules"]
+        .to_string()
+        .contains("geosite-openai"));
+    // The exit's config has the user.
+    assert!(std::fs::read_to_string(dir.path().join("nl1.json"))
+        .unwrap()
+        .contains("exit-ru"));
+
+    // Setting it again keeps the users and their secrets, and the entry as it is.
+    let (status, again) = api.admin("PUT", &path, Some(spec.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["exits"], routing["exits"]);
+    assert_eq!(read_json(&entry_path), entry);
+
+    // Reinstalling the entry puts the routing back in the same write.
+    let reinstall = json!({
+        "config_path": entry_path,
+        "install": { "protocol": "singbox", "config": read_json(example_config("sing-box/split-ru-multi.json")) }
+    });
+    let (status, _) = api.install(&ru, reinstall).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read_json(&entry_path)["outbounds"], entry["outbounds"]);
+
+    // Reinstalling an exit keeps its user (and so the entry's outbound) and applies again.
+    let (status, _) = api
+        .install(&nl1, json!({
+            "config_path": dir.path().join("nl1.json"),
+            "install": { "protocol": "xray", "config": read_json(example_config("xray/vless-reality-vision.json")) }
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(std::fs::read_to_string(dir.path().join("nl1.json"))
+        .unwrap()
+        .contains("exit-ru"));
+    let routings = routings_when(&api, "the exit applied again", |r| {
+        r[0].get("error").is_none()
+    })
+    .await;
+    assert_eq!(routings[0]["exits"], routing["exits"]);
+    assert_eq!(read_json(&entry_path)["outbounds"], entry["outbounds"]);
+
+    // A country change moves the exit to another group.
+    set_country(&api, &nl2, "nl2", "203.0.113.22", json!("FI")).await;
+    routings_when(&api, "nl2 in Finland", |r| {
+        r[0]["exits"][1]["country"] == "FI"
+    })
+    .await;
+    let entry = read_json(&entry_path);
+    assert!(outbound(&entry, "exit-country-nl").is_none());
+    assert!(entry["route"]["rule_set"].to_string().contains("geoip-fi"));
+
+    // Forgetting an exit node takes it out of the routing and off the entry.
+    let (status, _) = api.admin("DELETE", &format!("/nodes/{nl2}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let routings = routings_when(&api, "nl2 gone", |r| {
+        r[0]["exits"].as_array().unwrap().len() == 2
+    })
+    .await;
+    assert_eq!(routings[0]["spec"]["exits"].as_array().unwrap().len(), 2);
+    let entry = read_json(&entry_path);
+    assert!(outbound(&entry, "exit-nl2").is_none());
+    assert!(!entry.to_string().contains("geoip-fi"));
+
+    // The default exit's protocol forgotten: the fastest exit instead.
+    let (status, _) = api
+        .admin("DELETE", &format!("/nodes/{de}/protocols/{de_sb}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let routings = routings_when(&api, "de gone", |r| r[0]["final"] == "exit-nl1").await;
+    assert!(routings[0]["warnings"]
+        .to_string()
+        .contains("no exit is in DE"));
+    assert_eq!(read_json(&entry_path)["route"]["final"], "exit-nl1");
+
+    // Taking it off: the entry is back to its settings file, the exit users are gone.
+    let (status, _) = api.admin("DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let entry = read_json(&entry_path);
+    assert!(entry.get("dns").is_none());
+    assert!(!entry.to_string().contains("exit-"));
+    let (_, users) = api.admin("GET", "/users", None).await;
+    assert!(!users.to_string().contains("exit-ru"));
+    assert!(!std::fs::read_to_string(dir.path().join("nl1.json"))
+        .unwrap()
+        .contains("exit-ru"));
+    let (_, routings) = api.admin("GET", "/routings", None).await;
+    assert_eq!(routings, json!([]));
+}
+
+#[tokio::test]
+async fn split_routing_refuses_what_cant_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(dir.path());
+    let (ru, sb) = node_with(
+        &api,
+        dir.path(),
+        "ru",
+        "203.0.113.10",
+        "singbox",
+        "split-ru-multi.json",
+    )
+    .await;
+    let (nl, x) = node_with(
+        &api,
+        dir.path(),
+        "nl",
+        "203.0.113.21",
+        "xray",
+        "vless-reality-xhttp.json",
+    )
+    .await;
+    let path = format!("/nodes/{ru}/protocols/{sb}/routing");
+    let exit = |node: &str, protocol: &str| json!({ "exits": [{ "kind": "node", "node": node, "protocol": protocol }] });
+
+    // An xray entry, the entry as its own exit, unknown exits, an XHTTP exit.
+    let (status, _) = api
+        .admin(
+            "PUT",
+            &format!("/nodes/{nl}/protocols/{x}/routing"),
+            Some(exit(&ru, &sb)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = api.admin("PUT", &path, Some(exit(&ru, &sb))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = api.admin("PUT", &path, Some(exit("nope", &x))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = api.admin("PUT", &path, Some(exit(&nl, &x))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("XHTTP"),
+        "{body}"
+    );
+    // The user it added to find out is gone again.
+    assert!(!std::fs::read_to_string(dir.path().join("nl.json"))
+        .unwrap()
+        .contains("exit-ru"));
+    let (_, users) = api.admin("GET", "/users", None).await;
+    assert_eq!(users, json!([]));
+    // Unknown fields are refused, as sing-box would.
+    let (status, _) = api
+        .admin("PUT", &path, Some(json!({ "exits": [], "exitz": [] })))
+        .await;
+    assert!(status.is_client_error());
+
+    // Non-admins can't see or set routings.
+    let (_, bob) = api.create_account(json!({ "name": "bob" })).await;
+    let bob_key = bob["key"].as_str().unwrap();
+    let (status, _) = api.call("GET", "/routings", Some(bob_key), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn split_routing_through_a_connector() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(dir.path());
+    let entry_path = dir.path().join("ru.json");
+    let (ru, sb) = node_with(
+        &api,
+        dir.path(),
+        "ru",
+        "203.0.113.10",
+        "singbox",
+        "split-ru-multi.json",
+    )
+    .await;
+    let (us, x) = node_with(&api, dir.path(), "us", "203.0.113.40", "xray", "relay.json").await;
+    set_country(&api, &us, "us", "203.0.113.40", json!("US")).await;
+    let (status, installed) = api
+        .admin(
+            "POST",
+            "/connectors",
+            Some(json!({
+                "type": "socks5",
+                "settings": { "id": "to-us", "port": 10800, "auth": { "user": "chain", "pass": "{{RANDOM_PASSWORD}}" } },
+                "a": { "node": ru, "protocol": sb },
+                "b": { "node": us, "protocol": x }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    let (_, connectors) = api.admin("GET", "/connectors", None).await;
+    let connector = connectors[0]["id"].as_str().unwrap().to_string();
+
+    let path = format!("/nodes/{ru}/protocols/{sb}/routing");
+    let (status, routing) = api
+        .admin(
+            "PUT",
+            &path,
+            Some(json!({
+                "exits": [{ "kind": "connector", "connector": connector }],
+                "default": { "connector": connector }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{routing}");
+    // Its country is that of the connector's other end.
+    assert_eq!(routing["exits"][0]["country"], "US");
+    assert_eq!(routing["final"], "exit-to-us");
+    let entry = read_json(&entry_path);
+    assert_eq!(
+        outbound(&entry, "exit-to-us").unwrap(),
+        &json!({ "type": "selector", "tag": "exit-to-us", "outbounds": ["connector-to-us-out"] })
+    );
+    assert!(outbound(&entry, "connector-to-us-out").is_some());
+
+    // The connector installed again on the routed entry: the routing's default stays.
+    let (status, again) = api
+        .admin(
+            "POST",
+            "/connectors",
+            Some(json!({
+                "type": "socks5",
+                "settings": { "id": "to-us", "port": 10800, "auth": { "user": "chain", "pass": "{{RANDOM_PASSWORD}}" } },
+                "a": { "node": ru, "protocol": sb },
+                "b": { "node": us, "protocol": x }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    // The new one replaced the old one, and the routing goes through it now.
+    let (_, connectors) = api.admin("GET", "/connectors", None).await;
+    let newer = connectors[0]["id"].as_str().unwrap().to_string();
+    assert_ne!(newer, connector);
+    let routings = routings_when(&api, "the connector exit moved over", |r| {
+        r[0]["exits"][0]["connector"] == newer.as_str()
+    })
+    .await;
+    assert_eq!(
+        routings[0]["spec"]["default"],
+        json!({ "connector": newer })
+    );
+    assert_eq!(read_json(&entry_path)["route"]["final"], "exit-to-us");
+
+    // Reinstalling the entry drops its connectors, and with them that exit.
+    let reinstall = json!({
+        "config_path": entry_path,
+        "install": { "protocol": "singbox", "config": read_json(example_config("sing-box/split-ru-multi.json")) }
+    });
+    let (status, _) = api.install(&ru, reinstall).await;
+    assert_eq!(status, StatusCode::OK);
+    let routings = routings_when(&api, "the connector exit dropped", |r| {
+        r[0]["exits"].as_array().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(routings[0]["spec"]["default"], "auto");
+    let entry = read_json(&entry_path);
+    assert!(entry["route"].get("final").is_none());
+    assert!(!entry.to_string().contains("to-us"));
 }

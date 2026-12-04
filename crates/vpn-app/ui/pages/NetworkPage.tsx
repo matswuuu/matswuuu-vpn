@@ -1,6 +1,8 @@
 // The network map: every node is a card listing its protocols, every connector an arrow from
 // the protocol that sends traffic on (its output, on the right) to the one that receives it
-// (its input, on the left). Dragging from a port to another one connects them.
+// (its input, on the left). Dragging from a port to another one connects them; clicking a node
+// opens its menu, to manage it and install protocols. Split routings are dashed arrows from a
+// sing-box entry to each exit node, labelled with the exit's country.
 import {
   useCallback,
   useEffect,
@@ -10,12 +12,25 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from "react";
-import type { ConnectorEnd, ConnectorItem, NodeItem, SessionView } from "../api";
+import type {
+  CloudServerItem,
+  ConnectorEnd,
+  ConnectorItem,
+  NodeItem,
+  ProtocolItem,
+  RoutingExitItem,
+  RoutingItem,
+  SessionView,
+} from "../api";
 import { api } from "../api";
 import { q, useApp, useSession } from "../context";
 import { ConnectorDialog, type ConnectorDraft } from "../dialogs/ConnectorDialog";
-import { Actions, Button, EmptyState, Icon, IconButton, Page, useLayout } from "../m3/components";
+import { RoutingEditor } from "../dialogs/RoutingEditor";
+import { Actions, Button, EmptyState, ExtendedFab, Icon, IconButton, Page, useLayout } from "../m3/components";
+import { useInstallState } from "./InstallPanel";
+import { CloudDeleteDialog, NodeMenu, PendingServer, ProvidersDialog, useCloudPolling } from "./NodeTools";
 
 // ---- geometry, in map units (CSS pixels at 100%) --------------------------------------------
 
@@ -67,8 +82,23 @@ function portPoint(nodes: NodeItem[], positions: Positions, port: Port): Point |
   return { x: at.x + (port.side === "out" ? NODE_W : 0), y: at.y + HEAD_H + row * ROW_H + ROW_H / 2 };
 }
 
+/** An arrow between two protocols: a connector, or a split routing's way to an exit. */
+interface Arrow {
+  a: ConnectorEnd;
+  b: ConnectorEnd;
+}
+
+/** A split routing's ways from its entry to its exit nodes (connector exits have their arrow). */
+function routingLinks(routings: RoutingItem[]): Arrow[] {
+  return routings.flatMap((r) =>
+    r.exits.flatMap((e) =>
+      e.node && e.protocol ? [{ a: { node: r.node, protocol: r.protocol }, b: { node: e.node, protocol: e.protocol } }] : [],
+    ),
+  );
+}
+
 /** Columns by how far down the chains a node is, so arrows mostly run left to right. */
-function autoLayout(nodes: NodeItem[], connectors: ConnectorItem[]): Positions {
+function autoLayout(nodes: NodeItem[], connectors: Arrow[]): Positions {
   const layer = new Map(nodes.map((n) => [n.id, 0]));
   const edges = connectors.filter((c) => c.a.node !== c.b.node && layer.has(c.a.node) && layer.has(c.b.node));
   // Longest path from the sources; in a cycle this stops after as many rounds as there are nodes.
@@ -102,7 +132,7 @@ function autoLayout(nodes: NodeItem[], connectors: ConnectorItem[]): Positions {
 }
 
 /** The saved places, with nodes that have none put in a row under the others. */
-function placeAll(nodes: NodeItem[], connectors: ConnectorItem[], saved: Positions): Positions {
+function placeAll(nodes: NodeItem[], connectors: Arrow[], saved: Positions): Positions {
   const placed = nodes.filter((n) => saved[n.id]);
   if (placed.length === 0) return autoLayout(nodes, connectors);
   const bottom = Math.max(...placed.map((n) => saved[n.id]!.y + nodeHeight(n))) + ROW_GAP;
@@ -192,6 +222,38 @@ function edgesOf(nodes: NodeItem[], positions: Positions, connectors: ConnectorI
   });
 }
 
+/** A split routing's arrow from its entry to one exit node. */
+interface RouteEdge {
+  key: string;
+  routing: RoutingItem;
+  exit: RoutingExitItem;
+  /** The exit is `route.final`. */
+  isDefault: boolean;
+  d: string;
+  mid: Point;
+  end: Point;
+}
+
+function routeEdgesOf(nodes: NodeItem[], positions: Positions, routings: RoutingItem[]): RouteEdge[] {
+  const bottom = (id: string) => {
+    const n = nodes.find((n) => n.id === id);
+    return n && positions[id] ? positions[id].y + nodeHeight(n) : 0;
+  };
+  return routings.flatMap((r) =>
+    r.exits.flatMap((exit) => {
+      if (!exit.node || !exit.protocol) return [];
+      const a = portPoint(nodes, positions, { node: r.node, protocol: r.protocol, side: "out" });
+      const b = portPoint(nodes, positions, { node: exit.node, protocol: exit.protocol, side: "in" });
+      if (!a || !b) return [];
+      // Offset, so it doesn't hide a connector between the same two protocols.
+      const { d, mid } = route(a, b, 14, Math.max(bottom(r.node), bottom(exit.node)));
+      return [
+        { key: `${r.node}/${r.protocol}>${exit.tag}`, routing: r, exit, isDefault: r.finalTag === exit.tag, d, mid, end: b },
+      ];
+    }),
+  );
+}
+
 // ---- saved places ---------------------------------------------------------------------------
 
 const storageKey = (server: string) => `network-map:${server}`;
@@ -258,30 +320,98 @@ function ends(a: Port, b: Port): ConnectorDraft | null {
 
 export function NetworkPage({ hidden }: { hidden: boolean }) {
   const session = useSession();
+  const { editNode } = useApp();
+  // The node whose menu is open.
+  const [menu, setMenu] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<CloudServerItem | null>(null);
+  const [providers, setProviders] = useState(false);
+  // Kept here so the form survives closing the menu and switching nodes.
+  const install = useInstallState();
+  const cloud = session?.cloud ?? null;
+  useCloudPolling(!hidden && (cloud?.servers.some((s) => s.busy) ?? false));
+  const closeMenu = useCallback(() => setMenu(null), []);
   if (!session) return <Page title="Network" hidden={hidden} />;
+
+  // Cloud servers that are no node (yet): starting, failed, being deleted.
+  const pending = (cloud?.servers ?? []).filter((s) => !session.nodes.some((n) => n.id === s.node));
+  const pendingCards = pending.map((s) => <PendingServer key={s.id} server={s} onDelete={() => setDeleting(s)} />);
+  const hasProviders = !!session.dns || !!cloud;
+
   return (
-    <Page title="Network" hidden={hidden} fill>
+    <Page
+      title="Network"
+      hidden={hidden}
+      fill
+      fab={
+        <ExtendedFab icon="add" onClick={() => editNode(null)}>
+          Add node
+        </ExtendedFab>
+      }
+    >
       {session.nodes.length === 0 ? (
         <div className="graph-empty">
-          <EmptyState icon="hub">
-            No nodes yet. Add them on the Nodes page and install a protocol on each; then connect them here.
-          </EmptyState>
+          <div className="graph-empty-content">
+            <EmptyState icon="hub">
+              {cloud
+                ? "No nodes yet. Add a machine you have with its address and an SSH key or password, or rent a new cloud server. Then click a node to install a protocol on it, and connect them here."
+                : "No nodes yet. Add one with its address and an SSH key or password; the vpn-server connects to it. Then click a node to install a protocol on it, and connect them here."}
+            </EmptyState>
+            {pendingCards}
+            {hasProviders && (
+              <Actions start>
+                <Button variant="tonal" icon="cloud" onClick={() => setProviders(true)}>
+                  Cloud and DNS
+                </Button>
+              </Actions>
+            )}
+          </div>
         </div>
       ) : (
-        <NetworkMap session={session} hidden={hidden} />
+        <NetworkMap
+          session={session}
+          hidden={hidden}
+          pending={pendingCards}
+          onOpenNode={setMenu}
+          onProviders={hasProviders ? () => setProviders(true) : undefined}
+        />
       )}
+      {menu && <NodeMenu nodeId={menu} install={install} onDeleteCloud={setDeleting} onClose={closeMenu} />}
+      {providers && <ProvidersDialog onClose={() => setProviders(false)} />}
+      {deleting && <CloudDeleteDialog server={deleting} onClose={() => setDeleting(null)} />}
     </Page>
   );
 }
 
-function NetworkMap({ session, hidden }: { session: SessionView; hidden: boolean }) {
+function NetworkMap({
+  session,
+  hidden,
+  pending: pendingServers,
+  onOpenNode,
+  onProviders,
+}: {
+  session: SessionView;
+  hidden: boolean;
+  /** Cards of the cloud servers being set up, shown over the map. */
+  pending: ReactNode[];
+  onOpenNode: (id: string) => void;
+  onProviders?: () => void;
+}) {
   const { view: appView, confirmRun, busy } = useApp();
   const { narrow } = useLayout();
-  const { nodes, connectors } = session;
+  const { nodes, connectors, routings } = session;
   const server = appView.remotes.find((r) => r.active)?.id ?? session.name;
   const [saved, setSaved] = usePositions(storageKey(server));
-  const positions = useMemo(() => placeAll(nodes, connectors, saved), [nodes, connectors, saved]);
+  const links = useMemo(() => [...connectors, ...routingLinks(routings)], [connectors, routings]);
+  const positions = useMemo(() => placeAll(nodes, links, saved), [nodes, links, saved]);
   const edges = useMemo(() => edgesOf(nodes, positions, connectors), [nodes, positions, connectors]);
+  const routeEdges = useMemo(() => routeEdgesOf(nodes, positions, routings), [nodes, positions, routings]);
+  // The split routing being edited, from its arrow's label.
+  const [routing, setRouting] = useState<{ node: NodeItem; protocol: ProtocolItem } | null>(null);
+  const editRouting = (r: RoutingItem) => {
+    const node = nodes.find((n) => n.id === r.node);
+    const protocol = node?.protocols.find((p) => p.id === r.protocol);
+    if (node && protocol) setRouting({ node, protocol });
+  };
 
   const [viewport, setViewport] = useState<Viewport>({ x: 48, y: 48, k: 1 });
   const [selected, setSelected] = useState<string | null>(null);
@@ -359,7 +489,7 @@ function NetworkMap({ session, hidden }: { session: SessionView; hidden: boolean
     const el = canvas.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
-      if ((e.target as Element).closest(".graph-panel")) return;
+      if ((e.target as Element).closest(".graph-side")) return;
       e.preventDefault();
       const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientHeight : 1;
       if (e.ctrlKey || e.metaKey) zoomAt(Math.exp((-e.deltaY * unit) / 300), local(e));
@@ -403,7 +533,7 @@ function NetworkMap({ session, hidden }: { session: SessionView; hidden: boolean
     if (e.pointerType === "mouse" && e.button !== 0) return;
     const target = e.target as Element;
     const port = portOf(target);
-    if (!port && target.closest("button, .graph-toolbar, .graph-panel")) return;
+    if (!port && target.closest("button, .graph-toolbar, .graph-side")) return;
     const at = local(e);
     pointers.current.set(e.pointerId, at);
     canvas.current!.setPointerCapture(e.pointerId);
@@ -481,9 +611,13 @@ function NetworkMap({ session, hidden }: { session: SessionView; hidden: boolean
         connect(d.from, d.over);
       }
     } else if (!d.moved) {
-      // A click: on an arrow selects it, anywhere else lets go of the selection.
+      // A click: on a node opens its menu, on an arrow selects it, anywhere else lets go of
+      // the selection.
       setSelected(d.kind === "pan" ? d.edge : null);
-      if (d.kind === "pan" && !d.edge) setPending(null);
+      if (d.kind === "node") {
+        setPending(null);
+        onOpenNode(d.id);
+      } else if (!d.edge) setPending(null);
     }
   };
 
@@ -537,8 +671,8 @@ function NetworkMap({ session, hidden }: { session: SessionView; hidden: boolean
   const hint = pending
     ? `Now choose an ${pending.side === "out" ? "input (left side)" : "output (right side)"} to connect ${place(pending)} to. Esc cancels.`
     : narrow
-      ? "Drag from an output (right) to an input (left) to connect two protocols."
-      : "Drag from a protocol's output (right) to another's input (left): traffic leaving the first goes on through the second. Drag cards to move them; scroll to pan, Ctrl + scroll to zoom.";
+      ? "Tap a node to manage it. Drag from an output (right) to an input (left) to connect two protocols."
+      : "Click a node to manage it and install protocols. Drag from a protocol's output (right) to another's input (left): traffic leaving the first goes on through the second. Drag cards to move them; scroll to pan, Ctrl + scroll to zoom.";
 
   return (
     <>
@@ -566,12 +700,19 @@ function NetworkMap({ session, hidden }: { session: SessionView; hidden: boolean
               <path className="arrow" d={arrowHead(end)} />
             </g>
           ))}
+          {routeEdges.map((e) => (
+            <g key={e.key} className={cx("graph-edge", "kind-routing", e.isDefault && "default")}>
+              <path className="line" d={e.d} />
+              <path className="arrow" d={arrowHead(e.end)} />
+            </g>
+          ))}
           {linkPath && <path className="graph-link" d={linkPath} />}
         </svg>
 
         {nodes.map((n) => {
           const at = positions[n.id]!;
-          const tag = n.local ? "This server" : n.cloud ? "Cloud server" : (n.connection?.host ?? "");
+          const where = n.local ? "This server" : n.cloud ? "Cloud server" : (n.connection?.host ?? "");
+          const tag = [n.country, where].filter(Boolean).join(" · ");
           return (
             <section
               key={n.id}
@@ -579,7 +720,19 @@ function NetworkMap({ session, hidden }: { session: SessionView; hidden: boolean
               style={{ left: at.x, top: at.y, width: NODE_W }}
               aria-label={`Node ${n.name}`}
             >
-              <div className="graph-node-head" data-node-head={n.id} title={n.subtitle}>
+              <div
+                className="graph-node-head"
+                data-node-head={n.id}
+                title={`${n.subtitle}\nClick to manage the node and install protocols; drag to move it.`}
+                role="button"
+                tabIndex={0}
+                aria-label={`Manage ${n.name}`}
+                onKeyDown={(e) => {
+                  if (e.key !== "Enter" && e.key !== " ") return;
+                  e.preventDefault();
+                  onOpenNode(n.id);
+                }}
+              >
                 <span className="graph-node-icon">
                   <Icon name={n.cloud ? "cloud" : "dns"} small />
                 </span>
@@ -648,6 +801,19 @@ function NetworkMap({ session, hidden }: { session: SessionView; hidden: boolean
             {c.kind} · {c.name}
           </button>
         ))}
+        {routeEdges.map((e) => (
+          <button
+            key={e.key}
+            type="button"
+            className="graph-edge-label kind-routing"
+            style={{ left: e.mid.x, top: e.mid.y }}
+            title={`Split routing of ${e.routing.label} → ${e.exit.label} (${e.exit.tag})${e.isDefault ? ", the default exit" : ""}. Click to edit.`}
+            onClick={() => editRouting(e.routing)}
+          >
+            {e.exit.country ?? "?"}
+            {e.isDefault ? " · default" : ""}
+          </button>
+        ))}
       </div>
 
       <div className="graph-toolbar" role="toolbar" aria-label="Map">
@@ -655,9 +821,13 @@ function NetworkMap({ session, hidden }: { session: SessionView; hidden: boolean
         <IconButton icon="remove" label="Zoom out" onClick={() => zoomAt(0.8)} />
         <IconButton icon="fitScreen" label="Fit to screen" onClick={() => void fit()} />
         <IconButton icon="autoArrange" label="Arrange automatically" onClick={arrange} />
+        {onProviders && <IconButton icon="cloud" label="Cloud and DNS providers" onClick={onProviders} />}
       </div>
 
-      {selectedEdge ? (
+      {(selectedEdge || pendingServers.length > 0) && (
+      <div className="graph-side">
+      {pendingServers}
+      {selectedEdge && (
         <div className="graph-panel" role="region" aria-label="Connector">
           <div className="graph-panel-text">
             <span className={cx("graph-swatch", `kind-${selectedEdge.connector.kind}`)} />
@@ -683,13 +853,17 @@ function NetworkMap({ session, hidden }: { session: SessionView; hidden: boolean
             <IconButton icon="close" label="Close" onClick={() => setSelected(null)} />
           </Actions>
         </div>
-      ) : (
+      )}
+      </div>
+      )}
+      {!selectedEdge && (
         <p className={cx("graph-hint body-small", pending && "active")} aria-live="polite">
           {hint}
         </p>
       )}
     </div>
     {/* Outside the map, so its pointer handling leaves the dialog alone. */}
+    {routing && <RoutingEditor node={routing.node} protocol={routing.protocol} onClose={() => setRouting(null)} />}
     {draft && (
       <ConnectorDialog
         draft={draft}

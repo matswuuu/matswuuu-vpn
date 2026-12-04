@@ -2,6 +2,7 @@
 //! [`VpnManager`], which dispatches them to the protocol backends in `vpn-core`.
 
 mod connector;
+pub mod routing;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,11 +46,12 @@ pub mod amneziawg {
 }
 pub use amneziawg::DEFAULT_CONFIG_PATH as DEFAULT_AMNEZIAWG_CONFIG_PATH;
 /// Placeholders a server settings config (xray or sing-box) may use for values generated on
-/// install.
+/// install, and the xray-only ones filled by probing the server ([`XRAY_DISCOVERED`]).
 pub mod placeholders {
     pub use vpn_core::backend::template::{
-        resolve_placeholder, PLACEHOLDERS, RANDOM_BASE64_16, RANDOM_BASE64_32, RANDOM_HEX,
-        RANDOM_PASSWORD, RANDOM_PATH, RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID, RANDOM_UUID,
+        resolve_placeholder, AUTO_REALITY_SERVER_NAME, AUTO_REALITY_TARGET, PLACEHOLDERS,
+        RANDOM_BASE64_16, RANDOM_BASE64_32, RANDOM_HEX, RANDOM_PASSWORD, RANDOM_PATH,
+        RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID, RANDOM_UUID, XRAY_DISCOVERED,
     };
 }
 pub use connector::{
@@ -57,6 +59,8 @@ pub use connector::{
     Socks5ConnectorSettings, VlessConnectorSettings, VlessKcpConnectorSettings,
 };
 pub use placeholders as xray_placeholders;
+/// Picking a REALITY target by probing well-known sites from the server.
+pub use vpn_core::backend::xray::discover as reality_discovery;
 /// How a [`VpnManager`] reaches the machine it manages, for front ends that bring their own
 /// transport (e.g. an in-process SSH client) to [`VpnManager::with_runner`].
 pub mod runner {
@@ -355,6 +359,7 @@ pub enum ApiError {
 
 pub struct VpnManager<R: CommandRunner = HostRunner> {
     config: ManagerConfig,
+    runner: Arc<R>,
     xray_host: Option<String>,
     xray: XrayBackend<Arc<R>>,
     singbox_host: Option<String>,
@@ -406,12 +411,13 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             singbox_host.clone().unwrap_or_default(),
         );
         let amneziawg = AmneziaWgBackend::with_runner(
-            runner,
+            runner.clone(),
             &config.amneziawg.config_path,
             amneziawg_host.clone().unwrap_or_default(),
         );
         Ok(Self {
             config,
+            runner,
             xray_host,
             xray,
             singbox_host,
@@ -495,6 +501,34 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             Protocol::SingBox => Ok(self.singbox.apply_connector(connector, side).await?),
             Protocol::AmneziaWg => Ok(self.amneziawg.apply_connector(connector, side).await?),
         }
+    }
+
+    /// Install sing-box with `settings`, like [`install`](Self::install), with split routing
+    /// `plan` merged in before the config goes live (one restart).
+    pub async fn install_routed(
+        &self,
+        settings: &SingBoxServerSettings,
+        plan: &routing::RoutingPlan,
+    ) -> Result<(), ApiError> {
+        Ok(self.singbox.install_routed(settings, plan).await?)
+    }
+
+    /// Merge split routing `plan` into the installed sing-box config: the exits' outbounds,
+    /// their country groups, the geo rules, `route.final` and DNS (see [`routing`]). Applying
+    /// the same plan again changes nothing; an empty plan removes what an earlier one added.
+    pub async fn apply_routing(&self, plan: &routing::RoutingPlan) -> Result<(), ApiError> {
+        Ok(self.singbox.apply_routing(plan).await?)
+    }
+
+    /// The exit outbounds (`exit-*`) of the installed sing-box config, to reuse their
+    /// credentials (see [`routing::reusable_outbound`]); none without a config.
+    pub async fn exit_outbounds(&self) -> Result<Vec<serde_json::Value>, ApiError> {
+        Ok(self.singbox.exit_outbounds().await?)
+    }
+
+    /// The country this server is in (ISO 3166-1 alpha-2), asked from the server itself.
+    pub async fn detect_country(&self) -> Result<String, ApiError> {
+        Ok(vpn_core::backend::country::detect(self.runner.as_ref()).await?)
     }
 }
 
@@ -645,6 +679,53 @@ mod tests {
         let no_host = manager(&path, None);
         let err = no_host.add_user(&add).await.unwrap_err();
         assert!(matches!(err, ApiError::MissingHost(Protocol::SingBox)));
+    }
+
+    /// An xray exit gets a protocol user; the entry's sing-box connects as that user.
+    #[tokio::test]
+    async fn split_routing_through_an_xray_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let exit = manager(&dir.path().join("exit.json"), Some("b.example.com"));
+        exit.install(&reality_install()).await.unwrap();
+        let user = exit
+            .add_user(&add(&routing::exit_user_name("entry")))
+            .await
+            .unwrap();
+        let tag = routing::exit_tag("b");
+        let plan = routing::RoutingPlan {
+            exits: vec![routing::RoutingExit {
+                tag: tag.clone(),
+                country: Some("NL".into()),
+                outbound: routing::ExitOutbound::Outbound(
+                    routing::exit_outbound(&user, &tag).unwrap(),
+                ),
+            }],
+            ..Default::default()
+        };
+
+        let entry_path = dir.path().join("entry.json");
+        let entry = manager(&entry_path, Some("a.example.com"));
+        let InstallRequest::SingBox { config: settings } = singbox_install("split-ru-multi.json")
+        else {
+            unreachable!()
+        };
+        entry.install_routed(&settings, &plan).await.unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&entry_path).unwrap()).unwrap();
+        let AddUserResponse::Xray(xray_user) = &user else {
+            unreachable!()
+        };
+        let outbound = &entry.exit_outbounds().await.unwrap()[0];
+        assert_eq!(outbound["tag"], "exit-b");
+        assert_eq!(outbound["uuid"], xray_user.secret);
+        assert_eq!(outbound["server"], "b.example.com");
+        assert_eq!(config["route"]["final"], "exit-b");
+        assert!(routing::reusable_outbound(
+            &entry.exit_outbounds().await.unwrap(),
+            "exit-b",
+            "b.example.com"
+        )
+        .is_some());
     }
 
     #[tokio::test]

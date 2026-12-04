@@ -748,11 +748,32 @@ export function Page({
 
 // ---- feedback -------------------------------------------------------------------------------
 
-export function Spinner() {
+export function Spinner({ small }: { small?: boolean }) {
   return (
-    <svg className="spinner" viewBox="0 0 48 48" role="progressbar" aria-label="Working">
+    <svg className={cx("spinner", small && "small")} viewBox="0 0 48 48" role="progressbar" aria-label="Working">
       <circle cx="24" cy="24" r="20" />
     </svg>
+  );
+}
+
+/**
+ * A linear progress indicator: `value` (0 to 1) fills it; without one it runs indeterminate.
+ * https://m3.material.io/components/progress-indicators
+ */
+export function LinearProgress({ value, label }: { value?: number; label: string }) {
+  const determinate = value !== undefined;
+  const pct = determinate ? Math.round(Math.min(1, Math.max(0, value)) * 100) : undefined;
+  return (
+    <div
+      className={cx("linear-progress", !determinate && "indeterminate")}
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={determinate ? 0 : undefined}
+      aria-valuemax={determinate ? 100 : undefined}
+      aria-valuenow={pct}
+    >
+      <div className="linear-progress-bar" style={determinate ? { width: `${pct}%` } : undefined} />
+    </div>
   );
 }
 

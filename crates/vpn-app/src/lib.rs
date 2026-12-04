@@ -10,6 +10,7 @@
 mod cloud;
 mod forms;
 mod ops;
+mod progress;
 mod qr;
 mod releases;
 mod remote;
@@ -25,7 +26,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, State};
 use vpn_api::runner::ssh_client::ConnectError;
 use vpn_api::{AddUserRequest, ConnectorType, Protocol};
 use vpn_server::api::{
@@ -38,16 +39,16 @@ use crate::cloud::{
 };
 use crate::forms::{
     AccountForm, AddUserForm, ConnectorForm, DeployForm, DeployPlan, InstallForm, MigrateForm,
-    NodeForm,
+    NodeForm, RoutingForm,
 };
 use crate::ops::OpError;
+use crate::progress::Progress;
 use crate::remote::{Client, RemoteError, ServerUrl, Snapshot};
 use crate::store::{Auth, RemoteServer, SshMachine, Store};
 use crate::tunnel::{Target, Tunnel, TunnelStatus, TunnelSupport};
 use crate::view::{AppView, Session, Shown, SizeItem};
 
-/// Event with progress messages of a running deploy.
-pub const PROGRESS_EVENT: &str = "progress";
+pub use crate::progress::{ProgressEvent, PROGRESS_EVENT};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -299,6 +300,26 @@ impl App {
         Ok((value, reload))
     }
 
+    /// [`App::remote`] in two steps for the busy overlay: `what`, then the reload.
+    async fn remote_steps<T, F, Fut>(
+        &self,
+        app: AppHandle,
+        what: impl Into<String>,
+        op: F,
+    ) -> CmdResult<(T, Option<String>)>
+    where
+        F: FnOnce(Client) -> Fut,
+        Fut: Future<Output = Result<T, RemoteError>>,
+    {
+        let progress = Progress::to_window(app, 2);
+        let (client, id) = self.client()?;
+        progress.step(what);
+        let value = op(client.clone()).await?;
+        progress.step("Reloading from the server");
+        let reload = self.reload(&client, &id, "done").await;
+        Ok((value, reload))
+    }
+
     async fn login(&self, remote: RemoteServer) -> CmdResult<Done<()>> {
         let client = Client::new(&remote.url, &remote.key, &lock(&self.store).known_certs)?;
         let snapshot = client.snapshot().await?;
@@ -506,9 +527,7 @@ fn check_deploy(form: DeployForm) -> CmdResult<DeployPlan> {
 async fn deploy(app: AppHandle, state: State<'_, App>, form: DeployForm) -> CmdResult<Done<()>> {
     let (machine, options) = form.parse()?;
     let known = lock(&state.known_hosts).clone();
-    let progress = move |msg: String| {
-        let _ = app.emit(PROGRESS_EVENT, msg);
-    };
+    let progress = Progress::to_window(app, ops::DEPLOY_STEPS + first_login_steps(form.add_node));
     let name = machine.link_host().unwrap_or_else(|| machine.host.clone());
     let node = form.add_node.then(|| NodeSpec {
         name: name.clone(),
@@ -520,10 +539,11 @@ async fn deploy(app: AppHandle, state: State<'_, App>, form: DeployForm) -> CmdR
         sudo: false,
         public_host: machine.link_host(),
         dns: None,
+        country: None,
     });
-    let deployed = ops::deploy_server(&machine, &known, &options, progress).await?;
+    let deployed = ops::deploy_server(&machine, &known, &options, &progress).await?;
     // The server is installed now: whatever happens next, keep its key.
-    let login = first_login(&deployed, node).await;
+    let login = first_login(&deployed, node, &progress).await;
     if let (Some(fp), Ok(url)) = (&deployed.fingerprint, ServerUrl::parse(&deployed.url)) {
         lock(&state.store)
             .known_certs
@@ -559,7 +579,9 @@ async fn deploy(app: AppHandle, state: State<'_, App>, form: DeployForm) -> CmdR
 async fn first_login(
     deployed: &ops::Deployed,
     node: Option<NodeSpec>,
+    progress: &Progress,
 ) -> Result<Snapshot, OpError> {
+    progress.step("Waiting for vpn-server to answer");
     let (client, snapshot) = wait_until_up(deployed).await?;
     let has_local = snapshot.nodes.iter().any(|n| {
         n.connection
@@ -568,11 +590,17 @@ async fn first_login(
     });
     match node {
         Some(spec) if !has_local => {
+            progress.step("Adding this machine as a node");
             client.create_node(&spec).await?;
             Ok(client.snapshot().await?)
         }
         _ => Ok(snapshot),
     }
+}
+
+/// The steps [`first_login`] reports: waiting, and adding the node if asked.
+fn first_login_steps(add_node: bool) -> u32 {
+    1 + u32::from(add_node)
 }
 
 /// The certificate a freshly set up server has (read over SSH), to trust it without asking.
@@ -658,10 +686,11 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
     }
 
     let known = lock(&state.known_hosts).clone();
-    let progress = move |msg: String| {
-        let _ = app.emit(PROGRESS_EVENT, msg);
-    };
+    // Deploy, wait, freeze, hand over, record, [remove the old one], [add the node], open.
+    let steps = ops::DEPLOY_STEPS + 5 + u32::from(plan.remove_old) + u32::from(plan.add_node);
+    let progress = Progress::to_window(app, steps);
     let deployed = deploy_over_ssh(&plan.machine, &known, &plan.options, &progress).await?;
+    progress.step("Waiting for the new vpn-server to answer");
     let (new_client, _) = wait_until_up(&deployed).await.map_err(|e| {
         format!(
             "vpn-server was installed on {}, but this app can't reach it at {}: {e}. Nothing \
@@ -670,12 +699,12 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
         )
     })?;
 
-    progress(format!(
-        "freezing {} and exporting what it keeps",
+    progress.step(format!(
+        "Freezing {} and exporting what it keeps",
         old_url.host
     ));
     let bundle = old_client.export_migration().await?;
-    progress("handing everything over to the new server".into());
+    progress.step("Handing everything over to the new server");
     let import = MigrationImport {
         bundle,
         local_node: plan.local_node.clone(),
@@ -704,6 +733,7 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
 
     // The new server has everything now, with the old keys: the rest only reports problems.
     let mut problems = Vec::new();
+    progress.step("Recording the new address on the old server");
     let completed = match old_client.complete_migration(&deployed.url).await {
         Ok(_) => true,
         Err(e) => {
@@ -723,7 +753,7 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
     // them anymore).
     let mut removed = None;
     if completed && plan.remove_old {
-        progress(format!("removing vpn-server from {}", old_url.host));
+        progress.step(format!("Removing vpn-server from {}", old_url.host));
         match old_client
             .uninstall_migrated(plan.remove_old_protocols())
             .await
@@ -750,7 +780,9 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
             sudo: false,
             public_host: host,
             dns: None,
+            country: None,
         };
+        progress.step("Adding the new machine as a node");
         if let Err(e) = client.create_node(&spec).await {
             problems.push(format!(
                 "adding the new machine as a node failed ({}); add it on the Nodes page",
@@ -806,6 +838,7 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
         info.push_str(note.trim_end_matches('.'));
         info.push('.');
     }
+    progress.step("Opening the server at its new address");
     let snapshot = match client.snapshot().await {
         Ok(s) => s,
         Err(e) => {
@@ -892,13 +925,12 @@ fn admin_client(state: &App, what: &str) -> CmdResult<(Client, String)> {
 #[tauri::command]
 async fn update_server(app: AppHandle, state: State<'_, App>) -> CmdResult<Done<()>> {
     let (client, id) = admin_client(&state, "update the server")?;
-    let progress = move |msg: String| {
-        let _ = app.emit(PROGRESS_EVENT, msg);
-    };
-    progress("downloading and checking the new version on the server".into());
+    let progress = Progress::to_window(app, 3);
+    progress.step("Downloading and checking the new version on the server");
     let started = client.update_server(None).await?;
-    progress(format!("restarting into {}", started.to));
+    progress.step(format!("Restarting into {}", started.to));
     let waited = wait_for_restart(&client, Some(&started.from)).await;
+    progress.step("Reloading from the server");
     let reload = state.reload(&client, &id, "updated").await;
     Ok(match waited {
         Ok(version) => state.done(
@@ -970,11 +1002,9 @@ async fn update_over_ssh(
     let (machine, options) = form.parse()?;
     let old = state.session(|s| s.snapshot.me.server.version.clone())?;
     let known = lock(&state.known_hosts).clone();
-    let progress = move |msg: String| {
-        let _ = app.emit(PROGRESS_EVENT, msg);
-    };
+    let progress = Progress::to_window(app, ops::UPGRADE_STEPS + 1);
     let printed = ops::upgrade_server(&machine, &known, &options.source, &progress).await?;
-    progress("waiting for the server to answer".into());
+    progress.step("Waiting for the server to answer");
     // The same version again is fine too: whatever answers runs the new binary.
     let waited = wait_for_restart(&client, None).await;
     let reload = state.reload(&client, &id, "updated").await;
@@ -1010,9 +1040,11 @@ async fn deploy_cloud(
     form: CloudDeployForm,
 ) -> CmdResult<Done<Shown>> {
     let plan = form.parse()?;
-    let progress = move |msg: String| {
-        let _ = app.emit(PROGRESS_EVENT, msg);
-    };
+    let steps = cloud::RENT_STEPS
+        + ops::DEPLOY_STEPS
+        + first_login_steps(form.add_node)
+        + u32::from(form.keep_provider);
+    let progress = Progress::to_window(app, steps);
     let rented = cloud::rent(&plan.rent, &progress).await?;
     let ip = rented.public_ip.clone();
     let machine = SshMachine {
@@ -1054,9 +1086,10 @@ async fn deploy_cloud(
         sudo: false,
         public_host: Some(ip.clone()),
         dns: None,
+        country: None,
     });
     // vpn-server is installed now: whatever happens next, keep the server and its key.
-    let login = first_login(&deployed, node).await;
+    let login = first_login(&deployed, node, &progress).await;
     let mut certs = BTreeMap::new();
     if let (Some(fp), Ok(url)) = (&deployed.fingerprint, ServerUrl::parse(&deployed.url)) {
         lock(&state.store)
@@ -1084,6 +1117,7 @@ async fn deploy_cloud(
     let mut error = None;
     let mut snapshot = snapshot;
     if form.keep_provider {
+        progress.step("Saving the Oracle Cloud account on the new server");
         let client = Client::new(&deployed.url, &deployed.key, &certs)?;
         let handed = async {
             let provider = client.create_provider(&plan.provider).await?;
@@ -1146,14 +1180,16 @@ async fn deploy_over_ssh(
     machine: &SshMachine,
     known: &BTreeMap<String, String>,
     options: &ops::DeployOptions,
-    progress: &impl Fn(String),
+    progress: &Progress,
 ) -> Result<ops::Deployed, OpError> {
     let mut attempt = 0;
+    let mark = progress.mark();
     loop {
         match ops::deploy_server(machine, known, options, progress).await {
             Err(OpError::Connect(ConnectError::Other(e))) if attempt < 6 => {
                 attempt += 1;
-                progress(format!("waiting for SSH on {} ({e})", machine.endpoint()));
+                progress.note(format!("Waiting for SSH on {} ({e})", machine.endpoint()));
+                progress.rewind(mark);
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
             other => return other,
@@ -1210,14 +1246,20 @@ fn node_name(state: &App, id: &str) -> CmdResult<String> {
 /// Create a node (`id: None`) or change one; returns its id.
 #[tauri::command]
 async fn save_node(
+    app: AppHandle,
     state: State<'_, App>,
     id: Option<String>,
     form: NodeForm,
 ) -> CmdResult<Done<String>> {
     let spec = form.spec(id.is_none())?;
     let name = spec.name.clone();
+    let what = if id.is_none() {
+        format!("Connecting to {name:?} and adding it as a node")
+    } else {
+        format!("Saving node {name:?}")
+    };
     let (node, error) = state
-        .remote(|c| async move {
+        .remote_steps(app, what, |c| async move {
             match id {
                 None => c.create_node(&spec).await,
                 Some(id) => c.update_node(&id, &spec).await,
@@ -1239,14 +1281,20 @@ async fn save_node(
 /// Point a node's DNS record at it (a new name replaces the old record).
 #[tauri::command]
 async fn set_node_dns(
+    app: AppHandle,
     state: State<'_, App>,
     id: String,
     form: DnsRecordForm,
 ) -> CmdResult<Done<()>> {
     let spec = form.spec()?;
     let name = node_name(&state, &id)?;
+    let what = format!("Pointing the DNS record at {name}");
     let (node, error) = state
-        .remote(|c| async move { c.set_node_dns(&id, &spec).await })
+        .remote_steps(
+            app,
+            what,
+            |c| async move { c.set_node_dns(&id, &spec).await },
+        )
         .await?;
     let info = match node.dns.and_then(|d| d.ip.map(|ip| (d.name, ip))) {
         Some((record, ip)) => format!("{record} points at {name} ({ip})"),
@@ -1278,10 +1326,11 @@ async fn forget_host_key(state: State<'_, App>, id: String) -> CmdResult<Done<()
 }
 
 #[tauri::command]
-async fn check_node(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
+async fn check_node(app: AppHandle, state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
     let name = node_name(&state, &id)?;
+    let what = format!("Connecting to {name} over SSH");
     let (result, error) = state
-        .remote(|c| async move { c.check_node(&id).await })
+        .remote_steps(app, what, |c| async move { c.check_node(&id).await })
         .await?;
     Ok(state.done((), format!("{name}: connected\n{}", result.info), error))
 }
@@ -1311,13 +1360,17 @@ fn protocol_name(state: &App, node: &str, protocol: &str) -> CmdResult<(String, 
 /// backend's software once nothing else on the node uses it.
 #[tauri::command]
 async fn uninstall_protocol(
+    app: AppHandle,
     state: State<'_, App>,
     node: String,
     protocol: String,
 ) -> CmdResult<Done<String>> {
     let (name, label) = protocol_name(&state, &node, &protocol)?;
+    let what = format!("Uninstalling {label} from {name}");
     let (done, error) = state
-        .remote(|c| async move { c.uninstall_protocol(&node, &protocol).await })
+        .remote_steps(app, what, |c| async move {
+            c.uninstall_protocol(&node, &protocol).await
+        })
         .await?;
     let mut details = done.report;
     if !done.leftovers.is_empty() {
@@ -1427,12 +1480,18 @@ async fn delete_dns_provider(state: State<'_, App>) -> CmdResult<Done<()>> {
 /// Shows its SSH key, which the vpn-server returns only this once.
 #[tauri::command]
 async fn create_cloud_server(
+    app: AppHandle,
     state: State<'_, App>,
     form: CloudServerForm,
 ) -> CmdResult<Done<Shown>> {
     let spec = form.spec()?;
+    let what = format!("Ordering {:?} from the cloud provider", spec.name);
     let (created, error) = state
-        .remote(|c| async move { c.create_cloud_server(&spec).await })
+        .remote_steps(
+            app,
+            what,
+            |c| async move { c.create_cloud_server(&spec).await },
+        )
         .await?;
     let s = &created.server;
     let shown = Shown::ssh_key(&s.name, &created.ssh_private_key, None);
@@ -1468,13 +1527,19 @@ async fn delete_cloud_server(
 /// Replace a cloud server's firewall, on the server itself and at the provider.
 #[tauri::command]
 async fn set_firewall(
+    app: AppHandle,
     state: State<'_, App>,
     id: String,
     form: FirewallForm,
 ) -> CmdResult<Done<()>> {
     let spec = form.spec()?;
+    let what = "Applying the firewall on the server and at the provider";
     let (firewall, error) = state
-        .remote(|c| async move { c.set_firewall(&id, &spec).await })
+        .remote_steps(
+            app,
+            what,
+            |c| async move { c.set_firewall(&id, &spec).await },
+        )
         .await?;
     let places = firewall
         .applied
@@ -1501,11 +1566,17 @@ fn check_install(form: InstallForm) -> CmdResult<String> {
 }
 
 #[tauri::command]
-async fn install(state: State<'_, App>, node: String, form: InstallForm) -> CmdResult<Done<()>> {
+async fn install(
+    app: AppHandle,
+    state: State<'_, App>,
+    node: String,
+    form: InstallForm,
+) -> CmdResult<Done<()>> {
     let (spec, label) = form.spec()?;
     let name = node_name(&state, &node)?;
+    let what = format!("Installing and configuring {label} on {name}");
     let (_, error) = state
-        .remote(|c| async move { c.install(&node, &spec).await })
+        .remote_steps(app, what, |c| async move { c.install(&node, &spec).await })
         .await?;
     Ok(state.done(
         (),
@@ -1521,10 +1592,19 @@ fn check_connector(form: ConnectorForm) -> CmdResult<()> {
 }
 
 #[tauri::command]
-async fn install_connector(state: State<'_, App>, form: ConnectorForm) -> CmdResult<Done<()>> {
+async fn install_connector(
+    app: AppHandle,
+    state: State<'_, App>,
+    form: ConnectorForm,
+) -> CmdResult<Done<()>> {
     let spec = form.spec()?;
+    let what = "Configuring both ends of the connector";
     let (result, error) = state
-        .remote(|c| async move { c.install_connector(&spec).await })
+        .remote_steps(
+            app,
+            what,
+            |c| async move { c.install_connector(&spec).await },
+        )
         .await?;
     Ok(state.done(
         (),
@@ -1555,6 +1635,79 @@ async fn forget_connector(state: State<'_, App>, id: String) -> CmdResult<Done<(
     Ok(state.done((), format!("connector {label} forgotten"), error))
 }
 
+// ---- split routing ------------------------------------------------------------------------
+
+#[tauri::command]
+fn check_routing(form: RoutingForm) -> CmdResult<()> {
+    form.spec()?;
+    Ok(())
+}
+
+/// Set the split routing of a sing-box entry and apply it: each exit node gets a protocol
+/// user the entry connects as.
+#[tauri::command]
+async fn set_routing(
+    app: AppHandle,
+    state: State<'_, App>,
+    node: String,
+    protocol: String,
+    form: RoutingForm,
+) -> CmdResult<Done<()>> {
+    let spec = form.spec()?;
+    let (_, label) = protocol_of(&state, &node, &protocol)?;
+    let what = format!("Setting up split routing on {label}");
+    let (routing, error) = state
+        .remote_steps(app, what, |c| async move {
+            c.set_routing(&node, &protocol, &spec).await
+        })
+        .await?;
+    let info = std::iter::once(format!(
+        "split routing on {label}: {} exit(s), default {}",
+        routing.exits.len(),
+        routing.final_tag.as_deref().unwrap_or("none")
+    ))
+    .chain(routing.warnings.iter().cloned())
+    .collect::<Vec<_>>()
+    .join("\n");
+    Ok(state.done((), info, error))
+}
+
+/// Take the split routing off its entry and remove the exits' users; with `forget`, only
+/// forget it on the vpn-server.
+#[tauri::command]
+async fn remove_routing(
+    state: State<'_, App>,
+    node: String,
+    protocol: String,
+    forget: bool,
+) -> CmdResult<Done<()>> {
+    let (_, label) = protocol_of(&state, &node, &protocol)?;
+    let ((), error) = state
+        .remote(|c| async move { c.delete_routing(&node, &protocol, forget).await })
+        .await?;
+    let what = if forget { "forgotten" } else { "removed" };
+    Ok(state.done((), format!("split routing on {label} {what}"), error))
+}
+
+/// Ask a node which country it is in, from the node itself.
+#[tauri::command]
+async fn detect_country(
+    app: AppHandle,
+    state: State<'_, App>,
+    id: String,
+) -> CmdResult<Done<Option<String>>> {
+    let name = node_name(&state, &id)?;
+    let what = format!("Asking {name} where it is");
+    let (node, error) = state
+        .remote_steps(app, what, |c| async move { c.detect_country(&id).await })
+        .await?;
+    let info = match &node.detected_country {
+        Some(code) => format!("{name} is in {code}"),
+        None => format!("{name} could not tell its country"),
+    };
+    Ok(state.done(node.detected_country, info, error))
+}
+
 // ---- protocol users -----------------------------------------------------------------------
 
 /// The `protocol` of `node`: its backend and `node · protocol`.
@@ -1569,12 +1722,14 @@ fn protocol_of(state: &App, node: &str, protocol: &str) -> CmdResult<(Protocol, 
 
 /// Add the protocol user `body` to `label` (`node · protocol`); returns its name and config.
 async fn add_protocol_user(
+    app: AppHandle,
     state: &App,
     body: NewProtocolUser,
     label: &str,
 ) -> CmdResult<(String, Shown, Option<String>)> {
+    let what = format!("Adding the user to {label}");
     let (user, error) = state
-        .remote(|c| async move { c.add_user(&body).await })
+        .remote_steps(app, what, |c| async move { c.add_user(&body).await })
         .await?;
     let shown = Shown::client_config(&view::user_title(&user.name, label), &user.config);
     Ok((user.name, shown, error))
@@ -1582,7 +1737,11 @@ async fn add_protocol_user(
 
 /// Add a protocol user; shows its config.
 #[tauri::command]
-async fn add_user(state: State<'_, App>, form: AddUserForm) -> CmdResult<Done<Shown>> {
+async fn add_user(
+    app: AppHandle,
+    state: State<'_, App>,
+    form: AddUserForm,
+) -> CmdResult<Done<Shown>> {
     let (protocol, label) = protocol_of(&state, &form.node, &form.protocol)?;
     let body = NewProtocolUser {
         node: form.node.clone(),
@@ -1590,13 +1749,14 @@ async fn add_user(state: State<'_, App>, form: AddUserForm) -> CmdResult<Done<Sh
         account: form.account.clone(),
         request: form.request(protocol)?,
     };
-    let (name, shown, error) = add_protocol_user(&state, body, &label).await?;
+    let (name, shown, error) = add_protocol_user(app, &state, body, &label).await?;
     Ok(state.done(shown, format!("{name} added to {label}"), error))
 }
 
 /// Subscribe the logged-in account to `protocol` of `node`.
 #[tauri::command]
 async fn subscribe(
+    app: AppHandle,
     state: State<'_, App>,
     node: String,
     protocol: String,
@@ -1609,7 +1769,7 @@ async fn subscribe(
         request: AddUserRequest::new(backend, me.name),
         account: Some(me.id),
     };
-    let (_, shown, error) = add_protocol_user(&state, body, &label).await?;
+    let (_, shown, error) = add_protocol_user(app, &state, body, &label).await?;
     Ok(state.done(shown, format!("subscribed to {label}"), error))
 }
 
@@ -1837,6 +1997,10 @@ pub fn run() {
             check_connector,
             install_connector,
             forget_connector,
+            check_routing,
+            set_routing,
+            remove_routing,
+            detect_country,
             add_user,
             subscribe,
             user_config,

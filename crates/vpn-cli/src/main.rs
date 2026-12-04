@@ -1,3 +1,5 @@
+mod split;
+
 use std::error::Error;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -313,6 +315,10 @@ enum SingBoxCommand {
     /// Stop and disable sing-box, delete its config and remove the package (unless a
     /// sing-box@ unit still runs).
     Uninstall,
+    /// Split routing on an entry node: Russian destinations directly, the rest through exits
+    /// picked by the destination's country. Each exit server gets a protocol user that the
+    /// entry connects as; running it again keeps them.
+    InstallSplit(split::InstallSplitArgs),
 }
 
 #[derive(Debug, Args)]
@@ -544,13 +550,15 @@ impl XrayCommand {
 }
 
 impl SingBoxCommand {
-    fn action(self) -> Action {
-        match self {
+    /// The common action, or `Err` with the split-routing arguments.
+    fn action(self) -> Result<Action, Box<split::InstallSplitArgs>> {
+        Ok(match self {
             Self::Install(install) => Action::Install(install),
             Self::AddUser(add) => Action::AddUser(singbox_add_user_request(&add), add.user.output),
             Self::RemoveUser { user } => Action::RemoveUser(user),
             Self::Uninstall => Action::Uninstall,
-        }
+            Self::InstallSplit(args) => return Err(Box::new(args)),
+        })
     }
 }
 
@@ -633,7 +641,10 @@ async fn run(cli: Cli) -> CliResult<()> {
                 ..Default::default()
             };
             let installed = "sing-box installed and configured";
-            execute(config, Protocol::SingBox, args.command.action(), installed).await
+            match args.command.action() {
+                Ok(action) => execute(config, Protocol::SingBox, action, installed).await,
+                Err(split) => split::install_split(config, &split).await,
+            }
         }
         Backend::AmneziaWg(args) => {
             let config = ManagerConfig {
