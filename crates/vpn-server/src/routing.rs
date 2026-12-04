@@ -557,8 +557,7 @@ pub(crate) async fn apply(
         .read(|st| {
             previous
                 .as_ref()
-                .map(|p| exit_users(st, p))
-                .unwrap_or_default()
+                .map_or_else(Vec::new, |p| exit_users(st, p))
                 .into_iter()
                 .filter(|u| !kept.contains(u.id.as_str()))
                 .collect::<Vec<_>>()
