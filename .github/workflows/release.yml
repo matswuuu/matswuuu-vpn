@@ -243,10 +243,19 @@ jobs:
           echo "::add-mask::$password"
           echo "ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
           echo "ANDROID_KEYSTORE_PASSWORD=$password" >> "$GITHUB_ENV"
+      # Keeps Gradle's downloads between runs: Maven Central rate-limits the runners (HTTP 429).
+      - uses: gradle/actions/setup-gradle@v4
       - name: Build APK
         run: |
           export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          scripts/build-apk.sh --all-targets | tee "$RUNNER_TEMP/build.log"
+          # Retried: Gradle's downloads fail now and then with HTTP 429. The Rust build is
+          # cached by then, so a retry is quick.
+          for attempt in 1 2 3; do
+            scripts/build-apk.sh --all-targets | tee "$RUNNER_TEMP/build.log" && break
+            ((attempt < 3)) || exit 1
+            echo "::warning::APK build failed (attempt $attempt), retrying in 60s"
+            sleep 60
+          done
           apk="$(sed -n 's/^APK: //p' "$RUNNER_TEMP/build.log" | tail -1)"
           [[ -f "$apk" ]] || { echo "APK not found" >&2; exit 1; }
           mkdir -p dist
