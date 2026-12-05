@@ -4,7 +4,7 @@ import { useApp, useSession } from "../context";
 import { startFrom, TemplateEditor, type TemplateChoice } from "../forms";
 import { useForm, useSubmit } from "../hooks";
 import { Dialog, FormError, Hint, Select } from "../m3/components";
-import { CONNECTOR_KINDS } from "../pages/ConnectorPanel";
+import { awgSources, awgTargets, CONNECTOR_KINDS } from "../pages/ConnectorPanel";
 
 /** What the dialog installs: from `a` to `b`, and, to replace a connector, its kind, id and port. */
 export interface ConnectorDraft {
@@ -56,6 +56,9 @@ export function ConnectorDialog({ draft, onClose }: { draft: ConnectorDraft; onC
   const nodes = session?.nodes ?? [];
   const nodeA = nodes.find((n) => n.id === draft.a.node);
   const nodeB = nodes.find((n) => n.id === draft.b.node);
+  // An amneziawg connector goes from AmneziaWG (A) to sing-box or xray (B) on the same node.
+  const fromAwg = awgSources(nodeA).some((p) => p.id === draft.a.protocol);
+  const fitsAwg = fromAwg && draft.a.node === draft.b.node && awgTargets(nodeA).some((p) => p.id === draft.b.protocol);
   const place = (end: ConnectorEnd) => {
     const node = nodes.find((n) => n.id === end.node);
     const protocol = node?.protocols.find((p) => p.id === end.protocol);
@@ -80,13 +83,18 @@ export function ConnectorDialog({ draft, onClose }: { draft: ConnectorDraft; onC
       kind === draft.kind ? draft.port : undefined,
     ),
   });
-  const [form, , patch] = useForm(() => fill(draft.kind ?? "socks5"));
+  const [form, , patch] = useForm(() => fill(draft.kind ?? (fromAwg ? "amneziawg" : "socks5")));
   const templates = init.templates.connectors.filter((t) => t.kind === form.kind);
 
   const same = draft.a.node === draft.b.node && draft.a.protocol === draft.b.protocol;
-  const text = same
-    ? `${place(draft.a)} gets both ends: what comes in through the connector leaves as before, everything else goes through it. It is restarted.`
-    : `Traffic leaving ${place(draft.a)} goes on through ${place(draft.b)}. ${place(draft.b)} gets the inbound first, then ${place(draft.a)} the outbound; both are restarted.`;
+  const awg = form.kind === "amneziawg";
+  const text = awg
+    ? fitsAwg
+      ? `The AmneziaWG clients of ${place(draft.a)} go into a tun of ${place(draft.b)}, whose routing (split routing included) then applies to them. ${place(draft.b)} gets the tun first and is restarted, then the AmneziaWG side gets the policy routing.`
+      : "An amneziawg connector goes from an AmneziaWG protocol (A) to sing-box or xray (B) on the same node: draw it between those."
+    : same
+      ? `${place(draft.a)} gets both ends: what comes in through the connector leaves as before, everything else goes through it. It is restarted.`
+      : `Traffic leaving ${place(draft.a)} goes on through ${place(draft.b)}. ${place(draft.b)} gets the inbound first, then ${place(draft.a)} the outbound; both are restarted.`;
 
   const install = () =>
     void submit(
@@ -100,6 +108,7 @@ export function ConnectorDialog({ draft, onClose }: { draft: ConnectorDraft; onC
       title={draft.name ? "Reinstall connector" : "Connect"}
       fullScreenWhenCompact
       confirmText="Install"
+      confirmDisabled={awg && !fitsAwg}
       onConfirm={install}
       onDismiss={onClose}
     >

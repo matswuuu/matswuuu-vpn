@@ -1026,6 +1026,9 @@ async fn install_connector(
     let b_node = s.node_record(&spec.b.node).await?;
     let b_protocol = protocol_of(&b_node, &spec.b.protocol)?;
     let same_node = a_node.id == b_node.id;
+    spec.kind
+        .check_ends(a_protocol.protocol, b_protocol.protocol, same_node)
+        .map_err(|e| ApiErr::bad_request(e.to_string()))?;
     let connector = settings
         .build(&Link::new(same_node, || b_node.link_host()))
         .map_err(|e| ApiErr::bad_request(e.to_string()))?;

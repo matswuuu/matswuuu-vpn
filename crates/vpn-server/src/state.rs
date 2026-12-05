@@ -493,6 +493,13 @@ impl State {
         self.connectors
             .iter()
             .filter_map(|c| match (here(&c.a), here(&c.b)) {
+                (false, true) if c.kind == api::ConnectorType::Amneziawg => Some(format!(
+                    "{}: {} still routes its clients into this protocol's tun: fail-closed they \
+                     have no internet, otherwise they leave the node directly; install the \
+                     connector again, or uninstall AmneziaWG to remove its routing",
+                    c.name,
+                    name(&c.a)?
+                )),
                 (false, true) => Some(format!(
                     "{}: {} still sends its traffic here, which now goes nowhere; reinstall it",
                     c.name,
@@ -729,6 +736,30 @@ mod tests {
             ["ab: exit (xray) keeps its inbound on port 1080; reinstall it to close it"]
         );
         assert!(state.connector_leftovers("a", "nope").is_empty());
+
+        // An amneziawg connector: removing B leaves AmneziaWG routing into a tun that is gone;
+        // removing AmneziaWG leaves the tun inbound (without a port).
+        state.nodes[1]
+            .protocols
+            .push(protocol("w", vpn_api::Protocol::AmneziaWg));
+        state.connectors.clear();
+        state.record_connector(InstalledConnector {
+            kind: api::ConnectorType::Amneziawg,
+            port: None,
+            ..connector("awg", ("b", "w"), ("b", "s"))
+        });
+        let left = state.connector_leftovers("b", "s");
+        assert_eq!(left.len(), 1);
+        assert!(
+            left[0].starts_with(
+                "awg: exit (amneziawg) still routes its clients into this protocol's tun"
+            ),
+            "{left:?}"
+        );
+        assert_eq!(
+            state.connector_leftovers("b", "w"),
+            ["awg: exit (sing-box) keeps its inbound; reinstall it to close it"]
+        );
     }
 
     #[test]

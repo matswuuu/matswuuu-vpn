@@ -1104,6 +1104,7 @@ button {
 .graph {
   --graph-teal: #00696f;
   --graph-amber: #855300;
+  --graph-violet: #6a4ca8;
   --graph-card: var(--md-surface-container-lowest);
   position: relative;
   flex: 1;
@@ -1123,6 +1124,7 @@ button {
   .graph {
     --graph-teal: #4dd9e1;
     --graph-amber: #ffb95c;
+    --graph-violet: #cfbcff;
     --graph-card: var(--md-surface-container-high);
   }
 }
@@ -1163,6 +1165,9 @@ button {
 }
 .kind-interface {
   --edge: var(--graph-amber);
+}
+.kind-amneziawg {
+  --edge: var(--graph-violet);
 }
 /* Split routing, from a sing-box entry to its exits: dashed, solid to the default exit. */
 .kind-routing {

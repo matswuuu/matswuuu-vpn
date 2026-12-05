@@ -7,6 +7,7 @@
 //! socks5 + socks5 connector between xray servers A and B adds a socks5 outbound to A (pointing
 //! at B) and a socks5 inbound to B.
 
+mod amneziawg;
 mod interface;
 mod socks5;
 mod vless;
@@ -19,6 +20,9 @@ use serde_json::Value;
 use super::is_name;
 use crate::error::{config_err, BackendError};
 
+#[cfg(test)]
+pub(crate) use amneziawg::{sample_route as sample_awg_route, sample_tun as sample_awg_tun};
+pub use amneziawg::{AwgPolicyRoute, AwgTun, MAX_RULE_PRIORITY};
 pub use interface::LinuxInterface;
 pub use socks5::{Socks5, Socks5Auth};
 #[cfg(test)]

@@ -14,7 +14,8 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 
-use crate::backend::connector::LinuxInterface;
+use crate::backend::awg_route;
+use crate::backend::connector::{AwgPolicyRoute, LinuxInterface};
 use crate::backend::service::{self, Package};
 use crate::backend::{
     check_running, keys, validate_user, Bound, Connector, ConnectorSide, Protocol, VpnBackend,
@@ -44,8 +45,12 @@ const PACKAGE: Package = Package {
     name: NAME,
     check: "command -v awg >/dev/null && command -v awg-quick >/dev/null",
     install_script: include_str!("../../../resources/amneziawg/install.sh"),
-    // Stops the interface and deletes its config; AmneziaWG goes once no interface is left.
-    uninstall_script: include_str!("../../../resources/amneziawg/uninstall.sh"),
+    // Stops the interface and deletes its config and its amneziawg connectors (routing, route
+    // scripts, drop-ins); AmneziaWG goes once no interface is left.
+    uninstall_script: concat!(
+        include_str!("../../../resources/awg-route/uninstall.sh"),
+        include_str!("../../../resources/amneziawg/uninstall.sh")
+    ),
 };
 /// Applies peer changes without dropping other peers' sessions: `awg syncconf` when the
 /// interface is up, otherwise (re)start it. `$1` interface, `$2` config file, `$3` service.
@@ -360,19 +365,40 @@ impl<R: CommandRunner + 'static> VpnBackend for AmneziaWgBackend<R> {
         PACKAGE.uninstall(&self.runner, &args).await
     }
 
-    /// AmneziaWG has no inbounds or outbounds to add. To send xray or sing-box traffic
-    /// through an AmneziaWG tunnel, apply an interface connector with outbound `awg0` to
-    /// that instance instead.
+    /// AmneziaWG only plays A of an amneziawg connector: its clients' packets go on into the
+    /// tun of a sing-box or xray instance on this server, by policy routing (see `awg_route`).
+    /// The connector's inbound (the tun) goes to that instance first. AmneziaWG has no
+    /// inbounds or outbounds otherwise: to send xray or sing-box traffic through an AmneziaWG
+    /// tunnel, apply an interface connector with outbound `awg0` to that instance instead.
     async fn apply_connector(
         &self,
         connector: &Connector,
-        _side: ConnectorSide,
+        side: ConnectorSide,
     ) -> Result<(), BackendError> {
-        Err(BackendError::Unsupported(format!(
-            "amneziawg can't take a {} / {} connector; apply interface connectors to the xray or sing-box instance",
-            connector.inbound.kind(),
-            connector.outbound.kind()
-        )))
+        let route = connector.outbound.as_any().downcast_ref::<AwgPolicyRoute>();
+        let route = match (side, route) {
+            (ConnectorSide::Outbound, Some(route)) => route,
+            (ConnectorSide::Outbound, None) => {
+                return Err(BackendError::Unsupported(format!(
+                    "amneziawg can only send its clients on through an amneziawg connector (into \
+                     a sing-box or xray tun on this server), not a {} one; apply interface \
+                     connectors to the xray or sing-box instance",
+                    connector.outbound.kind()
+                )))
+            }
+            _ => {
+                return Err(BackendError::Unsupported(format!(
+                    "amneziawg can't be the receiving end (B) of a {} connector; it can only be \
+                     A of an amneziawg connector",
+                    connector.inbound.kind()
+                )))
+            }
+        };
+        connector.validate()?;
+        let interface = self.interface()?;
+        PACKAGE.ensure_installed(&self.runner).await?;
+        let _guard = self.lock.lock().await;
+        awg_route::apply_route(&self.runner, &connector.id, &interface, route).await
     }
 }
 
@@ -676,6 +702,126 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, BackendError::Unsupported(_)));
+    }
+
+    fn awg_connector() -> Connector {
+        use crate::backend::connector::{sample_awg_route, sample_awg_tun};
+        Connector::new("ru", sample_awg_tun(), sample_awg_route())
+    }
+
+    /// The AmneziaWG side is commands only: the install check, the list of other connectors,
+    /// then the script that writes the route script and drop-in and brings the routing up.
+    #[tokio::test]
+    async fn amneziawg_connector_installs_policy_routing() {
+        use crate::backend::connector::sample_awg_route;
+        let runner = FakeRunner::new(vec![]);
+        let handle = runner.clone();
+        let b = backend(runner, Path::new("/etc/amnezia/amneziawg/awg1.conf"));
+        b.apply_connector(&awg_connector(), ConnectorSide::Outbound)
+            .await
+            .unwrap();
+        let calls = handle.calls();
+        assert_eq!(programs(&handle), ["sh", "sh", "bash"]);
+        assert_eq!(calls[0].1[1], PACKAGE.check);
+        let apply = &calls[2].1;
+        assert_eq!(apply[3], "ru");
+        assert_eq!(apply[4], "/usr/local/lib/matswuuu-vpn/awg-route-ru.sh");
+        assert_eq!(
+            apply[5],
+            awg_route::route_script("ru", "awg1", &sample_awg_route())
+        );
+        assert!(apply[5].contains("\nIFACE=awg1\n"));
+        assert_eq!(
+            apply[6],
+            "/etc/systemd/system/awg-quick@awg1.service.d/matswuuu-vpn-awg-route-ru.conf"
+        );
+        assert_eq!(
+            apply[7],
+            awg_route::a_dropin("awg1", "ru", &sample_awg_route())
+        );
+        // No file is written here, and the interface isn't restarted.
+        assert!(!calls.iter().any(|(p, _)| p == "systemctl"));
+
+        // Applying it again runs the same: the script on the server replaces, never adds.
+        b.apply_connector(&awg_connector(), ConnectorSide::Outbound)
+            .await
+            .unwrap();
+        let again = handle.calls();
+        assert_eq!(again[3..], calls[..]);
+    }
+
+    #[tokio::test]
+    async fn amneziawg_connector_rejections() {
+        let runner = FakeRunner::new(vec![]);
+        let handle = runner.clone();
+        let b = backend(runner, Path::new("/etc/amnezia/amneziawg/awg0.conf"));
+
+        // AmneziaWG is never B, and only takes the amneziawg connector.
+        for side in [ConnectorSide::Inbound, ConnectorSide::Both] {
+            let err = b.apply_connector(&awg_connector(), side).await.unwrap_err();
+            assert!(err.to_string().contains("receiving end"), "{err}");
+        }
+        let iface = Connector::new(
+            "i",
+            LinuxInterface::new("tun0"),
+            LinuxInterface::new("awg0"),
+        );
+        let err = b
+            .apply_connector(&iface, ConnectorSide::Outbound)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
+
+        // Bad settings: a tun name over 15 characters, a bad address, a reserved table.
+        let mut long = awg_connector();
+        long.outbound = Box::new(crate::backend::AwgPolicyRoute {
+            tun: "awg-much-too-long".into(),
+            ..crate::backend::connector::sample_awg_route()
+        });
+        let mut cidr = awg_connector();
+        cidr.inbound = Box::new(crate::backend::AwgTun {
+            address: "172.19.0.1/33".into(),
+            ..crate::backend::connector::sample_awg_tun()
+        });
+        let mut table = awg_connector();
+        table.outbound = Box::new(crate::backend::AwgPolicyRoute {
+            table: 254,
+            ..crate::backend::connector::sample_awg_route()
+        });
+        for bad in [long, cidr, table] {
+            let err = b
+                .apply_connector(&bad, ConnectorSide::Outbound)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, BackendError::Config(_)), "{err}");
+        }
+        assert!(handle.calls().is_empty());
+
+        // A config not named after an interface.
+        let b = backend(FakeRunner::new(vec![]), Path::new("/etc/awg.txt"));
+        assert!(b
+            .apply_connector(&awg_connector(), ConnectorSide::Outbound)
+            .await
+            .is_err());
+
+        // Not installed.
+        let b = backend(
+            FakeRunner::new(vec![CommandOutput::fail(1, "")]),
+            Path::new("/etc/amnezia/amneziawg/awg0.conf"),
+        );
+        let err = b
+            .apply_connector(&awg_connector(), ConnectorSide::Outbound)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackendError::NotInstalled { .. }), "{err}");
+    }
+
+    /// Uninstalling the interface removes the connectors starting at it.
+    #[test]
+    fn uninstall_script_removes_its_connectors() {
+        let script = PACKAGE.uninstall_script;
+        assert!(script.contains("awg_route_remove_connectors() {"));
+        assert!(script.contains("\nawg_route_remove_connectors \"$service\"\n"));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::backend::awg_route;
 use crate::backend::inbound::{self, pick_short_id, resolve_flow};
 use crate::backend::service::{self, ConfigCheck, Package};
 use crate::backend::{
@@ -37,8 +38,12 @@ const PACKAGE: Package = Package {
     check: "command -v sing-box",
     // Installs curl if a fresh server lacks it, then runs the official sing-box installer.
     install_script: include_str!("../../../resources/sing-box/install.sh"),
-    // Stops sing-box and deletes its config; the package goes once no `sing-box@` unit is used.
-    uninstall_script: include_str!("../../../resources/sing-box/uninstall.sh"),
+    // Stops sing-box and deletes its config and its amneziawg connector drop-ins; the package
+    // goes once no `sing-box@` unit is used.
+    uninstall_script: concat!(
+        include_str!("../../../resources/awg-route/uninstall.sh"),
+        include_str!("../../../resources/sing-box/uninstall.sh")
+    ),
 };
 
 pub struct SingBoxBackend<R: CommandRunner> {
@@ -443,7 +448,9 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
     }
 
     /// Add the connector's inbound/outbound (see `connector::apply`). Like users, these are not
-    /// carried over by `install`; apply connectors again after reinstalling.
+    /// carried over by `install`; apply connectors again after reinstalling. The tun of an
+    /// amneziawg connector also gets a drop-in on the `sing-box` unit that routes the
+    /// AmneziaWG clients into it again on every start (see `awg_route`).
     async fn apply_connector(
         &self,
         connector: &Connector,
@@ -454,6 +461,7 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
         let _guard = self.lock.lock().await;
         let mut root = self.read_config().await?;
         connector::apply(&mut root, connector, side)?;
+        awg_route::install_b_hook(&self.runner, NAME, connector, side).await?;
         self.apply_config(&root).await
     }
 }
@@ -550,6 +558,13 @@ mod tests {
     fn uninstall_script_is_valid_bash() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/sing-box/uninstall.sh");
         crate::test_support::assert_command_ok("bash", &["-n"], &path);
+    }
+
+    #[test]
+    fn uninstall_script_removes_amneziawg_hooks() {
+        let script = PACKAGE.uninstall_script;
+        assert!(script.contains("awg_route_remove_hooks() {"));
+        assert!(script.contains("\nawg_route_remove_hooks sing-box\n"));
     }
 
     #[tokio::test]
@@ -889,6 +904,89 @@ mod tests {
             .calls()
             .iter()
             .any(|(p, a)| p == "systemctl" && a == &["restart", "sing-box"]));
+    }
+
+    fn awg_connector() -> Connector {
+        use crate::backend::connector::{sample_awg_route, sample_awg_tun};
+        Connector::new("ru", sample_awg_tun(), sample_awg_route())
+    }
+
+    fn has_tun(path: &Path) -> bool {
+        read_json(path)["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["tag"] == "connector-ru-in" && i["type"] == "tun")
+    }
+
+    /// The hook on the unit is in place before the restart that creates the tun.
+    #[tokio::test]
+    async fn amneziawg_connector_hooks_the_unit_before_restarting() {
+        let runner = FakeRunner::new(vec![]);
+        let handle = runner.clone();
+        let (_d, path) = temp_config(&installed_config());
+        backend(runner, &path)
+            .apply_connector(&awg_connector(), ConnectorSide::Inbound)
+            .await
+            .unwrap();
+        assert!(has_tun(&path));
+        let calls = handle.calls();
+        let programs: Vec<&str> = calls.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(programs, ["sh", "bash", "sing-box", "systemctl", "sh"]);
+        assert_eq!(
+            calls[1].1[3],
+            "/etc/systemd/system/sing-box.service.d/matswuuu-vpn-awg-route-ru.conf"
+        );
+        assert_eq!(calls[1].1[4], awg_route::b_dropin("sing-box", "ru"));
+        assert_eq!(calls[3].1, ["restart", "sing-box"]);
+
+        // A connector of another type leaves the unit alone.
+        let runner = FakeRunner::new(vec![]);
+        let handle = runner.clone();
+        let socks = Connector::new(
+            "s",
+            Socks5::new("127.0.0.1", 1081),
+            Socks5::new("127.0.0.1", 1081),
+        );
+        backend(runner, &path)
+            .apply_connector(&socks, ConnectorSide::Inbound)
+            .await
+            .unwrap();
+        assert!(!handle.calls().iter().any(|(p, _)| p == "bash"));
+    }
+
+    /// `install` drops connector inbounds, the tun included; `install-split` without settings
+    /// (`apply_routing`) keeps it.
+    #[tokio::test]
+    async fn amneziawg_tun_survives_routing_but_not_install() {
+        let (_d, path) = routed_entry().await;
+        let b = backend(FakeRunner::new(vec![]), &path);
+        b.apply_connector(&awg_connector(), ConnectorSide::Inbound)
+            .await
+            .unwrap();
+        b.apply_routing(&split_plan()).await.unwrap();
+        assert!(has_tun(&path));
+        let mut plan = split_plan();
+        plan.default = DefaultExit::Exit("exit-nl2".into());
+        b.apply_routing(&plan).await.unwrap();
+        assert!(has_tun(&path));
+        assert_eq!(read_json(&path)["route"]["final"], "exit-nl2");
+
+        b.install(&split_settings()).await.unwrap();
+        assert!(!has_tun(&path));
+    }
+
+    /// The tun inbound on a split-routed entry passes `sing-box check`: `cargo test -p
+    /// vpn-core -- --ignored` with `sing-box` in PATH.
+    #[tokio::test]
+    #[ignore = "needs a sing-box binary in PATH"]
+    async fn amneziawg_tun_passes_sing_box_check() {
+        let (_d, path) = routed_entry().await;
+        backend(FakeRunner::new(vec![]), &path)
+            .apply_connector(&awg_connector(), ConnectorSide::Inbound)
+            .await
+            .unwrap();
+        sing_box_check(&path);
     }
 
     fn example_configs() -> Vec<(PathBuf, SingBoxServerSettings)> {

@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::backend::awg_route;
 use crate::backend::inbound::{self, pick_short_id, resolve_flow};
 use crate::backend::service::{self, ConfigCheck, Package};
 use crate::backend::{
@@ -41,8 +42,12 @@ const PACKAGE: Package = Package {
     check: "command -v xray",
     // Installs curl if a fresh server lacks it, then runs the official XTLS installer.
     install_script: include_str!("../../../resources/xray/install.sh"),
-    // Stops this instance and deletes its config; xray goes once no other unit uses it.
-    uninstall_script: include_str!("../../../resources/xray/uninstall.sh"),
+    // Stops this instance and deletes its config and its amneziawg connector drop-ins; xray
+    // goes once no other unit uses it.
+    uninstall_script: concat!(
+        include_str!("../../../resources/awg-route/uninstall.sh"),
+        include_str!("../../../resources/xray/uninstall.sh")
+    ),
 };
 
 /// Config file of xray instance `name`: what the installer's `xray@<name>` service runs.
@@ -362,7 +367,9 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
     }
 
     /// Add the connector's inbound/outbound (see `connector::apply`). Like users, these are not
-    /// carried over by `install`; apply connectors again after reinstalling.
+    /// carried over by `install`; apply connectors again after reinstalling. The tun of an
+    /// amneziawg connector also gets a drop-in on this instance's unit that routes the
+    /// AmneziaWG clients into it again on every start (see `awg_route`).
     async fn apply_connector(
         &self,
         connector: &Connector,
@@ -373,6 +380,7 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
         let _guard = self.lock.lock().await;
         let mut root = self.read_config().await?;
         connector::apply(&mut root, connector, side)?;
+        awg_route::install_b_hook(&self.runner, &self.service, connector, side).await?;
         self.apply_config(&root).await
     }
 }
@@ -598,6 +606,13 @@ mod tests {
     fn uninstall_script_is_valid_bash() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/xray/uninstall.sh");
         assert_command_ok("bash", &["-n"], &path);
+    }
+
+    #[test]
+    fn uninstall_script_removes_amneziawg_hooks() {
+        let script = PACKAGE.uninstall_script;
+        assert!(script.contains("awg_route_remove_hooks() {"));
+        assert!(script.contains("\nawg_route_remove_hooks \"$service\"\n"));
     }
 
     #[tokio::test]
@@ -1018,6 +1033,33 @@ mod tests {
             .calls()
             .iter()
             .any(|(p, a)| p == "systemctl" && a == &["restart", "xray"]));
+    }
+
+    /// An instance hooks its own unit (`xray@relay`), before the restart.
+    #[tokio::test]
+    async fn amneziawg_connector_hooks_the_instance_unit() {
+        use crate::backend::connector::{sample_awg_route, sample_awg_tun};
+        let runner = FakeRunner::new(vec![]);
+        let handle = runner.clone();
+        let (_d, path) = temp_config(&installed_config());
+        let b = XrayBackend::with_instance(runner, "relay", Some(path.clone()), "h").unwrap();
+        let connector = Connector::new("ru", sample_awg_tun(), sample_awg_route());
+        b.apply_connector(&connector, ConnectorSide::Inbound)
+            .await
+            .unwrap();
+        let calls = handle.calls();
+        let hook = calls.iter().position(|(p, _)| p == "bash").unwrap();
+        let restart = calls
+            .iter()
+            .position(|(p, a)| p == "systemctl" && a == &["restart", "xray@relay"])
+            .unwrap();
+        assert!(hook < restart);
+        assert_eq!(
+            calls[hook].1[3],
+            "/etc/systemd/system/xray@relay.service.d/matswuuu-vpn-awg-route-ru.conf"
+        );
+        assert_eq!(calls[hook].1[4], awg_route::b_dropin("xray@relay", "ru"));
+        assert_eq!(read_json(&path)["inbounds"][2]["protocol"], "tun");
     }
 
     #[tokio::test]

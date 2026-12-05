@@ -326,9 +326,29 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # Covers the files this run built and, when a platform failed or was cancelled, that
+      # platform's files an earlier run of the same tag left on the release.
       - name: Checksums
         working-directory: dist
-        run: sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p ../earlier
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release view "$TAG" --json assets -q '.assets[].name' | while read -r name; do
+              [[ "$name" == SHA256SUMS.txt || -e "$name" ]] && continue
+              gh release download "$TAG" -D ../earlier -p "$name"
+            done
+          fi
+          shopt -s nullglob
+          earlier=(../earlier/*)
+          {
+            sha256sum -- *
+            for f in "${earlier[@]}"; do sha256sum -- "$f" | sed 's|\.\./earlier/||'; done
+          } | sort -k2 > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}

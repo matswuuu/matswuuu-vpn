@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Removes one xray instance: stops and disables its unit and deletes its config. When no other
+# Removes one xray instance: stops and disables its unit, deletes its config and the unit's
+# drop-ins for amneziawg connectors. When no other
 # xray unit on the machine is running or enabled, also removes xray itself, as the official
 # installer's `remove --purge` does: the binary, the units, /usr/local/etc/xray, the geo data
 # and the logs. Prints what it did, one line per step.
@@ -25,6 +26,8 @@ systemctl reset-failed -- "$service" >/dev/null 2>&1 || true
 echo "stopped and disabled $service"
 rm -f -- "$config" "${config%.json}.tmp.json"
 echo "deleted $config"
+# Hooks of amneziawg connectors into this unit's tun (see awg-route/uninstall.sh).
+awg_route_remove_hooks "$service"
 
 others=$(units_in_use 'xray*.service' "$service" | paste -sd ' ' -)
 if [ -n "$others" ]; then

@@ -209,12 +209,13 @@ matswuuu-vpn connector install --type socks5 --settings configs/connectors/socks
 
 | Flag                          | Default |                                                            |
 |-------------------------------|---------|------------------------------------------------------------|
-| `--type socks5\|interface\|vless\|vless-kcp` | | connector kind; decides the settings file format |
+| `--type socks5\|interface\|vless\|vless-kcp\|amneziawg` | | connector kind; decides the settings file format |
 | `--settings FILE`             |         | connector settings (see below)                             |
 | `--server-a SERVER`           |         | sends traffic on: `local` or an SSH destination           |
 | `--server-b SERVER`           |         | receives it: `local` or an SSH destination; may equal A   |
-| `--protocol-a xray\|sing-box` | `xray`  | protocol instance on A                                     |
+| `--protocol-a xray\|sing-box\|amneziawg` | `xray` | protocol instance on A; `amneziawg` only with `--type amneziawg`, which needs it |
 | `--protocol-b xray\|sing-box` | `xray`  | protocol instance on B                                     |
+| `--interface-a NAME`          | `awg0`  | AmneziaWG interface on A, with `--protocol-a amneziawg`    |
 | `--instance-a NAME`           |         | named xray instance on A (see `xray --instance`)          |
 | `--instance-b NAME`           |         | named xray instance on B                                   |
 | `--remote-sudo`               |         | `sudo -n` on both servers                                  |
@@ -262,6 +263,7 @@ Examples in `configs/connectors/` (the file name starts with the type):
 | `socks5-relay.json`    | sing-box → a local xray relay instance over `127.0.0.1:10802`        |
 | `vless-chain.json`     | A → B over VLESS + REALITY + XHTTP on port 8443, all secrets generated |
 | `vless-kcp-chain.json` | A → B over VLESS + mKCP on UDP port 8444, all secrets generated       |
+| `amneziawg-singbox.json` | AmneziaWG clients into tun `awg-sb` of sing-box (or xray) on the same server, fail-closed |
 
 **`vless` settings**: a VLESS + REALITY + XHTTP inbound on B and the matching
 outbound on A (xray only; sing-box has no XHTTP).
@@ -298,6 +300,55 @@ have no recognizable header.
 Placeholders are generated once per `connector install`, so both ends match.
 Installing again issues new secrets to both. B's inbound has one client,
 `connector-<id>-in`. Open the port in B's firewall (UDP for `vless-kcp`).
+
+**`amneziawg` settings**: the clients of an AmneziaWG interface (A,
+`--protocol-a amneziawg --interface-a awg0`) enter sing-box or xray (B) on the
+**same server**, so that instance's routing applies to them, split routing
+included: Russian sites go out directly, the rest to the exits.
+
+```sh
+matswuuu-vpn connector install --type amneziawg --settings configs/connectors/amneziawg-singbox.json \
+  --server-a ru-1 --protocol-a amneziawg --interface-a awg0 \
+  --server-b ru-1 --protocol-b sing-box
+```
+
+| Field         | Default          |                                                              |
+|---------------|------------------|--------------------------------------------------------------|
+| `id`          | required         | as for the other types                                       |
+| `tun`         | `awg-<id>`, cut to 15 characters | the tun interface B creates (at most 15 characters) |
+| `address`     | `172.19.0.1/30`  | the tun's IPv4 address (sing-box needs one; xray gets it as its `gateway`) |
+| `mtu`         | `1420`           | the tun's MTU                                                |
+| `table`       | `100`            | routing table of the AmneziaWG clients' packets              |
+| `priority`    | `100`            | priority of the `ip rule` that sends them there (1-32765)    |
+| `fail_closed` | `true`           | a blackhole default route in `table`: while B is down, the clients get no internet instead of leaving this server directly |
+
+B gets a `tun` inbound, `connector-<id>-in` (sing-box: `auto_route: false`,
+`stack: gvisor`; xray: no system routes). It never routes anything itself, and
+gets no loop rule: its traffic meets the config's own rules, split routing's
+`exit-*` rules and `route.final` like any inbound's. A, the AmneziaWG side,
+gets policy routing instead of config: `ip rule add iif awg0 lookup 100
+priority 100`, a default route into the tun in table 100 (plus the blackhole
+when fail-closed), and loose reverse path filtering on the tun (replies come in
+there from internet addresses). AmneziaWG's own NAT and FORWARD rules stay:
+packets from `awg0` leave into the tun masqueraded to the tun's address, and
+the replies come back through `awg0`. Only IPv4 is redirected.
+
+sing-box creates the tun again on every restart (each `install`, connector and
+`install-split`), and the kernel drops the route into it each time. So the
+routing lives in one idempotent script,
+`/usr/local/lib/matswuuu-vpn/awg-route-<id>.sh up|down`, run by systemd
+drop-ins named `matswuuu-vpn-awg-route-<id>.conf`: one on B's unit
+(`sing-box.service.d/`, `xray.service.d/` or `xray@NAME.service.d/`) routes
+into the tun after each start (waiting up to 10 s for it), one on
+`awg-quick@awg0` sets the rule (and blackhole) up whenever the interface comes
+up, at boot too. With `fail_closed`, AmneziaWG doesn't start if that fails.
+Applying the same `id` again replaces everything; another connector needs its
+own `table`, `priority` and `tun`, which is checked. `amneziawg uninstall`
+removes the connectors starting at its interface (routing, script and both
+drop-ins); `sing-box uninstall` and `xray uninstall` remove their drop-in and
+say so, while the routing stays with AmneziaWG (fail-closed clients stay
+offline rather than leak). A and B must be the same server, and AmneziaWG is
+never B, nor an end of another type.
 
 ### Example: split tunneling through a relay chain
 
@@ -500,7 +551,11 @@ On reinstall, users of an inbound are kept when its tag and `type` stay the
 same (for shadowsocks, also the `method`, since user keys are sized for it).
 
 As a connector end, sing-box gets a `socks` inbound / outbound or, for
-`interface`, a `tun` inbound and a `direct` outbound with `bind_interface`.
+`interface`, a `tun` inbound and a `direct` outbound with `bind_interface`. As B
+of an [`amneziawg` connector](#connector-install) it gets a `tun` inbound with
+`auto_route: false` and a drop-in on the `sing-box` unit; that tun's traffic
+follows the config's rules, split routing included, and `install-split` keeps it
+(`sing-box install` drops it, like every connector).
 The outbound side makes the connector the first outbound, which is only the
 default route when `route.final` is unset, so it refuses configs that set it.
 The one exception is a `route.final` that [split routing through several
@@ -810,9 +865,74 @@ previous file is restored and applied again.
 | `--allowed-ips CIDRS`| `0.0.0.0/0,::/0` (full tunnel)   |
 | `--dns IPS`          | the settings' `dns`              |
 
-AmneziaWG can't be a connector end. To send xray or sing-box traffic through an
-AmneziaWG tunnel, apply an `interface` connector with outbound `awg0` to that
-instance.
+AmneziaWG can be one connector end: A of an [`amneziawg`
+connector](#connector-install), which sends its clients into a sing-box or xray
+tun on the same server, so that instance's routing (split routing included)
+applies to them. `uninstall` removes those connectors' policy routing, route
+scripts and drop-ins. The other direction, xray or sing-box traffic through an
+AmneziaWG tunnel, is an `interface` connector with outbound `awg0` applied to
+that instance.
+
+### Example: AmneziaWG clients through split routing, xray relays and two exits
+
+AmneziaWG clients connect to the Russian server A. Their packets enter
+sing-box on A, which sends Russian sites out directly and the rest, by country,
+to one of two xray relay instances on A, each forwarding over VLESS to its own
+exit (NL on B, DE on C):
+
+```
+client ─awg─▶ A: awg0 ─tun─▶ A: sing-box ─┬─▶ direct (Russian sites)
+                                          ├─socks─▶ A: xray@nl ─vless─▶ B (NL): xray ─▶ internet
+                                          └─socks─▶ A: xray@de ─vless─▶ C (DE): xray ─▶ internet
+```
+
+```sh
+A=root@203.0.113.10 B=root@203.0.113.20 C=root@203.0.113.30
+# exits: no public inbound of their own, only the connectors'
+matswuuu-vpn --ssh $B xray install --settings configs/xray/relay.json
+matswuuu-vpn --ssh $C xray install --settings configs/xray/relay.json
+# A: AmneziaWG, two relay instances, sing-box
+matswuuu-vpn --ssh $A amneziawg install --settings configs/amneziawg/basic.json
+# (relay.json's local-test inbound is on 127.0.0.1:10810; the second relay needs another port)
+sed 's/10810/10820/' configs/xray/relay.json > relay-de.json
+matswuuu-vpn --ssh $A xray --instance nl install --settings configs/xray/relay.json
+matswuuu-vpn --ssh $A xray --instance de install --settings relay-de.json
+matswuuu-vpn --ssh $A sing-box install --settings configs/sing-box/split-ru-multi.json
+# relays -> exits (VLESS + REALITY + XHTTP, TCP 8443 on B and C; use vless-kcp where TCP stalls)
+matswuuu-vpn connector install --type vless --settings configs/connectors/vless-chain.json \
+  --server-a $A --instance-a nl --server-b $B
+matswuuu-vpn connector install --type vless --settings configs/connectors/vless-chain.json \
+  --server-a $A --instance-a de --server-b $C
+# sing-box -> relays (socks5 on loopback; one settings file per relay, its own id and port)
+echo '{ "id": "to-nl", "port": 10811 }' > to-nl.json
+echo '{ "id": "to-de", "port": 10812 }' > to-de.json
+matswuuu-vpn connector install --type socks5 --settings to-nl.json \
+  --server-a $A --protocol-a sing-box --server-b $A --instance-b nl
+matswuuu-vpn connector install --type socks5 --settings to-de.json \
+  --server-a $A --protocol-a sing-box --server-b $A --instance-b de
+# AmneziaWG clients -> sing-box
+matswuuu-vpn connector install --type amneziawg --settings configs/connectors/amneziawg-singbox.json \
+  --server-a $A --protocol-a amneziawg --interface-a awg0 --server-b $A --protocol-b sing-box
+# routing last: the connectors as exits
+matswuuu-vpn --ssh $A sing-box install-split \
+  --exit nl=connector:to-nl,country=NL --exit de=connector:to-de,country=DE --default nl
+matswuuu-vpn --ssh $A amneziawg add-user alice --output qr
+```
+
+The relays' `vless-chain.json` connectors share the id `a-to-b` and so the tag
+`connector-a-to-b-out`, which is fine: each lives in its own instance. The
+socks5 connectors into sing-box need distinct ids, since both go into the same
+config.
+
+**Reinstall order.** Reinstalling sing-box (`sing-box install`, or
+`install-split --settings`) drops every connector on it: the socks5 outbounds
+to the relays and the AmneziaWG tun. Until the tun is back, fail-closed
+AmneziaWG clients have no internet. Apply the connectors again (socks5 ones,
+then the `amneziawg` one), then the routing last (`install-split` without
+`--settings`), since its exits name the connectors. Reinstalling a relay
+instance drops its two connectors (the socks5 inbound and the VLESS outbound):
+apply both again. Reinstalling AmneziaWG keeps the routing: its drop-in sets it
+up again when the interface restarts.
 
 Examples in `configs/amneziawg/`:
 
@@ -937,7 +1057,11 @@ which also holds the request and response types. Some behaviour to know about:
   and the settings of `configs/connectors`. B's side is applied first. When
   the nodes differ, A reaches B at B's public address, or its host if B has
   none. Installing a protocol again drops its connectors, as on the command
-  line.
+  line. `"type": "amneziawg"` goes from an AmneziaWG protocol (`a`) to a
+  sing-box or xray protocol (`b`) of the same node; other ends, or AmneziaWG in
+  another type, are refused with `400` before any node is touched. Its
+  `InstalledConnector` has `"port": null`. Uninstalling B lists it in
+  `leftovers` (AmneziaWG still routes its clients into the gone tun).
 - `PUT /nodes/{id}/protocols/{pid}/routing` sets the split routing of a
   sing-box entry through exits on other nodes, which the server keeps and
   applies again when they change (see [Split tunneling through several
@@ -1296,6 +1420,9 @@ named and colored by its type, with dashes flowing the way the traffic goes.
   also work from the keyboard). The dialog starts from an example of the chosen type, with
   an `id` made from the node names, and installs it like a connector drawn on the *Network* page.
   Connecting a protocol's output to its own input installs a connector within it.
+  Drawing from an AmneziaWG protocol's output picks the `amneziawg` type, which installs
+  only into a sing-box or xray protocol on the same node; the node menu's connector panel
+  then offers just those as A and B.
 - **Click an arrow** (or its label) to see it, *Reinstall* it (same type, id and port,
   fresh secrets) or *Forget* it, which takes it off the map but doesn't change the nodes.
 - **Split routing** shows as dashed arrows from a sing-box entry to each exit, labelled
@@ -1501,7 +1628,7 @@ gets without root (xray starts, then sing-box can't open the TUN and that is rep
 `cargo test -p vpn-server` tests the API end to end with faked nodes, split routing included.
 `cargo test -p vpn-core -- --ignored`, with `sing-box` in `PATH`, also runs `sing-box check`
 on the split routing generated for `split-ru-multi.json` (exits of every kind, with and
-without resolving).
+without resolving), and on that entry with an `amneziawg` connector's tun.
 `cargo test -p vpn-core --features russh -- --ignored`, with OpenSSH's `sshd`
 and `ssh-keygen` in `PATH`, also starts a throwaway `sshd` as the current user.
 It then tests the in-process SSH client against it: host-key checks, command

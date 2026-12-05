@@ -7,7 +7,7 @@
 use serde_json::{json, Value};
 
 use crate::backend::connector::{
-    default_outbound_tag, Bound, Connector, ConnectorSide, LinuxInterface, Socks5,
+    default_outbound_tag, AwgTun, Bound, Connector, ConnectorSide, LinuxInterface, Socks5,
 };
 use crate::backend::json::{array_mut, has_str, object_mut};
 use crate::error::{config_err, BackendError};
@@ -38,7 +38,39 @@ fn inbound(bound: &dyn Bound, tag: &str) -> Result<Value, BackendError> {
         }
         return Ok(inbound);
     }
+    if let Some(tun) = bound.as_any().downcast_ref::<AwgTun>() {
+        // Only the AmneziaWG side's policy routing sends packets in: `auto_route` would take
+        // the whole server's traffic (SSH included). The gVisor stack takes packets for any
+        // destination, as forwarded ones are.
+        return Ok(json!({
+            "type": "tun",
+            "tag": tag,
+            "interface_name": tun.name,
+            "address": [tun.address],
+            "mtu": tun.mtu,
+            "auto_route": false,
+            "stack": "gvisor",
+        }));
+    }
     Err(unsupported(bound, "inbound"))
+}
+
+/// Refuse an amneziawg tun whose interface another tun inbound of the config already creates.
+fn check_tun_name(inbounds: &[Value], bound: &dyn Bound) -> Result<(), BackendError> {
+    let Some(tun) = bound.as_any().downcast_ref::<AwgTun>() else {
+        return Ok(());
+    };
+    match inbounds
+        .iter()
+        .find(|i| has_str(i, "type", "tun") && has_str(i, "interface_name", &tun.name))
+    {
+        Some(other) => Err(config_err(format!(
+            "inbound {} already creates tun {:?}; give the connector another \"tun\"",
+            other.get("tag").unwrap_or(&Value::Null),
+            tun.name
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn outbound(bound: &dyn Bound, tag: &str) -> Result<Value, BackendError> {
@@ -71,7 +103,9 @@ fn is_loop_rule(rule: &Value, in_tag: &str) -> bool {
 
 /// Edit `config` so this instance plays `side` of `connector`.
 ///
-/// - Inbound: adds the inbound; its traffic follows the config's routing like any other.
+/// - Inbound: adds the inbound; its traffic follows the config's routing like any other. An
+///   amneziawg tun is only taken as an inbound (its other end is AmneziaWG, never sing-box),
+///   so it never gets the loop rule below and its traffic meets split routing's rules.
 /// - Outbound: adds the outbound as the first one, which makes it sing-box's default route
 ///   (so `route.final` must not be set), so traffic not matched by a rule goes through it.
 ///   On a split-routed entry (`route.final` is an `exit-*` tag, see `routing`) the outbound is
@@ -102,7 +136,9 @@ pub(crate) fn apply(
 
     if side.has_inbound() {
         let inbound = inbound(connector.inbound.as_ref(), &in_tag)?;
-        array_mut(root, "inbounds")?.push(inbound);
+        let inbounds = array_mut(root, "inbounds")?;
+        check_tun_name(inbounds, connector.inbound.as_ref())?;
+        inbounds.push(inbound);
     }
     if side.has_outbound() {
         // A route.final set by split routing (an `exit-*` tag) stays the default: the
@@ -280,5 +316,111 @@ mod tests {
         apply(&mut config, &connector, ConnectorSide::Outbound).unwrap();
         assert_eq!(config["outbounds"][0]["server"], "::1");
         assert_eq!(config["outbounds"][0]["network"], "tcp");
+    }
+
+    fn awg_connector() -> Connector {
+        use crate::backend::connector::{sample_awg_route, sample_awg_tun};
+        Connector::new("ru", sample_awg_tun(), sample_awg_route())
+    }
+
+    #[test]
+    fn amneziawg_tun_inbound_follows_the_routing() {
+        let mut config = base();
+        config["route"] = json!({ "rules": [{ "ip_is_private": true, "outbound": "direct" }] });
+        let before = config.clone();
+        apply(&mut config, &awg_connector(), ConnectorSide::Inbound).unwrap();
+        assert_eq!(
+            config["inbounds"][1],
+            json!({
+                "type": "tun",
+                "tag": "connector-ru-in",
+                "interface_name": "awg-sb",
+                "address": ["172.19.0.1/30"],
+                "mtu": 1420,
+                "auto_route": false,
+                "stack": "gvisor"
+            })
+        );
+        // No loop rule and nothing else: the tun's traffic follows the config's own rules.
+        assert_eq!(config["route"], before["route"]);
+        assert_eq!(config["outbounds"], before["outbounds"]);
+
+        // Applied again: replaced, not added.
+        let once = config.clone();
+        apply(&mut config, &awg_connector(), ConnectorSide::Inbound).unwrap();
+        assert_eq!(config, once);
+
+        // sing-box can't play the AmneziaWG side.
+        for side in [ConnectorSide::Outbound, ConnectorSide::Both] {
+            let err = apply(&mut base(), &awg_connector(), side).unwrap_err();
+            assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn amneziawg_tun_name_must_be_free() {
+        let mut config = base();
+        config["inbounds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "type": "tun", "tag": "mine", "interface_name": "awg-sb" }));
+        let before = config.clone();
+        let err = apply(&mut config, &awg_connector(), ConnectorSide::Inbound).unwrap_err();
+        assert!(err.to_string().contains("\"mine\""), "{err}");
+        assert!(err.to_string().contains("awg-sb"), "{err}");
+        assert_eq!(config["inbounds"], before["inbounds"]);
+    }
+
+    /// `install-split` keeps connector entries, so the tun survives a routing applied after it,
+    /// and its traffic meets the split rules and `route.final` like any inbound's.
+    #[test]
+    fn amneziawg_tun_coexists_with_split_routing() {
+        use crate::backend::singbox::routing::{self, ExitOutbound, RoutingExit, RoutingPlan};
+        let plan = RoutingPlan {
+            exits: vec![RoutingExit {
+                tag: "exit-nl".into(),
+                country: Some("NL".into()),
+                outbound: ExitOutbound::Outbound(json!({
+                    "type": "socks", "server": "203.0.113.30", "server_port": 1080
+                })),
+            }],
+            ..Default::default()
+        };
+        let mut config = base();
+        config["route"] = json!({ "rules": [{ "domain_suffix": ["ru"], "outbound": "direct" }] });
+
+        // Connector first, routing after (and again).
+        apply(&mut config, &awg_connector(), ConnectorSide::Inbound).unwrap();
+        routing::apply(&mut config, &plan).unwrap();
+        routing::apply(&mut config, &plan).unwrap();
+        let tun = |c: &Value| {
+            c["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["tag"] == "connector-ru-in")
+                .count()
+        };
+        assert_eq!(tun(&config), 1);
+        assert_eq!(config["route"]["final"], "exit-nl");
+        let rules = config["route"]["rules"].as_array().unwrap();
+        assert!(
+            !rules.iter().any(|r| r.get("inbound").is_some()),
+            "{rules:?}"
+        );
+        // Sniffing, then the settings' Russian `direct` rule, before any exit.
+        assert_eq!(rules[0], json!({ "action": "sniff" }));
+        assert_eq!(rules[1]["outbound"], "direct");
+
+        // Routing first, connector after: the same.
+        let mut other = base();
+        other["route"] = json!({ "rules": [{ "domain_suffix": ["ru"], "outbound": "direct" }] });
+        routing::apply(&mut other, &plan).unwrap();
+        apply(&mut other, &awg_connector(), ConnectorSide::Inbound).unwrap();
+        assert_eq!(other, config);
+
+        // An empty plan takes the routing away and leaves the tun.
+        routing::apply(&mut config, &RoutingPlan::default()).unwrap();
+        assert_eq!(tun(&config), 1);
     }
 }

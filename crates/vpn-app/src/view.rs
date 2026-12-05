@@ -316,12 +316,7 @@ pub fn protocols_summary(node: &Node) -> String {
 
 /// A connector type as the settings files name it: `socks5`, `vless-kcp`.
 pub fn connector_kind(kind: ConnectorType) -> &'static str {
-    match kind {
-        ConnectorType::Socks5 => "socks5",
-        ConnectorType::Interface => "interface",
-        ConnectorType::Vless => "vless",
-        ConnectorType::VlessKcp => "vless-kcp",
-    }
+    kind.name()
 }
 
 /// What a provider's kind is called.

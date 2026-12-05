@@ -1,4 +1,5 @@
 pub mod amneziawg;
+pub(crate) mod awg_route;
 pub mod connector;
 pub mod country;
 pub(crate) mod inbound;
@@ -16,7 +17,8 @@ use async_trait::async_trait;
 use crate::error::{config_err, BackendError};
 use crate::runner::CommandRunner;
 pub use connector::{
-    Bound, Connector, ConnectorSide, LinuxInterface, Socks5, Socks5Auth, VlessKcp, VlessReality,
+    AwgPolicyRoute, AwgTun, Bound, Connector, ConnectorSide, LinuxInterface, Socks5, Socks5Auth,
+    VlessKcp, VlessReality,
 };
 pub use types::{ClientConfig, Protocol};
 

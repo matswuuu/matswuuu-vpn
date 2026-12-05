@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Removes one AmneziaWG interface: stops and disables `awg-quick@<interface>` (its PostDown
-# rules undo the NAT) and deletes its config. When no other AmneziaWG interface is configured,
+# rules undo the NAT), deletes its config and removes the amneziawg connectors starting there
+# (their policy routing, route scripts and drop-ins). When no other AmneziaWG interface is configured,
 # up or enabled, also removes AmneziaWG itself: the kernel module, the packages and the package
 # repository the installer added (or the tools it built from source), and /etc/amnezia.
 # Prints what it did, one line per step.
@@ -32,6 +33,8 @@ fi
 echo "stopped and disabled $service"
 rm -f -- "$config" "$config.tmp"
 echo "deleted $config"
+# amneziawg connectors from this interface into sing-box or xray (see awg-route/uninstall.sh).
+awg_route_remove_connectors "$service"
 
 others=$(
   {

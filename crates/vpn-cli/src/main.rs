@@ -106,10 +106,15 @@ struct ConnectorInstallArgs {
     /// Server that receives it: `local` or an SSH destination; may be the same as A.
     #[arg(long, value_name = "SERVER")]
     server_b: String,
+    /// What sends traffic on; `amneziawg` only with `--type amneziawg`, which needs it.
     #[arg(long, value_enum, default_value_t = ProtocolArg::Xray)]
     protocol_a: ProtocolArg,
+    /// What receives it (never `amneziawg`).
     #[arg(long, value_enum, default_value_t = ProtocolArg::Xray)]
     protocol_b: ProtocolArg,
+    /// AmneziaWG interface on A, with `--protocol-a amneziawg`.
+    #[arg(long, value_name = "NAME", default_value = DEFAULT_INTERFACE)]
+    interface_a: String,
     /// Named xray instance on A (`xray@NAME`, config `/usr/local/etc/xray/NAME.json`).
     #[arg(long, value_name = "NAME")]
     instance_a: Option<String>,
@@ -132,6 +137,9 @@ enum ConnectorTypeArg {
     /// VLESS over mKCP (UDP) inbound on B, matching outbound on A (xray only). For paths that
     /// stall TCP connections.
     VlessKcp,
+    /// AmneziaWG clients (A, `--protocol-a amneziawg`) into a tun of sing-box or xray (B) on
+    /// the same server, whose routing then applies to them.
+    Amneziawg,
 }
 
 impl From<ConnectorTypeArg> for ConnectorType {
@@ -141,6 +149,7 @@ impl From<ConnectorTypeArg> for ConnectorType {
             ConnectorTypeArg::Interface => Self::Interface,
             ConnectorTypeArg::Vless => Self::Vless,
             ConnectorTypeArg::VlessKcp => Self::VlessKcp,
+            ConnectorTypeArg::Amneziawg => Self::Amneziawg,
         }
     }
 }
@@ -149,6 +158,8 @@ impl From<ConnectorTypeArg> for ConnectorType {
 enum ProtocolArg {
     Xray,
     SingBox,
+    #[value(name = "amneziawg")]
+    AmneziaWg,
 }
 
 impl From<ProtocolArg> for Protocol {
@@ -156,6 +167,7 @@ impl From<ProtocolArg> for Protocol {
         match arg {
             ProtocolArg::Xray => Self::Xray,
             ProtocolArg::SingBox => Self::SingBox,
+            ProtocolArg::AmneziaWg => Self::AmneziaWg,
         }
     }
 }
@@ -167,6 +179,8 @@ struct ConnectorStep {
     protocol: Protocol,
     /// Named xray instance, if any.
     instance: Option<String>,
+    /// AmneziaWG interface, for an AmneziaWG step.
+    interface: Option<String>,
     side: ConnectorSide,
 }
 
@@ -196,7 +210,8 @@ fn connector_plan(args: &ConnectorInstallArgs) -> CliResult<ConnectorPlan> {
 
     let a = server_target(&args.server_a, args.sudo);
     let b = server_target(&args.server_b, args.sudo);
-    let (protocol_a, protocol_b) = (args.protocol_a.into(), args.protocol_b.into());
+    let (protocol_a, protocol_b): (Protocol, Protocol) =
+        (args.protocol_a.into(), args.protocol_b.into());
     for (protocol, instance, flag) in [
         (protocol_a, &args.instance_a, "--instance-a"),
         (protocol_b, &args.instance_b, "--instance-b"),
@@ -205,6 +220,15 @@ fn connector_plan(args: &ConnectorInstallArgs) -> CliResult<ConnectorPlan> {
             return Err(format!("{flag} only applies to xray").into());
         }
     }
+    let kind = ConnectorType::from(args.kind);
+    if kind == ConnectorType::Amneziawg && protocol_a != Protocol::AmneziaWg {
+        return Err("--type amneziawg needs --protocol-a amneziawg".into());
+    }
+    if protocol_a == Protocol::AmneziaWg && kind != ConnectorType::Amneziawg {
+        return Err("--protocol-a amneziawg only goes with --type amneziawg".into());
+    }
+    kind.check_ends(protocol_a, protocol_b, a == b)?;
+    let interface_a = (protocol_a == Protocol::AmneziaWg).then(|| args.interface_a.clone());
     let link = Link::new(a == b, || match &b {
         Target::Ssh(ssh) => ssh.public_host().map(str::to_string),
         Target::Local => None,
@@ -212,17 +236,20 @@ fn connector_plan(args: &ConnectorInstallArgs) -> CliResult<ConnectorPlan> {
     let connector = settings.build(&link)?;
     let same_instance = a == b && protocol_a == protocol_b && args.instance_a == args.instance_b;
     let steps = connector_steps(
-        (a, protocol_a, &args.instance_a),
-        (b, protocol_b, &args.instance_b),
+        (a, protocol_a, &args.instance_a, interface_a),
+        (b, protocol_b, &args.instance_b, None),
         same_instance,
     )
     .into_iter()
-    .map(|((target, protocol, instance), side)| ConnectorStep {
-        target,
-        protocol,
-        instance: instance.clone(),
-        side,
-    })
+    .map(
+        |((target, protocol, instance, interface), side)| ConnectorStep {
+            target,
+            protocol,
+            instance: instance.clone(),
+            interface,
+            side,
+        },
+    )
     .collect();
     Ok(ConnectorPlan { connector, steps })
 }
@@ -230,12 +257,17 @@ fn connector_plan(args: &ConnectorInstallArgs) -> CliResult<ConnectorPlan> {
 async fn install_connector(args: &ConnectorInstallArgs) -> CliResult<()> {
     let plan = connector_plan(args)?;
     for step in &plan.steps {
+        let mut amneziawg = AmneziaWgConfig::default();
+        if let Some(interface) = &step.interface {
+            amneziawg.config_path = interface_config_path(interface);
+        }
         let manager = VpnManager::new(ManagerConfig {
             target: step.target.clone(),
             xray: XrayConfig {
                 instance: step.instance.clone(),
                 ..Default::default()
             },
+            amneziawg,
             ..Default::default()
         })?;
         manager
@@ -245,10 +277,11 @@ async fn install_connector(args: &ConnectorInstallArgs) -> CliResult<()> {
             Target::Local => "local",
             Target::Ssh(ssh) => ssh.destination.as_str(),
         };
-        let instance = step
-            .instance
-            .as_ref()
-            .map_or_else(String::new, |i| format!(" (instance {i})"));
+        let instance = match (&step.instance, &step.interface) {
+            (Some(i), _) => format!(" (instance {i})"),
+            (None, Some(i)) => format!(" (interface {i})"),
+            (None, None) => String::new(),
+        };
         eprintln!(
             "connector {:?}: {:?} side applied on {server}{instance}",
             plan.connector.id, step.side
@@ -993,6 +1026,7 @@ mod tests {
                 target: Target::Local,
                 protocol: Protocol::Xray,
                 instance: None,
+                interface: None,
                 side: ConnectorSide::Both
             }]
         );
@@ -1035,6 +1069,7 @@ mod tests {
             target: server_target(target, false),
             protocol,
             instance: instance.map(str::to_string),
+            interface: None,
             side,
         };
 
@@ -1155,6 +1190,139 @@ mod tests {
             "x",
             "--server-b",
             a,
+        ]);
+        assert!(connector_plan(&args).is_err());
+    }
+
+    /// `connector install --type amneziawg`: B's tun first, then AmneziaWG's routing.
+    #[test]
+    fn amneziawg_connector() {
+        let settings = example("amneziawg-singbox.json");
+        let base = |extra: &[&str]| {
+            let mut args = vec![
+                "connector",
+                "install",
+                "--type",
+                "amneziawg",
+                "--settings",
+                &settings,
+                "--server-a",
+                "ru-1",
+                "--server-b",
+                "ru-1",
+            ];
+            args.extend_from_slice(extra);
+            connector_args(&args)
+        };
+        let plan = connector_plan(&base(&[
+            "--protocol-a",
+            "amneziawg",
+            "--interface-a",
+            "awg1",
+            "--protocol-b",
+            "sing-box",
+        ]))
+        .unwrap();
+        let ru = server_target("ru-1", false);
+        assert_eq!(
+            plan.steps,
+            [
+                ConnectorStep {
+                    target: ru.clone(),
+                    protocol: Protocol::SingBox,
+                    instance: None,
+                    interface: None,
+                    side: ConnectorSide::Inbound,
+                },
+                ConnectorStep {
+                    target: ru,
+                    protocol: Protocol::AmneziaWg,
+                    instance: None,
+                    interface: Some("awg1".into()),
+                    side: ConnectorSide::Outbound,
+                },
+            ]
+        );
+        assert_eq!(plan.connector.id, "awg-entry");
+        assert!(plan
+            .connector
+            .inbound
+            .as_any()
+            .downcast_ref::<vpn_api::AwgTun>()
+            .is_some());
+
+        // The interface defaults to awg0; B may be an xray instance.
+        let plan = connector_plan(&base(&[
+            "--protocol-a",
+            "amneziawg",
+            "--instance-b",
+            "relay",
+        ]))
+        .unwrap();
+        assert_eq!(plan.steps[0].protocol, Protocol::Xray);
+        assert_eq!(plan.steps[0].instance.as_deref(), Some("relay"));
+        assert_eq!(plan.steps[1].interface.as_deref(), Some(DEFAULT_INTERFACE));
+
+        for bad in [
+            // --type amneziawg needs --protocol-a amneziawg.
+            vec!["--protocol-b", "sing-box"],
+            // AmneziaWG is never B.
+            vec!["--protocol-a", "amneziawg", "--protocol-b", "amneziawg"],
+            // --instance-a is for xray.
+            vec!["--protocol-a", "amneziawg", "--instance-a", "x"],
+        ] {
+            assert!(connector_plan(&base(&bad)).is_err(), "{bad:?}");
+        }
+        // A and B on different servers.
+        let args = connector_args(&[
+            "connector",
+            "install",
+            "--type",
+            "amneziawg",
+            "--settings",
+            &settings,
+            "--server-a",
+            "root@203.0.113.10",
+            "--protocol-a",
+            "amneziawg",
+            "--server-b",
+            "root@203.0.113.20",
+            "--protocol-b",
+            "sing-box",
+        ]);
+        let err = connector_plan(&args).unwrap_err();
+        assert!(err.to_string().contains("same server"), "{err}");
+
+        // --protocol-a amneziawg only goes with --type amneziawg.
+        let socks = example("socks5-local.json");
+        let args = connector_args(&[
+            "connector",
+            "install",
+            "--type",
+            "socks5",
+            "--settings",
+            &socks,
+            "--server-a",
+            "local",
+            "--protocol-a",
+            "amneziawg",
+            "--server-b",
+            "local",
+        ]);
+        assert!(connector_plan(&args).is_err());
+        let args = connector_args(&[
+            "connector",
+            "install",
+            "--type",
+            "socks5",
+            "--settings",
+            &socks,
+            "--server-a",
+            "local",
+            "--server-b",
+            "local",
+            "--protocol-b",
+            "amneziawg",
         ]);
         assert!(connector_plan(&args).is_err());
     }

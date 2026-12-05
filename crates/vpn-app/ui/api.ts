@@ -332,7 +332,8 @@ export interface Template {
   json: string;
 }
 
-export type ConnectorKind = "socks5" | "interface" | "vless" | "vless-kcp";
+/** `amneziawg`: an AmneziaWG protocol's clients (A) into a sing-box or xray tun (B) on the same node. */
+export type ConnectorKind = "socks5" | "interface" | "vless" | "vless-kcp" | "amneziawg";
 
 export interface ConnectorTemplate extends Template {
   kind: ConnectorKind;

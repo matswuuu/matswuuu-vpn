@@ -105,9 +105,12 @@ const nodes: NodeItem[] = [
     id: "n3",
     name: "This server",
     subtitle: "local",
-    summary: "sing-box · 1 inbound",
+    summary: "sing-box · 1 inbound, AmneziaWG",
     local: true,
-    protocols: [{ id: "hy2", label: "Hysteria2", configPath: null, users: 0, xray: false, amneziawg: false, singbox: true }],
+    protocols: [
+      { id: "hy2", label: "Hysteria2", configPath: null, users: 0, xray: false, amneziawg: false, singbox: true },
+      { id: "awg-ru", label: "AmneziaWG", configPath: null, users: 0, xray: false, amneziawg: true, singbox: false },
+    ],
     connection: null,
     users: 0,
     cloud: null,
@@ -247,6 +250,7 @@ function addConnector(kind: ConnectorKind, settings: string, a: ConnectorItem["a
 }
 addConnector("vless", '{ "id": "fra-to-ams", "port": 8443 }', { node: "n1", protocol: "vless-reality" }, { node: "n2", protocol: "awg" });
 addConnector("socks5", '{ "id": "local-exit", "port": 10800 }', { node: "n3", protocol: "hy2" }, { node: "n1", protocol: "vless-ws" });
+addConnector("amneziawg", '{ "id": "awg-entry" }', { node: "n3", protocol: "awg-ru" }, { node: "n3", protocol: "hy2" });
 
 // As the vpn-server does: one exit per chosen protocol, tagged after its node.
 const routings: RoutingItem[] = [];

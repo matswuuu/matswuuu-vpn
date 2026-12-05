@@ -55,8 +55,9 @@ pub mod placeholders {
     };
 }
 pub use connector::{
-    connector_steps, ConnectorSettings, ConnectorType, InterfaceConnectorSettings, Link,
-    Socks5ConnectorSettings, VlessConnectorSettings, VlessKcpConnectorSettings,
+    connector_steps, AmneziaWgConnectorSettings, ConnectorSettings, ConnectorType,
+    InterfaceConnectorSettings, Link, Socks5ConnectorSettings, VlessConnectorSettings,
+    VlessKcpConnectorSettings,
 };
 pub use placeholders as xray_placeholders;
 /// Picking a REALITY target by probing well-known sites from the server.
@@ -71,8 +72,8 @@ pub mod runner {
     pub use vpn_core::ssh_client;
 }
 pub use vpn_core::backend::{
-    is_valid_user_name, Bound, ClientConfig, Connector, ConnectorSide, LinuxInterface, Protocol,
-    Socks5, Socks5Auth, VlessKcp, VlessReality,
+    is_valid_user_name, AwgPolicyRoute, AwgTun, Bound, ClientConfig, Connector, ConnectorSide,
+    LinuxInterface, Protocol, Socks5, Socks5Auth, VlessKcp, VlessReality,
 };
 pub use vpn_core::error::BackendError;
 pub use vpn_core::ssh::{bare_host, endpoint, SshAuth, SshTarget};
@@ -992,14 +993,112 @@ mod tests {
         }
     }
 
-    /// sing-box has no XHTTP or mKCP transport, so it can't take either end of a vless or
-    /// vless-kcp connector.
+    /// Whether `protocol` can play every end of `settings` the way `install_connector` applies
+    /// it. sing-box has no XHTTP or mKCP transport, so it can't take either end of a vless or
+    /// vless-kcp connector. An amneziawg connector goes from AmneziaWG to another protocol on
+    /// the same server, never within one protocol nor across servers: see
+    /// `amneziawg_example_connector_applies_on_one_server`.
     fn supported(protocol: Protocol, settings: &ConnectorSettings) -> bool {
-        !(protocol == Protocol::SingBox
-            && matches!(
-                settings.kind(),
-                ConnectorType::Vless | ConnectorType::VlessKcp
-            ))
+        match settings.kind() {
+            ConnectorType::Amneziawg => false,
+            ConnectorType::Vless | ConnectorType::VlessKcp => protocol != Protocol::SingBox,
+            ConnectorType::Socks5 | ConnectorType::Interface => true,
+        }
+    }
+
+    /// The amneziawg example the way `connector install --type amneziawg` applies it: B's tun
+    /// first (sing-box or xray), then the policy routing on AmneziaWG, on one server.
+    async fn install_amneziawg_example(dir: &Path, b: Protocol) -> (PathBuf, FakeRunner) {
+        let (_, settings) = example_connectors()
+            .into_iter()
+            .find(|(_, s)| s.kind() == ConnectorType::Amneziawg)
+            .expect("an amneziawg example");
+        let path = dir.join(format!("{b:?}.json"));
+        let runner = FakeRunner::new(vec![]);
+        let handle = runner.clone();
+        let config = ManagerConfig {
+            xray: XrayConfig {
+                config_path: Some(path.clone()),
+                ..Default::default()
+            },
+            singbox: SingBoxConfig {
+                config_path: path.clone(),
+                server_host: None,
+            },
+            amneziawg: AmneziaWgConfig {
+                config_path: dir.join("awg0.conf"),
+                server_host: None,
+            },
+            ..Default::default()
+        };
+        let m = VpnManager::with_runner(config, runner).unwrap();
+        m.install(&vision_install(b)).await.unwrap();
+        ConnectorType::Amneziawg
+            .check_ends(Protocol::AmneziaWg, b, true)
+            .unwrap();
+        let connector = settings.build(&Link::SameServer).unwrap();
+        for _ in 0..2 {
+            for (protocol, side) in connector_steps(Protocol::AmneziaWg, b, false) {
+                m.apply_connector(protocol, &connector, side).await.unwrap();
+            }
+        }
+        // Neither A nor B can play the other end, nor both.
+        for (protocol, side) in [
+            (b, ConnectorSide::Outbound),
+            (b, ConnectorSide::Both),
+            (Protocol::AmneziaWg, ConnectorSide::Inbound),
+        ] {
+            let err = m
+                .apply_connector(protocol, &connector, side)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ApiError::Backend(BackendError::Unsupported(_))),
+                "{protocol:?} {side:?}: {err}"
+            );
+        }
+        (path, handle)
+    }
+
+    #[tokio::test]
+    async fn amneziawg_example_connector_applies_on_one_server() {
+        for b in [Protocol::SingBox, Protocol::Xray] {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, handle) = install_amneziawg_example(dir.path(), b).await;
+            let config: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let tuns: Vec<_> = config["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["tag"] == "connector-awg-entry-in")
+                .collect();
+            assert_eq!(tuns.len(), 1, "{b:?}");
+            let unit = if b == Protocol::SingBox {
+                "sing-box"
+            } else {
+                "xray"
+            };
+            let calls = handle.calls();
+            let hooks = calls
+                .iter()
+                .filter(|(p, a)| {
+                    p == "bash"
+                        && a[3]
+                            == format!(
+                                "/etc/systemd/system/{unit}.service.d/matswuuu-vpn-awg-route-awg-entry.conf"
+                            )
+                })
+                .count();
+            assert_eq!(hooks, 2, "{b:?}");
+            let routes: Vec<_> = calls
+                .iter()
+                .filter(|(p, a)| p == "bash" && a.get(3).is_some_and(|id| id == "awg-entry"))
+                .collect();
+            assert_eq!(routes.len(), 2, "{b:?}");
+            assert!(routes[0].1[5].contains("\nTUN=awg-sb\n"));
+            assert!(routes[0].1[5].contains("\nIFACE=awg0\n"));
+        }
     }
 
     #[tokio::test]
@@ -1071,23 +1170,31 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs an xray binary in PATH"]
     async fn example_connectors_pass_xray_test() {
+        let xray_test = |path: &Path, what: &str| {
+            let out = std::process::Command::new("xray")
+                .args(["run", "-test", "-config"])
+                .arg(path)
+                .output()
+                .expect("running xray");
+            assert!(
+                out.status.success(),
+                "{what}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
         for (file, settings) in example_connectors() {
+            if !supported(Protocol::Xray, &settings) {
+                continue;
+            }
             let dir = tempfile::tempdir().unwrap();
             for (side, path) in install_connector(dir.path(), Protocol::Xray, &settings).await {
-                let out = std::process::Command::new("xray")
-                    .args(["run", "-test", "-config"])
-                    .arg(&path)
-                    .output()
-                    .expect("running xray");
-                assert!(
-                    out.status.success(),
-                    "{} {side:?}: {}{}",
-                    file.display(),
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                xray_test(&path, &format!("{} {side:?}", file.display()));
             }
         }
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = install_amneziawg_example(dir.path(), Protocol::Xray).await;
+        xray_test(&path, "amneziawg example on xray");
     }
 
     /// `cargo test -p vpn-api -- --ignored` with `sing-box` in PATH.
@@ -1100,20 +1207,26 @@ mod tests {
             }
             let dir = tempfile::tempdir().unwrap();
             for (side, path) in install_connector(dir.path(), Protocol::SingBox, &settings).await {
-                let out = std::process::Command::new("sing-box")
-                    .args(["check", "-c"])
-                    .arg(&path)
-                    .output()
-                    .expect("running sing-box");
-                assert!(
-                    out.status.success(),
-                    "{} {side:?}: {}{}",
-                    file.display(),
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                sing_box_check(&path, &format!("{} {side:?}", file.display()));
             }
         }
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = install_amneziawg_example(dir.path(), Protocol::SingBox).await;
+        sing_box_check(&path, "amneziawg example on sing-box");
+    }
+
+    fn sing_box_check(path: &Path, what: &str) {
+        let out = std::process::Command::new("sing-box")
+            .args(["check", "-c"])
+            .arg(path)
+            .output()
+            .expect("running sing-box");
+        assert!(
+            out.status.success(),
+            "{what}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]

@@ -316,6 +316,12 @@ fn api(dir: &Path) -> Api {
 fn api_with(dir: &Path, providers: FakeProviders) -> Api {
     let data = DataDir(dir.join("data"));
     let init = daemon::init(&data, &InitOptions::default()).unwrap();
+    open_api(dir, init.key.unwrap(), providers)
+}
+
+/// The server on the data directory in `dir` as it is, e.g. after its state was edited.
+fn open_api(dir: &Path, admin_key: String, providers: FakeProviders) -> Api {
+    let data = DataDir(dir.join("data"));
     let fast = Duration::from_millis(5);
     let long = Duration::from_secs(10);
     let server = Server::new(
@@ -341,7 +347,7 @@ fn api_with(dir: &Path, providers: FakeProviders) -> Api {
         .with_updater(Arc::new(updater.clone()));
     Api {
         app: router(Arc::new(server)),
-        admin_key: init.key.unwrap(),
+        admin_key,
         removal,
         updater,
     }
@@ -858,6 +864,132 @@ async fn connectors_chain_two_nodes() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, list) = api.admin("GET", "/connectors", None).await;
     assert_eq!(list, json!([]));
+}
+
+/// An amneziawg connector from AmneziaWG to sing-box on one node: stored like the others,
+/// refused across nodes or with the ends the wrong way round. AmneziaWG can't be installed
+/// here (its config lives in /etc/amnezia), so its protocol is put into the state directly.
+#[tokio::test]
+async fn amneziawg_connector_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(dir.path());
+    let (node, xray) = node_with_xray(&api, dir.path(), "203.0.113.10").await;
+    let entry = dir.path().join("entry.json");
+    let (status, sb) = api
+        .install(
+            &node,
+            json!({
+                "config_path": entry,
+                "install": { "protocol": "singbox", "config": read_json(example_config("sing-box/split-ru-multi.json")) }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sb}");
+    let sb = sb["id"].as_str().unwrap().to_string();
+    let (_, other) = api
+        .create_node(json!({
+            "name": "far", "kind": "ssh", "host": "203.0.113.20",
+            "auth": { "type": "password", "password": "x" }
+        }))
+        .await;
+    let other = other["id"].as_str().unwrap().to_string();
+
+    let state_path = dir.path().join("data/state.json");
+    let mut state = read_json(&state_path);
+    for n in state["nodes"].as_array_mut().unwrap() {
+        n["protocols"].as_array_mut().unwrap().push(json!({
+            "id": "awg", "protocol": "amneziawg", "instance": null, "config_path": null
+        }));
+    }
+    std::fs::write(&state_path, state.to_string()).unwrap();
+    let api = open_api(dir.path(), api.admin_key.clone(), FakeProviders::default());
+
+    let connector = |a: (&str, &str), b: (&str, &str)| {
+        json!({
+            "type": "amneziawg", "settings": { "id": "ru" },
+            "a": { "node": a.0, "protocol": a.1 },
+            "b": { "node": b.0, "protocol": b.1 }
+        })
+    };
+    let (status, result) = api
+        .admin(
+            "POST",
+            "/connectors",
+            Some(connector((&node, "awg"), (&node, &sb))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["steps"],
+        json!(["inbound on vps (sing-box)", "outbound on vps (amneziawg)"])
+    );
+    let tun = read_json(&entry)["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["tag"] == "connector-ru-in")
+        .cloned()
+        .expect("the tun inbound");
+    assert_eq!(tun["interface_name"], "awg-ru");
+    assert_eq!(tun["auto_route"], false);
+
+    let (_, list) = api.admin("GET", "/connectors", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["type"], "amneziawg");
+    assert_eq!(list[0]["port"], Value::Null);
+    assert_eq!(list[0]["a"], json!({ "node": node, "protocol": "awg" }));
+    // Again: replaced.
+    let (status, _) = api
+        .admin(
+            "POST",
+            "/connectors",
+            Some(connector((&node, "awg"), (&node, &sb))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, list) = api.admin("GET", "/connectors", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // The wrong way round, across nodes, from sing-box, or AmneziaWG in another type.
+    for bad in [
+        connector((&node, &sb), (&node, "awg")),
+        connector((&other, "awg"), (&node, &sb)),
+        connector((&node, &xray), (&node, &sb)),
+        json!({
+            "type": "socks5", "settings": { "id": "s", "port": 1080 },
+            "a": { "node": node, "protocol": "awg" }, "b": { "node": node, "protocol": sb }
+        }),
+    ] {
+        let (status, err) = api.admin("POST", "/connectors", Some(bad.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {err}");
+    }
+
+    // A split routing can't take it as an exit: it doesn't start at the entry.
+    let (status, _) = api
+        .admin(
+            "PUT",
+            &format!("/nodes/{node}/protocols/{sb}/routing"),
+            Some(json!({ "exits": [{ "kind": "connector", "connector": list[0]["id"] }] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Uninstalling sing-box says what AmneziaWG keeps doing.
+    let (status, done) = api
+        .admin(
+            "POST",
+            &format!("/nodes/{node}/protocols/{sb}/uninstall"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert!(
+        done["leftovers"][0]
+            .as_str()
+            .unwrap()
+            .contains("still routes its clients into this protocol's tun"),
+        "{done}"
+    );
 }
 
 #[tokio::test]

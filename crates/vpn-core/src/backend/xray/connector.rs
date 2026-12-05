@@ -6,8 +6,8 @@
 use serde_json::{json, Value};
 
 use crate::backend::connector::{
-    default_outbound_tag, Bound, Connector, ConnectorSide, LinuxInterface, Socks5, VlessKcp,
-    VlessReality,
+    default_outbound_tag, AwgTun, Bound, Connector, ConnectorSide, LinuxInterface, Socks5,
+    VlessKcp, VlessReality,
 };
 use crate::backend::json::{array_mut, has_str, object_mut};
 use crate::error::{config_err, BackendError};
@@ -52,6 +52,17 @@ fn inbound(bound: &dyn Bound, tag: &str) -> Result<Value, BackendError> {
         }
         return Ok(json!({ "tag": tag, "protocol": "tun", "settings": settings }));
     }
+    if let Some(tun) = bound.as_any().downcast_ref::<AwgTun>() {
+        // No `autoSystemRoutingTable`: only the AmneziaWG side's policy routing sends packets
+        // in. On Linux xray puts the `gateway` prefixes on the interface; without an address
+        // there, AmneziaWG's NAT (MASQUERADE out of anything but its interface) would drop
+        // the packets it forwards into the tun.
+        return Ok(json!({
+            "tag": tag,
+            "protocol": "tun",
+            "settings": { "name": tun.name, "mtu": tun.mtu, "gateway": [tun.address] },
+        }));
+    }
     if let Some(vless) = bound.as_any().downcast_ref::<VlessReality>() {
         return Ok(json!({
             "tag": tag,
@@ -89,6 +100,26 @@ fn inbound(bound: &dyn Bound, tag: &str) -> Result<Value, BackendError> {
         }));
     }
     Err(unsupported(bound, "inbound"))
+}
+
+/// Refuse an amneziawg tun whose interface another tun inbound of the config already creates.
+fn check_tun_name(inbounds: &[Value], bound: &dyn Bound) -> Result<(), BackendError> {
+    let Some(tun) = bound.as_any().downcast_ref::<AwgTun>() else {
+        return Ok(());
+    };
+    let creates = |i: &&Value| {
+        has_str(i, "protocol", "tun")
+            && i.get("settings")
+                .is_some_and(|s| has_str(s, "name", &tun.name))
+    };
+    match inbounds.iter().find(creates) {
+        Some(other) => Err(config_err(format!(
+            "inbound {} already creates tun {:?}; give the connector another \"tun\"",
+            other.get("tag").unwrap_or(&Value::Null),
+            tun.name
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn outbound(bound: &dyn Bound, tag: &str) -> Result<Value, BackendError> {
@@ -186,7 +217,9 @@ pub(crate) fn apply(
 
     if side.has_inbound() {
         let inbound = inbound(connector.inbound.as_ref(), &in_tag)?;
-        array_mut(root, "inbounds")?.push(inbound);
+        let inbounds = array_mut(root, "inbounds")?;
+        check_tun_name(inbounds, connector.inbound.as_ref())?;
+        inbounds.push(inbound);
     }
     if side.has_outbound() {
         let outbound = outbound(connector.outbound.as_ref(), &out_tag)?;
@@ -404,6 +437,43 @@ mod tests {
                 }] }
             })
         );
+    }
+
+    #[test]
+    fn amneziawg_tun_inbound() {
+        use crate::backend::connector::{sample_awg_route, sample_awg_tun};
+        let connector = Connector::new("ru", sample_awg_tun(), sample_awg_route());
+        let mut config = base();
+        config["routing"] = json!({ "rules": [{ "ruleTag": "mine", "outboundTag": "direct" }] });
+        let before = config.clone();
+        apply(&mut config, &connector, ConnectorSide::Inbound).unwrap();
+        assert_eq!(
+            config["inbounds"][1],
+            json!({
+                "tag": "connector-ru-in",
+                "protocol": "tun",
+                "settings": { "name": "awg-sb", "mtu": 1420, "gateway": ["172.19.0.1/30"] }
+            })
+        );
+        // No loop rule, no outbound: the tun's traffic follows the config's routing.
+        assert_eq!(config["routing"], before["routing"]);
+        assert_eq!(config["outbounds"], before["outbounds"]);
+        let once = config.clone();
+        apply(&mut config, &connector, ConnectorSide::Inbound).unwrap();
+        assert_eq!(config, once);
+
+        for side in [ConnectorSide::Outbound, ConnectorSide::Both] {
+            let err = apply(&mut base(), &connector, side).unwrap_err();
+            assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
+        }
+
+        let mut taken = base();
+        taken["inbounds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "tag": "t", "protocol": "tun", "settings": { "name": "awg-sb" } }));
+        let err = apply(&mut taken, &connector, ConnectorSide::Inbound).unwrap_err();
+        assert!(err.to_string().contains("awg-sb"), "{err}");
     }
 
     #[test]

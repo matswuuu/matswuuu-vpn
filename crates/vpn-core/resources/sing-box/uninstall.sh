@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Removes sing-box: stops and disables the `sing-box` unit and deletes the config. When no
+# Removes sing-box: stops and disables the `sing-box` unit, deletes the config and the unit's
+# drop-ins for amneziawg connectors. When no
 # `sing-box@` unit is running or enabled either, also removes the sing-box package (which the
 # official installer put in) with /etc/sing-box and /var/lib/sing-box. Prints what it did, one
 # line per step.
@@ -24,6 +25,8 @@ systemctl reset-failed sing-box >/dev/null 2>&1 || true
 echo "stopped and disabled sing-box"
 rm -f -- "$config" "$config.tmp"
 echo "deleted $config"
+# Hooks of amneziawg connectors into this unit's tun (see awg-route/uninstall.sh).
+awg_route_remove_hooks sing-box
 
 others=$(units_in_use 'sing-box@*.service' sing-box | paste -sd ' ' -)
 if [ -n "$others" ]; then

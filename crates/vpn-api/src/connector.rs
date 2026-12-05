@@ -7,7 +7,8 @@ use vpn_core::backend::template::{
     RANDOM_UUID,
 };
 use vpn_core::backend::{
-    Connector, ConnectorSide, LinuxInterface, Socks5, Socks5Auth, VlessKcp, VlessReality,
+    AwgPolicyRoute, AwgTun, Connector, ConnectorSide, LinuxInterface, Protocol, Socks5, Socks5Auth,
+    VlessKcp, VlessReality,
 };
 
 use crate::{ApiError, BackendError};
@@ -20,6 +21,8 @@ pub enum ConnectorType {
     Vless,
     #[serde(rename = "vless-kcp")]
     VlessKcp,
+    /// AmneziaWG clients into a sing-box or xray tun on the same server.
+    Amneziawg,
 }
 
 impl ConnectorType {
@@ -30,10 +33,56 @@ impl ConnectorType {
             ("interface-", Self::Interface),
             ("vless-kcp-", Self::VlessKcp),
             ("vless-", Self::Vless),
+            ("amneziawg-", Self::Amneziawg),
         ]
         .into_iter()
         .find(|(prefix, _)| file_name.starts_with(prefix))
         .map(|(_, kind)| kind)
+    }
+
+    /// Whether a connector of this type can go from `a` to `b` (both on one server when
+    /// `same_server`): an amneziawg connector goes from AmneziaWG to sing-box or xray on the
+    /// same server, and AmneziaWG is an end of no other type.
+    pub fn check_ends(self, a: Protocol, b: Protocol, same_server: bool) -> Result<(), ApiError> {
+        let err = |msg: String| Err(ApiError::Backend(BackendError::Config(msg)));
+        if self == Self::Amneziawg {
+            if a != Protocol::AmneziaWg {
+                return err(format!(
+                    "an amneziawg connector starts at AmneziaWG (A), not {a}"
+                ));
+            }
+            if !matches!(b, Protocol::SingBox | Protocol::Xray) {
+                return err(format!(
+                    "an amneziawg connector ends at sing-box or xray (B), not {b}"
+                ));
+            }
+            if !same_server {
+                return err(
+                    "an amneziawg connector needs A and B on the same server: the clients' \
+                     packets are routed into a tun there"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        if a == Protocol::AmneziaWg || b == Protocol::AmneziaWg {
+            return err(format!(
+                "AmneziaWG can only be A of an amneziawg connector, not an end of a {} one",
+                self.name()
+            ));
+        }
+        Ok(())
+    }
+
+    /// The type as in settings files and the API, e.g. `vless-kcp`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Socks5 => "socks5",
+            Self::Interface => "interface",
+            Self::Vless => "vless",
+            Self::VlessKcp => "vless-kcp",
+            Self::Amneziawg => "amneziawg",
+        }
     }
 }
 
@@ -176,6 +225,56 @@ pub struct VlessKcpConnectorSettings {
     pub password: String,
 }
 
+fn default_awg_address() -> String {
+    "172.19.0.1/30".into()
+}
+fn default_awg_mtu() -> u16 {
+    1420
+}
+fn default_awg_table() -> u32 {
+    100
+}
+fn default_awg_priority() -> u32 {
+    100
+}
+
+/// The clients of an AmneziaWG interface (A) into a sing-box or xray instance on the same
+/// server (B), whose routing (split routing included) then applies to them: B gets a tun
+/// inbound, A policy routing that sends its clients' packets into that tun.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AmneziaWgConnectorSettings {
+    pub id: String,
+    /// Name of the tun interface B creates, at most 15 characters. Defaults to `awg-<id>`,
+    /// cut to 15.
+    #[serde(default)]
+    pub tun: Option<String>,
+    /// IPv4 address of the tun with its prefix (sing-box needs one; xray puts it on the
+    /// interface as its `gateway`).
+    #[serde(default = "default_awg_address")]
+    pub address: String,
+    #[serde(default = "default_awg_mtu")]
+    pub mtu: u16,
+    /// Routing table of the AmneziaWG clients' packets: only a default route into the tun.
+    #[serde(default = "default_awg_table")]
+    pub table: u32,
+    /// Priority of the `ip rule` sending them there.
+    #[serde(default = "default_awg_priority")]
+    pub priority: u32,
+    /// While B is down, its clients get no internet instead of leaving the server directly.
+    #[serde(default = "default_true")]
+    pub fail_closed: bool,
+}
+
+impl AmneziaWgConnectorSettings {
+    /// [`tun`](Self::tun), or `awg-<id>` cut to 15 characters (IFNAMSIZ).
+    pub fn tun_name(&self) -> String {
+        self.tun
+            .clone()
+            .unwrap_or_else(|| format!("awg-{}", self.id).chars().take(15).collect())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ConnectorSettings {
@@ -184,6 +283,7 @@ pub enum ConnectorSettings {
     Vless(VlessConnectorSettings),
     #[serde(rename = "vless-kcp")]
     VlessKcp(VlessKcpConnectorSettings),
+    Amneziawg(AmneziaWgConnectorSettings),
 }
 
 /// B's listen address and A's connect address for `link`, unless set explicitly.
@@ -223,6 +323,9 @@ impl ConnectorSettings {
             }
             ConnectorType::Vless => Self::Vless(serde_json::from_slice(bytes).map_err(err)?),
             ConnectorType::VlessKcp => Self::VlessKcp(serde_json::from_slice(bytes).map_err(err)?),
+            ConnectorType::Amneziawg => {
+                Self::Amneziawg(serde_json::from_slice(bytes).map_err(err)?)
+            }
         })
     }
 
@@ -233,14 +336,15 @@ impl ConnectorSettings {
             Self::Interface(s) => &s.id,
             Self::Vless(s) => &s.id,
             Self::VlessKcp(s) => &s.id,
+            Self::Amneziawg(s) => &s.id,
         }
     }
 
-    /// Port B listens on; interfaces have none.
+    /// Port B listens on; interfaces and tuns have none.
     pub fn port(&self) -> Option<u16> {
         match self {
             Self::Socks5(s) => Some(s.port),
-            Self::Interface(_) => None,
+            Self::Interface(_) | Self::Amneziawg(_) => None,
             Self::Vless(s) => Some(s.port),
             Self::VlessKcp(s) => Some(s.port),
         }
@@ -252,6 +356,7 @@ impl ConnectorSettings {
             Self::Interface(_) => ConnectorType::Interface,
             Self::Vless(_) => ConnectorType::Vless,
             Self::VlessKcp(_) => ConnectorType::VlessKcp,
+            Self::Amneziawg(_) => ConnectorType::Amneziawg,
         }
     }
 
@@ -319,6 +424,30 @@ impl ConnectorSettings {
                     ..template.clone()
                 };
                 Connector::new(s.id.clone(), side(listen), side(address))
+            }
+            Self::Amneziawg(s) => {
+                if *link != Link::SameServer {
+                    return Err(ApiError::Backend(BackendError::Config(
+                        "amneziawg connector: A (AmneziaWG) and B (sing-box or xray) must be \
+                         the same server"
+                            .into(),
+                    )));
+                }
+                let tun = s.tun_name();
+                Connector::new(
+                    s.id.clone(),
+                    AwgTun {
+                        name: tun.clone(),
+                        address: s.address.clone(),
+                        mtu: s.mtu,
+                    },
+                    AwgPolicyRoute {
+                        tun,
+                        table: s.table,
+                        priority: s.priority,
+                        fail_closed: s.fail_closed,
+                    },
+                )
             }
         };
         connector.validate()?;
@@ -450,6 +579,130 @@ mod tests {
             bytes.to_string().as_bytes()
         )
         .is_err());
+    }
+
+    fn awg_settings(v: serde_json::Value) -> Result<ConnectorSettings, ApiError> {
+        ConnectorSettings::from_json(ConnectorType::Amneziawg, v.to_string().as_bytes())
+    }
+
+    #[test]
+    fn amneziawg_defaults_and_build() {
+        let settings = awg_settings(json!({ "id": "ru" })).unwrap();
+        assert_eq!(settings.kind(), ConnectorType::Amneziawg);
+        assert_eq!(settings.port(), None);
+        assert_eq!(settings.id(), "ru");
+        let c = settings.build(&Link::SameServer).unwrap();
+        let tun = c.inbound.as_any().downcast_ref::<AwgTun>().unwrap();
+        assert_eq!(
+            *tun,
+            AwgTun {
+                name: "awg-ru".into(),
+                address: "172.19.0.1/30".into(),
+                mtu: 1420
+            }
+        );
+        let route = c
+            .outbound
+            .as_any()
+            .downcast_ref::<AwgPolicyRoute>()
+            .unwrap();
+        assert_eq!(
+            *route,
+            AwgPolicyRoute {
+                tun: "awg-ru".into(),
+                table: 100,
+                priority: 100,
+                fail_closed: true
+            }
+        );
+
+        // A long id: the default tun is cut to 15 characters.
+        let long = awg_settings(json!({ "id": "moscow-split-entry" })).unwrap();
+        let ConnectorSettings::Amneziawg(s) = &long else {
+            unreachable!()
+        };
+        assert_eq!(s.tun_name(), "awg-moscow-spli");
+        long.build(&Link::SameServer).unwrap();
+
+        let all = awg_settings(json!({
+            "id": "ru", "tun": "sb-awg", "address": "10.99.0.1/30", "mtu": 1380,
+            "table": 200, "priority": 150, "fail_closed": false
+        }))
+        .unwrap();
+        let c = all.build(&Link::SameServer).unwrap();
+        let route = c
+            .outbound
+            .as_any()
+            .downcast_ref::<AwgPolicyRoute>()
+            .unwrap();
+        assert_eq!(
+            (route.tun.as_str(), route.table, route.priority),
+            ("sb-awg", 200, 150)
+        );
+        assert!(!route.fail_closed);
+    }
+
+    #[test]
+    fn amneziawg_rejections() {
+        // Unknown fields, and fields of other types.
+        assert!(awg_settings(json!({ "id": "ru", "port": 1080 })).is_err());
+        assert!(awg_settings(json!({ "tun": "x" })).is_err());
+        // Only on one server.
+        let settings = awg_settings(json!({ "id": "ru" })).unwrap();
+        let err = settings
+            .build(&Link::Remote {
+                b_host: Some("203.0.113.20".into()),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("same server"), "{err}");
+        // Settings the bounds refuse.
+        for bad in [
+            json!({ "id": "ru", "tun": "sixteen-chars-xx" }),
+            json!({ "id": "ru", "address": "172.19.0.1" }),
+            json!({ "id": "ru", "address": "300.1.1.1/30" }),
+            json!({ "id": "ru", "table": 254 }),
+            json!({ "id": "ru", "priority": 40000 }),
+            json!({ "id": "ru", "mtu": 100 }),
+            json!({ "id": "r u" }),
+        ] {
+            let settings = awg_settings(bad.clone()).unwrap();
+            assert!(settings.build(&Link::SameServer).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn file_name_prefixes() {
+        for (name, kind) in [
+            ("socks5-chain.json", ConnectorType::Socks5),
+            ("interface-awg.json", ConnectorType::Interface),
+            ("vless-chain.json", ConnectorType::Vless),
+            ("vless-kcp-chain.json", ConnectorType::VlessKcp),
+            ("amneziawg-singbox.json", ConnectorType::Amneziawg),
+        ] {
+            assert_eq!(ConnectorType::from_file_name(name), Some(kind), "{name}");
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                json!(kind.name()),
+                "{name}"
+            );
+        }
+        assert_eq!(ConnectorType::from_file_name("awg-x.json"), None);
+    }
+
+    #[test]
+    fn ends() {
+        use Protocol::{AmneziaWg, SingBox, Xray};
+        let awg = ConnectorType::Amneziawg;
+        awg.check_ends(AmneziaWg, SingBox, true).unwrap();
+        awg.check_ends(AmneziaWg, Xray, true).unwrap();
+        assert!(awg.check_ends(AmneziaWg, SingBox, false).is_err());
+        assert!(awg.check_ends(SingBox, SingBox, true).is_err());
+        assert!(awg.check_ends(AmneziaWg, AmneziaWg, true).is_err());
+        assert!(awg.check_ends(Xray, AmneziaWg, true).is_err());
+        let socks = ConnectorType::Socks5;
+        socks.check_ends(Xray, SingBox, false).unwrap();
+        assert!(socks.check_ends(AmneziaWg, SingBox, true).is_err());
+        assert!(socks.check_ends(Xray, AmneziaWg, false).is_err());
     }
 
     #[test]
