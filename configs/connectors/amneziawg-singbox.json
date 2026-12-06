@@ -1,0 +1,9 @@
+{
+  "id": "awg-entry",
+  "tun": "awg-sb",
+  "address": "172.19.0.1/30",
+  "mtu": 1420,
+  "table": 100,
+  "priority": 100,
+  "fail_closed": true
+}

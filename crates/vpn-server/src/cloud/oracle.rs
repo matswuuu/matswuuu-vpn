@@ -44,8 +44,8 @@ pub fn shape(config: &OracleConfig, size: ServerSize) -> OracleShape {
     if let Some(s) = config.shapes.get(size) {
         return s.clone();
     }
-    let flex = |ocpus, memory_gb| OracleShape {
-        shape: "VM.Standard.E4.Flex".into(),
+    let flex = |shape: &str, ocpus, memory_gb| OracleShape {
+        shape: shape.into(),
         ocpus: Some(ocpus),
         memory_gb: Some(memory_gb),
     };
@@ -56,8 +56,10 @@ pub fn shape(config: &OracleConfig, size: ServerSize) -> OracleShape {
             ocpus: None,
             memory_gb: None,
         },
-        ServerSize::Medium => flex(1, 8),
-        ServerSize::High => flex(2, 16),
+        // As small as Minimal, but paid: for when the Always Free micro shape is out of capacity.
+        ServerSize::Small => flex("VM.Standard.E3.Flex", 1, 1),
+        ServerSize::Medium => flex("VM.Standard.E4.Flex", 1, 8),
+        ServerSize::High => flex("VM.Standard.E4.Flex", 2, 16),
     }
 }
 
@@ -1111,6 +1113,10 @@ mod tests {
         assert_eq!(
             shape(&c, ServerSize::Minimal).shape,
             "VM.Standard.E2.1.Micro"
+        );
+        assert_eq!(
+            shape(&c, ServerSize::Small).describe(),
+            "VM.Standard.E3.Flex (1 OCPU, 1 GB)"
         );
         assert_eq!(
             shape(&c, ServerSize::High).describe(),

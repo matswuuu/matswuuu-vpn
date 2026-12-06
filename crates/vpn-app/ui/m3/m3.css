@@ -417,6 +417,9 @@ button {
 /* Single-select segmented button (https://m3.material.io/components/segmented-buttons). */
 .segmented {
   display: flex;
+  /* Never squeezed by a scrolling flex column (a dialog body): `overflow: hidden` drops its
+     automatic minimum height to 0, so a long form would shrink it out of sight. */
+  flex-shrink: 0;
   height: 40px;
   border: 1px solid var(--md-outline);
   border-radius: var(--md-shape-full);

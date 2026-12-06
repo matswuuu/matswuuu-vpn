@@ -144,6 +144,7 @@ function updateDnsProvider() {
 
 const sizes = [
   { size: "minimal" as const, label: "Minimal: VM.Standard.E2.1.Micro (1 OCPU, 1 GB)" },
+  { size: "small" as const, label: "Small: VM.Standard.E3.Flex (1 OCPU, 1 GB)" },
   { size: "medium" as const, label: "Medium: VM.Standard.E4.Flex (1 OCPU, 8 GB)" },
   { size: "high" as const, label: "High: VM.Standard.E4.Flex (2 OCPU, 16 GB)" },
 ];

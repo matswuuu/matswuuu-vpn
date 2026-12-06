@@ -329,6 +329,7 @@ pub fn provider_kind(config: &ProviderConfig) -> &'static str {
 fn size_name(size: ServerSize) -> &'static str {
     match size {
         ServerSize::Minimal => "Minimal",
+        ServerSize::Small => "Small",
         ServerSize::Medium => "Medium",
         ServerSize::High => "High",
     }

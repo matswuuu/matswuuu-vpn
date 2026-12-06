@@ -1208,6 +1208,7 @@ Optional fields:
 | Size                | OCI shape |
 |---------------------|-----------|
 | `minimal` (default) | `VM.Standard.E2.1.Micro`: 1 OCPU, 1 GB (Always Free) |
+| `small`             | `VM.Standard.E3.Flex`: 1 OCPU, 1 GB (paid; for when the Always Free micro has no capacity) |
 | `medium`            | `VM.Standard.E4.Flex`: 1 OCPU, 8 GB |
 | `high`              | `VM.Standard.E4.Flex`: 2 OCPU, 16 GB |
 

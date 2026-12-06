@@ -609,16 +609,18 @@ pub const USER_NAME_CHARS: &str = "letters, digits, '.', '_', '@' and '-'";
 pub enum ServerSize {
     #[default]
     Minimal,
+    Small,
     Medium,
     High,
 }
 
 impl ServerSize {
-    pub const ALL: [Self; 3] = [Self::Minimal, Self::Medium, Self::High];
+    pub const ALL: [Self; 4] = [Self::Minimal, Self::Small, Self::Medium, Self::High];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Minimal => "minimal",
+            Self::Small => "small",
             Self::Medium => "medium",
             Self::High => "high",
         }
@@ -708,6 +710,8 @@ pub struct OracleShapes {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimal: Option<OracleShape>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub small: Option<OracleShape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub medium: Option<OracleShape>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high: Option<OracleShape>,
@@ -715,12 +719,16 @@ pub struct OracleShapes {
 
 impl OracleShapes {
     pub fn is_empty(&self) -> bool {
-        self.minimal.is_none() && self.medium.is_none() && self.high.is_none()
+        self.minimal.is_none()
+            && self.small.is_none()
+            && self.medium.is_none()
+            && self.high.is_none()
     }
 
     pub fn get(&self, size: ServerSize) -> Option<&OracleShape> {
         match size {
             ServerSize::Minimal => self.minimal.as_ref(),
+            ServerSize::Small => self.small.as_ref(),
             ServerSize::Medium => self.medium.as_ref(),
             ServerSize::High => self.high.as_ref(),
         }

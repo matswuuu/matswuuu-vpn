@@ -146,7 +146,7 @@ export interface CloudView {
   servers: CloudServerItem[];
 }
 
-export type ServerSize = "minimal" | "medium" | "high";
+export type ServerSize = "minimal" | "small" | "medium" | "high";
 
 export interface SizeItem {
   size: ServerSize;
