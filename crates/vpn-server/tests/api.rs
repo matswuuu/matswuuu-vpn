@@ -1055,6 +1055,58 @@ async fn uninstalling_a_protocol_forgets_it_with_its_users_and_connectors() {
 }
 
 #[tokio::test]
+async fn protocol_config_comes_from_the_node_with_secrets_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(dir.path());
+    let (node, protocol) = node_with_xray(&api, dir.path(), "203.0.113.10").await;
+    let (status, user) = api
+        .add_user(
+            &api.admin_key,
+            &node,
+            &protocol,
+            json!({ "protocol": "xray", "user": "carol" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{user}");
+    let path = dir.path().join("203.0.113.10.json");
+    let live: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let inbound = &live["inbounds"][0];
+    let secrets = [
+        inbound["settings"]["clients"][0]["id"].as_str().unwrap(),
+        inbound["streamSettings"]["realitySettings"]["privateKey"]
+            .as_str()
+            .unwrap(),
+    ];
+    let url = format!("/nodes/{node}/protocols/{protocol}/config");
+
+    // Admins only.
+    let (_, alice) = api
+        .create_account(json!({ "name": "alice", "nodes": [node] }))
+        .await;
+    let (status, _) = api
+        .call("GET", &url, Some(alice["key"].as_str().unwrap()), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, config) = api.admin("GET", &url, None).await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    assert_eq!(config["path"], path.to_string_lossy().as_ref());
+    let text = config["text"].as_str().unwrap();
+    for secret in secrets {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+    assert!(
+        text.contains("\"carol\"") && text.contains("<hidden>"),
+        "{text}"
+    );
+
+    let (status, _) = api
+        .admin("GET", &format!("/nodes/{node}/protocols/nope/config"), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn uninstalling_from_an_unreachable_node_forgets_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let api = api(dir.path());
@@ -2640,6 +2692,40 @@ async fn split_routing_through_exit_nodes() {
     assert_eq!(routings, json!([]));
 }
 
+/// The installer puts sing-box-extended on entries, which has XRAY's XHTTP transport.
+#[tokio::test]
+async fn split_routing_through_an_xhttp_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(dir.path());
+    let (ru, sb) = node_with(
+        &api,
+        dir.path(),
+        "ru",
+        "203.0.113.10",
+        "singbox",
+        "split-ru-multi.json",
+    )
+    .await;
+    let (nl, x) = node_with(
+        &api,
+        dir.path(),
+        "nl",
+        "203.0.113.21",
+        "xray",
+        "vless-reality-xhttp.json",
+    )
+    .await;
+    set_country(&api, &nl, "nl", "203.0.113.21", json!("NL")).await;
+    let path = format!("/nodes/{ru}/protocols/{sb}/routing");
+    let spec = json!({ "exits": [{ "kind": "node", "node": nl, "protocol": x }] });
+    let (status, routing) = api.admin("PUT", &path, Some(spec)).await;
+    assert_eq!(status, StatusCode::OK, "{routing}");
+    let entry = read_json(dir.path().join("ru.json"));
+    let transport = &outbound(&entry, "exit-nl").unwrap()["transport"];
+    assert_eq!(transport["type"], "xhttp", "{transport}");
+    assert_eq!(transport["mode"], "stream-one", "{transport}");
+}
+
 #[tokio::test]
 async fn split_routing_refuses_what_cant_work() {
     let dir = tempfile::tempdir().unwrap();
@@ -2665,7 +2751,7 @@ async fn split_routing_refuses_what_cant_work() {
     let path = format!("/nodes/{ru}/protocols/{sb}/routing");
     let exit = |node: &str, protocol: &str| json!({ "exits": [{ "kind": "node", "node": node, "protocol": protocol }] });
 
-    // An xray entry, the entry as its own exit, unknown exits, an XHTTP exit.
+    // An xray entry, the entry as its own exit, unknown exits.
     let (status, _) = api
         .admin(
             "PUT",
@@ -2678,16 +2764,6 @@ async fn split_routing_refuses_what_cant_work() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = api.admin("PUT", &path, Some(exit("nope", &x))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, body) = api.admin("PUT", &path, Some(exit(&nl, &x))).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body["message"].as_str().unwrap().contains("XHTTP"),
-        "{body}"
-    );
-    // The user it added to find out is gone again.
-    assert!(!std::fs::read_to_string(dir.path().join("nl.json"))
-        .unwrap()
-        .contains("exit-ru"));
     let (_, users) = api.admin("GET", "/users", None).await;
     assert_eq!(users, json!([]));
     // Unknown fields are refused, as sing-box would.

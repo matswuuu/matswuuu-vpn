@@ -286,7 +286,7 @@ async fn ensure_exits(
                     let config = nodes::add_user(conn, &record, &proto, &request)
                         .await
                         .map_err(|e| ApiErr::node(&record, e))?;
-                    // Only keep a user the entry can connect as (not on an XHTTP inbound).
+                    // Only keep a user the entry can connect as.
                     if let Err(e) = exit_outbound(&config, "exit-check") {
                         let _ = nodes::remove_user(conn, &record, &proto, &user_name).await;
                         return Err(ApiErr::bad_request(format!(

@@ -15,8 +15,9 @@ use vpn_core::backend::singbox::SingBoxClientConfig;
 use crate::{AddUserResponse, ApiError, BackendError};
 
 /// The sing-box outbound an entry uses to connect to an exit as the protocol user `config`,
-/// tagged `tag`. xray users are converted (not those of XHTTP inbounds, which sing-box can't
-/// reach); AmneziaWG users have no sing-box outbound.
+/// tagged `tag`. xray users are converted (XHTTP ones need the entry to run
+/// sing-box-extended, which the installer puts there); AmneziaWG users have no sing-box
+/// outbound.
 pub fn exit_outbound(config: &AddUserResponse, tag: &str) -> Result<Value, ApiError> {
     Ok(match config {
         AddUserResponse::SingBox(c) => c.outbound(tag),

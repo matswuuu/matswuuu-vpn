@@ -536,14 +536,22 @@ pub struct InstallForm {
     /// Named xray instance (`xray@NAME`).
     pub instance: String,
     pub config_path: String,
+    /// Upstream DNS servers, comma-separated, written into the config; empty keeps the
+    /// config's own (see [`vpn_api::dns`]).
+    pub dns: String,
 }
 
 impl InstallForm {
     /// The install spec and the protocol's label (`xray@relay`).
     pub fn spec(&self) -> Result<(InstallSpec, String), String> {
         let protocol = self.backend.protocol();
-        let install = InstallRequest::from_json(protocol, self.settings.as_bytes())
+        let mut install = InstallRequest::from_json(protocol, self.settings.as_bytes())
             .map_err(|e| format!("server config: {e}"))?;
+        if let Some(dns) = opt_list(&self.dns) {
+            install
+                .set_dns(&dns)
+                .map_err(|e| format!("DNS servers: {e}"))?;
+        }
         let instance = match self.backend {
             Backend::Xray => opt(&self.instance),
             Backend::SingBox | Backend::AmneziaWg => None,
@@ -721,8 +729,18 @@ impl AccountForm {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{json, Value};
+
     use super::*;
     use crate::templates;
+
+    /// The `dns.servers` of an xray install.
+    fn spec_dns(install: &InstallRequest) -> Option<Value> {
+        match install {
+            InstallRequest::Xray { config } => config.config().pointer("/dns/servers").cloned(),
+            _ => panic!("expected xray install"),
+        }
+    }
 
     #[test]
     fn add_user_form_maps_to_request() {
@@ -1068,10 +1086,29 @@ mod tests {
         assert_eq!(spec.instance.as_deref(), Some("relay"));
         assert!(InstallForm {
             settings: "nope".into(),
-            ..form
+            ..form.clone()
         }
         .spec()
         .is_err());
+
+        // DNS servers go into the config; empty keeps the config's own.
+        assert!(spec_dns(&spec.install).is_none());
+        let with_dns = InstallForm {
+            dns: " 1.1.1.1 , https://dns.google ".into(),
+            ..form.clone()
+        };
+        let (spec, _) = with_dns.spec().unwrap();
+        assert_eq!(
+            spec_dns(&spec.install),
+            Some(json!(["1.1.1.1", "https+local://dns.google/dns-query"]))
+        );
+        let err = InstallForm {
+            dns: "tls://1.1.1.1".into(),
+            ..form
+        }
+        .spec()
+        .unwrap_err();
+        assert!(err.starts_with("DNS servers: "), "{err}");
 
         let (name, json) = templates::CONNECTORS[0];
         let kind = ConnectorType::from_file_name(name).unwrap();

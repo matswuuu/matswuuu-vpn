@@ -410,7 +410,7 @@ async function setTunnel(t: TunnelStatus) {
 
 type Args = Record<string, any>;
 
-const readOnly = new Set(["init", "tunnel_status", "user_config", "subscription", "server_releases", "check_deploy", "check_install", "check_connector"]);
+const readOnly = new Set(["init", "tunnel_status", "user_config", "protocol_config", "subscription", "server_releases", "check_deploy", "check_install", "check_connector"]);
 
 async function handle(cmd: string, a: Args): Promise<unknown> {
   await sleep(250 + Math.random() * 350);
@@ -632,6 +632,28 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       if (cmd === "forget_protocol") return done(null, "Forgotten");
       await progress("Uninstalling the protocol", "Reloading from the server");
       return done("stopped and disabled xray\ndeleted /usr/local/etc/xray/config.json\nremoved xray: nothing else on this machine used it", "Uninstalled");
+    }
+    case "protocol_config": {
+      const n = nodes.find((n) => n.id === a.node)!;
+      const p = n.protocols.find((p) => p.id === a.protocol)!;
+      await progress(`Reading the ${p.label} config from ${n.name}`);
+      if (p.amneziawg)
+        return done({
+          title: `${p.label} on ${n.name}`,
+          path: p.configPath ?? "/etc/amnezia/amneziawg/awg0.conf",
+          text: "# Managed by matswuuu-vpn: install, add-user and remove-user rewrite this file.\n[Interface]\nPrivateKey = <hidden>\nAddress = 10.8.0.1/24\nListenPort = 51820\nJc = 4\n\n[Peer]\n# Name = alice\nPublicKey = mBf4…=\nPresharedKey = <hidden>\nAllowedIPs = 10.8.0.2/32\n",
+        });
+      const config = {
+        inbounds: [{
+          port: 443,
+          protocol: "vless",
+          settings: { clients: [{ email: "alice", flow: "xtls-rprx-vision", id: "<hidden>" }], decryption: "none" },
+          streamSettings: { network: "raw", security: "reality", realitySettings: { privateKey: "<hidden>", serverNames: ["www.microsoft.com"], shortIds: ["<hidden>"], target: "www.microsoft.com:443" } },
+          tag: "main",
+        }],
+        outbounds: [{ protocol: "freedom" }],
+      };
+      return done({ title: `${p.label} on ${n.name}`, path: p.configPath ?? (p.singbox ? "/etc/sing-box/config.json" : "/usr/local/etc/xray/config.json"), text: JSON.stringify(config, null, 2) });
     }
     case "check_install":
       return `Will install ${a.form.backend} as ${a.form.instance || "default"}`;

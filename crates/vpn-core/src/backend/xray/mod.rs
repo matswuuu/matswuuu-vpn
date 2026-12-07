@@ -15,7 +15,7 @@ use crate::backend::awg_route;
 use crate::backend::inbound::{self, pick_short_id, resolve_flow};
 use crate::backend::service::{self, ConfigCheck, Package};
 use crate::backend::{
-    check_running, keys, validate_user, Connector, ConnectorSide, Protocol, VpnBackend,
+    check_running, keys, redact, validate_user, Connector, ConnectorSide, Protocol, VpnBackend,
     DEFAULT_FINGERPRINT,
 };
 use crate::error::{config_err, BackendError};
@@ -132,6 +132,11 @@ impl<R: CommandRunner> XrayBackend<R> {
 
     async fn read_config_if_exists(&self) -> Result<Option<Value>, BackendError> {
         service::read_json_config(&self.runner, &self.config_path, NAME).await
+    }
+
+    /// The installed config, pretty-printed, with its secrets hidden (see [`redact`]).
+    pub async fn redacted_config(&self) -> Result<String, BackendError> {
+        redact::json_text(self.read_config().await?)
     }
 
     /// Write `value` to a temp file, check it with `xray run -test`, then move it into place
@@ -829,6 +834,37 @@ mod tests {
                 };
                 b.add_user("tester", &options).await.unwrap();
             }
+            println!("{}", file.display());
+            assert_command_ok("xray", &["run", "-test", "-config"], &path);
+        }
+    }
+
+    /// The examples with custom DNS servers of every kind xray takes pass `xray run -test`:
+    /// `cargo test -p vpn-core -- --ignored` with `xray` in PATH.
+    #[tokio::test]
+    #[ignore = "needs an xray binary in PATH"]
+    async fn custom_dns_passes_xray_test() {
+        let servers = crate::backend::dns::parse_servers(&[
+            "1.1.1.1",
+            "2606:4700::1111",
+            "[2606:4700::1111]:53",
+            "9.9.9.9:5353",
+            "tcp://9.9.9.9",
+            "tcp://[2620:fe::fe]:53",
+            "https://1.1.1.1/dns-query",
+            "https://[2606:4700::1111]:443/dns-query",
+            "https://dns.google",
+            "quic://dns.adguard-dns.com",
+            "local",
+        ])
+        .unwrap();
+        for (file, mut settings) in example_configs() {
+            settings.set_dns(&servers).unwrap();
+            let (_d, path) = temp_config("{}");
+            backend(FakeRunner::new(vec![]), &path)
+                .install(&settings)
+                .await
+                .unwrap();
             println!("{}", file.display());
             assert_command_ok("xray", &["run", "-test", "-config"], &path);
         }

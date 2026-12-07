@@ -17,8 +17,22 @@ export interface InstallState extends TemplateChoice {
   xrayConfig: string;
   singBoxConfig: string;
   awgInterface: string;
+  /** Upstream DNS servers, comma-separated; empty keeps the config's own. */
+  dns: string;
   /** The config before its REALITY site was left to the node, to switch back to. */
   realityBackup: string;
+}
+
+/** What the DNS servers field does for each backend. */
+function dnsHint(backend: Backend): string {
+  switch (backend) {
+    case "xray":
+      return "Comma-separated: 1.1.1.1, tcp://, https://…/dns-query, quic:// or local. Replaces the config's dns.servers; freedom outbounds resolve through them. Empty keeps the config as it is.";
+    case "sing-box":
+      return "Comma-separated: 1.1.1.1, tcp://, tls://, https://…/dns-query, quic://, h3:// or local. The first one resolves for the node (dns.final and the default domain resolver). Empty keeps the config as it is.";
+    case "amneziawg":
+      return "Comma-separated IP addresses, handed to clients as their DNS. Overrides dns in the settings; empty keeps them.";
+  }
 }
 
 function templatesOf(init: InitData, backend: Backend) {
@@ -54,6 +68,7 @@ export function useInstallState(): [InstallState, (s: Partial<InstallState>) => 
     xrayConfig: "",
     singBoxConfig: "",
     awgInterface: "",
+    dns: "",
     realityBackup: "",
   }));
   return [state, patch];
@@ -91,6 +106,7 @@ export function InstallPanel({
       settings: s.settings,
       instance: s.backend === "xray" ? s.xrayInstance : "",
       configPath: configPathOf(s),
+      dns: s.dns,
     };
     const checked = await attempt(() => api.checkInstall(form));
     if (!checked.ok) return;
@@ -156,6 +172,13 @@ export function InstallPanel({
           onChange={toggleAuto}
         />
       )}
+      <TextField
+        label="DNS servers"
+        hint={dnsHint(s.backend)}
+        placeholder={awg ? "1.1.1.1, 1.0.0.1" : "https://1.1.1.1/dns-query, 8.8.8.8"}
+        value={s.dns}
+        onChange={(v) => set({ dns: v })}
+      />
       <Actions>
         <Button variant="filled" icon="download" disabled={disabled} onClick={installNow}>
           {`Install on ${node.name}`}

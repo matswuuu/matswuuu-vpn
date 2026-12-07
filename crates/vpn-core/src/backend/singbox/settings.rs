@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::backend::json::{str_at, strings_at};
 use crate::backend::validate_client_options;
-use crate::backend::xray::Flow;
+use crate::backend::xray::{Flow, XHttpMode};
 use crate::error::{config_err, BackendError};
 
 /// Inbound `type`s whose `users` this backend manages.
@@ -113,6 +113,15 @@ pub enum Transport {
         #[serde(default)]
         host: Option<String>,
     },
+    /// XRAY's XHTTP; only in sing-box-extended, which is what the installer puts on servers.
+    #[serde(rename = "xhttp")]
+    XHttp {
+        path: String,
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        mode: XHttpMode,
+    },
 }
 
 impl Transport {
@@ -123,6 +132,7 @@ impl Transport {
             Self::WebSocket { .. } => "ws",
             Self::Grpc { .. } => "grpc",
             Self::HttpUpgrade { .. } => "httpupgrade",
+            Self::XHttp { .. } => "xhttp",
         }
     }
 }
@@ -240,6 +250,13 @@ pub(crate) fn parse_inbound(v: &Value) -> Result<InboundSettings, BackendError> 
             "grpc" => Transport::Grpc {
                 service_name: str_at(t, "/service_name").unwrap_or_default().to_string(),
             },
+            "xhttp" => Transport::XHttp {
+                path: str_at(t, "/path").unwrap_or("/").to_string(),
+                host: str_at(t, "/host").map(str::to_string),
+                mode: str_at(t, "/mode")
+                    .and_then(XHttpMode::parse)
+                    .unwrap_or_default(),
+            },
             other => {
                 return Err(config_err(format!(
                     "inbound {tag:?}: unsupported transport {other:?}"
@@ -322,6 +339,20 @@ mod tests {
             Transport::WebSocket {
                 path: "/ws".into(),
                 host: Some("cdn".into())
+            }
+        );
+
+        let xhttp = json!({
+            "type": "vless",
+            "listen_port": 443,
+            "transport": { "type": "xhttp", "path": "/x", "mode": "stream-up", "x_padding_bytes": "100-1000" }
+        });
+        assert_eq!(
+            parse_inbound(&xhttp).unwrap().transport,
+            Transport::XHttp {
+                path: "/x".into(),
+                host: None,
+                mode: XHttpMode::StreamUp,
             }
         );
     }

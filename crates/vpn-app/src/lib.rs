@@ -1380,6 +1380,37 @@ async fn uninstall_protocol(
     Ok(state.done(details, format!("{label} uninstalled from {name}"), error))
 }
 
+/// A protocol's config file as it is on its node, with its secrets hidden.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtocolConfigView {
+    /// `protocol on node`.
+    pub title: String,
+    /// The config file on the node.
+    pub path: String,
+    pub text: String,
+}
+
+/// Read a protocol's config from its node (through the vpn-server), secrets hidden.
+#[tauri::command]
+async fn protocol_config(
+    app: AppHandle,
+    state: State<'_, App>,
+    node: String,
+    protocol: String,
+) -> CmdResult<Done<ProtocolConfigView>> {
+    let (name, label) = protocol_name(&state, &node, &protocol)?;
+    let (client, _) = state.client()?;
+    Progress::to_window(app, 1).step(format!("Reading the {label} config from {name}"));
+    let config = client.protocol_config(&node, &protocol).await?;
+    let view = ProtocolConfigView {
+        title: format!("{label} on {name}"),
+        path: config.path,
+        text: config.text,
+    };
+    Ok(state.done(view, None, None))
+}
+
 /// Forget a protocol and its users on the vpn-server (nothing changes on the node).
 #[tauri::command]
 async fn forget_protocol(
@@ -1991,6 +2022,7 @@ pub fn run() {
             check_node,
             delete_node,
             uninstall_protocol,
+            protocol_config,
             forget_protocol,
             check_install,
             install,

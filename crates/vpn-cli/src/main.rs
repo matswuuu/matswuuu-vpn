@@ -323,6 +323,9 @@ enum XrayCommand {
     /// Stop and disable this instance and delete its config; xray itself goes too once no
     /// other xray unit runs or is enabled.
     Uninstall,
+    /// Print the installed server config with its secrets (user ids and passwords, private
+    /// and preshared keys, REALITY short ids, TLS keys) hidden.
+    ShowConfig,
 }
 
 #[derive(Debug, Args)]
@@ -348,6 +351,9 @@ enum SingBoxCommand {
     /// Stop and disable sing-box, delete its config and remove the package (unless a
     /// sing-box@ unit still runs).
     Uninstall,
+    /// Print the installed server config with its secrets (user ids and passwords, private
+    /// and preshared keys, REALITY short ids, TLS keys) hidden.
+    ShowConfig,
     /// Split routing on an entry node: Russian destinations directly, the rest through exits
     /// picked by the destination's country. Each exit server gets a protocol user that the
     /// entry connects as; running it again keeps them.
@@ -383,6 +389,9 @@ enum AmneziaWgCommand {
     /// Stop and disable the interface and delete its config; AmneziaWG itself goes too once
     /// no other interface is left.
     Uninstall,
+    /// Print the installed server config with its secrets (user ids and passwords, private
+    /// and preshared keys, REALITY short ids, TLS keys) hidden.
+    ShowConfig,
 }
 
 #[derive(Debug, Args)]
@@ -411,6 +420,12 @@ struct InstallArgs {
     /// are replaced with generated values; for AmneziaWG, a JSON file as in configs/amneziawg.
     #[arg(long, value_name = "FILE")]
     settings: PathBuf,
+    /// Upstream DNS servers, comma-separated, written into the config: `IP[:PORT]`,
+    /// `tcp://HOST[:PORT]`, `tls://HOST[:PORT]` (sing-box), `https://HOST[:PORT][/PATH]`,
+    /// `quic://HOST[:PORT]`, `h3://HOST[:PORT][/PATH]` (sing-box) or `local`. xray and sing-box
+    /// resolve through them; AmneziaWG clients get them as DNS (plain IPs only).
+    #[arg(long, value_delimiter = ',', value_name = "SERVERS")]
+    dns: Option<Vec<String>>,
 }
 
 /// The add-user flags xray and sing-box share.
@@ -484,8 +499,12 @@ enum Output {
 fn install_request(protocol: Protocol, args: &InstallArgs) -> CliResult<InstallRequest> {
     let path = &args.settings;
     let bytes = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    Ok(InstallRequest::from_json(protocol, &bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))?)
+    let mut request = InstallRequest::from_json(protocol, &bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(dns) = &args.dns {
+        request.set_dns(dns).map_err(|e| format!("--dns: {e}"))?;
+    }
+    Ok(request)
 }
 
 impl FlowArg {
@@ -569,6 +588,7 @@ enum Action {
     AddUser(AddUserRequest, Output),
     RemoveUser(String),
     Uninstall,
+    ShowConfig,
 }
 
 impl XrayCommand {
@@ -578,6 +598,7 @@ impl XrayCommand {
             Self::AddUser(add) => Action::AddUser(add_user_request(&add), add.user.output),
             Self::RemoveUser { user } => Action::RemoveUser(user),
             Self::Uninstall => Action::Uninstall,
+            Self::ShowConfig => Action::ShowConfig,
         }
     }
 }
@@ -590,6 +611,7 @@ impl SingBoxCommand {
             Self::AddUser(add) => Action::AddUser(singbox_add_user_request(&add), add.user.output),
             Self::RemoveUser { user } => Action::RemoveUser(user),
             Self::Uninstall => Action::Uninstall,
+            Self::ShowConfig => Action::ShowConfig,
             Self::InstallSplit(args) => return Err(Box::new(args)),
         })
     }
@@ -602,6 +624,7 @@ impl AmneziaWgCommand {
             Self::AddUser(add) => Action::AddUser(amneziawg_add_user_request(&add), add.output),
             Self::RemoveUser { user } => Action::RemoveUser(user),
             Self::Uninstall => Action::Uninstall,
+            Self::ShowConfig => Action::ShowConfig,
         }
     }
 }
@@ -633,6 +656,9 @@ async fn execute(
         }
         Action::Uninstall => {
             eprintln!("{}", manager.uninstall(protocol).await?);
+        }
+        Action::ShowConfig => {
+            println!("{}", manager.server_config(protocol).await?.text.trim_end());
         }
     }
     Ok(())
@@ -728,6 +754,27 @@ mod tests {
     }
 
     #[test]
+    fn show_config_parses_for_every_backend() {
+        let Backend::Xray(XrayArgs { command, .. }) = parse(&["xray", "show-config"]).backend
+        else {
+            panic!("expected xray");
+        };
+        assert!(matches!(command.action(), Action::ShowConfig));
+        let Backend::SingBox(SingBoxArgs { command, .. }) =
+            parse(&["sing-box", "show-config"]).backend
+        else {
+            panic!("expected sing-box");
+        };
+        assert!(matches!(command.action(), Ok(Action::ShowConfig)));
+        let Backend::AmneziaWg(AmneziaWgArgs { command, .. }) =
+            parse(&["amneziawg", "show-config", "--interface", "awg1"]).backend
+        else {
+            panic!("expected amneziawg");
+        };
+        assert!(matches!(command.action(), Action::ShowConfig));
+    }
+
+    #[test]
     fn install_reads_settings_file() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("server.json");
@@ -752,6 +799,45 @@ mod tests {
 
         std::fs::write(&file, "not json").unwrap();
         assert!(install_request(Protocol::Xray, &args).is_err());
+    }
+
+    #[test]
+    fn install_writes_dns_servers_into_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server.json");
+        std::fs::write(
+            &file,
+            r#"{"inbounds":[{"type":"vless","tag":"main","listen_port":443}]}"#,
+        )
+        .unwrap();
+        let path = file.to_str().unwrap();
+        let args = |dns: &str| {
+            let Backend::SingBox(SingBoxArgs {
+                command: SingBoxCommand::Install(args),
+                ..
+            }) = parse(&["sing-box", "install", "--settings", path, "--dns", dns]).backend
+            else {
+                panic!("expected install");
+            };
+            args
+        };
+        let install = args("https://1.1.1.1, 8.8.8.8");
+        assert_eq!(
+            install.dns.as_deref(),
+            Some(&["https://1.1.1.1".to_string(), " 8.8.8.8".to_string()][..])
+        );
+        let Ok(InstallRequest::SingBox { config }) = install_request(Protocol::SingBox, &install)
+        else {
+            panic!("expected sing-box install");
+        };
+        assert_eq!(config.config()["dns"]["servers"][1]["server"], "8.8.8.8");
+        assert_eq!(
+            config.config()["route"]["default_domain_resolver"],
+            "dns-custom-0"
+        );
+
+        let err = install_request(Protocol::SingBox, &args("ftp://1.1.1.1")).unwrap_err();
+        assert!(err.to_string().starts_with("--dns: "), "{err}");
     }
 
     #[test]

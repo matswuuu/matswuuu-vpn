@@ -120,7 +120,7 @@ impl XHttpMode {
         }
     }
 
-    fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         match s {
             "auto" => Some(Self::Auto),
             "packet-up" => Some(Self::PacketUp),

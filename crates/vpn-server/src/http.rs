@@ -21,8 +21,8 @@ use vpn_api::{AddUserRequest, ConnectorSettings, ConnectorSide, InstallRequest, 
 use crate::api::{
     codes, valid_user_name, Account, AccountSpec, CheckResult, ConnectorResult, ConnectorSpec,
     ErrorBody, HostKey, InstallSpec, InstalledConnector, Me, NewAccount, NewKey, NewProtocolUser,
-    Node, NodeKind, NodeProtocol, NodeSpec, ProtocolUninstalled, ProtocolUser, RemoveByName,
-    ServerInfo, API_PREFIX, SUBSCRIPTION_PREFIX, USER_NAME_CHARS,
+    Node, NodeKind, NodeProtocol, NodeSpec, ProtocolConfig, ProtocolUninstalled, ProtocolUser,
+    RemoveByName, ServerInfo, API_PREFIX, SUBSCRIPTION_PREFIX, USER_NAME_CHARS,
 };
 use crate::cloud::{self, Providers, RealProviders, Timings};
 use crate::nodes::{self, Connector, NodeConn, NodeError};
@@ -469,6 +469,7 @@ pub fn router(server: Shared) -> Router {
             "/nodes/{id}/protocols/{pid}/uninstall",
             post(uninstall_protocol),
         )
+        .route("/nodes/{id}/protocols/{pid}/config", get(protocol_config))
         .route(
             "/nodes/{id}/protocols/{pid}/remove-user",
             post(remove_by_name),
@@ -916,6 +917,24 @@ async fn delete_protocol(
     .await?;
     crate::routing::reconcile_soon(&s, None);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A protocol's config file as it is on its node, with its secrets hidden (see
+/// [`vpn_api::VpnManager::server_config`]).
+async fn protocol_config(
+    AxState(s): AxState<Shared>,
+    caller: Caller,
+    Path((id, pid)): Path<(String, String)>,
+) -> ApiResult<Json<ProtocolConfig>> {
+    caller.admin()?;
+    let node = s.node_record(&id).await?;
+    let protocol = protocol_of(&node, &pid)?;
+    let config = s
+        .on_node(&node, async |conn| {
+            nodes::server_config(conn, &node, &protocol).await
+        })
+        .await?;
+    Ok(Json(config))
 }
 
 /// Uninstall a protocol from its node (see [`vpn_api::VpnManager::uninstall`]), then forget it

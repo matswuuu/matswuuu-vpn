@@ -10,8 +10,9 @@ use vpn_api::runner::{CommandRunner, RemoteRunner, SystemRunner};
 use vpn_api::singbox::SingBoxServerSettings;
 use vpn_api::{
     AddUserRequest, AddUserResponse, AmneziaWgConfig, Connector as VpnConnector, ConnectorSide,
-    InstallRequest, ManagerConfig, Protocol, RemoveUserRequest, SingBoxConfig, SshTarget, Target,
-    VpnManager, XrayConfig, DEFAULT_AMNEZIAWG_CONFIG_PATH, DEFAULT_SINGBOX_CONFIG_PATH,
+    InstallRequest, ManagerConfig, Protocol, RemoveUserRequest, ServerConfigText, SingBoxConfig,
+    SshTarget, Target, VpnManager, XrayConfig, DEFAULT_AMNEZIAWG_CONFIG_PATH,
+    DEFAULT_SINGBOX_CONFIG_PATH,
 };
 
 use crate::api::{NodeKind, NodeProtocol};
@@ -227,6 +228,17 @@ pub async fn remove_user(
         user: name.to_string(),
     };
     Ok(manager(conn, node, protocol)?.remove_user(&request).await?)
+}
+
+/// The config file of `protocol` on `node`, with its secrets hidden.
+pub async fn server_config(
+    conn: &NodeConn,
+    node: &NodeRecord,
+    protocol: &NodeProtocol,
+) -> Result<ServerConfigText, NodeError> {
+    Ok(manager(conn, node, protocol)?
+        .server_config(protocol.protocol)
+        .await?)
 }
 
 /// Remove `protocol` from `node`; returns what the node reports having done.

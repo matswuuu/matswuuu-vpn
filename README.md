@@ -130,8 +130,9 @@ when running locally, or when `--ssh` is an alias such as `myvps`.
 
 `FILE` is a complete xray server `config.json`, in xray's own format (see the
 [xray docs](https://xtls.github.io/en/config/)). It is installed as is, except
-for the placeholders described in [Server settings file](#server-settings-file).
-`--settings` is required and is the only install option.
+for the placeholders described in [Server settings file](#server-settings-file)
+and the DNS servers of `--dns` (see [Custom DNS servers](#custom-dns-servers-install---dns)).
+`--settings` is required.
 
 ```sh
 matswuuu-vpn --ssh root@203.0.113.10 xray install --settings configs/xray/multi-inbound.json
@@ -144,6 +145,57 @@ Running `install` again is safe:
   client links keep working.
 - Users of any inbound whose tag and protocol stay the same are kept.
 - An inbound whose protocol changed starts with no users.
+
+### Custom DNS servers: `install --dns`
+
+`xray install`, `sing-box install` and `amneziawg install` take `--dns SERVERS`, a
+comma-separated list of upstream DNS servers. They are written into the settings before
+anything is installed, so the server resolves through them instead of its system resolver
+(for AmneziaWG, clients get them). Without `--dns` the settings file is installed as it is.
+
+```sh
+matswuuu-vpn --ssh root@203.0.113.10 xray install --settings configs/xray/vless-reality-vision.json \
+  --dns https://1.1.1.1/dns-query,8.8.8.8
+matswuuu-vpn --ssh root@203.0.113.10 sing-box install --settings configs/sing-box/vless-reality-vision.json \
+  --dns tls://9.9.9.9,https://dns.google
+matswuuu-vpn --ssh root@203.0.113.10 amneziawg install --settings configs/amneziawg/basic.json --dns 9.9.9.9,149.112.112.112
+```
+
+| Server                        | Kind                                     | xray | sing-box | AmneziaWG |
+|-------------------------------|------------------------------------------|------|----------|-----------|
+| `IP`, `IP:PORT`, `udp://IP[:PORT]` | plain DNS (port 53)                 | yes  | yes      | `IP` only |
+| `tcp://HOST[:PORT]`           | DNS over TCP (53)                        | yes  | yes      |           |
+| `tls://HOST[:PORT]`           | DNS over TLS (853)                       |      | yes      |           |
+| `https://HOST[:PORT][/PATH]`  | DNS over HTTPS (443, `/dns-query`)       | yes  | yes      |           |
+| `quic://HOST[:PORT]`          | DNS over QUIC (853)                      | yes  | yes      |           |
+| `h3://HOST[:PORT][/PATH]`     | DNS over HTTP/3 (443, `/dns-query`)      |      | yes      |           |
+| `local`                       | the server's own resolver                | yes  | yes      |           |
+
+`HOST` is an IP address (IPv6 in brackets before a port or path: `[2606:4700::1111]:53`)
+or a domain name; plain DNS needs an IP. A server a backend can't use fails the install
+before anything runs on the server. What each backend gets:
+
+- **xray**: `dns.servers` becomes the list, in order (xray tries the next one when a server
+  fails); the rest of `dns` (`hosts`, `queryStrategy`, ...) stays. Servers given by domain name
+  are queried in xray's local mode (`https+local://`, `tcp+local://`; DNS over QUIC always
+  is), so resolving their own name can't loop back into xray's DNS. Freedom outbounds of the
+  settings file that choose no domain strategy get `streamSettings.sockopt.domainStrategy:
+  "UseIPv4v6"`: the sites clients visit are resolved through these servers, preferring IPv4.
+  Without it xray hands domains to the system resolver and `dns` only serves routing.
+- **sing-box**: the servers go first in `dns.servers`, tagged `dns-custom-0`, `dns-custom-1`, …
+  (installing again replaces them). The first becomes `dns.final` and
+  `route.default_domain_resolver`, which resolves the domains `direct` outbounds connect to.
+  sing-box doesn't fall back from one server to the next, so the others only serve the
+  config's own DNS rules. A server given by domain name looks its name up through `local`
+  (the listed one, else an added `dns-custom-local`). [Split routing](#split-tunneling-through-several-exits)
+  keeps them as the default domain resolver, but answers lookups with its own `dns-direct` /
+  `dns-remote` (set those with `--dns-direct` / `--dns-remote`).
+- **AmneziaWG**: the settings' `dns`, which goes into every new client config's `DNS =`; plain
+  IP addresses only. Configs already handed out keep their DNS. `add-user --dns` still
+  overrides it per client.
+
+In the app, this is the **DNS servers** field under the server config in *Install protocol*
+(click a node on the *Network* map).
 
 ### `xray add-user USER`
 
@@ -195,6 +247,18 @@ safe to run again. `sing-box uninstall` and `amneziawg uninstall` do the same fo
 their backends (see [sing-box](#sing-box) and [AmneziaWG](#amneziawg)).
 Connectors on other instances that point here keep their outbound until those
 instances are installed again.
+
+### `xray show-config`
+
+Prints the instance's config as it is on the server, with its secrets replaced by
+`<hidden>`: user ids and passwords, the REALITY private key and short ids, inline
+TLS keys, preshared keys, seeds and tokens. Everything else, such as ports,
+transports, SNI, routing and DNS, shows as it is, so the output is safe to paste
+when asking for help. `sing-box show-config` does the same for sing-box, and
+`amneziawg show-config` prints the interface's `.conf` with its `PrivateKey`
+and every peer's `PresharedKey` hidden; public keys and the obfuscation
+parameters stay visible. An empty REALITY short id stays visible as `""`,
+because it only means clients may send none.
 
 ### `connector install`
 
@@ -680,9 +744,10 @@ sent from the machine running the CLI, the app or vpn-server.
 
 Running `install-split` again is safe. An exit whose `exit-NAME` outbound still points at the
 same server keeps it, with its secrets; only new exits get a new user. Exits left out
-disappear from the entry, along with their country groups, rules and rule sets. sing-box has
-no XHTTP or mKCP, so an exit needs an xray or sing-box inbound over raw TCP (vision), gRPC,
-WebSocket or HTTPUpgrade (or a sing-box shadowsocks/trojan/hysteria2/tuic one). Where TCP to
+disappear from the entry, along with their country groups, rules and rule sets. An exit needs
+an xray or sing-box inbound over raw TCP (vision), gRPC, WebSocket, HTTPUpgrade or XHTTP (or a
+sing-box shadowsocks/trojan/hysteria2/tuic one). XHTTP exits need the entry to run
+sing-box-extended, which `sing-box install` puts there; mKCP exits can't work. Where TCP to
 the exit stalls, put a [`vless-kcp` connector](#connector-install) behind the entry's xray
 relay and name it as an exit.
 
@@ -1061,6 +1126,9 @@ which also holds the request and response types. Some behaviour to know about:
   and `leftovers`: connectors whose other end, on another protocol, still has
   an outbound to it or an inbound for it, which reinstalling that protocol
   removes.
+- `GET /nodes/{id}/protocols/{pid}/config` (admins) reads the protocol's config
+  from the node, like `xray show-config`: `{"path", "text"}`, secrets replaced by
+  `<hidden>`.
 - `POST /connectors` chains two protocols of its nodes, like `matswuuu-vpn
   connector install`: `{"type": "socks5", "settings": {...}, "a": {"node",
   "protocol"}, "b": {"node", "protocol"}}`, with protocol ids from the nodes
@@ -1349,8 +1417,8 @@ It is a client of
 through any VPN user. It needs a vpn-server, and
 the server is the only place where nodes, protocols, VPN users and accounts are
 stored. The app keeps only its logins. Through the server it offers what the
-CLI does: nodes, `install` (xray or sing-box, starting from any example in
-`configs/`), `add-user` (all options, with the share link, a QR code, the
+CLI does: nodes, `install` (xray, sing-box or AmneziaWG, starting from any example in
+`configs/`, with optional [custom DNS servers](#custom-dns-servers-install---dns)), `add-user` (all options, with the share link, a QR code, the
 client `config.json` and the full JSON), `remove-user`, and `connector install`
 between nodes. Everything that talks to the network (the vpn-server API with
 certificate pinning, SSH for setting up a server) runs in Rust; the web view
@@ -1532,6 +1600,8 @@ The delete button next to one offers *Uninstall*, which removes it from the node
 (the service, the config, its users and connectors, and the software once nothing
 else on the node uses it, as `xray uninstall` does) and shows what the node did,
 or *Only forget it*, which leaves the node as it is.
+The eye button next to a protocol (admins) reads its config from the node and shows it
+with its secrets hidden, as `xray show-config` does, with a button to copy it.
 
 *Add node → New cloud server* has the vpn-server rent a server from one of its cloud
 accounts and add it as a node once it is set up (`POST /cloud/servers`). The accounts are

@@ -6,12 +6,14 @@ import {
   type CloudServerItem,
   type DnsView,
   type NodeItem,
+  type ProtocolConfig,
   type ProtocolItem,
   type ProviderItem,
 } from "../api";
 import { q, useApp, useSession } from "../context";
 import { DnsRecordDialog } from "../dialogs/DnsRecordDialog";
 import { FirewallEditor } from "../dialogs/FirewallEditor";
+import { CopyArea } from "../dialogs/ResultDialog";
 import { RoutingEditor } from "../dialogs/RoutingEditor";
 import {
   Action,
@@ -142,6 +144,20 @@ function ProtocolRemoveDialog({
           Only forget it
         </Button>
       </Actions>
+    </Dialog>
+  );
+}
+
+/** A protocol's config file as it is on its node, secrets hidden. */
+function ProtocolConfigDialog({ config, onClose }: { config: ProtocolConfig; onClose: () => void }) {
+  const lines = config.text.split("\n").length;
+  return (
+    <Dialog title={config.title} dismissText="Close" fullScreenWhenCompact onDismiss={onClose}>
+      <Hint>
+        Read from the node just now. User ids and passwords, private and preshared keys, REALITY short ids, TLS
+        keys and tokens read as &lt;hidden&gt;.
+      </Hint>
+      <CopyArea label={config.path} text={config.text} rows={Math.min(Math.max(lines, 8), 24)} />
     </Dialog>
   );
 }
@@ -309,6 +325,7 @@ export function NodeMenu({
   const [report, setReport] = useState<{ title: string; text: string } | null>(null);
   const [installing, setInstalling] = useState(false);
   const [routing, setRouting] = useState<ProtocolItem | null>(null);
+  const [config, setConfig] = useState<ProtocolConfig | null>(null);
   const node = session?.nodes.find((n) => n.id === nodeId) ?? null;
 
   // Deleted (here or elsewhere): nothing left to show.
@@ -329,6 +346,10 @@ export function NodeMenu({
     ...(node.local ? ["This server"] : []),
     ...(server ? [server.providerKind] : []),
   ];
+  const viewConfig = async (p: ProtocolItem) => {
+    const r = await run(`Reading the ${p.label} config from ${node.name}…`, () => api.protocolConfig(node.id, p.id));
+    if (r.ok) setConfig(r.value);
+  };
   const routingOf = (p: ProtocolItem) => session.routings.find((r) => r.node === node.id && r.protocol === p.id);
 
   const remove = () => {
@@ -402,6 +423,14 @@ export function NodeMenu({
                 headline={p.label}
                 supporting={routingOf(p)?.subtitle ?? protocolText(p)}
               >
+                {session.admin && (
+                  <IconButton
+                    icon="visibility"
+                    label={`View the config of ${p.label} on ${node.name}`}
+                    disabled={busy}
+                    onClick={() => void viewConfig(p)}
+                  />
+                )}
                 {p.singbox && session.admin && (
                   <IconButton
                     icon="hub"
@@ -436,6 +465,7 @@ export function NodeMenu({
       </Dialog>
       {firewall && <FirewallEditor server={firewall} onClose={() => setFirewall(null)} />}
       {naming && <DnsRecordDialog node={naming} onClose={() => setNaming(null)} />}
+      {config && <ProtocolConfigDialog config={config} onClose={() => setConfig(null)} />}
       {routing && <RoutingEditor node={node} protocol={routing} onClose={() => setRouting(null)} />}
       {removing && (
         <ProtocolRemoveDialog

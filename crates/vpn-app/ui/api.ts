@@ -293,6 +293,15 @@ export interface Shown {
   json: string | null;
 }
 
+/** A protocol's config file as it is on its node, with its secrets replaced by `<hidden>`. */
+export interface ProtocolConfig {
+  /** `protocol on node`. */
+  title: string;
+  /** The config file on the node. */
+  path: string;
+  text: string;
+}
+
 export interface Done<T> {
   view: AppView;
   value: T;
@@ -549,6 +558,8 @@ export interface InstallForm {
   settings: string;
   instance: string;
   configPath: string;
+  /** Upstream DNS servers, comma-separated, written into the config; empty keeps its own. */
+  dns: string;
 }
 
 export interface ConnectorForm {
@@ -636,6 +647,9 @@ export const api = {
   /** Remove a protocol from its node; the value is what the node reports having done. */
   uninstallProtocol: (node: string, protocol: string) =>
     invoke<Done<string>>("uninstall_protocol", { node, protocol }),
+  /** A protocol's config file, read from its node, with its secrets hidden. */
+  protocolConfig: (node: string, protocol: string) =>
+    invoke<Done<ProtocolConfig>>("protocol_config", { node, protocol }),
   forgetProtocol: (node: string, protocol: string) => invoke<Done<null>>("forget_protocol", { node, protocol }),
   checkInstall: (form: InstallForm) => invoke<string>("check_install", { form }),
   install: (node: string, form: InstallForm) => invoke<Done<null>>("install", { node, form }),

@@ -6,6 +6,7 @@ use crate::backend::uri::{
     self, pct, push_stream_params, query, url_host, LinkSecurity, LinkTransport, Query,
     TransportParams,
 };
+use crate::backend::xray::XHttpMode;
 
 impl ClientSecurity {
     fn link(&self) -> LinkSecurity<'_> {
@@ -46,6 +47,11 @@ impl Transport {
                     mode: None,
                 }
             }
+            Self::XHttp { path, host, mode } => TransportParams::Http {
+                path,
+                host: host.as_deref(),
+                mode: Some(mode.as_str()),
+            },
             Self::Grpc { service_name } => TransportParams::Grpc { service_name },
         };
         LinkTransport {
@@ -173,7 +179,17 @@ fn tls_json(security: &ClientSecurity) -> Option<Value> {
     }
 }
 
-fn transport_json(transport: &Transport) -> Option<Value> {
+/// What an XHTTP client sends as `mode`. sing-box-extended's client treats `auto` as
+/// packet-up; xray's picks stream-one over REALITY, so do the same here. Every mode works
+/// against an xray or sing-box-extended server in `auto`.
+fn xhttp_client_mode(mode: XHttpMode, security: &ClientSecurity) -> XHttpMode {
+    match (mode, security) {
+        (XHttpMode::Auto, ClientSecurity::Reality { .. }) => XHttpMode::StreamOne,
+        (mode, _) => mode,
+    }
+}
+
+fn transport_json(transport: &Transport, security: &ClientSecurity) -> Option<Value> {
     match transport {
         Transport::Tcp => None,
         Transport::WebSocket { path, host } => {
@@ -192,6 +208,20 @@ fn transport_json(transport: &Transport) -> Option<Value> {
         }
         Transport::Grpc { service_name } => {
             Some(json!({ "type": "grpc", "service_name": service_name }))
+        }
+        Transport::XHttp { path, host, mode } => {
+            // sing-box-extended refuses an XHTTP transport without padding; this is xray's
+            // default range, which an xray server also checks requests against.
+            let mut t = json!({
+                "type": "xhttp",
+                "path": path,
+                "mode": xhttp_client_mode(*mode, security).as_str(),
+                "x_padding_bytes": "100-1000",
+            });
+            if let Some(host) = host {
+                t["host"] = json!(host);
+            }
+            Some(t)
         }
     }
 }
@@ -249,7 +279,7 @@ pub(super) fn outbound(p: &SingBoxClientConfig) -> Value {
     if let Some(tls) = tls_json(&p.security) {
         out.insert("tls".into(), tls);
     }
-    if let Some(transport) = transport_json(&p.transport) {
+    if let Some(transport) = transport_json(&p.transport, &p.security) {
         out.insert("transport".into(), transport);
     }
     Value::Object(out)
@@ -358,6 +388,38 @@ mod tests {
         assert_eq!(
             client_json(&c)["outbounds"][0]["transport"],
             json!({ "type": "ws", "path": "/ws", "headers": { "Host": "cdn.example.com" } })
+        );
+    }
+
+    #[test]
+    fn vless_reality_xhttp() {
+        let c = config(
+            Credentials::Vless {
+                uuid: "u".into(),
+                flow: None,
+            },
+            Transport::XHttp {
+                path: "/x".into(),
+                host: None,
+                mode: XHttpMode::Auto,
+            },
+            reality(),
+        );
+        assert!(share_link(&c).contains("type=xhttp&path=%2Fx&mode=auto"));
+        assert_eq!(
+            client_json(&c)["outbounds"][0]["transport"],
+            json!({
+                "type": "xhttp",
+                "path": "/x",
+                "mode": "stream-one",
+                "x_padding_bytes": "100-1000"
+            })
+        );
+        let mut plain = c;
+        plain.security = ClientSecurity::None;
+        assert_eq!(
+            client_json(&plain)["outbounds"][0]["transport"]["mode"],
+            "auto"
         );
     }
 

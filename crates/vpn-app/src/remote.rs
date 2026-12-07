@@ -28,8 +28,8 @@ use vpn_server::api::{
     FirewallSpec, HostKey, InstallSpec, InstalledConnector, Me, Migration, MigrationBundle,
     MigrationComplete, MigrationImport, MigrationImported, MigrationUninstall,
     MigrationUninstalled, NewAccount, NewCloudServer, NewKey, NewProtocolUser, Node, NodeProtocol,
-    NodeSpec, ProtocolUninstalled, ProtocolUser, Provider, ProviderSpec, Routing, RoutingSpec,
-    UpdateRequest, UpdateSettings, UpdateStarted, UpdateStatus, API_PREFIX,
+    NodeSpec, ProtocolConfig, ProtocolUninstalled, ProtocolUser, Provider, ProviderSpec, Routing,
+    RoutingSpec, UpdateRequest, UpdateSettings, UpdateStarted, UpdateStatus, API_PREFIX,
 };
 
 use crate::ops::OpError;
@@ -737,6 +737,16 @@ impl Client {
             &(),
         )
         .await
+    }
+
+    /// A protocol's config file, read from its node, with its secrets hidden.
+    pub async fn protocol_config(
+        &self,
+        node: &str,
+        protocol: &str,
+    ) -> Result<ProtocolConfig, RemoteError> {
+        self.get(&format!("/nodes/{node}/protocols/{protocol}/config"))
+            .await
     }
 
     /// Forget a protocol and its users on the server; nothing changes on the node.

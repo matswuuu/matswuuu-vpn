@@ -95,6 +95,10 @@ macro_rules! json_server_settings {
                 &self.config
             }
 
+            pub(crate) fn config_mut(&mut self) -> &mut serde_json::Value {
+                &mut self.config
+            }
+
             /// Structural checks that don't need the server; the backend itself validates the
             /// rest before the config goes live.
             pub fn validate(&self) -> Result<(), $crate::error::BackendError> {

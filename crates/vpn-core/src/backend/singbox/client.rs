@@ -98,8 +98,8 @@ impl SingBoxClientConfig {
         outbound
     }
 
-    /// The same user as a sing-box client sees it. sing-box has no XHTTP transport, so an
-    /// xray user on an XHTTP inbound has no sing-box form.
+    /// The same user as a sing-box client sees it. XHTTP users need sing-box-extended (what
+    /// the installer puts on servers); stock sing-box rejects the outbound.
     pub fn from_xray(c: &XrayClientConfig) -> Result<Self, BackendError> {
         let credentials = match c.inbound_protocol {
             xray::InboundProtocol::Vless => Credentials::Vless {
@@ -126,13 +126,11 @@ impl SingBoxClientConfig {
                 path: path.clone(),
                 host: host.clone(),
             },
-            xray::Transport::XHttp { .. } => {
-                return Err(BackendError::Unsupported(format!(
-                    "xray inbound {:?} uses XHTTP, which sing-box can't connect to; use a \
-                     vision, gRPC, WebSocket or HTTPUpgrade inbound",
-                    c.inbound
-                )))
-            }
+            xray::Transport::XHttp { path, host, mode } => Transport::XHttp {
+                path: path.clone(),
+                host: host.clone(),
+                mode: *mode,
+            },
         };
         let security = match &c.security {
             xray::ClientSecurity::None => ClientSecurity::None,
@@ -236,7 +234,11 @@ mod tests {
             host: None,
             mode: Default::default(),
         });
-        let err = SingBoxClientConfig::from_xray(&xhttp).unwrap_err();
-        assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
+        let out = SingBoxClientConfig::from_xray(&xhttp)
+            .unwrap()
+            .outbound("exit-b");
+        assert_eq!(out["transport"]["type"], "xhttp");
+        assert_eq!(out["transport"]["path"], "/p");
+        assert_eq!(out["transport"]["mode"], "stream-one");
     }
 }

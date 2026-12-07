@@ -14,9 +14,9 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 
-use crate::backend::awg_route;
 use crate::backend::connector::{AwgPolicyRoute, LinuxInterface};
 use crate::backend::service::{self, Package};
+use crate::backend::{awg_route, redact};
 use crate::backend::{
     check_running, keys, validate_user, Bound, Connector, ConnectorSide, Protocol, VpnBackend,
 };
@@ -131,6 +131,13 @@ impl<R: CommandRunner> AmneziaWgBackend<R> {
         self.read_conf_if_exists()
             .await?
             .ok_or_else(|| service::config_not_found(NAME, &self.config_path))
+    }
+
+    /// The installed config file with its private and preshared keys hidden (see [`redact`]).
+    pub async fn redacted_config(&self) -> Result<String, BackendError> {
+        let (bytes, _) = self.read_conf().await?;
+        // `read_conf` checked it is UTF-8.
+        Ok(redact::conf(&String::from_utf8_lossy(&bytes)))
     }
 
     /// Write `data` to the config file through a temp file next to it.
@@ -471,6 +478,36 @@ mod tests {
 
     fn programs(runner: &FakeRunner) -> Vec<String> {
         runner.calls().into_iter().map(|(p, _)| p).collect()
+    }
+
+    #[tokio::test]
+    async fn redacted_config_hides_the_keys() {
+        let (_d, path) = installed(serde_json::json!({})).await;
+        let b = backend(FakeRunner::new(vec![]), &path);
+        b.add_user("alice", &AmneziaWgClientOptions::default())
+            .await
+            .unwrap();
+        let conf = read(&path);
+        let private = conf.interface.get("PrivateKey").unwrap().to_string();
+        let psk = conf.peers[0].get("PresharedKey").unwrap().to_string();
+        let public = conf.peers[0].get("PublicKey").unwrap().to_string();
+
+        let shown = b.redacted_config().await.unwrap();
+        assert!(
+            !shown.contains(&private) && !shown.contains(&psk),
+            "{shown}"
+        );
+        assert!(shown.contains(&format!("PublicKey = {public}")), "{shown}");
+        assert!(shown.contains("PrivateKey = <hidden>"), "{shown}");
+        assert!(shown.contains("PresharedKey = <hidden>"), "{shown}");
+        assert!(shown.contains("# Name = alice"), "{shown}");
+
+        let (_d, missing) = temp_path();
+        let err = backend(FakeRunner::new(vec![]), &missing)
+            .redacted_config()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
     }
 
     #[tokio::test]

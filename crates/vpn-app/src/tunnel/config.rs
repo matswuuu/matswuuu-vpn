@@ -175,6 +175,11 @@ pub fn xray_from_singbox(c: &SingBoxClientConfig) -> Result<XrayClientConfig, St
             path: path.clone(),
             host: host.clone(),
         },
+        singbox::Transport::XHttp { path, host, mode } => Transport::XHttp {
+            path: path.clone(),
+            host: host.clone(),
+            mode: *mode,
+        },
     };
     let security = match &c.security {
         singbox::ClientSecurity::None => ClientSecurity::None,

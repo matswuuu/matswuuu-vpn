@@ -61,6 +61,10 @@ pub use connector::{
     VlessKcpConnectorSettings,
 };
 pub use placeholders as xray_placeholders;
+/// Custom upstream DNS servers for [`InstallRequest::set_dns`].
+pub use vpn_core::backend::dns;
+/// Hiding the secrets of server configs, for [`VpnManager::server_config`].
+pub use vpn_core::backend::redact;
 /// Picking a REALITY target by probing well-known sites from the server.
 pub use vpn_core::backend::xray::discover as reality_discovery;
 /// How a [`VpnManager`] reaches the machine it manages, for front ends that bring their own
@@ -209,6 +213,18 @@ impl InstallRequest {
             Self::AmneziaWg { .. } => Protocol::AmneziaWg,
         }
     }
+
+    /// Make the installed config use the upstream DNS `servers`, given in the syntax of
+    /// [`dns`]: xray and sing-box resolve through them, AmneziaWG clients get them. Fails on a
+    /// server the protocol can't use, or an empty list.
+    pub fn set_dns<S: AsRef<str>>(&mut self, servers: &[S]) -> Result<(), BackendError> {
+        let servers = dns::parse_servers(servers)?;
+        match self {
+            Self::Xray { config } => config.set_dns(&servers),
+            Self::SingBox { config } => config.set_dns(&servers),
+            Self::AmneziaWg { config } => config.set_dns(&servers),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +359,15 @@ impl ClientConfig for AddUserResponse {
     fn share_string(&self) -> String {
         self.inner().share_string()
     }
+}
+
+/// An installed server config with its secrets hidden: [`VpnManager::server_config`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerConfigText {
+    /// The config file on the server.
+    pub path: String,
+    /// Its contents, secrets replaced by [`redact::HIDDEN`].
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -488,6 +513,28 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             Protocol::Xray => self.xray.uninstall().await?,
             Protocol::SingBox => self.singbox.uninstall().await?,
             Protocol::AmneziaWg => self.amneziawg.uninstall().await?,
+        })
+    }
+
+    /// The config file of the `protocol` instance on this server, with its secrets (user ids
+    /// and passwords, private and preshared keys, REALITY short ids, TLS keys, tokens) replaced
+    /// by [`redact::HIDDEN`]: xray and sing-box JSON pretty-printed, the AmneziaWG `.conf` as
+    /// it is. Fails when it is not installed.
+    pub async fn server_config(&self, protocol: Protocol) -> Result<ServerConfigText, ApiError> {
+        let (path, text) = match protocol {
+            Protocol::Xray => (self.config.xray.path(), self.xray.redacted_config().await?),
+            Protocol::SingBox => (
+                self.config.singbox.config_path.clone(),
+                self.singbox.redacted_config().await?,
+            ),
+            Protocol::AmneziaWg => (
+                self.config.amneziawg.config_path.clone(),
+                self.amneziawg.redacted_config().await?,
+            ),
+        };
+        Ok(ServerConfigText {
+            path: path.to_string_lossy().into_owned(),
+            text,
         })
     }
 
@@ -650,6 +697,53 @@ mod tests {
         .await
         .unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("alice"));
+    }
+
+    #[tokio::test]
+    async fn server_config_hides_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let m = manager(&path, Some("vpn.example.com"));
+        assert!(m.server_config(Protocol::Xray).await.is_err());
+
+        m.install(&reality_install()).await.unwrap();
+        let AddUserResponse::Xray(alice) = m.add_user(&add("alice")).await.unwrap() else {
+            panic!("expected xray user");
+        };
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let live: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let reality = &live["inbounds"][0]["streamSettings"]["realitySettings"];
+        let private_key = reality["privateKey"].as_str().unwrap();
+        let short_id = reality["shortIds"][0].as_str().unwrap();
+
+        let shown = m.server_config(Protocol::Xray).await.unwrap();
+        assert_eq!(shown.path, path.to_string_lossy());
+        for secret in [alice.secret.as_str(), private_key, short_id] {
+            assert!(raw.contains(secret));
+            assert!(!shown.text.contains(secret), "{secret} in {}", shown.text);
+        }
+        assert!(shown.text.contains("\"alice\""), "{}", shown.text);
+        assert!(shown.text.contains(redact::HIDDEN));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let m = manager(&path, Some("vpn.example.com"));
+        m.install(&singbox_install("vless-reality-vision.json"))
+            .await
+            .unwrap();
+        let add = AddUserRequest::new(Protocol::SingBox, "bob");
+        let AddUserResponse::SingBox(bob) = m.add_user(&add).await.unwrap() else {
+            panic!("expected sing-box user");
+        };
+        let shown = m.server_config(Protocol::SingBox).await.unwrap();
+        let vpn_core::backend::singbox::Credentials::Vless { uuid, .. } = &bob.credentials else {
+            panic!("expected a vless user");
+        };
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains(uuid.as_str()));
+        assert!(!shown.text.contains(uuid.as_str()), "{}", shown.text);
+        assert!(shown.text.contains("\"bob\""), "{}", shown.text);
     }
 
     #[tokio::test]
@@ -846,6 +940,38 @@ mod tests {
         };
         assert_eq!(ssh.port, Some(2222));
         assert!(ssh.sudo);
+    }
+
+    #[test]
+    fn set_dns_rewrites_each_protocol_config() {
+        let mut xray = example_install(Protocol::Xray, "xray", "vless-reality-vision.json");
+        xray.set_dns(&["https://1.1.1.1/dns-query", "8.8.8.8"])
+            .unwrap();
+        let InstallRequest::Xray { config } = &xray else {
+            panic!("expected xray install")
+        };
+        assert_eq!(
+            config.config()["dns"]["servers"],
+            json!(["https://1.1.1.1/dns-query", "8.8.8.8"])
+        );
+
+        let mut singbox = singbox_install("vless-reality-vision.json");
+        singbox.set_dns(&["tls://1.1.1.1"]).unwrap();
+        let InstallRequest::SingBox { config } = &singbox else {
+            panic!("expected sing-box install")
+        };
+        assert_eq!(config.config()["dns"]["servers"][0]["type"], "tls");
+
+        let mut awg = example_install(Protocol::AmneziaWg, "amneziawg", "basic.json");
+        awg.set_dns(&["9.9.9.9"]).unwrap();
+        let InstallRequest::AmneziaWg { config } = &awg else {
+            panic!("expected amneziawg install")
+        };
+        assert_eq!(config.dns, ["9.9.9.9"]);
+
+        assert!(awg.set_dns(&["https://1.1.1.1"]).is_err());
+        assert!(xray.set_dns(&["tls://1.1.1.1"]).is_err());
+        assert!(xray.set_dns::<&str>(&[]).is_err());
     }
 
     #[test]

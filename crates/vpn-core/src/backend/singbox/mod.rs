@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::backend::awg_route;
 use crate::backend::inbound::{self, pick_short_id, resolve_flow};
 use crate::backend::service::{self, ConfigCheck, Package};
+use crate::backend::{awg_route, redact};
 use crate::backend::{
     check_running, keys, validate_user, Connector, ConnectorSide, Protocol, VpnBackend,
     DEFAULT_FINGERPRINT,
@@ -85,6 +85,11 @@ impl<R: CommandRunner> SingBoxBackend<R> {
 
     async fn read_config_if_exists(&self) -> Result<Option<Value>, BackendError> {
         service::read_json_config(&self.runner, &self.config_path, NAME).await
+    }
+
+    /// The installed config, pretty-printed, with its secrets hidden (see [`redact`]).
+    pub async fn redacted_config(&self) -> Result<String, BackendError> {
+        redact::json_text(self.read_config().await?)
     }
 
     /// Write `value` to a temp file, check it with `sing-box check`, then move it into place
@@ -1135,9 +1140,14 @@ mod tests {
     /// An entry installed from `split-ru-multi.json` with a connector to a relay and
     /// `split_plan()`.
     async fn routed_entry() -> (tempfile::TempDir, PathBuf) {
+        routed_entry_from(&split_settings()).await
+    }
+
+    /// [`routed_entry`] installed from `settings`.
+    async fn routed_entry_from(settings: &SingBoxServerSettings) -> (tempfile::TempDir, PathBuf) {
         let (dir, path) = temp_config("{}");
         let b = backend(FakeRunner::new(vec![]), &path);
-        b.install(&split_settings()).await.unwrap();
+        b.install(settings).await.unwrap();
         let relay = Connector::new(
             "relay",
             Socks5::new("127.0.0.1", 10802),
@@ -1233,6 +1243,71 @@ mod tests {
             .apply_routing(&plan)
             .await
             .unwrap();
+        sing_box_check(&path);
+    }
+
+    /// Every DNS server form sing-box takes.
+    const CUSTOM_DNS: [&str; 7] = [
+        "https://dns.google",
+        "1.1.1.1",
+        "[2620:fe::fe]:5353",
+        "tcp://9.9.9.9",
+        "tls://1.1.1.1",
+        "quic://dns.adguard-dns.com",
+        "h3://1.1.1.1/dns-query",
+    ];
+
+    fn split_settings_with_dns() -> SingBoxServerSettings {
+        let mut settings = split_settings();
+        settings
+            .set_dns(&crate::backend::dns::parse_servers(&CUSTOM_DNS).unwrap())
+            .unwrap();
+        settings
+    }
+
+    /// Split routing answers clients' lookups with its own resolvers, but leaves custom DNS
+    /// servers the default domain resolver; taking the routing off leaves them in charge.
+    #[tokio::test]
+    async fn split_routing_keeps_custom_dns_servers() {
+        let (_d, path) = routed_entry_from(&split_settings_with_dns()).await;
+        let routed = read_json(&path);
+        assert_eq!(routed["dns"]["servers"][0]["tag"], "dns-custom-0");
+        assert_eq!(routed["dns"]["final"], "dns-remote");
+        assert_eq!(routed["route"]["default_domain_resolver"], "dns-custom-0");
+
+        backend(FakeRunner::new(vec![]), &path)
+            .apply_routing(&RoutingPlan::default())
+            .await
+            .unwrap();
+        let cleared = read_json(&path);
+        let tags: Vec<&str> = cleared["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["tag"].as_str().unwrap())
+            .collect();
+        assert!(
+            tags.iter().all(|t| t.starts_with("dns-custom-")),
+            "{tags:?}"
+        );
+        // Without `final`, sing-box uses the first server: the first custom one.
+        assert!(cleared["dns"].get("final").is_none());
+        assert_eq!(cleared["route"]["default_domain_resolver"], "dns-custom-0");
+    }
+
+    /// The examples with custom DNS servers of every kind, and a split-routed entry with them,
+    /// pass `sing-box check`: `cargo test -p vpn-core -- --ignored` with `sing-box` in PATH.
+    #[tokio::test]
+    #[ignore = "needs a sing-box binary in PATH"]
+    async fn custom_dns_passes_sing_box_check() {
+        let servers = crate::backend::dns::parse_servers(&CUSTOM_DNS).unwrap();
+        for (file, mut settings) in example_configs() {
+            settings.set_dns(&servers).unwrap();
+            let (_d, path, _) = install_with_users(&settings).await;
+            println!("{}", file.display());
+            sing_box_check(&path);
+        }
+        let (_d, path) = routed_entry_from(&split_settings_with_dns()).await;
         sing_box_check(&path);
     }
 

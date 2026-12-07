@@ -17,6 +17,7 @@
 //! | `DELETE` | `/nodes/{id}/protocols/{pid}`               | admin                   |
 //! | `POST`   | `/nodes/{id}/protocols/{pid}/remove-user` ([`RemoveByName`]) | admin  |
 //! | `POST`   | `/nodes/{id}/protocols/{pid}/uninstall` → [`ProtocolUninstalled`] | admin |
+//! | `GET`    | `/nodes/{id}/protocols/{pid}/config` → [`ProtocolConfig`] | admin   |
 //! | `GET`    | `/users?node=&account=`                     | anyone (own users only) |
 //! | `POST`   | `/users` ([`NewProtocolUser`])              | admin, or for oneself   |
 //! | `DELETE` | `/users/{id}`                               | admin, or its owner     |
@@ -358,6 +359,11 @@ pub struct RemoveByName {
     pub name: String,
 }
 
+/// A protocol's config file on its node, read from there, with its secrets (user ids and
+/// passwords, private and preshared keys, REALITY short ids, TLS keys, tokens) replaced by
+/// `<hidden>`.
+pub type ProtocolConfig = vpn_api::ServerConfigText;
+
 /// What uninstalling a protocol did. The protocol is forgotten with its users and connectors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolUninstalled {
@@ -496,7 +502,7 @@ pub enum RoutingExitSpec {
         node: String,
         protocol: String,
         /// Inbound of the exit to add the user to; the first user inbound by default. It must
-        /// be one sing-box can reach (not XHTTP).
+        /// be one sing-box(-extended) can reach (not mKCP).
         #[serde(default)]
         inbound: Option<String>,
     },
