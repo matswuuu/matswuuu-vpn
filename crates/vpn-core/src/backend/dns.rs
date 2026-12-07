@@ -295,7 +295,7 @@ impl DnsServer {
         let Some(host) = &self.host else {
             return Ok(json!("localhost"));
         };
-        let port = self.port.map(|p| format!(":{p}")).unwrap_or_default();
+        let port = self.port.map_or_else(String::new, |p| format!(":{p}"));
         let local = if self.is_domain() { "+local" } else { "" };
         Ok(json!(match self.transport {
             // xray can't parse `[v6]:port`, so a port goes into a server object.
