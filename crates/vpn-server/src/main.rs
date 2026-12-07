@@ -78,14 +78,31 @@ fn main() -> ExitCode {
                     return;
                 }
                 let scheme = if r.tls { "https" } else { "http" };
-                println!("listening on: {scheme}://{}", r.listen);
+                println!(
+                    "{}",
+                    vpn_i18n::tr!(
+                        "listening on: {url}",
+                        url = format!("{scheme}://{}", r.listen)
+                    )
+                );
                 if let Some(fp) = &r.fingerprint {
-                    println!("certificate:  {fp}");
+                    println!("{}", vpn_i18n::tr!("certificate:  {fp}"));
                 }
                 match &r.key {
-                    Some(key) => println!("admin {:?} key: {key}\n(shown once; keep it)", r.admin),
+                    Some(key) => println!(
+                        "{}",
+                        vpn_i18n::tr!(
+                            "admin {admin:?} key: {key}\n(shown once; keep it)",
+                            admin = r.admin,
+                        )
+                    ),
                     None => {
-                        println!("already initialized; pass --new-admin-key for a new admin key");
+                        println!(
+                            "{}",
+                            vpn_i18n::tr!(
+                                "already initialized; pass --new-admin-key for a new admin key"
+                            )
+                        );
                     }
                 }
             })
@@ -96,9 +113,11 @@ fn main() -> ExitCode {
             .map_err(|e| e.to_string())
             .and_then(|rt| rt.block_on(daemon::serve(data))),
         Command::Fingerprint => ServerConfig::load(&data.config())
-            .and_then(|c| c.ok_or_else(|| "not initialized: run `vpn-server init`".to_string()))
+            .and_then(|c| c.ok_or_else(|| vpn_i18n::tr!("not initialized: run `vpn-server init`")))
             .and_then(|c| {
-                let (cert, _) = c.tls_files(&data).ok_or_else(|| "TLS is off".to_string())?;
+                let (cert, _) = c
+                    .tls_files(&data)
+                    .ok_or_else(|| vpn_i18n::tr!("TLS is off"))?;
                 tls::fingerprint_of(&cert)
             })
             .map(|fp| println!("{fp}")),

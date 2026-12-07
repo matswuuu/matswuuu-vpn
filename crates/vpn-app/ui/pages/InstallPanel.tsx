@@ -3,6 +3,7 @@ import { api, type Backend, type InitData, type InstallForm, type NodeItem } fro
 import { q, useApp } from "../context";
 import { startFrom, TemplateEditor, type TemplateChoice } from "../forms";
 import { useForm } from "../hooks";
+import { useT, type Translate } from "../i18n";
 import { Actions, Button, Card, SectionTitle, Select, SwitchItem, TextField } from "../m3/components";
 import { autoReality, setAutoReality } from "../reality";
 
@@ -24,14 +25,14 @@ export interface InstallState extends TemplateChoice {
 }
 
 /** What the DNS servers field does for each backend. */
-function dnsHint(backend: Backend): string {
+function dnsHint(t: Translate, backend: Backend): string {
   switch (backend) {
     case "xray":
-      return "Comma-separated: 1.1.1.1, tcp://, https://…/dns-query, quic:// or local. Replaces the config's dns.servers; freedom outbounds resolve through them. Empty keeps the config as it is.";
+      return t("workspace.install.dnsXray");
     case "sing-box":
-      return "Comma-separated: 1.1.1.1, tcp://, tls://, https://…/dns-query, quic://, h3:// or local. The first one resolves for the node (dns.final and the default domain resolver). Empty keeps the config as it is.";
+      return t("workspace.install.dnsSingBox");
     case "amneziawg":
-      return "Comma-separated IP addresses, handed to clients as their DNS. Overrides dns in the settings; empty keeps them.";
+      return t("workspace.install.dnsAwg");
   }
 }
 
@@ -83,6 +84,7 @@ export function InstallPanel({
   state: ReturnType<typeof useInstallState>;
   disabled: boolean;
 }) {
+  const t = useT();
   const { init, confirmRun, attempt } = useApp();
   const awg = s.backend === "amneziawg";
 
@@ -114,44 +116,51 @@ export function InstallPanel({
     const path = form.configPath.trim();
     confirmRun(
       {
-        title: "Install",
-        text: awg
-          ? `Install ${label} on the node ${q(node.name)} and rewrite its interface config${path ? ` ${path}` : ""} from these settings? Existing peers are kept.`
-          : `Install ${label} on the node ${q(node.name)} and replace its server config${path ? ` ${path}` : ""} with this one? Existing users of inbounds whose tag and protocol stay the same are kept.`,
-        ok: "Install",
+        title: t("workspace.install.title"),
+        text: t(
+          awg
+            ? path
+              ? "workspace.install.awgTextPath"
+              : "workspace.install.awgText"
+            : path
+              ? "workspace.install.textPath"
+              : "workspace.install.text",
+          { label, node: q(node.name), path },
+        ),
+        ok: t("workspace.install.ok"),
       },
-      `Installing ${label} on ${node.name}…`,
+      t("workspace.install.busy", { label, node: node.name }),
       () => api.install(node.id, form),
     );
   };
 
   return (
     <div className="stack">
-      <Select label="Backend" value={s.backend} options={BACKENDS} onChange={selectBackend} />
+      <Select label={t("workspace.install.backend")} value={s.backend} options={BACKENDS} onChange={selectBackend} />
       <Card kind="filled">
-        <SectionTitle>Install location</SectionTitle>
+        <SectionTitle>{t("workspace.install.location")}</SectionTitle>
         {s.backend === "xray" ? (
           <>
             <TextField
-              label="xray instance"
+              label={t("workspace.install.xrayInstance")}
               value={s.xrayInstance}
               onChange={(v) => set({ xrayInstance: v })}
             />
             <TextField
-              label="xray config path"
+              label={t("workspace.install.xrayConfig")}
               value={s.xrayConfig}
               onChange={(v) => set({ xrayConfig: v })}
             />
           </>
         ) : awg ? (
           <TextField
-            label="AmneziaWG interface"
+            label={t("workspace.install.awgInterface")}
             value={s.awgInterface}
             onChange={(v) => set({ awgInterface: v })}
           />
         ) : (
           <TextField
-            label="sing-box config path"
+            label={t("workspace.install.singBoxConfig")}
             value={s.singBoxConfig}
             onChange={(v) => set({ singBoxConfig: v })}
           />
@@ -161,27 +170,27 @@ export function InstallPanel({
         templates={templatesOf(init, s.backend)}
         value={s}
         onChange={(change) => set(change.template !== undefined ? { ...change, realityBackup: "" } : change)}
-        label={awg ? "Interface settings (JSON)" : "Server config (JSON)"}
+        label={awg ? t("workspace.install.interfaceSettings") : t("workspace.install.serverConfig")}
         rows={16}
       />
       {auto !== undefined && (
         <SwitchItem
-          text="Pick the REALITY site automatically"
-          supporting="The node tries well-known sites and uses the fastest one that speaks TLS 1.3 and HTTP/2. On reinstall it keeps the site it picked before, so client links stay valid."
+          text={t("workspace.install.autoReality")}
+          supporting={t("workspace.install.autoRealitySupporting")}
           checked={auto}
           onChange={toggleAuto}
         />
       )}
       <TextField
-        label="DNS servers"
-        hint={dnsHint(s.backend)}
+        label={t("workspace.install.dns")}
+        hint={dnsHint(t, s.backend)}
         placeholder={awg ? "1.1.1.1, 1.0.0.1" : "https://1.1.1.1/dns-query, 8.8.8.8"}
         value={s.dns}
         onChange={(v) => set({ dns: v })}
       />
       <Actions>
         <Button variant="filled" icon="download" disabled={disabled} onClick={installNow}>
-          {`Install on ${node.name}`}
+          {t("workspace.install.button", { node: node.name })}
         </Button>
       </Actions>
     </div>

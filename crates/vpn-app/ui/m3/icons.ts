@@ -37,7 +37,9 @@ import remove from "../icons/remove.svg";
 import rocket from "../icons/rocket_launch.svg";
 import rss from "../icons/rss_feed.svg";
 import rssFill from "../icons/rss_feed_fill.svg";
+import settings from "../icons/settings.svg";
 import settingsEthernet from "../icons/settings_ethernet.svg";
+import settingsFill from "../icons/settings_fill.svg";
 import sync from "../icons/sync.svg";
 import terminal from "../icons/terminal.svg";
 import visibility from "../icons/visibility.svg";
@@ -82,7 +84,9 @@ export const Icons = {
   rocket,
   rss,
   rssFill,
+  settings,
   settingsEthernet,
+  settingsFill,
   sync,
   terminal,
   visibility,

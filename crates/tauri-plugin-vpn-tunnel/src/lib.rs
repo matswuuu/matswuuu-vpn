@@ -47,6 +47,8 @@ pub struct StartArgs {
     pub config: Option<String>,
     /// iOS: the server, shown in the VPN settings.
     pub server: Option<String>,
+    /// Android: BCP 47 tag of the app's language (`en-US`, `ru`); empty = the device's.
+    pub locale: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

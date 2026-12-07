@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
+use vpn_i18n::tr;
 
 use serde::{Deserialize, Serialize};
 
@@ -143,7 +144,7 @@ pub(crate) fn ipv4_net(s: &str) -> Option<(Ipv4Addr, Ipv4Addr, u8)> {
 
 fn validate_ips(what: &str, ips: &[String]) -> Result<(), BackendError> {
     match ips.iter().find(|ip| ip.trim().parse::<IpAddr>().is_err()) {
-        Some(bad) => Err(config_err(format!("{what}: {bad:?} is not an IP address"))),
+        Some(bad) => Err(config_err(tr!("{what}: {bad:?} is not an IP address"))),
         None => Ok(()),
     }
 }
@@ -152,7 +153,7 @@ fn validate_ips(what: &str, ips: &[String]) -> Result<(), BackendError> {
 /// of the line after one).
 fn validate_value(key: &str, value: &str) -> Result<(), BackendError> {
     if value.is_empty() || value.chars().any(|c| c.is_control() || c == '#') {
-        return Err(config_err(format!(
+        return Err(config_err(tr!(
             "invalid value for {key}: {value:?} (must be non-empty, one line, without '#')"
         )));
     }
@@ -185,17 +186,17 @@ fn check_param(key: &str, value: &str) -> Result<(), BackendError> {
         return Ok(());
     }
     let expected = if is_one_of(key, &NUMBER_KEYS) {
-        "a number (0-4294967295)"
+        tr!("a number (0-4294967295)")
     } else if is_one_of(key, &HEADER_KEYS) {
-        "a number or a range x-y (0-4294967295)"
+        tr!("a number or a range x-y (0-4294967295)")
     } else if is_one_of(key, &U16_RANGE_KEYS) {
-        "a number or a range x-y (0-65535)"
+        tr!("a number or a range x-y (0-65535)")
     } else if is_one_of(key, &BOOL_KEYS) {
-        "true / false (or 1 / 0)"
+        tr!("true / false (or 1 / 0)")
     } else {
-        "a 32-byte base64 key, e.g. from `awg genkey` or \"{{RANDOM_BASE64_32}}\""
+        tr!("a 32-byte base64 key, e.g. from `awg genkey` or \"{{{{RANDOM_BASE64_32}}}}\"")
     };
-    Err(config_err(format!(
+    Err(config_err(tr!(
         "invalid value for {key}: {value:?} (expected {expected})"
     )))
 }
@@ -214,7 +215,7 @@ fn check_combination(params: &[(&str, &str)]) -> Result<(), BackendError> {
     let number = |key: &str| get(key).and_then(|v| v.parse::<u32>().ok());
     if let (Some(min), Some(max)) = (number("Jmin"), number("Jmax")) {
         if min > max {
-            return Err(config_err(format!(
+            return Err(config_err(tr!(
                 "Jmin ({min}) must not be greater than Jmax ({max})"
             )));
         }
@@ -226,7 +227,7 @@ fn check_combination(params: &[(&str, &str)]) -> Result<(), BackendError> {
     for (i, (a, (a_lo, a_hi))) in headers.iter().enumerate() {
         for (b, (b_lo, b_hi)) in &headers[i + 1..] {
             if a_lo <= b_hi && b_lo <= a_hi {
-                return Err(config_err(format!("{a} and {b} must not overlap")));
+                return Err(config_err(tr!("{a} and {b} must not overlap")));
             }
         }
     }
@@ -238,7 +239,7 @@ fn check_combination(params: &[(&str, &str)]) -> Result<(), BackendError> {
             }
             let padding = value.and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
             if padding < HEADER_PROTECTION_MIN_PADDING {
-                return Err(config_err(format!(
+                return Err(config_err(tr!(
                     "{key} must be at least {HEADER_PROTECTION_MIN_PADDING} to use \
                      {HEADER_PROTECTION_KEY}, got {padding}"
                 )));
@@ -411,45 +412,45 @@ impl Default for AmneziaWgServerSettings {
 
 impl AmneziaWgServerSettings {
     pub fn from_json(bytes: &[u8]) -> Result<Self, BackendError> {
-        serde_json::from_slice(bytes).map_err(|e| config_err(format!("amneziawg settings: {e}")))
+        serde_json::from_slice(bytes).map_err(|e| config_err(tr!("amneziawg settings: {e}")))
     }
 
     pub fn validate(&self) -> Result<(), BackendError> {
         if self.listen_port == 0 {
-            return Err(config_err("listen_port must be non-zero"));
+            return Err(config_err(tr!("listen_port must be non-zero")));
         }
         let (host, net, len) = ipv4_net(&self.address).ok_or_else(|| {
-            config_err(format!(
+            config_err(tr!(
                 "address {:?} must be an IPv4 address with prefix length, e.g. {DEFAULT_ADDRESS}",
                 self.address
             ))
         })?;
         if !(8..=30).contains(&len) {
-            return Err(config_err("address prefix length must be 8-30"));
+            return Err(config_err(tr!("address prefix length must be 8-30")));
         }
         if host == net || host == broadcast(net, len) {
-            return Err(config_err(format!(
+            return Err(config_err(tr!(
                 "address {:?} is not a host address of its subnet",
                 self.address
             )));
         }
         if let Some(key) = &self.private_key {
             if keys::wg_key_bytes(key).is_none() {
-                return Err(config_err("private_key must be a 32-byte base64 key"));
+                return Err(config_err(tr!("private_key must be a 32-byte base64 key")));
             }
         }
         if self.mtu.is_some_and(|mtu| mtu < MIN_MTU) {
-            return Err(config_err(format!("mtu must be at least {MIN_MTU}")));
+            return Err(config_err(tr!("mtu must be at least {MIN_MTU}")));
         }
         validate_ips("dns", &self.dns)?;
         for (key, value) in self.obfuscation.iter().flatten() {
             if !key.chars().all(|c| c.is_ascii_alphanumeric())
                 || !key.starts_with(|c: char| c.is_ascii_alphabetic())
             {
-                return Err(config_err(format!("invalid obfuscation parameter {key:?}")));
+                return Err(config_err(tr!("invalid obfuscation parameter {key:?}")));
             }
             if is_standard_key(key) {
-                return Err(config_err(format!("{key} is not an obfuscation parameter")));
+                return Err(config_err(tr!("{key} is not an obfuscation parameter")));
             }
             match value {
                 ParamValue::Text(text) => {
@@ -462,7 +463,7 @@ impl AmneziaWgServerSettings {
                     }
                 }
                 ParamValue::Bool(_) if !is_one_of(key, &BOOL_KEYS) => {
-                    return Err(config_err(format!("{key} is not a true / false parameter")));
+                    return Err(config_err(tr!("{key} is not a true / false parameter")));
                 }
                 other => check_param(key, &other.to_string())?,
             }
@@ -486,7 +487,7 @@ impl AmneziaWgServerSettings {
             .collect();
         lower.sort();
         if let Some(dup) = lower.windows(2).find(|w| w[0] == w[1]) {
-            return Err(config_err(format!(
+            return Err(config_err(tr!(
                 "obfuscation parameter {:?} is given twice",
                 dup[0]
             )));
@@ -578,7 +579,7 @@ impl AmneziaWgServerSettings {
         }
         if self.nat {
             let (_, net, len) = ipv4_net(&self.address)
-                .ok_or_else(|| config_err(format!("invalid address {:?}", self.address)))?;
+                .ok_or_else(|| config_err(tr!("invalid address {:?}", self.address)))?;
             let rules = |op: &str| {
                 format!(
                     "iptables -t nat -{op} POSTROUTING -s {net}/{len} ! -o %i -j MASQUERADE; \
@@ -735,14 +736,14 @@ impl AmneziaWgClientOptions {
             validate_host(address)?;
         }
         if self.port == Some(0) {
-            return Err(config_err("client port must be non-zero"));
+            return Err(config_err(tr!("client port must be non-zero")));
         }
         if let Some(ips) = &self.allowed_ips {
             if ips.is_empty() {
-                return Err(config_err("allowed_ips must not be empty"));
+                return Err(config_err(tr!("allowed_ips must not be empty")));
             }
             if let Some(bad) = ips.iter().find(|ip| parse_cidr(ip).is_none()) {
-                return Err(config_err(format!(
+                return Err(config_err(tr!(
                     "allowed_ips: {bad:?} is not an address with prefix length"
                 )));
             }

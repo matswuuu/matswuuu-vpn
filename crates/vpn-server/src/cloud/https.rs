@@ -11,6 +11,7 @@ use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use rustls::RootCertStore;
+use vpn_i18n::tr;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
@@ -50,7 +51,7 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     };
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS setup: {e}"))?
+        .map_err(|e| tr!("TLS setup: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
@@ -66,7 +67,7 @@ pub async fn send(
 ) -> Result<Response, String> {
     tokio::time::timeout(REQUEST_TIMEOUT, exchange(method, host, path, headers, body))
         .await
-        .map_err(|_| format!("{host}: no answer in time"))?
+        .map_err(|_| tr!("{host}: no answer in time"))?
 }
 
 async fn exchange(
@@ -76,10 +77,10 @@ async fn exchange(
     headers: &[(&str, String)],
     body: Vec<u8>,
 ) -> Result<Response, String> {
-    let err = |e: &dyn std::fmt::Display| format!("{host}: {e}");
+    let err = |e: &dyn std::fmt::Display| tr!("{host}: {e}");
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect((host, 443)))
         .await
-        .map_err(|_| format!("{host}: connection timed out"))?
+        .map_err(|_| tr!("{host}: connection timed out"))?
         .map_err(|e| err(&e))?;
     let name = ServerName::try_from(host.to_string()).map_err(|e| err(&e))?;
     let tls = tokio_rustls::TlsConnector::from(tls_config()?)

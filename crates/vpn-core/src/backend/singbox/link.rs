@@ -121,6 +121,32 @@ pub(crate) fn share_link(p: &SingBoxClientConfig) -> String {
                 query(&q)
             )
         }
+        // NaiveProxy's own `naive+https://user:pass@host:port` (NekoBox, Karing, v2rayN), with
+        // `sni` when the certificate's name isn't the address the link points at.
+        Credentials::Naive {
+            username,
+            password,
+            quic,
+            ..
+        } => {
+            let scheme = if *quic { "naive+quic" } else { "naive+https" };
+            let mut q = Query::new();
+            if let ClientSecurity::Tls { server_name, .. } = &p.security {
+                if !server_name.is_empty() && *server_name != p.address {
+                    q.push(("sni", server_name.clone()));
+                }
+            }
+            let q = if q.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", query(&q))
+            };
+            format!(
+                "{scheme}://{}:{}@{host}{q}#{remark}",
+                pct(username),
+                pct(password)
+            )
+        }
     }
 }
 
@@ -275,8 +301,33 @@ pub(super) fn outbound(p: &SingBoxClientConfig) -> Value {
                 out.insert("congestion_control".into(), json!(cc));
             }
         }
+        Credentials::Naive {
+            username,
+            password,
+            quic,
+            congestion_control,
+        } => {
+            out.insert("username".into(), json!(username));
+            out.insert("password".into(), json!(password));
+            if *quic {
+                out.insert("quic".into(), json!(true));
+                if let Some(cc) = congestion_control {
+                    out.insert("quic_congestion_control".into(), json!(cc));
+                }
+            }
+            // Naive itself only carries TCP; a sing-box server takes UDP over TCP from any
+            // inbound, so DNS and QUIC still get through.
+            out.insert("udp_over_tcp".into(), json!({ "enabled": true }));
+        }
     }
-    if let Some(tls) = tls_json(&p.security) {
+    if let Some(mut tls) = tls_json(&p.security) {
+        if p.credentials.needs_naive_outbound() {
+            // Chromium's TLS: sing-box refuses `alpn` and `utls` on a naive outbound.
+            if let Some(tls) = tls.as_object_mut() {
+                tls.remove("alpn");
+                tls.remove("utls");
+            }
+        }
         out.insert("tls".into(), tls);
     }
     if let Some(transport) = transport_json(&p.transport, &p.security) {
@@ -491,5 +542,58 @@ mod tests {
             "tuic://u:p@vpn.example.com:443?sni=vpn.example.com&alpn=h3&congestion_control=bbr\
              #alice%20phone"
         );
+    }
+
+    fn naive(quic: bool) -> SingBoxClientConfig {
+        config(
+            Credentials::Naive {
+                username: "alice".into(),
+                password: "p@ss".into(),
+                quic,
+                congestion_control: quic.then(|| "bbr".into()),
+            },
+            Transport::Tcp,
+            ClientSecurity::Tls {
+                server_name: "vpn.example.com".into(),
+                fingerprint: None,
+                alpn: vec!["h2".into()],
+            },
+        )
+    }
+
+    #[test]
+    fn naive_links() {
+        let h2 = naive(false);
+        assert_eq!(
+            share_link(&h2),
+            "naive+https://alice:p%40ss@vpn.example.com:443#alice%20phone"
+        );
+        let mut by_ip = naive(true);
+        by_ip.address = "203.0.113.10".into();
+        assert_eq!(
+            share_link(&by_ip),
+            "naive+quic://alice:p%40ss@203.0.113.10:443?sni=vpn.example.com#alice%20phone"
+        );
+    }
+
+    /// Only what sing-box's naive outbound takes: no `alpn`/`utls`, and `quic` only for HTTP/3.
+    #[test]
+    fn naive_outbound() {
+        assert_eq!(
+            client_json(&naive(false))["outbounds"][0],
+            json!({
+                "type": "naive",
+                "tag": "proxy",
+                "server": "vpn.example.com",
+                "server_port": 443,
+                "username": "alice",
+                "password": "p@ss",
+                "udp_over_tcp": { "enabled": true },
+                "tls": { "enabled": true, "server_name": "vpn.example.com" }
+            })
+        );
+        let out = &client_json(&naive(true))["outbounds"][0];
+        assert_eq!(out["quic"], true);
+        assert_eq!(out["quic_congestion_control"], "bbr");
     }
 }

@@ -1,0 +1,127 @@
+import type { accounts as en } from "../en/accounts";
+import type { Messages } from "../types";
+
+export const accounts: Messages<typeof en> = {
+  "accounts.title": "Аккаунты",
+  "accounts.newAccount": "Новый аккаунт",
+  "accounts.tagAdmin": "Администратор",
+  "accounts.tagYou": "Вы",
+  "accounts.subscription": "Подписка",
+  "accounts.newKey": "Новый ключ",
+  "accounts.unowned": "Пользователи без аккаунта",
+  "accounts.deleteTitle": "Удалить аккаунт",
+  "accounts.deleteText": "Удалить аккаунт {name}? Его ключ и ссылка подписки перестанут работать.",
+  "accounts.deleteTextUsers": {
+    one: "Удалить аккаунт {name}? Его ключ и ссылка подписки перестанут работать, а его {count} подписка будет удалена с узлов.",
+    few: "Удалить аккаунт {name}? Его ключ и ссылка подписки перестанут работать, а его {count} подписки будут удалены с узлов.",
+    many: "Удалить аккаунт {name}? Его ключ и ссылка подписки перестанут работать, а его {count} подписок будут удалены с узлов.",
+    other:
+      "Удалить аккаунт {name}? Его ключ и ссылка подписки перестанут работать, а его {count} подписки будут удалены с узлов.",
+  },
+  "accounts.deleteBusy": "Удаление аккаунта {name}…",
+
+  "accounts.access": "Доступ",
+  "accounts.noNodes": "Нет узлов.",
+  "accounts.users": "Пользователи",
+  "accounts.usersEmpty": "Пока нет. Пользователи, добавленные здесь, — подписки этого аккаунта.",
+
+  "accounts.addUser.title": "Добавить пользователя",
+  "accounts.addUser.button": "Добавить",
+  "accounts.addUser.empty":
+    "На этом узле пока ничего не установлено: нажмите на узел на странице «Сеть», чтобы установить протокол.",
+  "accounts.addUser.userName": "Имя пользователя",
+  "accounts.addUser.moreOptions": "Дополнительные параметры",
+  "accounts.addUser.endpointAddress": "Адрес эндпоинта",
+  "accounts.addUser.endpointPort": "Порт эндпоинта",
+  "accounts.addUser.allowedIps": "Разрешённые IP (Allowed IPs)",
+  "accounts.addUser.inbound": "Тег inbound",
+  "accounts.addUser.flow": "Flow",
+  "accounts.addUser.addressInLink": "Адрес в ссылке",
+  "accounts.addUser.portInLink": "Порт в ссылке",
+  "accounts.addUser.fingerprint": "Отпечаток uTLS",
+  "accounts.addUser.shortId": "Short id REALITY",
+  "accounts.addUser.level": "Уровень пользователя (xray)",
+  "accounts.addUser.remark": "Примечание",
+  "accounts.addUser.busy": "Добавление пользователя на {node}…",
+
+  "accounts.subs.title": "Подписки",
+  "accounts.subs.yourUrl": "Ваша ссылка подписки",
+  "accounts.subs.url": "Ссылка",
+  "accounts.subs.qrCode": "QR-код",
+  "accounts.subs.newUrl": "Новая ссылка",
+  "accounts.subs.newUrlShort": "Ссылка",
+  "accounts.subs.newKey": "Новый API-ключ",
+  "accounts.subs.newKeyShort": "Ключ",
+  "accounts.subs.subscribe": "Подписаться",
+  "accounts.subs.noAccess": "У вас пока нет доступа ни к одному узлу. Обратитесь к администратору этого сервера.",
+  "accounts.subs.nothingInstalled": "На этом узле пока ничего не установлено.",
+  "accounts.subs.yours": "Ваши подписки",
+  "accounts.subs.none": "Пока нет.",
+  "accounts.subs.busy": "Подписка на {node} · {protocol}…",
+
+  "accounts.editor.newTitle": "Новый аккаунт",
+  "accounts.editor.editTitle": "Изменить аккаунт",
+  "accounts.editor.create": "Создать",
+  "accounts.editor.name": "Имя",
+  "accounts.editor.admin": "Администратор",
+  "accounts.editor.access": "Доступ к узлам",
+  "accounts.editor.noNodes": "Узлов пока нет.",
+  "accounts.editor.newSubscriptionUrl": "Новая ссылка подписки",
+  "accounts.editor.creating": "Создание аккаунта {name}…",
+  "accounts.editor.saving": "Сохранение аккаунта {name}…",
+
+  "accounts.provider.addTitle": "Добавить аккаунт Oracle Cloud",
+  "accounts.provider.editTitle": "Изменить {name}",
+  "accounts.provider.hint":
+    "{help} vpn-server хранит ключ, чтобы арендовать серверы; приложение больше его не показывает.",
+  "accounts.provider.busy": "Сохранение облачного аккаунта…",
+
+  "accounts.dns.addTitle": "Добавить DNS-провайдер",
+  "accounts.dns.editTitle": "Изменить {name}",
+  "accounts.dns.hint":
+    "Здесь vpn-server регистрирует DNS-имена узлов: по A-записи на узел, указывающей на его адрес. Провайдер у него один; ключ хранится на vpn-server, и приложение больше его не показывает.",
+  "accounts.dns.locked": {
+    one: "У {count} узла или сервера есть записи в {provider}: удалите их, чтобы сменить провайдера.",
+    few: "У {count} узлов или серверов есть записи в {provider}: удалите их, чтобы сменить провайдера.",
+    many: "У {count} узлов или серверов есть записи в {provider}: удалите их, чтобы сменить провайдера.",
+    other: "У {count} узла или сервера есть записи в {provider}: удалите их, чтобы сменить провайдера.",
+  },
+  "accounts.dns.provider": "DNS-провайдер",
+  "accounts.dns.keepHint": "Оставьте пустым, чтобы сохранить текущий",
+  "accounts.dns.busy": "Сохранение DNS-провайдера…",
+  "accounts.dns.cloudflareHint":
+    "Создайте API-токен в My Profile → API Tokens с правами Zone → DNS → Edit (и Zone → Zone → Read, если не указываете id зоны) для зон, в которых находятся имена.",
+  "accounts.dns.apiToken": "API-токен",
+  "accounts.dns.zoneId": "Id зоны",
+  "accounts.dns.optional": "необязательно",
+  "accounts.dns.zoneIdHint":
+    "Все записи создаются в этой зоне (id показан на её странице Overview); по умолчанию зона определяется по имени",
+  "accounts.dns.namecheapHint":
+    "Включите Profile → Tools → Namecheap API Access и добавьте туда публичный IPv4-адрес vpn-server в белый список. Домены должны использовать DNS самого Namecheap.",
+  "accounts.dns.apiUser": "Пользователь API",
+  "accounts.dns.account": "Аккаунт",
+  "accounts.dns.accountPlaceholder": "пользователь API",
+  "accounts.dns.apiKey": "API-ключ",
+  "accounts.dns.clientIp": "Адрес из белого списка",
+  "accounts.dns.clientIpHint": "Публичный IPv4-адрес vpn-server, внесённый в белый список",
+  "accounts.dns.sandbox": "Песочница",
+  "accounts.dns.sandboxHint": "Использовать api.sandbox.namecheap.com — для аккаунта в песочнице",
+
+  "accounts.record.title": "DNS-имя узла {node}",
+  "accounts.record.hint":
+    "A-запись в {provider}, указывающая на узел. Другое имя заменяет запись; старая удаляется.",
+  "accounts.record.noProvider":
+    "У vpn-server больше нет DNS-провайдера: добавьте его через «Облако и DNS» на странице «Сеть».",
+  "accounts.record.failed": "Не удалось создать {name}: {error}",
+  "accounts.record.name": "DNS-имя",
+  "accounts.record.address": "Адрес записи",
+  "accounts.record.automatic": "автоматически",
+  "accounts.record.addressHint": "IPv4; оставьте пустым, чтобы использовать адрес узла",
+  "accounts.record.seconds": "Секунды",
+  "accounts.record.publicHost":
+    "Ссылки клиентов используют публичный адрес {host}, заданный на узле; очистите его, чтобы использовать имя. Уже выданные ссылки сохраняют свой адрес.",
+  "accounts.record.usesName": "Новые ссылки клиентов используют имя. Уже выданные ссылки сохраняют свой адрес.",
+  "accounts.record.delete": "Удалить запись",
+  "accounts.record.saving": "Направление {name} на {node}…",
+  "accounts.record.deleting": "Удаление DNS-записи узла {node}…",
+};

@@ -11,6 +11,7 @@ import {
   type ProviderItem,
 } from "../api";
 import { q, useApp, useSession } from "../context";
+import { useT, type Translate } from "../i18n";
 import { DnsRecordDialog } from "../dialogs/DnsRecordDialog";
 import { FirewallEditor } from "../dialogs/FirewallEditor";
 import { CopyArea } from "../dialogs/ResultDialog";
@@ -48,33 +49,40 @@ export function useCloudPolling(active: boolean) {
 
 /** Delete a cloud server at its provider, or only forget it here. */
 export function CloudDeleteDialog({ server, onClose }: { server: CloudServerItem; onClose: () => void }) {
+  const t = useT();
   const { run } = useApp();
   const go = (forget: boolean) => {
     onClose();
-    void run(forget ? `Forgetting ${server.name}…` : `Deleting ${server.name}…`, () =>
+    void run(t(forget ? "nodes.forgetting" : "nodes.deleting", { name: server.name }), () =>
       api.deleteCloudServer(server.id, forget),
     );
   };
   if (server.local) {
     return (
-      <Dialog title="Forget cloud server" confirmText="Forget" onConfirm={() => go(true)} onDismiss={onClose}>
-        <Hint>
-          {`${server.name} is the machine this vpn-server runs on, which can't delete itself. Forgetting it here keeps it running and keeps its node, but its firewall can't be changed from the app anymore. To get rid of it, terminate it in the ${server.providerKind} console.`}
-        </Hint>
+      <Dialog
+        title={t("nodes.cloudDelete.forgetTitle")}
+        confirmText={t("nodes.forget")}
+        onConfirm={() => go(true)}
+        onDismiss={onClose}
+      >
+        <Hint>{t("nodes.cloudDelete.localText", { name: server.name, provider: server.providerKind })}</Hint>
       </Dialog>
     );
   }
   return (
-    <Dialog title="Delete cloud server" confirmText="Delete server" onConfirm={() => go(false)} onDismiss={onClose}>
-      <Hint>
-        {`Terminate ${q(server.name)} at ${server.providerKind}, with its disk and firewall? Its node and the VPN users on it are forgotten here at once. This can't be undone.`}
-      </Hint>
+    <Dialog
+      title={t("nodes.cloudDelete.title")}
+      confirmText={t("nodes.cloudDelete.ok")}
+      onConfirm={() => go(false)}
+      onDismiss={onClose}
+    >
+      <Hint>{t("nodes.cloudDelete.text", { name: q(server.name), provider: server.providerKind })}</Hint>
       {!server.deleting && (
         <>
-          <Hint>Or only forget it here, and leave it running at the provider.</Hint>
+          <Hint>{t("nodes.cloudDelete.orForget")}</Hint>
           <Actions start>
             <Button variant="outlined" onClick={() => go(true)}>
-              Only forget it
+              {t("nodes.onlyForget")}
             </Button>
           </Actions>
         </>
@@ -90,8 +98,8 @@ interface Removing {
 }
 
 /** What a protocol row says under its name: a custom config file and its users. */
-function protocolText(p: ProtocolItem): string {
-  const users = p.users === 1 ? "1 user" : `${p.users} users`;
+function protocolText(t: Translate, p: ProtocolItem): string {
+  const users = t("nodes.protocol.users", { count: p.users });
   return p.configPath ? `${p.configPath} · ${users}` : users;
 }
 
@@ -107,41 +115,44 @@ function ProtocolRemoveDialog({
   onClose: () => void;
   onReport: (title: string, text: string) => void;
 }) {
+  const t = useT();
   const { run } = useApp();
   const software = protocol.amneziawg ? "AmneziaWG" : (protocol.label.split("@")[0] ?? protocol.label);
-  const what = protocol.amneziawg ? "interface" : protocol.xray ? "instance" : "service";
+  const stop = protocol.amneziawg
+    ? "nodes.uninstall.stopInterface"
+    : protocol.xray
+      ? "nodes.uninstall.stopInstance"
+      : "nodes.uninstall.stopService";
   const go = async (uninstall: boolean) => {
     onClose();
     if (!uninstall) {
-      void run(`Forgetting ${protocol.label}…`, () => api.forgetProtocol(node.id, protocol.id));
+      void run(t("nodes.forgetting", { name: protocol.label }), () => api.forgetProtocol(node.id, protocol.id));
       return;
     }
-    const r = await run(`Uninstalling ${protocol.label} from ${node.name}…`, () =>
+    const r = await run(t("nodes.uninstall.busy", { label: protocol.label, node: node.name }), () =>
       api.uninstallProtocol(node.id, protocol.id),
     );
-    if (r.ok) onReport(`${protocol.label} uninstalled from ${node.name}`, r.value);
+    if (r.ok) onReport(t("nodes.uninstall.done", { label: protocol.label, node: node.name }), r.value);
   };
-  const users =
-    protocol.users === 0 ? "" : protocol.users === 1 ? " Its user loses access." : ` Its ${protocol.users} users lose access.`;
+  const text = [
+    t(stop, { label: protocol.label, node: q(node.name) }),
+    ...(protocol.users > 0 ? [t("nodes.uninstall.usersLose", { count: protocol.users })] : []),
+    t("nodes.uninstall.software", { software }),
+    t("nodes.cantUndo"),
+  ].join(" ");
   return (
     <Dialog
-      title={`Uninstall ${protocol.label}`}
-      confirmText="Uninstall"
+      title={t("nodes.uninstall.title", { label: protocol.label })}
+      confirmText={t("nodes.uninstall.ok")}
       onConfirm={() => void go(true)}
       onDismiss={onClose}
     >
-      <Hint>
-        {`Stop the ${protocol.label} ${what} on ${q(node.name)} and delete its config, with its users and connectors?${users} If nothing else on the node uses ${software}, ${software} itself is removed from the node too. This can't be undone.`}
-      </Hint>
-      {connectors > 0 && (
-        <Hint>
-          {`${connectors === 1 ? "A connector ends" : `${connectors} connectors end`} here. Protocols at the other end keep what the connector added to them until they are reinstalled.`}
-        </Hint>
-      )}
-      <Hint>Or only forget it here, and leave it running on the node.</Hint>
+      <Hint>{text}</Hint>
+      {connectors > 0 && <Hint>{t("nodes.uninstall.connectors", { count: connectors })}</Hint>}
+      <Hint>{t("nodes.uninstall.orForget")}</Hint>
       <Actions start>
         <Button variant="outlined" onClick={() => void go(false)}>
-          Only forget it
+          {t("nodes.onlyForget")}
         </Button>
       </Actions>
     </Dialog>
@@ -150,51 +161,48 @@ function ProtocolRemoveDialog({
 
 /** A protocol's config file as it is on its node, secrets hidden. */
 function ProtocolConfigDialog({ config, onClose }: { config: ProtocolConfig; onClose: () => void }) {
+  const t = useT();
   const lines = config.text.split("\n").length;
   return (
-    <Dialog title={config.title} dismissText="Close" fullScreenWhenCompact onDismiss={onClose}>
-      <Hint>
-        Read from the node just now. User ids and passwords, private and preshared keys, REALITY short ids, TLS
-        keys and tokens read as &lt;hidden&gt;.
-      </Hint>
+    <Dialog title={config.title} dismissText={t("common.close")} fullScreenWhenCompact onDismiss={onClose}>
+      <Hint>{t("nodes.protocol.configHint")}</Hint>
       <CopyArea label={config.path} text={config.text} rows={Math.min(Math.max(lines, 8), 24)} />
     </Dialog>
   );
 }
 
 function CloudAccounts({ providers }: { providers: ProviderItem[] }) {
+  const t = useT();
   const { editProvider, confirmRun } = useApp();
   const remove = (p: ProviderItem) =>
     confirmRun(
       {
-        title: "Delete cloud account",
-        text: `Delete the cloud account ${q(p.name)} from the vpn-server, with its API key? Nothing changes at the provider.`,
-        ok: "Delete",
+        title: t("nodes.cloud.deleteTitle"),
+        text: t("nodes.cloud.deleteText", { name: q(p.name) }),
+        ok: t("common.delete"),
       },
-      `Deleting ${p.name}…`,
+      t("nodes.deleting", { name: p.name }),
       () => api.deleteProvider(p.id),
     );
   return (
     <Card roomy>
-      <SectionTitle>Cloud accounts</SectionTitle>
-      <Hint>
-        With an account the vpn-server rents new servers and adds them as nodes: Add node → New cloud server, on the Network page.
-      </Hint>
+      <SectionTitle>{t("nodes.cloud.title")}</SectionTitle>
+      <Hint>{t("nodes.cloud.hint")}</Hint>
       {providers.map((p) => (
         <ListItem key={p.id} icon="cloud" avatar="secondary" headline={p.name} supporting={p.subtitle}>
           <Button icon="edit" onClick={() => editProvider(p)}>
-            Edit
+            {t("common.edit")}
           </Button>
           {p.servers === 0 && (
             <Button icon="delete" destructive onClick={() => remove(p)}>
-              Delete
+              {t("common.delete")}
             </Button>
           )}
         </ListItem>
       ))}
       <Actions start>
         <Button variant="tonal" icon="add" onClick={() => editProvider(null)}>
-          Add Oracle Cloud account
+          {t("nodes.cloud.add")}
         </Button>
       </Actions>
     </Card>
@@ -203,40 +211,38 @@ function CloudAccounts({ providers }: { providers: ProviderItem[] }) {
 
 /** The vpn-server's DNS provider, which registers the nodes' DNS names: one per server. */
 function DnsProvider({ dns }: { dns: DnsView }) {
+  const t = useT();
   const { editDnsProvider, confirmRun } = useApp();
   const p = dns.provider;
   const remove = () =>
     confirmRun(
       {
-        title: "Remove DNS provider",
-        text: `Remove ${p?.label ?? "the DNS provider"} from the vpn-server, with its key? Nothing changes at the provider.`,
-        ok: "Remove",
+        title: t("nodes.dns.removeTitle"),
+        text: p ? t("nodes.dns.removeText", { label: p.label }) : t("nodes.dns.removeTextUnnamed"),
+        ok: t("common.remove"),
       },
-      "Removing the DNS provider…",
+      t("nodes.dns.removing"),
       () => api.deleteDnsProvider(),
     );
   return (
     <Card roomy>
-      <SectionTitle>DNS provider</SectionTitle>
-      <Hint>
-        With a DNS provider the vpn-server registers a DNS name for a node when you add it (or later, with DNS in its
-        menu), and deletes it with the node.
-      </Hint>
+      <SectionTitle>{t("nodes.dns.title")}</SectionTitle>
+      <Hint>{t("nodes.dns.hint")}</Hint>
       {p ? (
         <ListItem icon="link" avatar="secondary" headline={p.label} supporting={p.subtitle}>
           <Button icon="edit" onClick={() => editDnsProvider()}>
-            Edit
+            {t("common.edit")}
           </Button>
           {p.records === 0 && (
             <Button icon="delete" destructive onClick={remove}>
-              Remove
+              {t("common.remove")}
             </Button>
           )}
         </ListItem>
       ) : (
         <Actions start>
           <Button variant="tonal" icon="add" onClick={() => editDnsProvider()}>
-            Add Cloudflare or Namecheap
+            {t("nodes.dns.add")}
           </Button>
         </Actions>
       )}
@@ -244,18 +250,19 @@ function DnsProvider({ dns }: { dns: DnsView }) {
   );
 }
 
-/** The stages a rented server goes through before it is a node, as its status says. */
-const SETUP_STAGES = ["Starting", "Setting up", "Ready"];
+/** How many stages a rented server goes through before it is a node (`CloudServerItem.stage`). */
+const SETUP_STAGES = 3;
 
 /** How far a cloud server being set up (or deleted) is. */
 function SetupProgress({ server }: { server: CloudServerItem }) {
-  if (server.deleting) return <LinearProgress label={`Deleting ${server.name}`} />;
-  const stage = SETUP_STAGES.indexOf(server.status);
-  if (stage < 0) return <LinearProgress label={`${server.name}: ${server.status}`} />;
-  const label = `Step ${stage + 1} of ${SETUP_STAGES.length}: ${server.status}`;
+  const t = useT();
+  if (server.deleting) return <LinearProgress label={t("nodes.setup.deleting", { name: server.name })} />;
+  const stage = server.stage;
+  if (stage === null) return <LinearProgress label={`${server.name}: ${server.status}`} />;
+  const label = t("nodes.setup.step", { current: stage + 1, total: SETUP_STAGES, status: server.status });
   return (
     <div className="stack tight">
-      <LinearProgress value={(stage + 0.5) / SETUP_STAGES.length} label={label} />
+      <LinearProgress value={(stage + 0.5) / SETUP_STAGES} label={label} />
       <span className="label-medium progress-caption">{label}</span>
     </div>
   );
@@ -263,6 +270,7 @@ function SetupProgress({ server }: { server: CloudServerItem }) {
 
 /** A cloud server that is no node (yet): starting, failed, or being deleted. */
 export function PendingServer({ server: s, onDelete }: { server: CloudServerItem; onDelete: () => void }) {
+  const t = useT();
   const { attempt, setView } = useApp();
   const { narrow } = useLayout();
   return (
@@ -275,13 +283,13 @@ export function PendingServer({ server: s, onDelete }: { server: CloudServerItem
         tags={[s.status]}
       />
       {s.busy && <SetupProgress server={s} />}
-      {s.busy && !s.deleting && <Hint>It becomes a node once it is set up; this looks again every few seconds.</Hint>}
+      {s.busy && !s.deleting && <Hint>{t("nodes.setup.hint")}</Hint>}
       <Actions>
         <Action narrow={narrow} icon="sync" onClick={() => void attempt(api.refresh).then((r) => r.ok && setView(r.value))}>
-          Reload
+          {t("nodes.setup.reload")}
         </Action>
         <Action narrow={narrow} icon="delete" destructive onClick={onDelete}>
-          {s.deleting ? "Forget" : "Delete"}
+          {s.deleting ? t("nodes.forget") : t("common.delete")}
         </Action>
       </Actions>
     </Card>
@@ -290,12 +298,13 @@ export function PendingServer({ server: s, onDelete }: { server: CloudServerItem
 
 /** The cloud accounts and the DNS provider: what the vpn-server rents and names nodes with. */
 export function ProvidersDialog({ onClose }: { onClose: () => void }) {
+  const t = useT();
   const session = useSession();
   return (
-    <Dialog title="Cloud and DNS" dismissText="Close" fullScreenWhenCompact onDismiss={onClose}>
+    <Dialog title={t("nodes.providers.title")} dismissText={t("common.close")} fullScreenWhenCompact onDismiss={onClose}>
       {session?.dns && <DnsProvider dns={session.dns} />}
       {session?.cloud && <CloudAccounts providers={session.cloud.providers} />}
-      {!session?.dns && !session?.cloud && <Hint>This vpn-server can't use cloud or DNS providers.</Hint>}
+      {!session?.dns && !session?.cloud && <Hint>{t("nodes.providers.none")}</Hint>}
     </Dialog>
   );
 }
@@ -316,6 +325,7 @@ export function NodeMenu({
   onDeleteCloud: (server: CloudServerItem) => void;
   onClose: () => void;
 }) {
+  const t = useT();
   const session = useSession();
   const { run, confirmRun, busy, editNode } = useApp();
   const { narrow } = useLayout();
@@ -334,7 +344,7 @@ export function NodeMenu({
   }, [node, report, onClose]);
   if (!session || !node) {
     return report ? (
-      <Dialog title={report.title} dismissText="Close" onDismiss={onClose}>
+      <Dialog title={report.title} dismissText={t("common.close")} onDismiss={onClose}>
         <Hint className="pre-line">{report.text}</Hint>
       </Dialog>
     ) : null;
@@ -343,11 +353,11 @@ export function NodeMenu({
   const server = session.cloud?.servers.find((s) => s.id === node.cloud) ?? null;
   const tags = [
     ...(node.country ? [node.country] : []),
-    ...(node.local ? ["This server"] : []),
+    ...(node.local ? [t("nodes.menu.thisServer")] : []),
     ...(server ? [server.providerKind] : []),
   ];
   const viewConfig = async (p: ProtocolItem) => {
-    const r = await run(`Reading the ${p.label} config from ${node.name}…`, () => api.protocolConfig(node.id, p.id));
+    const r = await run(t("nodes.protocol.readingConfig", { label: p.label, node: node.name }), () => api.protocolConfig(node.id, p.id));
     if (r.ok) setConfig(r.value);
   };
   const routingOf = (p: ProtocolItem) => session.routings.find((r) => r.node === node.id && r.protocol === p.id);
@@ -359,22 +369,21 @@ export function NodeMenu({
     }
     confirmRun(
       {
-        title: "Delete node",
-        text: `Forget the node ${q(node.name)} on the vpn-server? Nothing changes on the node itself.${
+        title: t("nodes.menu.deleteTitle"),
+        text:
           node.users > 0
-            ? ` Its ${node.users} user(s) are forgotten too, but keep working until removed from the node.`
-            : ""
-        }`,
-        ok: "Delete",
+            ? t("nodes.menu.deleteTextUsers", { name: q(node.name), count: node.users })
+            : t("nodes.menu.deleteText", { name: q(node.name) }),
+        ok: t("common.delete"),
       },
-      `Deleting node ${node.name}…`,
+      t("nodes.menu.deletingNode", { name: node.name }),
       () => api.deleteNode(node.id),
     );
   };
 
   return (
     <>
-      <Dialog title={node.name} dismissText="Close" fullScreenWhenCompact onDismiss={onClose}>
+      <Dialog title={node.name} dismissText={t("common.close")} fullScreenWhenCompact onDismiss={onClose}>
         <ListItem icon={node.cloud ? "cloud" : "dns"} headline={node.name} supporting={node.subtitle} tags={tags} />
         {node.dns && (
           <ListItem
@@ -388,31 +397,31 @@ export function NodeMenu({
           <Action
             narrow={narrow}
             icon="networkCheck"
-            label="Check connection"
-            onClick={() => void run(`Connecting to ${node.name}…`, () => api.checkNode(node.id))}
+            label={t("nodes.menu.checkLabel")}
+            onClick={() => void run(t("nodes.menu.checking", { name: node.name }), () => api.checkNode(node.id))}
           >
-            Check
+            {t("nodes.menu.check")}
           </Action>
           {server && (
             <Action narrow={narrow} icon="settingsEthernet" onClick={() => setFirewall(server)}>
-              Firewall
+              {t("nodes.menu.firewall")}
             </Action>
           )}
           {(node.dns || session.dns?.provider) && (
-            <Action narrow={narrow} icon="link" label="DNS name" onClick={() => setNaming(node)}>
-              DNS
+            <Action narrow={narrow} icon="link" label={t("nodes.menu.dnsLabel")} onClick={() => setNaming(node)}>
+              {t("nodes.menu.dns")}
             </Action>
           )}
           <Action narrow={narrow} icon="edit" onClick={() => editNode(node)}>
-            Edit
+            {t("common.edit")}
           </Action>
           <Action narrow={narrow} icon="delete" destructive onClick={remove}>
-            Delete
+            {t("common.delete")}
           </Action>
         </Actions>
         <Divider />
-        <SectionTitle>Protocols</SectionTitle>
-        {node.protocols.length === 0 && <Hint>Nothing is installed on this node yet.</Hint>}
+        <SectionTitle>{t("nodes.menu.protocols")}</SectionTitle>
+        {node.protocols.length === 0 && <Hint>{t("nodes.menu.noProtocols")}</Hint>}
         {node.protocols.length > 0 && (
           <div className="stack tight">
             {node.protocols.map((p) => (
@@ -421,12 +430,12 @@ export function NodeMenu({
                 icon="vpnLock"
                 avatar="secondary"
                 headline={p.label}
-                supporting={routingOf(p)?.subtitle ?? protocolText(p)}
+                supporting={routingOf(p)?.subtitle ?? protocolText(t, p)}
               >
                 {session.admin && (
                   <IconButton
                     icon="visibility"
-                    label={`View the config of ${p.label} on ${node.name}`}
+                    label={t("nodes.protocol.viewConfig", { label: p.label, node: node.name })}
                     disabled={busy}
                     onClick={() => void viewConfig(p)}
                   />
@@ -434,14 +443,14 @@ export function NodeMenu({
                 {p.singbox && session.admin && (
                   <IconButton
                     icon="hub"
-                    label={`Split routing on ${p.label} of ${node.name}`}
+                    label={t("nodes.protocol.splitRouting", { label: p.label, node: node.name })}
                     disabled={busy}
                     onClick={() => setRouting(p)}
                   />
                 )}
                 <IconButton
                   icon="delete"
-                  label={`Uninstall ${p.label} from ${node.name}`}
+                  label={t("nodes.uninstall.label", { label: p.label, node: node.name })}
                   disabled={busy}
                   onClick={() => setRemoving({ node, protocol: p })}
                 />
@@ -452,13 +461,13 @@ export function NodeMenu({
         {installing || node.protocols.length === 0 ? (
           <>
             <Divider />
-            <SectionTitle>Install protocol</SectionTitle>
+            <SectionTitle>{t("nodes.menu.install")}</SectionTitle>
             <InstallPanel node={node} state={install} disabled={busy} />
           </>
         ) : (
           <Actions start>
             <Button variant="tonal" icon="add" onClick={() => setInstalling(true)}>
-              Install protocol
+              {t("nodes.menu.install")}
             </Button>
           </Actions>
         )}
@@ -480,7 +489,7 @@ export function NodeMenu({
         />
       )}
       {report && (
-        <Dialog title={report.title} dismissText="Close" onDismiss={() => setReport(null)}>
+        <Dialog title={report.title} dismissText={t("common.close")} onDismiss={() => setReport(null)}>
           <Hint className="pre-line">{report.text}</Hint>
         </Dialog>
       )}

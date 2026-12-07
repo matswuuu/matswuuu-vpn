@@ -14,7 +14,9 @@ use vpn_server::api::{
     NodeProtocol, NodeSpec, OldLocalNode, RoutingDefault, RoutingExitSpec, RoutingSpec,
 };
 
-use crate::ops::{DeployOptions, ServerSource, NAME_RULE};
+use vpn_i18n::tr;
+
+use crate::ops::{DeployOptions, ServerSource};
 use crate::store::{Auth, SshMachine};
 
 fn opt(s: &str) -> Option<String> {
@@ -86,7 +88,7 @@ fn auth_of(kind: AuthKind, private_key: &str, passphrase: &str, password: &str) 
 /// An optional port field; `None` when empty.
 fn opt_port(port: &str, what: &str) -> Result<Option<u16>, String> {
     opt(port)
-        .map(|p| crate::parse_port(&p).ok_or_else(|| format!("{what} must be 1-65535")))
+        .map(|p| crate::parse_port(&p).ok_or_else(|| tr!("{what} must be 1-65535")))
         .transpose()
 }
 
@@ -100,7 +102,7 @@ fn ssh_machine(
 ) -> Result<SshMachine, String> {
     Ok(SshMachine {
         host: host.trim().to_string(),
-        port: opt_port(port, "SSH port")?.unwrap_or_else(default_ssh_port),
+        port: opt_port(port, &tr!("SSH port"))?.unwrap_or_else(default_ssh_port),
         user: opt(user).unwrap_or_else(default_ssh_user),
         auth,
         sudo,
@@ -156,7 +158,7 @@ pub fn deploy_options(
     };
     let options = DeployOptions {
         source,
-        port: opt_port(port, "port")?.unwrap_or(vpn_server::api::DEFAULT_PORT),
+        port: opt_port(port, &tr!("port"))?.unwrap_or(vpn_server::api::DEFAULT_PORT),
     };
     options.validate()?;
     Ok(options)
@@ -272,9 +274,9 @@ impl MigrateForm {
             (true, OldMachineMode::Ssh) => {
                 let auth = auth_of(o.auth, &o.private_key, &o.passphrase, &o.password);
                 let old = ssh_machine(&o.host, &o.ssh_port, &o.user, auth, o.sudo)?;
-                old.validate().map_err(|e| format!("old machine: {e}"))?;
+                old.validate().map_err(|e| tr!("old machine: {e}"))?;
                 if old.endpoint() == machine.endpoint() {
-                    return Err("the old and the new machine are the same".into());
+                    return Err(tr!("the old and the new machine are the same"));
                 }
                 Some(OldLocalNode::Ssh {
                     host: old.host,
@@ -327,7 +329,7 @@ impl NodeForm {
     pub fn spec(&self, is_new: bool) -> Result<NodeSpec, String> {
         let name = self.name.trim().to_string();
         if name.is_empty() {
-            return Err("name is required".into());
+            return Err(tr!("name is required"));
         }
         let auth = auth_of(
             self.auth,
@@ -478,7 +480,9 @@ impl RoutingForm {
                         inbound: None,
                     })
                 }
-                _ => Err("choose a node and protocol (or a connector) for every exit".to_string()),
+                _ => Err(tr!(
+                    "choose a node and protocol (or a connector) for every exit"
+                )),
             })
             .collect::<Result<Vec<_>, _>>()?;
         let default = match self.default.trim().split_once(':') {
@@ -488,7 +492,7 @@ impl RoutingForm {
             Some(("country", code)) => {
                 RoutingDefault::Country(normalize_country(code).map_err(|e| e.to_string())?)
             }
-            _ => return Err(format!("unknown default exit {:?}", self.default)),
+            _ => return Err(tr!("unknown default exit {:?}", self.default)),
         };
         let mut services = Vec::new();
         for line in self
@@ -497,16 +501,16 @@ impl RoutingForm {
             .map(str::trim)
             .filter(|l| !l.is_empty())
         {
-            let (lists, countries) = line.split_once('=').ok_or_else(|| {
-                format!("service rule {line:?}: expected geosite lists = countries")
-            })?;
+            let (lists, countries) = line
+                .split_once('=')
+                .ok_or_else(|| tr!("service rule {line:?}: expected geosite lists = countries"))?;
             let countries = list(countries)
                 .iter()
-                .map(|c| normalize_country(c).map_err(|e| format!("service rule {line:?}: {e}")))
+                .map(|c| normalize_country(c).map_err(|e| tr!("service rule {line:?}: {e}")))
                 .collect::<Result<Vec<_>, _>>()?;
             let geosite = list(lists);
             if geosite.is_empty() || countries.is_empty() {
-                return Err(format!(
+                return Err(tr!(
                     "service rule {line:?}: expected geosite lists = countries"
                 ));
             }
@@ -546,11 +550,9 @@ impl InstallForm {
     pub fn spec(&self) -> Result<(InstallSpec, String), String> {
         let protocol = self.backend.protocol();
         let mut install = InstallRequest::from_json(protocol, self.settings.as_bytes())
-            .map_err(|e| format!("server config: {e}"))?;
+            .map_err(|e| tr!("server config: {e}"))?;
         if let Some(dns) = opt_list(&self.dns) {
-            install
-                .set_dns(&dns)
-                .map_err(|e| format!("DNS servers: {e}"))?;
+            install.set_dns(&dns).map_err(|e| tr!("DNS servers: {e}"))?;
         }
         let instance = match self.backend {
             Backend::Xray => opt(&self.instance),
@@ -595,15 +597,15 @@ pub struct ConnectorForm {
 impl ConnectorForm {
     pub fn spec(&self) -> Result<ConnectorSpec, String> {
         let settings: serde_json::Value =
-            serde_json::from_str(&self.settings).map_err(|e| format!("connector settings: {e}"))?;
+            serde_json::from_str(&self.settings).map_err(|e| tr!("connector settings: {e}"))?;
         ConnectorSettings::from_json(self.kind, self.settings.as_bytes())
             .map_err(|e| e.to_string())?;
         for (end, name) in [(&self.a, "A"), (&self.b, "B")] {
             if end.node.is_empty() {
-                return Err(format!("choose node {name}"));
+                return Err(tr!("choose node {name}"));
             }
             if end.protocol.is_empty() {
-                return Err(format!("node {name}: install a backend on it first"));
+                return Err(tr!("node {name}: install a backend on it first"));
             }
         }
         Ok(ConnectorSpec {
@@ -649,7 +651,7 @@ impl AddUserForm {
     /// The request for a protocol of `protocol`'s backend.
     pub fn request(&self, protocol: Protocol) -> Result<AddUserRequest, String> {
         let user = self.user.trim().to_string();
-        let port = opt_port(&self.port, "port")?;
+        let port = opt_port(&self.port, &tr!("port"))?;
         let flow = match self.flow {
             FlowChoice::Auto => None,
             FlowChoice::None => Some(Flow::None),
@@ -689,7 +691,7 @@ impl AddUserForm {
                     fingerprint: opt(&self.fingerprint),
                     short_id: opt(&self.short_id),
                     level: opt(&self.level)
-                        .map(|l| l.parse::<u32>().map_err(|_| "level must be a number"))
+                        .map(|l| l.parse::<u32>().map_err(|_| tr!("level must be a number")))
                         .transpose()?
                         .unwrap_or(0),
                     remark: opt(&self.remark),
@@ -713,7 +715,7 @@ impl AccountForm {
     pub fn spec(&self) -> Result<vpn_server::api::AccountSpec, String> {
         let name = self.name.trim().to_string();
         if !vpn_api::is_valid_user_name(&name) {
-            return Err(format!("names use {NAME_RULE}"));
+            return Err(tr!("names use letters, digits, '.', '_', '@' and '-'"));
         }
         Ok(vpn_server::api::AccountSpec {
             name,

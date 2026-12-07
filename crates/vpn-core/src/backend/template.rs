@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::fmt::Write;
+use vpn_i18n::tr;
 
 use serde_json::Value;
 use uuid::Uuid;
@@ -55,7 +56,7 @@ pub(crate) fn is_placeholder_like(s: &str) -> bool {
 }
 
 fn unknown_placeholder(s: &str) -> BackendError {
-    config_err(format!(
+    config_err(tr!(
         "unknown placeholder {s:?}; known: {}",
         PLACEHOLDERS.join(", ")
     ))
@@ -88,7 +89,7 @@ macro_rules! json_server_settings {
             pub fn from_json(bytes: &[u8]) -> Result<Self, $crate::error::BackendError> {
                 serde_json::from_slice(bytes)
                     .map(Self::from_value)
-                    .map_err(|e| $crate::error::config_err(format!(concat!($backend, " settings: {}"), e)))
+                    .map_err(|e| $crate::error::config_err(::vpn_i18n::tr!("{} settings: {}", $backend, e)))
             }
 
             pub fn config(&self) -> &serde_json::Value {
@@ -129,7 +130,7 @@ fn generate(placeholder: &str) -> Result<String, BackendError> {
         RANDOM_PATH => format!("/{}", keys::random_hex::<8>()?),
         RANDOM_BASE64_16 => keys::random_base64::<16>()?,
         RANDOM_BASE64_32 => keys::random_base64::<32>()?,
-        other => return Err(config_err(format!("unknown placeholder {other:?}"))),
+        other => return Err(config_err(tr!("unknown placeholder {other:?}"))),
     })
 }
 
@@ -159,16 +160,14 @@ pub(crate) struct UserLayout {
 /// `backend` names it in messages.
 pub(crate) fn validate(config: &Value, backend: &str, extra: &[&str]) -> Result<(), BackendError> {
     if !config.is_object() {
-        return Err(config_err(format!(
-            "{backend} settings must be a JSON object"
-        )));
+        return Err(config_err(tr!("{backend} settings must be a JSON object")));
     }
     let inbounds = config
         .get("inbounds")
         .and_then(Value::as_array)
         .filter(|i| !i.is_empty())
         .ok_or_else(|| {
-            config_err(format!(
+            config_err(tr!(
                 "{backend} settings need a non-empty \"inbounds\" array"
             ))
         })?;
@@ -176,7 +175,7 @@ pub(crate) fn validate(config: &Value, backend: &str, extra: &[&str]) -> Result<
     for inbound in inbounds {
         if let Some(tag) = inbound.get("tag").and_then(Value::as_str) {
             if !tags.insert(tag) {
-                return Err(config_err(format!("duplicate inbound tag {tag:?}")));
+                return Err(config_err(tr!("duplicate inbound tag {tag:?}")));
             }
         }
     }

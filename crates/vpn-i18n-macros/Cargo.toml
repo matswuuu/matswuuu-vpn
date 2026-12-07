@@ -1,0 +1,11 @@
+[package]
+name = "vpn-i18n-macros"
+version.workspace = true
+edition.workspace = true
+description = "The tr! and text! macros of vpn-i18n"
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true

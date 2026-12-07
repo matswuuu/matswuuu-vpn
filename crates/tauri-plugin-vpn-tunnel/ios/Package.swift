@@ -24,6 +24,10 @@ let package = Package(
         .byName(name: "Tauri")
       ],
       path: "Sources",
+      resources: [
+        .process("en.lproj"),
+        .process("ru.lproj"),
+      ],
       linkerSettings: [
         .linkedFramework("NetworkExtension")
       ])

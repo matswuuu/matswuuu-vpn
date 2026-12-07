@@ -1,4 +1,5 @@
 use std::fmt::Write;
+use vpn_i18n::tr;
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -8,7 +9,7 @@ use crate::error::{config_err, BackendError};
 
 pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], BackendError> {
     let mut buf = [0u8; N];
-    getrandom::fill(&mut buf).map_err(|e| config_err(format!("random source failed: {e}")))?;
+    getrandom::fill(&mut buf).map_err(|e| config_err(tr!("random source failed: {e}")))?;
     Ok(buf)
 }
 
@@ -58,7 +59,7 @@ pub(crate) fn generate_wg_private_key() -> Result<String, BackendError> {
 /// Public key for a WireGuard private key (both standard base64), like `wg pubkey`.
 pub(crate) fn wg_public_key(private_key: &str) -> Result<String, BackendError> {
     let bytes = wg_key_bytes(private_key)
-        .ok_or_else(|| config_err("private key is not a 32-byte base64 key"))?;
+        .ok_or_else(|| config_err(tr!("private key is not a 32-byte base64 key")))?;
     Ok(STANDARD.encode(x25519_public_key(bytes)))
 }
 
@@ -71,10 +72,10 @@ pub(crate) fn wg_key_bytes(key: &str) -> Option<[u8; 32]> {
 pub(crate) fn reality_public_key(private_key: &str) -> Result<String, BackendError> {
     let raw = URL_SAFE_NO_PAD
         .decode(private_key.trim_end_matches('='))
-        .map_err(|_| config_err("reality private key is not valid base64url"))?;
+        .map_err(|_| config_err(tr!("reality private key is not valid base64url")))?;
     let bytes: [u8; 32] = raw
         .try_into()
-        .map_err(|_| config_err("reality private key must be 32 bytes"))?;
+        .map_err(|_| config_err(tr!("reality private key must be 32 bytes")))?;
     Ok(URL_SAFE_NO_PAD.encode(x25519_public_key(bytes)))
 }
 

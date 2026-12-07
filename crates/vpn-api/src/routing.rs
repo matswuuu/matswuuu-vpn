@@ -11,22 +11,29 @@ pub use vpn_core::backend::singbox::routing::{
     RU_DOMAIN_SUFFIXES,
 };
 use vpn_core::backend::singbox::SingBoxClientConfig;
+use vpn_i18n::tr;
 
 use crate::{AddUserResponse, ApiError, BackendError};
 
 /// The sing-box outbound an entry uses to connect to an exit as the protocol user `config`,
 /// tagged `tag`. xray users are converted (XHTTP ones need the entry to run
 /// sing-box-extended, which the installer puts there); AmneziaWG users have no sing-box
-/// outbound.
+/// outbound, and naive users need a sing-box built with cronet, which the entry's isn't.
 pub fn exit_outbound(config: &AddUserResponse, tag: &str) -> Result<Value, ApiError> {
     Ok(match config {
+        AddUserResponse::SingBox(c) if c.credentials.needs_naive_outbound() => {
+            return Err(BackendError::Unsupported(tr!(
+                "a naive user can't be a sing-box exit: the entry's sing-box has no naive \
+                 outbound; use another inbound of the exit"
+            ))
+            .into());
+        }
         AddUserResponse::SingBox(c) => c.outbound(tag),
         AddUserResponse::Xray(c) => SingBoxClientConfig::from_xray(c)?.outbound(tag),
         AddUserResponse::AmneziaWg(_) => {
-            return Err(BackendError::Unsupported(
+            return Err(BackendError::Unsupported(tr!(
                 "an AmneziaWG user can't be a sing-box exit; use an xray or sing-box protocol"
-                    .into(),
-            )
+            ))
             .into());
         }
     })

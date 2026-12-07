@@ -149,29 +149,34 @@ fn exit_users(st: &State, routing: &Routing) -> Vec<ProtocolUser> {
 fn involved_nodes(st: &State, id: &str, pid: &str, spec: &RoutingSpec) -> ApiResult<Vec<String>> {
     let entry = st.node(id).or_404("node")?;
     if entry.protocol(pid).or_404("protocol")?.protocol != Protocol::SingBox {
-        return Err(ApiErr::bad_request(
+        return Err(ApiErr::bad_request(vpn_i18n::tr!(
             "split routing needs a sing-box protocol as its entry",
-        ));
+        )));
     }
     let mut ids = vec![id.to_string()];
     for exit in &spec.exits {
         match exit {
             RoutingExitSpec::Node { node, protocol, .. } => {
-                let n = st
-                    .node(node)
-                    .ok_or_else(|| ApiErr::bad_request(format!("exit node {node:?} not found")))?;
+                let n = st.node(node).ok_or_else(|| {
+                    ApiErr::bad_request(vpn_i18n::tr!("exit node {node:?} not found"))
+                })?;
                 let p = n.protocol(protocol).ok_or_else(|| {
-                    ApiErr::bad_request(format!("node {:?} has no protocol {protocol:?}", n.name))
+                    ApiErr::bad_request(vpn_i18n::tr!(
+                        "node {:?} has no protocol {protocol:?}",
+                        n.name
+                    ))
                 })?;
                 if !matches!(p.protocol, Protocol::Xray | Protocol::SingBox) {
-                    return Err(ApiErr::bad_request(format!(
+                    return Err(ApiErr::bad_request(vpn_i18n::tr!(
                         "{} on {:?} can't be an exit: only xray and sing-box can",
                         p.label(),
                         n.name
                     )));
                 }
                 if node == id && protocol == pid {
-                    return Err(ApiErr::bad_request("the entry can't be its own exit"));
+                    return Err(ApiErr::bad_request(vpn_i18n::tr!(
+                        "the entry can't be its own exit"
+                    )));
                 }
                 ids.push(node.clone());
             }
@@ -181,10 +186,10 @@ fn involved_nodes(st: &State, id: &str, pid: &str, spec: &RoutingSpec) -> ApiRes
                     .iter()
                     .find(|c| c.id == *connector)
                     .ok_or_else(|| {
-                        ApiErr::bad_request(format!("connector {connector:?} not found"))
+                        ApiErr::bad_request(vpn_i18n::tr!("connector {connector:?} not found"))
                     })?;
                 if c.a.node != id || c.a.protocol != pid {
-                    return Err(ApiErr::bad_request(format!(
+                    return Err(ApiErr::bad_request(vpn_i18n::tr!(
                         "connector {:?} doesn't start at this entry",
                         c.name
                     )));
@@ -217,9 +222,9 @@ fn exit_user_request(
             },
         },
         Protocol::AmneziaWg => {
-            return Err(ApiErr::bad_request(
+            return Err(ApiErr::bad_request(vpn_i18n::tr!(
                 "an AmneziaWG protocol can't be an exit",
-            ));
+            )));
         }
     })
 }
@@ -289,7 +294,7 @@ async fn ensure_exits(
                     // Only keep a user the entry can connect as.
                     if let Err(e) = exit_outbound(&config, "exit-check") {
                         let _ = nodes::remove_user(conn, &record, &proto, &user_name).await;
-                        return Err(ApiErr::bad_request(format!(
+                        return Err(ApiErr::bad_request(vpn_i18n::tr!(
                             "exit {} ({}): {e}",
                             record.name,
                             proto.label()
@@ -315,7 +320,7 @@ async fn ensure_exits(
         let detected = match country {
             Some(Ok(code)) => Some(code),
             Some(Err(e)) => {
-                warnings.push(format!(
+                warnings.push(vpn_i18n::tr!(
                     "the country of {:?} is unknown ({e}); set it on the node",
                     record.name
                 ));
@@ -374,16 +379,16 @@ pub(crate) fn build_plan(
             RoutingExitSpec::Node { node, protocol, .. } => {
                 let n = st
                     .node(node)
-                    .ok_or_else(|| ApiErr::conflict(format!("exit node {node:?} is gone")))?;
+                    .ok_or_else(|| ApiErr::conflict(vpn_i18n::tr!("exit node {node:?} is gone")))?;
                 let user = user.as_deref().and_then(|u| st.user(u)).ok_or_else(|| {
-                    ApiErr::conflict(format!(
+                    ApiErr::conflict(vpn_i18n::tr!(
                         "the exit user on {:?} is gone; apply again",
                         n.name
                     ))
                 })?;
                 let tag = unique_tag(&mut taken, &n.name);
                 let outbound = exit_outbound(&user.config, &tag)
-                    .map_err(|e| ApiErr::bad_request(format!("exit {}: {e}", n.name)))?;
+                    .map_err(|e| ApiErr::bad_request(vpn_i18n::tr!("exit {}: {e}", n.name)))?;
                 let country = n.effective_country().map(str::to_string);
                 exits.push(PlanExit {
                     tag: tag.clone(),
@@ -407,7 +412,9 @@ pub(crate) fn build_plan(
                     .connectors
                     .iter()
                     .find(|c| c.id == *connector)
-                    .ok_or_else(|| ApiErr::conflict(format!("connector {connector:?} is gone")))?;
+                    .ok_or_else(|| {
+                        ApiErr::conflict(vpn_i18n::tr!("connector {connector:?} is gone"))
+                    })?;
                 let country = country.clone().or_else(|| {
                     st.node(&c.b.node)
                         .and_then(|n| n.effective_country())
@@ -431,7 +438,9 @@ pub(crate) fn build_plan(
         }
     }
     let fallback = |warnings: &mut Vec<String>, what: String| {
-        warnings.push(format!("{what}; the fastest exit is the default instead"));
+        warnings.push(vpn_i18n::tr!(
+            "{what}; the fastest exit is the default instead"
+        ));
         DefaultExit::Auto
     };
     let default = match &spec.default {
@@ -440,25 +449,31 @@ pub(crate) fn build_plan(
             if exits.iter().any(|e| e.country.as_deref() == Some(code)) {
                 DefaultExit::Country(code.clone())
             } else {
-                fallback(warnings, format!("no exit is in {code}"))
+                fallback(warnings, vpn_i18n::tr!("no exit is in {code}"))
             }
         }
         RoutingDefault::Node(node) => {
             match views.iter().find(|v| v.node.as_deref() == Some(node)) {
                 Some(v) => DefaultExit::Exit(v.tag.clone()),
-                None => fallback(warnings, "the default exit's node is not an exit".into()),
+                None => fallback(
+                    warnings,
+                    vpn_i18n::tr!("the default exit's node is not an exit"),
+                ),
             }
         }
         RoutingDefault::Connector(id) => {
             match views.iter().find(|v| v.connector.as_deref() == Some(id)) {
                 Some(v) => DefaultExit::Exit(v.tag.clone()),
-                None => fallback(warnings, "the default connector is not an exit".into()),
+                None => fallback(
+                    warnings,
+                    vpn_i18n::tr!("the default connector is not an exit"),
+                ),
             }
         }
     };
     for exit in &exits {
         if exit.country.is_none() {
-            warnings.push(format!(
+            warnings.push(vpn_i18n::tr!(
                 "{} has no country: it only serves as a default",
                 exit.tag
             ));
@@ -574,7 +589,7 @@ pub(crate) async fn apply(
     drop(guards);
     if !dropped.is_empty() {
         if let Err(e) = s.revoke(dropped).await {
-            routing.warnings.push(format!(
+            routing.warnings.push(vpn_i18n::tr!(
                 "a former exit's user could not be removed: {}",
                 e.body.message
             ));
@@ -605,9 +620,10 @@ async fn check_reality_names(
         .await;
     match result {
         Ok(blocked) => warnings.extend(reality_warnings(&entry.name, &names, &blocked)),
-        Err(e) => warnings.push(format!(
+        Err(e) => warnings.push(vpn_i18n::tr!(
             "could not check from {:?} that the exits' REALITY server names get through: {}",
-            entry.name, e.body.message
+            entry.name,
+            e.body.message
         )),
     }
 }
@@ -618,7 +634,7 @@ fn reality_warnings(entry: &str, names: &[(String, String)], blocked: &[String])
         .iter()
         .filter(|(_, name)| blocked.contains(name))
         .map(|(tag, name)| {
-            format!(
+            vpn_i18n::tr!(
                 "{tag}: {entry:?} can't complete a TLS handshake with {name}, the exit's REALITY \
                  server name; if it is blocked there, every connection to this exit times out. \
                  Reinstall the exit with another REALITY target"
@@ -671,7 +687,7 @@ pub(crate) type Touched = Option<(String, Option<String>)>;
 /// even if theirs didn't. Failures are recorded on the routing (`error`).
 pub(crate) fn reconcile_soon(s: &Shared, force: Touched) {
     let s = s.clone();
-    tokio::spawn(async move { reconcile(&s, force).await });
+    tokio::spawn(vpn_i18n::scoped(async move { reconcile(&s, force).await }));
 }
 
 async fn reconcile(s: &Shared, force: Touched) {

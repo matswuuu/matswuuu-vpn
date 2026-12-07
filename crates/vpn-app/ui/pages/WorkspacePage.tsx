@@ -1,6 +1,7 @@
 // Open a vpn-server, which keeps the nodes, their users and the accounts: log in with a key,
 // or set up a new one on a machine over SSH. Each has its own page, under the Workspace page.
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { BackLevel, useBack } from "../back";
 import {
   api,
   errorText,
@@ -13,8 +14,9 @@ import {
   type ServerRelease,
 } from "../api";
 import { q, useApp } from "../context";
-import { EMPTY_PROVIDER, FirewallField, ORACLE_HELP, OracleFields, SshFields, sizeChoices } from "../forms";
+import { EMPTY_PROVIDER, FirewallField, OracleFields, SshFields, oracleHelp, sizeChoices } from "../forms";
 import { useForm, type FieldSetter } from "../hooks";
+import { useT, type MessageKey, type Translate } from "../i18n";
 import {
   Actions,
   Button,
@@ -52,41 +54,42 @@ const DEPLOY_DEFAULTS: DeployForm = {
 };
 
 /** Why `url` is not a vpn-server address, if it is not. */
-function urlError(url: string): string | undefined {
+function urlError(t: Translate, url: string): string | undefined {
   const u = url.trim();
   if (u === "") return undefined;
   try {
     const parsed = new URL(u);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "Use an https:// address";
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return t("workspace.login.useHttps");
     return undefined;
   } catch {
-    return "Enter a full address, such as https://203.0.113.10:8443";
+    return t("workspace.login.fullAddress");
   }
 }
 
 function LoginForm() {
+  const t = useT();
   const { run, busy } = useApp();
   const [url, setUrl] = useState("");
   const [key, setKey] = useState("");
   // The URL is checked once it is left, not while it is typed.
   const [urlLeft, setUrlLeft] = useState(false);
-  const badUrl = urlError(url);
+  const badUrl = urlError(t, url);
   const canLogIn = !busy && url.trim() !== "" && !badUrl && key.trim() !== "";
   const logIn = () => {
     setUrlLeft(true);
     if (!canLogIn) return;
     const k = key;
     setKey("");
-    void run(`Logging in to ${url.trim()}…`, () => api.login(url, k), { enter: true });
+    void run(t("app.loggingIn", { url: url.trim() }), () => api.login(url, k), { enter: true });
   };
   return (
     <Form>
       <FormSection
-        title="Server"
-        supporting="Open a vpn-server you already run with an API key issued for your account."
+        title={t("workspace.login.server")}
+        supporting={t("workspace.login.supporting")}
       >
         <TextField
-          label="Server URL"
+          label={t("workspace.login.urlLabel")}
           type="url"
           inputMode="url"
           required
@@ -96,7 +99,7 @@ function LoginForm() {
           error={urlLeft ? badUrl : undefined}
         />
         <TextField
-          label="API key"
+          label={t("workspace.login.keyLabel")}
           type="password"
           required
           value={key}
@@ -106,7 +109,7 @@ function LoginForm() {
       </FormSection>
       <Actions>
         <Button variant="filled" disabled={!canLogIn} onClick={logIn}>
-          Log in
+          {t("workspace.login.logIn")}
         </Button>
       </Actions>
     </Form>
@@ -117,32 +120,36 @@ function LoginForm() {
 const defaultRelease = (releases: ServerRelease[]) =>
   (releases.find((r) => r.current) ?? releases.find((r) => !r.prerelease) ?? releases[0])?.tag ?? "";
 
-const releaseLabel = (r: ServerRelease) =>
-  r.tag + (r.current ? " (this app's version)" : r.prerelease ? " (pre-release)" : "");
+const releaseLabel = (t: Translate, r: ServerRelease) =>
+  r.current
+    ? t("workspace.source.thisVersion", { tag: r.tag })
+    : r.prerelease
+      ? t("workspace.source.prerelease", { tag: r.tag })
+      : r.tag;
 
-const SOURCE_CHOICES: Choice<BinarySource>[] = [
-  { value: "release", label: "GitHub release" },
-  { value: "url", label: "Custom URL" },
+const SOURCE_CHOICES: (Omit<Choice<BinarySource>, "label"> & { label: MessageKey })[] = [
+  { value: "release", label: "workspace.source.release" },
+  { value: "url", label: "workspace.source.url" },
 ];
 
 /** Why `url` is not where a vpn-server binary can be downloaded from, if it is not. */
-function binaryUrlError(url: string): string | undefined {
+function binaryUrlError(t: Translate, url: string): string | undefined {
   const u = url.trim();
-  if (u === "") return "Enter the URL of the vpn-server binary";
-  if (/\s/.test(u)) return "A URL has no spaces";
+  if (u === "") return t("workspace.source.urlEmpty");
+  if (/\s/.test(u)) return t("workspace.source.urlSpaces");
   try {
     const parsed = new URL(u);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "Use an https:// or http:// address";
-    return parsed.host === "" ? "Enter a full address" : undefined;
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return t("workspace.source.urlScheme");
+    return parsed.host === "" ? t("workspace.source.urlFull") : undefined;
   } catch {
-    return "Enter a full address, such as https://example.com/vpn-server-{arch}";
+    return t("workspace.source.urlExample");
   }
 }
 
 /** Why `sum` is not a SHA-256 in hex, if it is not; empty skips the check. */
-function sha256Error(sum: string): string | undefined {
+function sha256Error(t: Translate, sum: string): string | undefined {
   const s = sum.trim();
-  return s === "" || /^[0-9a-f]{64}$/i.test(s) ? undefined : "A SHA-256 is 64 hexadecimal digits";
+  return s === "" || /^[0-9a-f]{64}$/i.test(s) ? undefined : t("workspace.source.sha256Bad");
 }
 
 type Releases = { state: "loading" } | { state: "ok"; list: ServerRelease[] } | { state: "error"; message: string };
@@ -174,8 +181,8 @@ interface ServerSourceForm {
 }
 
 /** Whether the form says where vpn-server comes from. */
-const sourceReady = (f: ServerSourceForm) =>
-  f.source === "release" ? f.version !== "" : !binaryUrlError(f.binaryUrl) && !sha256Error(f.sha256);
+const sourceReady = (t: Translate, f: ServerSourceForm) =>
+  f.source === "release" ? f.version !== "" : !binaryUrlError(t, f.binaryUrl) && !sha256Error(t, f.sha256);
 
 /**
  * The vpn-server section of a setup form: where it comes from, its port, and `children`. With
@@ -194,14 +201,15 @@ function ServerSection<F extends ServerSourceForm>({
   upgrade?: boolean;
   children?: ReactNode;
 }) {
+  const t = useT();
   const fromRelease = form.source === "release";
   const [releases, reloadReleases] = useReleases(active && fromRelease);
   const list = releases.state === "ok" ? releases.list : [];
   // Checked once left, like the SSH fields.
   const [urlLeft, setUrlLeft] = useState(false);
   const [sumLeft, setSumLeft] = useState(false);
-  const badUrl = binaryUrlError(form.binaryUrl);
-  const badSum = sha256Error(form.sha256);
+  const badUrl = binaryUrlError(t, form.binaryUrl);
+  const badSum = sha256Error(t, form.sha256);
 
   // Pick a version once the list is in, unless the chosen one is still there.
   useEffect(() => {
@@ -213,17 +221,17 @@ function ServerSection<F extends ServerSourceForm>({
     releases.state === "error"
       ? releases.message
       : releases.state === "ok" && list.length === 0
-        ? "No vpn-server release is published on GitHub yet"
+        ? t("workspace.source.noRelease")
         : undefined;
-  const versionHint = releases.state === "loading" ? "Loading the releases from GitHub…" : "";
+  const versionHint = releases.state === "loading" ? t("workspace.source.loading") : "";
 
   return (
     <FormSection title="vpn-server">
       <div className="form-control">
-        <span className="label-large">Binary</span>
+        <span className="label-large">{t("workspace.source.binary")}</span>
         <SegmentedButton
-          label="Binary"
-          options={SOURCE_CHOICES.map((c) => c.label)}
+          label={t("workspace.source.binary")}
+          options={SOURCE_CHOICES.map((c) => t(c.label))}
           selected={SOURCE_CHOICES.findIndex((c) => c.value === form.source)}
           onSelect={(i) => set("source", SOURCE_CHOICES[i]?.value ?? "release")}
         />
@@ -231,24 +239,24 @@ function ServerSection<F extends ServerSourceForm>({
       {fromRelease ? (
         <>
           <Select
-            label="Version"
+            label={t("workspace.source.version")}
             required
             hint={versionHint}
             error={versionError}
             value={form.version}
             onChange={(v) => set("version", v)}
-            options={list.map((r) => ({ value: r.tag, label: releaseLabel(r) }))}
+            options={list.map((r) => ({ value: r.tag, label: releaseLabel(t, r) }))}
           />
           <Actions start>
             <Button variant="outlined" disabled={releases.state === "loading"} onClick={reloadReleases}>
-              {releases.state === "error" ? "Retry" : "Refresh releases"}
+              {releases.state === "error" ? t("common.retry") : t("workspace.source.refresh")}
             </Button>
           </Actions>
         </>
       ) : (
         <>
           <TextField
-            label="Binary URL"
+            label={t("workspace.source.binaryUrl")}
             type="url"
             inputMode="url"
             required
@@ -256,7 +264,7 @@ function ServerSection<F extends ServerSourceForm>({
             onChange={(v) => set("binaryUrl", v)}
             onBlur={() => setUrlLeft(true)}
             error={urlLeft ? badUrl : undefined}
-            hint="The vpn-server binary, or a .tar.gz with it. {arch} becomes x86_64 or aarch64."
+            hint={t("workspace.source.binaryUrlHint")}
           />
           <TextField
             label="SHA-256"
@@ -264,16 +272,16 @@ function ServerSection<F extends ServerSourceForm>({
             onChange={(v) => set("sha256", v)}
             onBlur={() => setSumLeft(true)}
             error={sumLeft ? badSum : undefined}
-            hint="Of the downloaded file. Leave empty to skip the check."
+            hint={t("workspace.source.sha256Hint")}
           />
         </>
       )}
       {!upgrade && (
         <>
-          <TextField label="API port" inputMode="numeric" value={form.port} onChange={(v) => set("port", v)} />
+          <TextField label={t("workspace.source.apiPort")} inputMode="numeric" value={form.port} onChange={(v) => set("port", v)} />
           <SwitchItem
-            text="Manage this machine as a node"
-            supporting="Add it to the network, to install VPN protocols on it"
+            text={t("workspace.source.addNode")}
+            supporting={t("workspace.source.addNodeSupporting")}
             checked={form.addNode}
             onChange={(v) => set("addNode", v)}
           />
@@ -285,24 +293,25 @@ function ServerSection<F extends ServerSourceForm>({
 }
 
 function DeployForm({ active }: { active: boolean }) {
+  const t = useT();
   const { busy, run } = useApp();
   const [form, set] = useForm(DEPLOY_DEFAULTS);
 
   const deploy = () => {
     const name = form.host.trim().replace(/^\[|\]$/g, "");
     const submitted = { ...form };
-    void run(`Setting up vpn-server on ${name}…`, () => api.deploy(submitted), { enter: true });
+    void run(t("workspace.create.busy", { host: name }), () => api.deploy(submitted), { enter: true });
   };
 
   return (
     <>
-      <FormSection title="Machine">
+      <FormSection title={t("workspace.create.machine")}>
         <SshFields form={form} set={set} port={form.sshPort} setPort={(v) => set("sshPort", v)} />
       </FormSection>
       <ServerSection form={form} set={set} active={active} />
       <Actions>
-        <Button variant="filled" disabled={busy || form.host.trim() === "" || !sourceReady(form)} onClick={deploy}>
-          Create server
+        <Button variant="filled" disabled={busy || form.host.trim() === "" || !sourceReady(t, form)} onClick={deploy}>
+          {t("workspace.create.button")}
         </Button>
       </Actions>
     </>
@@ -326,6 +335,7 @@ const CLOUD_DEPLOY_DEFAULTS: CloudDeployForm = {
 
 /** Rent a server from Oracle Cloud, protected on its first boot, and set up vpn-server on it. */
 function CloudDeployFormView({ active }: { active: boolean }) {
+  const t = useT();
   const { busy, run, show, init } = useApp();
   const [form, set] = useForm(CLOUD_DEPLOY_DEFAULTS);
   const setProvider: FieldSetter<ProviderForm> = useCallback(
@@ -337,35 +347,35 @@ function CloudDeployFormView({ active }: { active: boolean }) {
 
   const deploy = () => {
     const submitted = { ...form };
-    void run(`Setting up vpn-server on Oracle Cloud…`, () => api.deployCloud(submitted), { enter: true }).then(
+    void run(t("workspace.create.cloudBusy"), () => api.deployCloud(submitted), { enter: true }).then(
       (r) => r.ok && show(r.value),
     );
   };
 
   return (
     <>
-      <FormSection title="Oracle Cloud account" supporting={ORACLE_HELP}>
+      <FormSection title={t("workspace.create.oracleAccount")} supporting={oracleHelp(t)}>
         <OracleFields form={form.provider} set={setProvider} />
       </FormSection>
       <FormSection
-        title="Server"
-        supporting="On its first boot the server protects itself before anything can log in: SSH with keys only, on a random port, as a new admin user; a firewall that drops everything but SSH, the API port and the ports below; fail2ban. It reports its SSH host key through Oracle Cloud, so the app trusts it without asking. Creating it and setting it up takes 5–15 minutes."
+        title={t("workspace.create.server")}
+        supporting={t("workspace.create.serverSupporting")}
       >
-        <TextField label="Name" value={form.name} onChange={(v) => set("name", v)} placeholder="vpn-server" />
-        <Select label="Size" value={form.size} options={sizeChoices(init.cloudSizes)} onChange={(v) => set("size", v)} />
-        <FirewallField value={form.firewall} onChange={(v) => set("firewall", v)} label="Open ports (besides the API)" />
+        <TextField label={t("workspace.create.name")} value={form.name} onChange={(v) => set("name", v)} placeholder="vpn-server" />
+        <Select label={t("workspace.create.size")} value={form.size} options={sizeChoices(init.cloudSizes)} onChange={(v) => set("size", v)} />
+        <FirewallField value={form.firewall} onChange={(v) => set("firewall", v)} label={t("workspace.create.openPorts")} />
       </FormSection>
       <ServerSection form={form} set={set} active={active}>
         <SwitchItem
-          text="Keep the Oracle Cloud account on the server"
-          supporting="To rent more servers as nodes from the Network page, and to change this machine's firewall"
+          text={t("workspace.create.keepProvider")}
+          supporting={t("workspace.create.keepProviderSupporting")}
           checked={form.keepProvider}
           onChange={(v) => set("keepProvider", v)}
         />
       </ServerSection>
       <Actions>
-        <Button variant="filled" disabled={busy || !filled || !sourceReady(form)} onClick={deploy}>
-          Create server
+        <Button variant="filled" disabled={busy || !filled || !sourceReady(t, form)} onClick={deploy}>
+          {t("workspace.create.button")}
         </Button>
       </Actions>
     </>
@@ -373,20 +383,21 @@ function CloudDeployFormView({ active }: { active: boolean }) {
 }
 
 type Target = "ssh" | "cloud";
-const TARGETS: Choice<Target>[] = [
-  { value: "ssh", label: "Existing machine" },
-  { value: "cloud", label: "New cloud server" },
+const TARGETS: (Omit<Choice<Target>, "label"> & { label: MessageKey })[] = [
+  { value: "ssh", label: "workspace.create.ssh" },
+  { value: "cloud", label: "workspace.create.cloud" },
 ];
 
 /** Set up a new vpn-server: on a machine one has, over SSH, or on a new cloud server. */
 function CreateServer({ active }: { active: boolean }) {
+  const t = useT();
   const [target, setTarget] = useState<Target>("ssh");
   return (
     <Form>
       <SegmentedButton
-        label="Where to set it up"
-        options={TARGETS.map((t) => t.label)}
-        selected={TARGETS.findIndex((t) => t.value === target)}
+        label={t("workspace.create.where")}
+        options={TARGETS.map((c) => t(c.label))}
+        selected={TARGETS.findIndex((c) => c.value === target)}
         onSelect={(i) => setTarget(TARGETS[i]?.value ?? "ssh")}
       />
       {/* Both stay mounted, so switching keeps what was typed. */}
@@ -412,9 +423,9 @@ const OLD_MACHINE_DEFAULTS: OldMachineForm = {
   sudo: false,
 };
 
-const OLD_MACHINE_CHOICES: Choice<OldMachineMode>[] = [
-  { value: "ssh", label: "Manage it over SSH" },
-  { value: "forget", label: "Forget it" },
+const OLD_MACHINE_CHOICES: (Omit<Choice<OldMachineMode>, "label"> & { label: MessageKey })[] = [
+  { value: "ssh", label: "workspace.move.oldSsh" },
+  { value: "forget", label: "workspace.move.oldForget" },
 ];
 
 /** The host of a server URL, without IPv6 brackets; empty if it doesn't parse. */
@@ -428,6 +439,7 @@ function urlHost(url: string): string {
 
 /** Move the open vpn-server to another machine: set up vpn-server there and hand everything over. */
 function MoveServer({ active, onMoved }: { active: boolean; onMoved: () => void }) {
+  const t = useT();
   const { busy, confirmRun, view } = useApp();
   const session = view.session;
   const current = view.remotes.find((r) => r.active);
@@ -451,20 +463,18 @@ function MoveServer({ active, onMoved }: { active: boolean; onMoved: () => void 
 
   const move = () => {
     const submitted = { target: { ...form }, old: { ...old }, replace, removeOld };
-    const afterwards = !removeOld
-      ? "changes nothing from then on"
+    const text: MessageKey = !removeOld
+      ? "workspace.move.textKeep"
       : local && old.mode === "forget"
-        ? `is then removed from its machine, with the VPN protocols of node ${q(local.name)}`
-        : "is then removed from its machine";
+        ? "workspace.move.textRemoveNode"
+        : "workspace.move.textRemove";
     confirmRun(
       {
-        title: "Move the server",
-        text:
-          `Set up vpn-server on ${host} and move ${q(session.name)} there? The server at ${current.url} is frozen ` +
-          `first and ${afterwards}. Every account keeps its key, but subscription URLs get the new address.`,
-        ok: "Move",
+        title: t("workspace.move.title"),
+        text: t(text, { host, name: q(session.name), url: current.url, node: local ? q(local.name) : "" }),
+        ok: t("workspace.move.ok"),
       },
-      `Moving the server to ${host}…`,
+      t("workspace.move.busy", { host }),
       () => api.migrate(submitted),
       { enter: true, onDone: onMoved },
     );
@@ -473,46 +483,44 @@ function MoveServer({ active, onMoved }: { active: boolean; onMoved: () => void 
   return (
     <Form>
       <FormSection
-        title="New machine"
-        supporting="vpn-server is set up there over SSH, as for a new server; the login is used for this only and not saved. Nodes, VPN users, accounts with their keys and subscriptions, cloud and DNS providers all move there; the nodes themselves don't change."
+        title={t("workspace.move.newMachine")}
+        supporting={t("workspace.move.newMachineSupporting")}
       >
         <SshFields form={form} set={set} port={form.sshPort} setPort={(v) => set("sshPort", v)} />
       </FormSection>
       <ServerSection form={form} set={set} active={active}>
         <SwitchItem
-          text="Replace what is there"
-          supporting="If the new machine runs a vpn-server with nodes or accounts of its own, replace them"
+          text={t("workspace.move.replace")}
+          supporting={t("workspace.move.replaceSupporting")}
           checked={replace}
           onChange={setReplace}
         />
       </ServerSection>
       {local && (
         <FormSection
-          title="Old machine"
-          supporting={`The server manages the machine it runs on now as node ${q(local.name)}. On the new server it is just another machine: reach it over SSH to keep its protocols and VPN users, or forget them.`}
+          title={t("workspace.move.oldMachine")}
+          supporting={t("workspace.move.oldMachineSupporting", { node: q(local.name) })}
         >
           <SegmentedButton
-            label="Old machine"
-            options={OLD_MACHINE_CHOICES.map((c) => c.label)}
+            label={t("workspace.move.oldMachine")}
+            options={OLD_MACHINE_CHOICES.map((c) => t(c.label))}
             selected={OLD_MACHINE_CHOICES.findIndex((c) => c.value === old.mode)}
             onSelect={(i) => setOld("mode", OLD_MACHINE_CHOICES[i]?.value ?? "ssh")}
           />
           {keepOld && <SshFields form={old} set={setOld} port={old.sshPort} setPort={(v) => setOld("sshPort", v)} />}
         </FormSection>
       )}
-      <FormSection title="Afterwards">
+      <FormSection title={t("workspace.move.afterwards")}>
         <SwitchItem
-          text="Remove vpn-server from the old machine"
+          text={t("workspace.move.removeOld")}
           supporting={
-            removeOld
-              ? `Its service, binary and data (with the keys it kept) go once the move is done${
-                  local && old.mode === "forget"
-                    ? `, and so do the VPN protocols of node ${q(local.name)}, which nothing uses anymore`
-                    : local
-                      ? `; the VPN protocols of node ${q(local.name)} stay, for the new server`
-                      : ""
-                }. Tell the other accounts the new address yourself.`
-              : "It stays up, read-only: it shows other accounts where it moved (Open at new address) and serves the subscriptions as they were. Stop it there once everyone has switched."
+            !removeOld
+              ? t("workspace.move.keepOldSupporting")
+              : local && old.mode === "forget"
+                ? t("workspace.move.removeOldSupportingForget", { node: q(local.name) })
+                : local
+                  ? t("workspace.move.removeOldSupportingKeep", { node: q(local.name) })
+                  : t("workspace.move.removeOldSupporting")
           }
           checked={removeOld}
           onChange={setRemoveOld}
@@ -521,23 +529,33 @@ function MoveServer({ active, onMoved }: { active: boolean; onMoved: () => void 
       <Actions>
         <Button
           variant="filled"
-          disabled={busy || form.host.trim() === "" || !sourceReady(form) || !oldReady}
+          disabled={busy || form.host.trim() === "" || !sourceReady(t, form) || !oldReady}
           onClick={move}
         >
-          Move server
+          {t("workspace.move.button")}
         </Button>
       </Actions>
     </Form>
   );
 }
 
-/** When a server last looked for a new release, for people. */
-function checkedText(checked: number | null): string {
-  return checked === null ? "not checked yet" : `checked ${new Date(checked * 1000).toLocaleString()}`;
+/** How a server's update check went, for people: with `latest` known, whether it is newer. */
+function statusText(t: Translate, checked: number | null, latest: string | null, available: boolean): string {
+  const date = checked === null ? "" : new Date(checked * 1000).toLocaleString(t.locale);
+  if (available && latest)
+    return checked === null
+      ? t("workspace.version.outNotChecked", { version: latest })
+      : t("workspace.version.outChecked", { version: latest, date });
+  if (latest)
+    return checked === null
+      ? t("workspace.version.upToDateNotChecked")
+      : t("workspace.version.upToDateChecked", { date });
+  return checked === null ? t("workspace.version.notChecked") : t("workspace.version.checked", { date });
 }
 
 /** The open server's version, and updating it: itself, or over SSH when it is too old to. */
 function ServerVersionCard({ onUpdateOverSsh }: { onUpdateOverSsh: () => void }) {
+  const t = useT();
   const { busy, run, confirmRun, view } = useApp();
   const session = view.session;
   if (!session?.admin || session.movedTo) return null;
@@ -546,14 +564,11 @@ function ServerVersionCard({ onUpdateOverSsh }: { onUpdateOverSsh: () => void })
   if (!u) {
     return (
       <Card>
-        <ListItem icon="newReleases" headline={`vpn-server ${session.version}`} supporting="Too old to update itself" />
-        <Hint>
-          Update it once over SSH: the app replaces its binary and restarts the service; its keys and everything it
-          keeps stay. From then on it updates itself, from here or automatically.
-        </Hint>
+        <ListItem icon="newReleases" headline={`vpn-server ${session.version}`} supporting={t("workspace.version.tooOld")} />
+        <Hint>{t("workspace.version.tooOldHint")}</Hint>
         <Actions>
           <Button variant="filled" icon="terminal" disabled={busy} onClick={onUpdateOverSsh}>
-            Update over SSH
+            {t("workspace.version.overSsh")}
           </Button>
         </Actions>
       </Card>
@@ -561,20 +576,16 @@ function ServerVersionCard({ onUpdateOverSsh }: { onUpdateOverSsh: () => void })
   }
 
   const status = u.updating
-    ? `Installing ${u.updating}…`
-    : u.available && u.latest
-      ? `${u.latest} is out · ${checkedText(u.checked)}`
-      : u.latest
-        ? `Up to date · ${checkedText(u.checked)}`
-        : checkedText(u.checked).replace(/^n/, "N");
+    ? t("workspace.version.installing", { version: u.updating })
+    : statusText(t, u.checked, u.latest, u.available);
   const update = () =>
     confirmRun(
       {
-        title: "Update vpn-server",
-        text: `Update ${q(session.name)} from ${session.version} to ${u.latest}? The server downloads it from GitHub, checks it and restarts into it: it doesn't answer for a few seconds. VPN connections are not affected.`,
-        ok: "Update",
+        title: t("workspace.version.title"),
+        text: t("workspace.version.text", { name: q(session.name), from: session.version, to: u.latest ?? "" }),
+        ok: t("workspace.version.ok"),
       },
-      `Updating vpn-server to ${u.latest}…`,
+      t("workspace.version.busy", { version: u.latest ?? "" }),
       () => api.updateServer(),
     );
 
@@ -584,20 +595,20 @@ function ServerVersionCard({ onUpdateOverSsh }: { onUpdateOverSsh: () => void })
         icon="newReleases"
         headline={`vpn-server ${session.version}`}
         supporting={status}
-        tags={u.available ? ["Update available"] : []}
+        tags={u.available ? [t("workspace.version.available")] : []}
       />
-      {u.updating && <LinearProgress label={`Installing ${u.updating}`} />}
+      {u.updating && <LinearProgress label={t("workspace.version.installingLabel", { version: u.updating })} />}
       {u.unsupported ? (
         <Hint>{u.unsupported}</Hint>
       ) : (
         <>
           {u.error && <div className="form-error">{u.error}</div>}
           <SwitchItem
-            text="Update automatically"
-            supporting="Look for a new release every hour and install it right away; the server restarts for a few seconds"
+            text={t("workspace.version.auto")}
+            supporting={t("workspace.version.autoSupporting")}
             checked={u.auto}
             onChange={(auto) =>
-              void run(auto ? "Turning automatic updates on…" : "Turning automatic updates off…", () =>
+              void run(auto ? t("workspace.version.autoOn") : t("workspace.version.autoOff"), () =>
                 api.setAutoUpdate(auto),
               )
             }
@@ -606,13 +617,13 @@ function ServerVersionCard({ onUpdateOverSsh }: { onUpdateOverSsh: () => void })
             <Button
               icon="sync"
               disabled={busy || u.updating !== null}
-              onClick={() => void run("Looking for a new version…", () => api.checkServerUpdate())}
+              onClick={() => void run(t("workspace.version.checking"), () => api.checkServerUpdate())}
             >
-              Check for updates
+              {t("workspace.version.check")}
             </Button>
             {u.available && u.latest && (
               <Button variant="filled" icon="download" disabled={busy || u.updating !== null} onClick={update}>
-                {`Update to ${u.latest}`}
+                {t("workspace.version.updateTo", { version: u.latest })}
               </Button>
             )}
           </Actions>
@@ -624,6 +635,7 @@ function ServerVersionCard({ onUpdateOverSsh }: { onUpdateOverSsh: () => void })
 
 /** Update a vpn-server too old to update itself: replace its binary over SSH. */
 function UpdateOverSsh({ active, onDone }: { active: boolean; onDone: () => void }) {
+  const t = useT();
   const { busy, confirmRun, view } = useApp();
   const session = view.session;
   const current = view.remotes.find((r) => r.active);
@@ -638,17 +650,20 @@ function UpdateOverSsh({ active, onDone }: { active: boolean; onDone: () => void
 
   if (!session || !current) return null;
   const host = form.host.trim().replace(/^\[|\]$/g, "");
-  const target = form.source === "release" ? form.version : "the binary at that URL";
 
   const update = () => {
     const submitted = { ...form };
     confirmRun(
       {
-        title: "Update vpn-server",
-        text: `Replace vpn-server ${session.version} on ${host} with ${target} and restart its service? Its keys and everything it keeps stay; it doesn't answer for a few seconds.`,
-        ok: "Update",
+        title: t("workspace.version.title"),
+        text: t(form.source === "release" ? "workspace.ssh.textVersion" : "workspace.ssh.textUrl", {
+          from: session.version,
+          host,
+          to: form.version,
+        }),
+        ok: t("workspace.version.ok"),
       },
-      `Updating vpn-server on ${host}…`,
+      t("workspace.ssh.busy", { host }),
       () => api.updateOverSsh(submitted),
       { onDone },
     );
@@ -657,15 +672,15 @@ function UpdateOverSsh({ active, onDone }: { active: boolean; onDone: () => void
   return (
     <Form>
       <FormSection
-        title="Machine"
-        supporting={`The machine ${q(session.name)} runs on, set up by this app (the vpn-server systemd service). The login is used for this only and not saved.`}
+        title={t("workspace.ssh.machine")}
+        supporting={t("workspace.ssh.machineSupporting", { name: q(session.name) })}
       >
         <SshFields form={form} set={set} port={form.sshPort} setPort={(v) => set("sshPort", v)} />
       </FormSection>
       <ServerSection form={form} set={set} active={active} upgrade />
       <Actions>
-        <Button variant="filled" disabled={busy || host === "" || !sourceReady(form)} onClick={update}>
-          Update vpn-server
+        <Button variant="filled" disabled={busy || host === "" || !sourceReady(t, form)} onClick={update}>
+          {t("workspace.updateServer")}
         </Button>
       </Actions>
     </Form>
@@ -692,7 +707,7 @@ const subPageAllowed = (sub: SubPage, session: { admin: boolean; moving: boolean
  * return to the Workspace page. While `locked` (a setup or login is running), going back is
  * undone: the page stays, and its history entry is put back.
  */
-function useSubPage(locked: boolean): [SubPage | null, (sub: SubPage) => void, () => void] {
+function useSubPage(locked: boolean, hidden: boolean): [SubPage | null, (sub: SubPage) => void, () => void] {
   const [sub, setSub] = useState<SubPage | null>(() => subPageOf(window.history.state));
   const current = useRef({ sub, locked });
   current.current = { sub, locked };
@@ -717,13 +732,22 @@ function useSubPage(locked: boolean): [SubPage | null, (sub: SubPage) => void, (
     setSub(null);
     window.history.back();
   }, []);
+  // The Android back button doesn't go through the history (see back.ts).
+  useBack(
+    BackLevel.subPage,
+    () => {
+      if (!locked) back();
+    },
+    sub !== null && !hidden,
+  );
   return [sub, open, back];
 }
 
 export function WorkspacePage({ hidden }: { hidden: boolean }) {
+  const t = useT();
   const { view, run, busy, confirmRun, setView } = useApp();
   const session = view.session;
-  const [sub, openSub, back] = useSubPage(busy);
+  const [sub, openSub, back] = useSubPage(busy, hidden);
 
   // Logging in or creating a server leaves its page; so do logging out or a move elsewhere.
   useEffect(() => {
@@ -733,79 +757,73 @@ export function WorkspacePage({ hidden }: { hidden: boolean }) {
   const remove = (id: string, name: string, url: string) =>
     confirmRun(
       {
-        title: "Remove login",
-        text: `Remove the login ${q(name)} (${url}) from this app, with its key? Nothing changes on the server.`,
-        ok: "Remove",
+        title: t("workspace.removeTitle"),
+        text: t("workspace.removeText", { name: q(name), url }),
+        ok: t("common.remove"),
       },
-      "Removing the login…",
+      t("workspace.removeBusy"),
       () => api.removeRemote(id),
     );
 
   const cancelMove = () =>
     confirmRun(
       {
-        title: "Cancel the move",
-        text: "Let this server manage everything again? Do this only if no other server took it over: two servers managing the same nodes get in each other's way.",
-        ok: "Cancel the move",
+        title: t("workspace.cancelMove"),
+        text: t("workspace.cancelMoveText"),
+        ok: t("workspace.cancelMove"),
       },
-      "Cancelling the move…",
+      t("workspace.cancelMoveBusy"),
       () => api.cancelMigration(),
     );
 
   const inSub = sub !== null && subPageAllowed(sub, session);
   return (
     <>
-      <Page title="Workspace" hidden={hidden || inSub}>
+      <Page title={t("workspace.title")} hidden={hidden || inSub}>
         {session ? <ConnectPanel /> : <TunnelCard />}
         {view.remotes.map((r) => (
           <Card key={r.id} selected={r.active}>
-            <ListItem headline={r.name} supporting={r.url} tags={r.active ? ["Open"] : []} />
+            <ListItem headline={r.name} supporting={r.url} tags={r.active ? [t("workspace.open")] : []} />
             {r.active && session?.movedTo && (
-              <Hint>
-                This server has moved to {session.movedTo}. It only shows what it had then and changes nothing. Your
-                key works there: open it at the new address.
-              </Hint>
+              <Hint>{t("workspace.movedHint", { url: session.movedTo })}</Hint>
             )}
             {r.active && session?.moving && !session.movedTo && (
-              <Hint>
-                This server is being moved to another machine and changes nothing meanwhile.
-                {session.admin && " If the move didn't finish, cancel it to manage everything here again."}
-              </Hint>
+              <Hint>{session.admin ? t("workspace.movingHintAdmin") : t("workspace.movingHint")}</Hint>
             )}
             <Actions>
               {r.active && (
                 <Button disabled={busy} onClick={() => void api.logOut().then(setView)}>
-                  Log out
+                  {t("workspace.logOut")}
                 </Button>
               )}
               {r.active && session?.admin && !session.moving && (
                 <Button disabled={busy} onClick={() => openSub("move")}>
-                  Move to another machine
+                  {t("workspace.moveToAnother")}
                 </Button>
               )}
               {r.active && session?.admin && session.moving && !session.movedTo && (
                 <Button disabled={busy} onClick={cancelMove}>
-                  Cancel the move
+                  {t("workspace.cancelMove")}
                 </Button>
               )}
               {r.active && session?.movedTo && (
                 <Button
                   variant="filled"
                   disabled={busy}
-                  onClick={() => void run(`Opening ${session.movedTo}…`, () => api.followMove(), { enter: true })}
+                  onClick={() => void run(t("workspace.opening", { url: session.movedTo ?? "" }), () => api.followMove(), { enter: true })}
                 >
-                  Open at new address
+                  {t("workspace.openAtNew")}
                 </Button>
               )}
               <Button destructive onClick={() => remove(r.id, r.name, r.url)}>
-                Remove
+                {t("common.remove")}
               </Button>
               <Button
                 variant="filled"
                 disabled={busy}
-                onClick={() => void run(`Logging in to ${r.url}…`, () => api.openRemote(r.id), { enter: true })}
+                onClick={() => void run(t("app.loggingIn", { url: r.url }), () => api.openRemote(r.id), { enter: true })}
               >
-                {r.active ? "Reload" : "Open"}
+                {r.active ? t("workspace.reload") : t("common.open")}
               </Button>
             </Actions>
           </Card>
@@ -813,25 +831,25 @@ export function WorkspacePage({ hidden }: { hidden: boolean }) {
         <ServerVersionCard onUpdateOverSsh={() => openSub("update")} />
         {!session && (
           <Card roomy>
-            <SectionTitle>Add a server</SectionTitle>
-            <Hint>Log in to a vpn-server you already run, or set up a new one: on a machine you have, over SSH, or on a new Oracle Cloud server.</Hint>
+            <SectionTitle>{t("workspace.addTitle")}</SectionTitle>
+            <Hint>{t("workspace.addHint")}</Hint>
             <Actions start>
               <Button variant="tonal" disabled={busy} onClick={() => openSub("login")}>
-                Log in to a server
+                {t("workspace.logInToServer")}
               </Button>
               <Button variant="filled" disabled={busy} onClick={() => openSub("create")}>
-                Create a new server
+                {t("workspace.createNew")}
               </Button>
             </Actions>
           </Card>
         )}
       </Page>
       {/* Both stay mounted, so going back keeps what was typed. */}
-      <Page title="Log in to a server" hidden={hidden || !inSub || sub !== "login"} onBack={back} backDisabled={busy}>
+      <Page title={t("workspace.logInToServer")} hidden={hidden || !inSub || sub !== "login"} onBack={back} backDisabled={busy}>
         <LoginForm />
       </Page>
       <Page
-        title="Create a new server"
+        title={t("workspace.createNew")}
         hidden={hidden || !inSub || sub !== "create"}
         onBack={back}
         backDisabled={busy}
@@ -839,7 +857,7 @@ export function WorkspacePage({ hidden }: { hidden: boolean }) {
         <CreateServer active={!hidden && inSub && sub === "create"} />
       </Page>
       <Page
-        title="Move to another machine"
+        title={t("workspace.moveToAnother")}
         hidden={hidden || !inSub || sub !== "move"}
         onBack={back}
         backDisabled={busy}
@@ -847,7 +865,7 @@ export function WorkspacePage({ hidden }: { hidden: boolean }) {
         <MoveServer active={!hidden && inSub && sub === "move"} onMoved={back} />
       </Page>
       <Page
-        title="Update vpn-server"
+        title={t("workspace.updateServer")}
         hidden={hidden || !inSub || sub !== "update"}
         onBack={back}
         backDisabled={busy}

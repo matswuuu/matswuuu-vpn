@@ -5,9 +5,11 @@ use serde::Serialize;
 use vpn_api::{AddUserResponse, ClientConfig, Protocol};
 use vpn_server::api::{
     Account, CloudServer, CloudServerStatus, ConnectorEndSpec, ConnectorType, DnsConfig, DnsRecord,
-    InstalledConnector, Node, NodeKind, NodeProtocol, ProtocolUser, Provider, ProviderConfig,
-    Routing, ServerSize, SizeInfo,
+    InstalledConnector, MapPosition, Node, NodeKind, NodeProtocol, ProtocolUser, Provider,
+    ProviderConfig, Routing, ServerSize, SizeInfo,
 };
+
+use vpn_i18n::tr;
 
 use crate::cloud::{format_rules, DnsProviderForm};
 use crate::forms::RoutingForm;
@@ -173,7 +175,7 @@ impl Session {
             format!("{node} ({})", self.protocol_label(&e.node, &e.protocol))
         };
         let kind = connector_kind(c.kind);
-        let port = c.port.map_or_else(String::new, |p| format!(" · port {p}"));
+        let port = c.port.map_or_else(String::new, |p| tr!(" · port {p}"));
         let subtitle = format!("{} → {}{port}", place(&c.a), place(&c.b));
         ConnectorItem {
             id: c.id.clone(),
@@ -204,7 +206,7 @@ impl Session {
                 country: e.country.clone(),
                 label: match (&e.node, &e.connector) {
                     (Some(node), _) => node_name(node),
-                    (None, Some(c)) => format!("connector {}", connector_name(c)),
+                    (None, Some(c)) => tr!("connector {}", connector_name(c)),
                     (None, None) => e.tag.clone(),
                 },
                 node: e.node.clone(),
@@ -219,7 +221,8 @@ impl Session {
                 None => e.label.clone(),
             })
             .collect();
-        let default = r.final_tag.as_deref().unwrap_or("none");
+        let none = tr!("none");
+        let default = r.final_tag.as_deref().unwrap_or(&none);
         RoutingItem {
             node: r.node.clone(),
             protocol: r.protocol.clone(),
@@ -229,9 +232,9 @@ impl Session {
                 self.protocol_label(&r.node, &r.protocol)
             ),
             subtitle: if exits.is_empty() {
-                "no exits: everything goes out directly".into()
+                tr!("no exits: everything goes out directly")
             } else {
-                format!(
+                tr!(
                     "Russia direct · {} · default {default}",
                     countries.join(", ")
                 )
@@ -252,18 +255,18 @@ impl Session {
             .filter(|u| u.account.as_ref() == Some(&a.id))
             .count();
         let nodes = if a.admin {
-            "all nodes".to_string()
+            tr!("all nodes")
         } else if a.nodes.is_empty() {
-            "no nodes".to_string()
+            tr!("no nodes")
         } else {
             let names: Vec<&str> = a
                 .nodes
                 .iter()
                 .filter_map(|id| self.node(id).map(|n| n.name.as_str()))
                 .collect();
-            format!("nodes: {}", names.join(", "))
+            tr!("nodes: {}", names.join(", "))
         };
-        format!("{nodes} · {subs} subscription(s)")
+        tr!("{nodes} · {subs} subscription(s)")
     }
 
     /// `node · protocol` of a protocol user.
@@ -293,9 +296,9 @@ pub fn user_title(user: &str, label: &str) -> String {
 
 pub fn user_subtitle(config: &AddUserResponse) -> String {
     let what = match config {
-        AddUserResponse::Xray(c) => format!("inbound {}", c.inbound),
-        AddUserResponse::SingBox(c) => format!("inbound {}", c.inbound),
-        AddUserResponse::AmneziaWg(c) => format!("tunnel {}", c.tunnel_address),
+        AddUserResponse::Xray(c) => tr!("inbound {}", c.inbound),
+        AddUserResponse::SingBox(c) => tr!("inbound {}", c.inbound),
+        AddUserResponse::AmneziaWg(c) => tr!("tunnel {}", c.tunnel_address),
     };
     let (address, port) = config.server();
     format!("{what} · {address}:{port}")
@@ -304,7 +307,7 @@ pub fn user_subtitle(config: &AddUserResponse) -> String {
 /// A node's protocols, comma-separated.
 pub fn protocols_summary(node: &Node) -> String {
     if node.protocols.is_empty() {
-        "nothing installed".into()
+        tr!("nothing installed")
     } else {
         node.protocols
             .iter()
@@ -326,12 +329,12 @@ pub fn provider_kind(config: &ProviderConfig) -> &'static str {
     }
 }
 
-fn size_name(size: ServerSize) -> &'static str {
+fn size_name(size: ServerSize) -> String {
     match size {
-        ServerSize::Minimal => "Minimal",
-        ServerSize::Small => "Small",
-        ServerSize::Medium => "Medium",
-        ServerSize::High => "High",
+        ServerSize::Minimal => tr!("Minimal"),
+        ServerSize::Small => tr!("Small"),
+        ServerSize::Medium => tr!("Medium"),
+        ServerSize::High => tr!("High"),
     }
 }
 
@@ -353,7 +356,7 @@ fn provider_item(p: &Provider, servers: usize) -> ProviderItem {
         id: p.id.clone(),
         name: p.name.clone(),
         kind: provider_kind(&p.config).into(),
-        subtitle: format!(
+        subtitle: tr!(
             "{} · {} · {servers} server(s)",
             provider_kind(&p.config),
             c.region
@@ -379,20 +382,24 @@ fn provider_item(p: &Provider, servers: usize) -> ProviderItem {
 
 fn dns_provider_item(config: &DnsConfig, records: usize) -> DnsProviderItem {
     let detail = match config {
-        DnsConfig::Cloudflare(c) => c.zone_id.as_ref().map_or_else(
-            || "zones found by name".to_string(),
-            |z| format!("zone {z}"),
-        ),
-        DnsConfig::Namecheap(c) => format!(
+        DnsConfig::Cloudflare(c) => c
+            .zone_id
+            .as_ref()
+            .map_or_else(|| tr!("zones found by name"), |z| tr!("zone {z}")),
+        DnsConfig::Namecheap(c) => tr!(
             "{}{} · calls from {}",
             c.username.as_deref().unwrap_or(&c.api_user),
-            if c.sandbox { " (sandbox)" } else { "" },
+            if c.sandbox {
+                tr!(" (sandbox)")
+            } else {
+                String::new()
+            },
             c.client_ip
         ),
     };
     DnsProviderItem {
         label: config.label().into(),
-        subtitle: format!("{} · {detail} · {records} record(s)", config.label()),
+        subtitle: tr!("{} · {detail} · {records} record(s)", config.label()),
         records,
         form: DnsProviderForm::of(config),
     }
@@ -400,9 +407,9 @@ fn dns_provider_item(config: &DnsConfig, records: usize) -> DnsProviderItem {
 
 fn dns_item(d: &DnsRecord) -> DnsItem {
     let status = match (&d.ip, &d.error) {
-        (_, Some(e)) => format!("failed: {e}"),
+        (_, Some(e)) => tr!("failed: {e}"),
         (Some(ip), None) => format!("→ {ip}"),
-        (None, None) => "made once the server has its address".into(),
+        (None, None) => tr!("made once the server has its address"),
     };
     DnsItem {
         name: d.name.clone(),
@@ -413,13 +420,23 @@ fn dns_item(d: &DnsRecord) -> DnsItem {
     }
 }
 
-fn status_label(status: CloudServerStatus) -> &'static str {
+fn status_label(status: CloudServerStatus) -> String {
     match status {
-        CloudServerStatus::Provisioning => "Starting",
-        CloudServerStatus::Configuring => "Setting up",
-        CloudServerStatus::Ready => "Ready",
-        CloudServerStatus::Failed => "Failed",
-        CloudServerStatus::Deleting => "Deleting",
+        CloudServerStatus::Provisioning => tr!("Starting"),
+        CloudServerStatus::Configuring => tr!("Setting up"),
+        CloudServerStatus::Ready => tr!("Ready"),
+        CloudServerStatus::Failed => tr!("Failed"),
+        CloudServerStatus::Deleting => tr!("Deleting"),
+    }
+}
+
+/// How far setting a server up is: 0 starting, 1 setting up, 2 ready.
+fn setup_stage(status: CloudServerStatus) -> Option<u8> {
+    match status {
+        CloudServerStatus::Provisioning => Some(0),
+        CloudServerStatus::Configuring => Some(1),
+        CloudServerStatus::Ready => Some(2),
+        CloudServerStatus::Failed | CloudServerStatus::Deleting => None,
     }
 }
 
@@ -445,10 +462,9 @@ fn cloud_server_item(s: &CloudServer, provider: Option<&Provider>, local: bool) 
         id: s.id.clone(),
         name: s.name.clone(),
         provider: s.provider.clone(),
-        provider_kind: provider
-            .map_or("Cloud", |p| provider_kind(&p.config))
-            .into(),
-        status: status_label(s.status).into(),
+        provider_kind: provider.map_or_else(|| tr!("Cloud"), |p| provider_kind(&p.config).into()),
+        status: status_label(s.status),
+        stage: setup_stage(s.status),
         failed: s.status == CloudServerStatus::Failed,
         deleting: s.status == CloudServerStatus::Deleting,
         busy,
@@ -477,7 +493,7 @@ fn node_item(n: &Node, all_users: &[ProtocolUser], cloud: Option<&CloudServer>) 
         .as_ref()
         .is_some_and(|c| c.kind == NodeKind::Local);
     let subtitle = match &n.connection {
-        Some(_) if local => format!("the vpn-server machine · {summary}"),
+        Some(_) if local => tr!("the vpn-server machine · {summary}"),
         Some(c) => format!(
             "{}@{} · {}{} · {summary}",
             c.user,
@@ -521,6 +537,7 @@ fn node_item(n: &Node, all_users: &[ProtocolUser], cloud: Option<&CloudServer>) 
         country: n.country.clone(),
         country_override: n.country_override.clone(),
         detected_country: n.detected_country.clone(),
+        position: n.position,
     }
 }
 
@@ -762,8 +779,11 @@ pub struct CloudServerItem {
     /// The provider account's id.
     pub provider: String,
     pub provider_kind: String,
-    /// `Starting`, `Setting up`, `Ready`, `Failed`, `Deleting`.
+    /// `Starting`, `Setting up`, `Ready`, `Failed`, `Deleting`, in the app's language.
     pub status: String,
+    /// How far setting it up is: 0 starting, 1 setting up, 2 ready; `None` when failed or
+    /// deleting. The UI shows its progress by it, as `status` is translated.
+    pub stage: Option<u8>,
     pub failed: bool,
     pub deleting: bool,
     /// Still changing by itself: worth reloading.
@@ -809,6 +829,8 @@ pub struct NodeItem {
     pub country_override: Option<String>,
     /// The country the node reported.
     pub detected_country: Option<String>,
+    /// Where its card is on the network map, kept on the vpn-server; admins only.
+    pub position: Option<MapPosition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -911,10 +933,12 @@ impl Shown {
             json: Some(json),
             ..Self::text(
                 title,
-                "Share link",
+                &tr!("Share link"),
                 &config.share_string(),
-                "Scan the QR code or import the link in v2rayNG, v2rayN, Nekobox, Hiddify, \
-                 Streisand or a similar client.",
+                &tr!(
+                    "Scan the QR code or import the link in v2rayNG, v2rayN, Nekobox, Hiddify, \
+                     Streisand or a similar client."
+                ),
                 true,
             )
         }
@@ -922,11 +946,13 @@ impl Shown {
 
     pub fn subscription(session: &Session, account: &Account) -> Self {
         Self::text(
-            &format!("Subscription of {}", account.name),
-            "Subscription URL",
+            &tr!("Subscription of {}", account.name),
+            &tr!("Subscription URL"),
             &session.subscription_url(account),
-            "Add this URL as a subscription in v2rayNG, Hiddify, Nekobox, Streisand or a similar \
-             app. It lists every subscription of the account. Keep it secret.",
+            &tr!(
+                "Add this URL as a subscription in v2rayNG, Hiddify, Nekobox, Streisand or a \
+                 similar app. It lists every subscription of the account. Keep it secret."
+            ),
             true,
         )
     }
@@ -937,17 +963,18 @@ impl Shown {
         let file = format!("{server}_ed25519");
         let how = match login {
             Some((user, host, port)) => {
-                format!("Log in with: ssh -i {file} -p {port} {user}@{host}")
+                tr!("Log in with: ssh -i {file} -p {port} {user}@{host}")
             }
-            None => "Once it is ready, its node shows the address, port and user to log in with \
-                     (ssh -i FILE -p PORT USER@ADDRESS)."
-                .into(),
+            None => tr!(
+                "Once it is ready, its node shows the address, port and user to log in with \
+                 (ssh -i FILE -p PORT USER@ADDRESS)."
+            ),
         };
         Self::text(
-            &format!("SSH key of {server}"),
-            &format!("Private key ({file})"),
+            &tr!("SSH key of {server}"),
+            &tr!("Private key ({file})"),
             private_key,
-            &format!(
+            &tr!(
                 "The key of the server's admin user (sudo; passwords and root logins are off). \
                  It is shown only this once: save it as {file}, readable only by you \
                  (chmod 600). {how}"
@@ -958,10 +985,10 @@ impl Shown {
 
     pub fn key(url: &str, account: &str, key: &str) -> Self {
         Self::text(
-            &format!("API key of {account}"),
-            "API key",
+            &tr!("API key of {account}"),
+            &tr!("API key"),
             key,
-            &format!(
+            &tr!(
                 "Log in with it at {url} (Workspace → Log in to a server). It is shown only \
                  once; the server keeps just a hash."
             ),
@@ -1021,6 +1048,7 @@ pub(crate) mod tests {
             country: Some("NL".into()),
             country_override: None,
             detected_country: Some("NL".into()),
+            position: None,
         };
         let user = ProtocolUser {
             id: "u1".into(),
@@ -1209,6 +1237,7 @@ pub(crate) mod tests {
         );
         assert!(starting.busy);
         assert_eq!(starting.status, "Setting up");
+        assert_eq!((ready.stage, starting.stage), (Some(2), Some(1)));
     }
 
     #[test]

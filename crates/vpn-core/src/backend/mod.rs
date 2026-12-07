@@ -3,6 +3,7 @@ pub(crate) mod awg_route;
 pub mod connector;
 pub mod country;
 pub mod dns;
+pub mod firewall;
 pub(crate) mod inbound;
 pub(crate) mod json;
 pub(crate) mod keys;
@@ -15,6 +16,7 @@ pub(crate) mod uri;
 pub mod xray;
 
 use async_trait::async_trait;
+use vpn_i18n::tr;
 
 use crate::error::{config_err, BackendError};
 use crate::runner::CommandRunner;
@@ -52,7 +54,7 @@ pub(crate) fn validate_user(user: &str) -> Result<(), BackendError> {
     if is_valid_user_name(user) {
         Ok(())
     } else {
-        Err(config_err(format!("invalid user name: {user:?}")))
+        Err(config_err(tr!("invalid user name: {user:?}")))
     }
 }
 
@@ -62,7 +64,7 @@ pub(crate) fn validate_host(host: &str) -> Result<(), BackendError> {
     if is_name(bare, 253, &['.', '-', ':']) {
         Ok(())
     } else {
-        Err(config_err(format!("invalid address: {host:?}")))
+        Err(config_err(tr!("invalid address: {host:?}")))
     }
 }
 
@@ -70,7 +72,7 @@ pub(crate) fn validate_tag(tag: &str) -> Result<(), BackendError> {
     if is_name(tag, 64, &['.', '_', '-']) {
         Ok(())
     } else {
-        Err(config_err(format!("invalid inbound tag: {tag:?}")))
+        Err(config_err(tr!("invalid inbound tag: {tag:?}")))
     }
 }
 
@@ -80,7 +82,7 @@ pub(crate) fn validate_short_id(id: &str) -> Result<(), BackendError> {
     if ok {
         Ok(())
     } else {
-        Err(config_err(format!(
+        Err(config_err(tr!(
             "invalid reality short id {id:?}: expected up to 16 hex chars of even length"
         )))
     }
@@ -95,7 +97,7 @@ pub(crate) fn validate_fingerprint(fp: &str) -> Result<(), BackendError> {
     if is_fingerprint(fp) {
         Ok(())
     } else {
-        Err(config_err(format!("invalid fingerprint: {fp:?}")))
+        Err(config_err(tr!("invalid fingerprint: {fp:?}")))
     }
 }
 
@@ -111,7 +113,7 @@ pub(crate) fn validate_client_options(
     inbound_tag.map(validate_tag).transpose()?;
     address.map(validate_host).transpose()?;
     if port == Some(0) {
-        return Err(config_err("client port must be non-zero"));
+        return Err(config_err(tr!("client port must be non-zero")));
     }
     fingerprint.map(validate_fingerprint).transpose()?;
     short_id.map(validate_short_id).transpose()?;
@@ -130,7 +132,7 @@ systemctl is-active --quiet -- "$1" && exit 0
 journalctl -u "$1" -n 20 --no-pager -o cat
 exit 1"#;
     let args = ["-c", SCRIPT, "sh", service].map(str::to_string);
-    runner.run("sh", &args).await?.check(format!(
+    runner.run("sh", &args).await?.check(tr!(
         "{service} is not running after restart; systemctl status {service}"
     ))?;
     Ok(())
@@ -146,7 +148,11 @@ pub trait VpnBackend: Send + Sync {
     type ClientConfig: ClientConfig;
 
     fn name(&self) -> &'static str;
-    async fn install(&self, settings: &Self::ServerSettings) -> Result<(), BackendError>;
+    /// Install the backend if needed, apply `settings` and open the ports of the config's
+    /// public inbounds in the server's own firewall (see [`firewall`]). Returns notes, one
+    /// line each, on what didn't fail the install but is worth knowing: what the ports were
+    /// opened in, or why they couldn't be.
+    async fn install(&self, settings: &Self::ServerSettings) -> Result<Vec<String>, BackendError>;
     async fn add_user(
         &self,
         user: &str,
@@ -156,14 +162,17 @@ pub trait VpnBackend: Send + Sync {
     /// Stop and disable this instance and delete its config, with its users and connectors.
     /// The backend's software goes too once no other instance on the server uses it. Returns
     /// what was done, one line per step. Safe to run again, or on a server without it.
+    /// Ports `install` opened in the firewall stay open: another service may share them.
     async fn uninstall(&self) -> Result<String, BackendError>;
     /// Edit the current server config so this instance plays `side` of `connector`, then apply
     /// it. Applying a connector with the same id again replaces what the earlier one added.
+    /// A connector inbound other machines connect to gets its port opened in the server's
+    /// firewall, as `install` does; the notes say how that went.
     async fn apply_connector(
         &self,
         connector: &Connector,
         side: ConnectorSide,
-    ) -> Result<(), BackendError>;
+    ) -> Result<Vec<String>, BackendError>;
 }
 
 #[cfg(test)]
@@ -195,8 +204,8 @@ mod tests {
         fn name(&self) -> &'static str {
             "dummy"
         }
-        async fn install(&self, _settings: &()) -> Result<(), BackendError> {
-            Ok(())
+        async fn install(&self, _settings: &()) -> Result<Vec<String>, BackendError> {
+            Ok(Vec::new())
         }
         async fn add_user(&self, user: &str, _options: &()) -> Result<DummyConfig, BackendError> {
             Ok(DummyConfig(user.to_string()))
@@ -211,8 +220,8 @@ mod tests {
             &self,
             _connector: &Connector,
             _side: ConnectorSide,
-        ) -> Result<(), BackendError> {
-            Ok(())
+        ) -> Result<Vec<String>, BackendError> {
+            Ok(Vec::new())
         }
     }
 

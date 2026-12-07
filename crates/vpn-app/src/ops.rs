@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 
 use vpn_api::runner::ssh_client::{ConnectError, SshSession};
 use vpn_api::runner::{CommandRunner, RemoteRunner};
-use vpn_api::{ApiError, BackendError};
+use vpn_api::{firewall, ApiError, BackendError};
+use vpn_i18n::tr;
 
 use crate::progress::Progress;
 use crate::releases;
@@ -17,7 +18,7 @@ pub enum OpError {
     #[error(transparent)]
     Connect(ConnectError),
     /// A vpn-server node's SSH host key is not trusted yet.
-    #[error("{endpoint}: unknown host key {fingerprint}")]
+    #[error("{}", tr!("{endpoint}: unknown host key {fingerprint}"))]
     NodeHostKey {
         node: String,
         endpoint: String,
@@ -35,7 +36,7 @@ pub enum OpError {
 
 /// How an untrusted certificate is reported, by [`OpError`] and `RemoteError` alike.
 pub fn unknown_cert(endpoint: &str, fingerprint: &str) -> String {
-    format!("{endpoint}: unknown certificate {fingerprint}")
+    tr!("{endpoint}: unknown certificate {fingerprint}")
 }
 
 impl From<String> for OpError {
@@ -114,25 +115,22 @@ pub struct DeployOptions {
     pub port: u16,
 }
 
-/// What account and protocol user names may use.
-pub const NAME_RULE: &str = "letters, digits, '.', '_', '@' and '-'";
-
 /// Why `url` can't be downloaded from, if it can't.
 fn binary_url_error(url: &str) -> Option<String> {
     if url.is_empty() {
-        return Some("enter the URL of the vpn-server binary".into());
+        return Some(tr!("enter the URL of the vpn-server binary"));
     }
     if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Some("the binary URL is too long or has spaces in it".into());
+        return Some(tr!("the binary URL is too long or has spaces in it"));
     }
     let Some(rest) = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
     else {
-        return Some("the binary URL must start with https:// or http://".into());
+        return Some(tr!("the binary URL must start with https:// or http://"));
     };
     if rest.is_empty() || rest.starts_with(['/', '?', '#']) {
-        return Some("the binary URL has no host".into());
+        return Some(tr!("the binary URL has no host"));
     }
     None
 }
@@ -152,16 +150,16 @@ impl DeployOptions {
     /// deploying.
     pub fn validate(&self) -> Result<(), String> {
         if self.port == 0 {
-            return Err("port must be 1-65535".into());
+            return Err(tr!("port must be 1-65535"));
         }
         match &self.source {
             ServerSource::Release(version) => {
                 let version = version.trim();
                 if version.is_empty() {
-                    return Err("choose the vpn-server version to install".into());
+                    return Err(tr!("choose the vpn-server version to install"));
                 }
                 if !releases::is_valid_tag(version) {
-                    return Err(format!("{version:?} is not a release tag"));
+                    return Err(tr!("{version:?} is not a release tag"));
                 }
             }
             ServerSource::Url { url, sha256 } => {
@@ -170,7 +168,7 @@ impl DeployOptions {
                 }
                 if let Some(sum) = sha256 {
                     if sum.len() != 64 || !sum.chars().all(|c| c.is_ascii_hexdigit()) {
-                        return Err("a SHA-256 is 64 hexadecimal digits".into());
+                        return Err(tr!("a SHA-256 is 64 hexadecimal digits"));
                     }
                 }
             }
@@ -219,40 +217,6 @@ else
   tar -xzf "$dir/download" -O "$member" > "$1"
 fi"#;
 
-/// Opens TCP port `$1` in the machine's own firewall, if one is active: ufw, firewalld, or
-/// iptables rules that reject what they don't allow (as Oracle Cloud's images have). Prints
-/// what it opened the port in, one per line; prints nothing when no firewall is in the way.
-const OPEN_PORT_SCRIPT: &str = r#"p="$1"
-managed=""
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-  managed=1
-  ufw allow "$p/tcp" >/dev/null && echo ufw
-fi
-if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-  managed=1
-  firewall-cmd --permanent --add-port="$p/tcp" >/dev/null && firewall-cmd --reload >/dev/null && echo firewalld
-fi
-# ufw and firewalld keep iptables' rules themselves.
-[ -n "$managed" ] && exit 0
-saved=""
-for t in iptables ip6tables; do
-  command -v "$t" >/dev/null 2>&1 || continue
-  rules="$("$t" -S INPUT 2>/dev/null)" || continue
-  printf '%s\n' "$rules" | grep -Eq '^-P INPUT DROP|^-A INPUT -j (REJECT|DROP)' || continue
-  "$t" -C INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null || "$t" -I INPUT 1 -p tcp --dport "$p" -j ACCEPT || continue
-  echo "$t"
-  saved=1
-done
-if [ -n "$saved" ]; then
-  if command -v netfilter-persistent >/dev/null 2>&1; then netfilter-persistent save >/dev/null 2>&1
-  elif [ -d /etc/iptables ]; then
-    iptables-save > /etc/iptables/rules.v4 2>/dev/null
-    command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save > /etc/iptables/rules.v6 2>/dev/null
-  elif command -v service >/dev/null 2>&1; then service iptables save >/dev/null 2>&1
-  fi
-fi
-exit 0"#;
-
 fn systemd_unit() -> String {
     format!(
         "[Unit]\nDescription=matswuuu-vpn server\nAfter=network-online.target\n\
@@ -284,7 +248,7 @@ async fn download(
     match source {
         ServerSource::Release(tag) => {
             let arch = release_arch(&uname).ok_or_else(|| {
-                failed(format!(
+                failed(tr!(
                     "there is no vpn-server build for {} machines (only {})",
                     uname.trim(),
                     releases::ARCHES.join(", ")
@@ -294,7 +258,7 @@ async fn download(
             let name = releases::archive_name(tag, arch);
             let url = releases::download_url(tag, &format!("{name}.tar.gz"));
             let sums = releases::download_url(tag, "SHA256SUMS.txt");
-            progress.step(format!("Downloading vpn-server {tag} ({arch})"));
+            progress.step(tr!("Downloading vpn-server {tag} ({arch})"));
             script(
                 runner,
                 releases::DOWNLOAD_SCRIPT,
@@ -311,7 +275,7 @@ async fn download(
                 "binary"
             };
             let sum = sha256.as_deref().unwrap_or_default().to_ascii_lowercase();
-            progress.step(format!("Downloading vpn-server from {url}"));
+            progress.step(tr!("Downloading vpn-server from {url}"));
             script(runner, DOWNLOAD_URL_SCRIPT, &[new, &url, &sum, kind]).await?;
         }
     }
@@ -327,7 +291,7 @@ pub async fn deploy_server(
     progress: &Progress,
 ) -> OpResult<Deployed> {
     options.validate()?;
-    progress.step(format!("Connecting to {} over SSH", machine.endpoint()));
+    progress.step(tr!("Connecting to {} over SSH", machine.endpoint()));
     let runner = connect(machine, known_hosts).await?;
     let result = deploy_steps(&runner, machine, options, progress).await;
     runner.shell().close().await;
@@ -359,7 +323,7 @@ mv -f "$1" "$2""#,
     )
     .await?;
 
-    progress.step("Initializing vpn-server");
+    progress.step(tr!("Initializing vpn-server"));
     let host = machine.link_host();
     let listen = format!("0.0.0.0:{}", options.port);
     let mut args: Vec<String> = vec![
@@ -379,10 +343,10 @@ mv -f "$1" "$2""#,
         return Err(failed(out.error_text()));
     }
     let init: serde_json::Value = serde_json::from_str(&out.stdout)
-        .map_err(|e| failed(format!("unexpected output of vpn-server init: {e}")))?;
+        .map_err(|e| failed(tr!("unexpected output of vpn-server init: {e}")))?;
     let key = init["key"]
         .as_str()
-        .ok_or_else(|| failed("vpn-server init issued no key"))?
+        .ok_or_else(|| failed(tr!("vpn-server init issued no key")))?
         .to_string();
     let fingerprint = init["fingerprint"].as_str().map(str::to_string);
     let scheme = if init["tls"].as_bool().unwrap_or(true) {
@@ -391,7 +355,7 @@ mv -f "$1" "$2""#,
         "http"
     };
 
-    progress.step("Starting the vpn-server service");
+    progress.step(tr!("Starting the vpn-server service"));
     let out = runner
         .run_with_stdin(
             "sh",
@@ -417,20 +381,16 @@ systemctl is-active --quiet vpn-server || { journalctl -u vpn-server -n 20 --no-
     .await?;
     // Clients reach it from outside: let them through the machine's own firewall. A firewall
     // at the provider (security group, cloud firewall) is out of reach from here.
-    let port = options.port.to_string();
-    match script(runner, OPEN_PORT_SCRIPT, &[&port]).await {
-        Ok(out) => {
-            let opened: Vec<&str> = out
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .collect();
+    let port = options.port;
+    match firewall::open_ports(runner, &[(port.into(), firewall::Proto::Tcp)]).await {
+        Ok(opened) => {
             if !opened.is_empty() {
-                progress.note(format!("Opened TCP port {port} in {}", opened.join(", ")));
+                progress.note(tr!("Opened TCP port {port} in {}", opened.join(", ")));
             }
         }
-        Err(e) => progress.note(format!(
-            "opening TCP port {port} in the firewall failed: {e}"
+        Err(e) => progress.note(tr!(
+            "opening TCP port {port} in the firewall failed: {}",
+            firewall::failure_reason(&e)
         )),
     }
     let host = host.unwrap_or_else(|| "127.0.0.1".into());
@@ -470,19 +430,19 @@ pub async fn upgrade_server(
     source: &ServerSource,
     progress: &Progress,
 ) -> OpResult<String> {
-    progress.step(format!("Connecting to {} over SSH", machine.endpoint()));
+    progress.step(tr!("Connecting to {} over SSH", machine.endpoint()));
     let runner = connect(machine, known_hosts).await?;
     let result = async {
         let binary = script(&runner, FIND_SERVER_SCRIPT, &[SERVER_BINARY]).await?;
         let binary = binary.trim();
         if !binary.starts_with('/') || binary.contains(char::is_whitespace) {
-            return Err(failed(format!(
+            return Err(failed(tr!(
                 "the vpn-server service runs {binary:?}, not a binary this app can replace"
             )));
         }
         let new = format!("{binary}.new");
         download(&runner, source, &new, progress).await?;
-        progress.step("Restarting the vpn-server service");
+        progress.step(tr!("Restarting the vpn-server service"));
         let version = script(&runner, REPLACE_SERVER_SCRIPT, &[&new, binary]).await?;
         Ok(version.trim().to_string())
     }
@@ -574,7 +534,7 @@ mod tests {
     fn scripts_are_valid_sh() {
         for script in [
             DOWNLOAD_URL_SCRIPT,
-            OPEN_PORT_SCRIPT,
+            firewall::OPEN_PORTS_SCRIPT,
             FIND_SERVER_SCRIPT,
             REPLACE_SERVER_SCRIPT,
         ] {

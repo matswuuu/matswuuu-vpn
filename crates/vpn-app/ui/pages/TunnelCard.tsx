@@ -2,34 +2,38 @@
 import { useState } from "react";
 import { canConnect, type TunnelStatus, type UserItem } from "../api";
 import { useApp, useSession } from "../context";
+import { clock, useElapsed } from "../dialogs/common";
+import { useT } from "../i18n";
 import { Actions, Button, Card, Icon, ListItem, Select, Spinner } from "../m3/components";
-
-const time = (unix: number) => new Date(unix * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 const LAST_USER = "connect.user";
 
 /** What the connection goes through and how it is going; nothing when off. */
-function tunnelText(tunnel: TunnelStatus): string {
+function useTunnelText(tunnel: TunnelStatus): string {
+  const on = tunnel.state === "on";
+  const elapsed = useElapsed(on ? tunnel.since * 1000 : 0, on);
   switch (tunnel.state) {
     case "off":
       return "";
     case "connecting":
       return `${tunnel.label}\n${tunnel.step}`;
     case "on":
-      return `${tunnel.label}\n${tunnel.detail} · since ${time(tunnel.since)}`;
+      return `${tunnel.label}\n${tunnel.detail} · ${clock(elapsed)}`;
   }
 }
 
 /** Shown while connecting or connected. */
 export function TunnelCard() {
+  const t = useT();
   const { tunnel, disconnect } = useApp();
+  const text = useTunnelText(tunnel);
   switch (tunnel.state) {
     case "off":
       return null;
     case "connecting":
       return (
         <Card selected>
-          <ListItem icon="vpnLock" headline="Connecting…" supporting={tunnelText(tunnel)}>
+          <ListItem icon="vpnLock" headline={t("workspace.tunnel.connecting")} supporting={text}>
             <Spinner />
           </ListItem>
         </Card>
@@ -37,10 +41,10 @@ export function TunnelCard() {
     case "on":
       return (
         <Card selected>
-          <ListItem icon="vpnLock" headline="Connected" supporting={tunnelText(tunnel)} />
+          <ListItem icon="vpnLock" headline={t("workspace.tunnel.connected")} supporting={text} />
           <Actions>
             <Button variant="filled" icon="power" onClick={disconnect}>
-              Disconnect
+              {t("workspace.tunnel.disconnect")}
             </Button>
           </Actions>
         </Card>
@@ -50,9 +54,11 @@ export function TunnelCard() {
 
 /** The main screen's big power button, with the VPN user it connects through. */
 export function ConnectPanel() {
+  const t = useT();
   const session = useSession();
   const { tunnel, connect, disconnect, init } = useApp();
   const [chosen, setChosen] = useState(() => localStorage.getItem(LAST_USER) ?? "");
+  const detail = useTunnelText(tunnel);
   if (!session) return null;
 
   // The account's own users first; admins may also use everyone else's.
@@ -78,8 +84,12 @@ export function ConnectPanel() {
 
   const state = tunnel.state;
   const disabled = state === "off" && !user;
-  const title = state === "on" ? "Connected" : state === "connecting" ? "Connecting…" : "Not connected";
-  const detail = tunnelText(tunnel);
+  const title =
+    state === "on"
+      ? t("workspace.tunnel.connected")
+      : state === "connecting"
+        ? t("workspace.tunnel.connecting")
+        : t("workspace.tunnel.notConnected");
 
   return (
     <div className="connect-panel">
@@ -87,7 +97,7 @@ export function ConnectPanel() {
         type="button"
         className={`connect-button state-layer ${state}`}
         disabled={disabled}
-        aria-label={state === "off" ? "Connect" : "Disconnect"}
+        aria-label={state === "off" ? t("workspace.tunnel.connect") : t("workspace.tunnel.disconnect")}
         onClick={press}
       >
         {state === "connecting" && <Spinner />}
@@ -98,7 +108,7 @@ export function ConnectPanel() {
       {candidates.length > 1 && (
         <div className="connect-select">
           <Select
-            label="Connect through"
+            label={t("workspace.tunnel.through")}
             value={user?.id ?? ""}
             disabled={state !== "off"}
             options={candidates.map((u) => ({ value: u.id, label: `${u.name} · ${u.label}` }))}

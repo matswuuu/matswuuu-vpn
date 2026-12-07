@@ -6,6 +6,7 @@
 //! does.
 
 use std::collections::BTreeMap;
+use vpn_i18n::tr;
 
 use crate::error::{config_err, BackendError};
 use crate::runner::CommandRunner;
@@ -18,7 +19,7 @@ pub fn normalize(code: &str) -> Result<String, BackendError> {
     if code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic()) {
         Ok(code.to_ascii_uppercase())
     } else {
-        Err(config_err(format!(
+        Err(config_err(tr!(
             "invalid country {code:?}: expected an ISO 3166-1 alpha-2 code such as DE"
         )))
     }
@@ -39,12 +40,15 @@ wait
 /// Detect the country of the machine `runner` runs commands on.
 pub async fn detect<R: CommandRunner + ?Sized>(runner: &R) -> Result<String, BackendError> {
     let args = ["-c", PROBE_SCRIPT].map(str::to_string);
-    let out = runner.run("sh", &args).await?.check("country detection")?;
+    let out = runner
+        .run("sh", &args)
+        .await?
+        .check(tr!("country detection"))?;
     pick(&out.stdout).ok_or_else(|| {
-        config_err(
+        config_err(tr!(
             "could not tell the node's country: the lookup services gave no usable or \
-             matching answer; set the country by hand",
-        )
+             matching answer; set the country by hand"
+        ))
     })
 }
 

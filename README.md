@@ -10,8 +10,8 @@ Supported protocols:
 - **Xray**: VLESS, VMess, Trojan over TCP, WebSocket, gRPC, HTTPUpgrade or
   XHTTP, secured with REALITY, TLS or nothing.
 - **sing-box**: VLESS, VMess, Trojan over TCP, WebSocket, gRPC or HTTPUpgrade
-  (REALITY, TLS or nothing), plus Shadowsocks-2022, Hysteria2 and TUIC. See
-  [sing-box](#sing-box).
+  (REALITY, TLS or nothing), plus Shadowsocks-2022, Hysteria2, TUIC and
+  NaiveProxy. See [sing-box](#sing-box).
 - **AmneziaWG**: WireGuard with DPI obfuscation (junk packets, padded and
   relabeled handshakes). See [AmneziaWG](#amneziawg).
 
@@ -81,8 +81,12 @@ matswuuu-vpn --ssh root@203.0.113.10 xray remove-user alice
 4. Writes the result to `/usr/local/etc/xray/config.json`.
 5. Validates the config with `xray run -test`.
 6. Enables and restarts the `xray` systemd service.
-
-Open the inbound's port (443 here) in the server's firewall yourself.
+7. Opens the inbounds' ports (443/tcp here) in the server's own firewall: an active
+   ufw or firewalld, or iptables rules that reject what they don't allow (as Oracle
+   Cloud's Ubuntu images have). mKCP/QUIC inbounds get UDP; inbounds listening only on
+   loopback are skipped. A failure here doesn't fail the install, it is reported.
+   A firewall at your cloud provider (security group) you still open yourself, and
+   uninstalling leaves the rules in place, since another service may share the port.
 
 ## Where it runs
 
@@ -363,7 +367,8 @@ have no recognizable header.
 
 Placeholders are generated once per `connector install`, so both ends match.
 Installing again issues new secrets to both. B's inbound has one client,
-`connector-<id>-in`. Open the port in B's firewall (UDP for `vless-kcp`).
+`connector-<id>-in`. Its port is opened in B's own firewall like an install's
+(UDP for `vless-kcp`); a provider firewall in front of B you open yourself.
 
 **`amneziawg` settings**: the clients of an AmneziaWG interface (A,
 `--protocol-a amneziawg --interface-a awg0`) enter sing-box or xray (B) on the
@@ -602,7 +607,8 @@ unit loads every `.json` file in `/etc/sing-box`, so keep other `.json` files ou
 that directory.
 
 `add-user` takes the same flags as xray's, except `--level`. Users are the
-`users` entries of an inbound and are identified by `name`. Per inbound type:
+`users` entries of an inbound and are identified by `name` (naive users by
+`username`). Per inbound type:
 
 | `type`        | User entry                         | Link          | Notes |
 |---------------|------------------------------------|---------------|-------|
@@ -612,6 +618,18 @@ that directory.
 | `shadowsocks` | `password` (user key)              | `ss://`       | `2022-blake3-*` methods only; the client password is `<server key>:<user key>` |
 | `hysteria2`   | `password`                         | `hysteria2://`| needs `tls` with a certificate; salamander `obfs` is passed on |
 | `tuic`        | `uuid`, `password`                 | `tuic://`     | needs `tls` with a certificate |
+| `naive`       | `username` (the user name), `password` | `naive+https://` or `naive+quic://` | needs `tls` with a certificate; clients use HTTP/2, or HTTP/3 when the inbound's `network` is `udp` |
+
+NaiveProxy (`naive`) has the most to gain from a real domain and certificate:
+its client is Chromium's network stack, so its TLS and HTTP/2 look like a
+browser's. `configs/sing-box/naive.json` gets the certificate from Let's Encrypt
+(set your domain in `server_name` and `domain`, pointed at the server first). Naive
+users connect with client apps that support NaiveProxy, such as NekoBox, Karing,
+v2rayN or the official sing-box apps. The sing-box client config
+(`--output client-config`) needs a sing-box built with the naive outbound (the
+official releases). sing-box-extended isn't, so a naive user can't be a [split
+routing exit](#split-tunneling-through-several-exits), and the app can't connect
+as one.
 
 With REALITY, sing-box accepts one SNI, `tls.server_name`; `--sni` must match
 it. `--output client-config` prints a sing-box client config with a mixed
@@ -637,7 +655,7 @@ exits](#split-tunneling-through-several-exits) set (an `exit-*` tag): the connec
 outbound is then added, but the default stays the routing's. To send traffic through
 the connector there, name it as an exit.
 
-Examples in `configs/sing-box/` (no certificates or domain needed):
+Examples in `configs/sing-box/` (no certificates or domain needed, except for `naive.json`):
 
 | File                        | Inbounds                                                   |
 |-----------------------------|------------------------------------------------------------|
@@ -647,6 +665,7 @@ Examples in `configs/sing-box/` (no certificates or domain needed):
 | `vmess-ws.json`             | VMess over WebSocket without TLS, port 8080                |
 | `shadowsocks-2022.json`     | Shadowsocks `2022-blake3-aes-128-gcm`, port 8388           |
 | `multi-inbound.json`        | all of the above on 443, 8443, 2053, 8080 and 8388, with an `admin` user on the first and third |
+| `naive.json`                | NaiveProxy (HTTP/2 and HTTP/3) on 443 with an `admin` user; **needs a domain**: replace `vpn.example.com`, and sing-box gets a certificate for it over ACME |
 | `split-ru-socks5.json`      | split tunneling on server A: socks5 in on 1080, Russian sites direct, the rest to server B over socks5 |
 | `socks5-exit.json`          | server B for the above: socks5 in on 10800, everything out directly |
 | `split-ru.json`             | the same split rules for use with connectors: socks5 on `127.0.0.1:1080`, the rest to whichever outbound a connector adds (see [the relay chain](#example-split-tunneling-through-a-relay-chain)) |
@@ -746,7 +765,7 @@ Running `install-split` again is safe. An exit whose `exit-NAME` outbound still 
 same server keeps it, with its secrets; only new exits get a new user. Exits left out
 disappear from the entry, along with their country groups, rules and rule sets. An exit needs
 an xray or sing-box inbound over raw TCP (vision), gRPC, WebSocket, HTTPUpgrade or XHTTP (or a
-sing-box shadowsocks/trojan/hysteria2/tuic one). XHTTP exits need the entry to run
+sing-box shadowsocks/trojan/hysteria2/tuic one; not naive, see [sing-box](#sing-box)). XHTTP exits need the entry to run
 sing-box-extended, which `sing-box install` puts there; mKCP exits can't work. Where TCP to
 the exit stalls, put a [`vless-kcp` connector](#connector-install) behind the entry's xray
 relay and name it as an exit.
@@ -1109,7 +1128,9 @@ endpoints and who may call them are listed in `crates/vpn-server/src/api.rs`,
 which also holds the request and response types. Some behaviour to know about:
 
 - `POST /nodes/{id}/protocols` installs a backend on a node, or reinstalls it
-  (same backend, instance and config path). It works like `xray install`.
+  (same backend, instance and config path). It works like `xray install`. The
+  response is the protocol plus `notes`: what its ports were opened in on the node,
+  or why they couldn't be. `POST /connectors` puts the same after each step.
 - A node's first connection fails with `unknown_host_key`, which carries the
   fingerprint. Trust it with `PUT /nodes/{id}/host-key`, then retry.
 - `POST /users` adds a protocol user. Non-admins can only add their own, on
@@ -1580,8 +1601,9 @@ release workflow).
 
 Some combinations can't connect: xray users whose inbound sing-box can't reach are fine (xray
 does the connecting), but on iOS sing-box users with Shadowsocks, Hysteria2 or TUIC can't, as
-the extension only has xray. VLESS without TLS or REALITY to a public address is refused by
-xray itself.
+the extension only has xray. sing-box naive users can't connect from the app anywhere (the
+bundled sing-box-extended has no naive client); import their share link into a client app
+instead. VLESS without TLS or REALITY to a public address is refused by xray itself.
 
 Logins are saved, and the last one opens on start. *Log out* closes it and
 keeps the login. The app only sends API keys over `https://` (plain `http://`

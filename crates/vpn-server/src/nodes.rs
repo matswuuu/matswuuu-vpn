@@ -75,10 +75,9 @@ impl Connector for RealConnector {
         match node.kind {
             NodeKind::Local => Ok(NodeConn::new(Arc::new(SystemRunner))),
             NodeKind::Ssh => {
-                let auth = node
-                    .auth
-                    .as_ref()
-                    .ok_or_else(|| NodeError::Failed("node has no SSH credentials".into()))?;
+                let auth = node.auth.as_ref().ok_or_else(|| {
+                    NodeError::Failed(vpn_i18n::tr!("node has no SSH credentials"))
+                })?;
                 let login = SshLogin {
                     host: &node.host,
                     port: node.port,
@@ -158,12 +157,14 @@ id -un"#;
     Ok(out.stdout.trim_end().to_string())
 }
 
+/// Install `protocol` on `node`; returns the install's notes (see
+/// [`vpn_api::VpnManager::install`]).
 pub async fn install(
     conn: &NodeConn,
     node: &NodeRecord,
     protocol: &NodeProtocol,
     request: &InstallRequest,
-) -> Result<(), NodeError> {
+) -> Result<Vec<String>, NodeError> {
     Ok(manager(conn, node, protocol)?.install(request).await?)
 }
 
@@ -176,14 +177,15 @@ pub async fn add_user(
     Ok(manager(conn, node, protocol)?.add_user(request).await?)
 }
 
-/// Apply `side` of `connector` to `protocol` on `node`.
+/// Apply `side` of `connector` to `protocol` on `node`; returns its notes (see
+/// [`vpn_api::VpnManager::apply_connector`]).
 pub async fn apply_connector(
     conn: &NodeConn,
     node: &NodeRecord,
     protocol: &NodeProtocol,
     connector: &VpnConnector,
     side: ConnectorSide,
-) -> Result<(), NodeError> {
+) -> Result<Vec<String>, NodeError> {
     Ok(manager(conn, node, protocol)?
         .apply_connector(protocol.protocol, connector, side)
         .await?)
@@ -213,14 +215,15 @@ pub async fn apply_routing(
     Ok(manager(conn, node, protocol)?.apply_routing(plan).await?)
 }
 
-/// Install the sing-box `protocol` of `node` with `settings`, split routing `plan` merged in.
+/// Install the sing-box `protocol` of `node` with `settings`, split routing `plan` merged in;
+/// returns the install's notes.
 pub async fn install_routed(
     conn: &NodeConn,
     node: &NodeRecord,
     protocol: &NodeProtocol,
     settings: &SingBoxServerSettings,
     plan: &RoutingPlan,
-) -> Result<(), NodeError> {
+) -> Result<Vec<String>, NodeError> {
     Ok(manager(conn, node, protocol)?
         .install_routed(settings, plan)
         .await?)

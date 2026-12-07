@@ -31,6 +31,7 @@
 //! | `POST`   | `/connectors` ([`ConnectorSpec`])           | admin                   |
 //! | `DELETE` | `/connectors/{id}`                          | admin                   |
 //! | `POST`   | `/nodes/{id}/detect-country` → [`Node`]     | admin                   |
+//! | `PUT`    | `/map/positions` ([`MapPositions`])         | admin                   |
 //! | `GET`    | `/routings` → `Vec<`[`Routing`]`>`          | admin                   |
 //! | `PUT`    | `/nodes/{id}/protocols/{pid}/routing` ([`RoutingSpec`]) → [`Routing`] | admin |
 //! | `DELETE` | `/nodes/{id}/protocols/{pid}/routing?forget=` | admin                 |
@@ -298,7 +299,21 @@ pub struct Node {
     /// The country the node itself reported (see `POST /nodes/{id}/detect-country`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_country: Option<String>,
+    /// Where its card is on the network map; admins only. `None` until it is moved there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<MapPosition>,
 }
+
+/// A node card's top left corner on the network map, in map units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapPosition {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Every node's place on the network map, by node id: it replaces the places there were.
+/// Nodes left out are placed automatically; unknown ids are ignored.
+pub type MapPositions = std::collections::BTreeMap<String, MapPosition>;
 
 /// A backend installed on a node through this server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -432,11 +447,24 @@ pub struct ConnectorSpec {
     pub b: ConnectorEndSpec,
 }
 
+/// A protocol just installed on its node (`POST /nodes/{id}/protocols`): the protocol, and
+/// what the install had to say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolInstalled {
+    #[serde(flatten)]
+    pub protocol: NodeProtocol,
+    /// What didn't stop the install but is worth knowing, one line each: e.g. what its ports
+    /// were opened in on the node, or why they couldn't be. Older servers send none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
 /// An installed connector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorResult {
     pub id: String,
-    /// What was applied where, in order, e.g. `inbound on vps-b (xray)`.
+    /// What was applied where, in order, e.g. `inbound on vps-b (xray)`, with what each step
+    /// had to say after a colon (`...: opened TCP 20000 in the server's firewall (iptables)`).
     pub steps: Vec<String>,
 }
 
@@ -821,15 +849,19 @@ impl FirewallRule {
     pub fn validate(&self) -> Result<(), String> {
         let (from, to) = self.ports();
         if from == 0 {
-            return Err("firewall ports are 1-65535".into());
+            return Err(vpn_i18n::tr!("firewall ports are 1-65535"));
         }
         if to < from {
-            return Err(format!("port range {from}-{to} ends before it starts"));
+            return Err(vpn_i18n::tr!(
+                "port range {from}-{to} ends before it starts"
+            ));
         }
         validate_sources(&self.sources)?;
         if let Some(d) = &self.description {
             if d.chars().count() > 200 || d.chars().any(char::is_control) {
-                return Err("rule descriptions are one line of at most 200 characters".into());
+                return Err(vpn_i18n::tr!(
+                    "rule descriptions are one line of at most 200 characters"
+                ));
             }
         }
         Ok(())
@@ -839,7 +871,7 @@ impl FirewallRule {
 /// Refuse anything in `sources` that isn't an IP address or CIDR block.
 pub fn validate_sources(sources: &[String]) -> Result<(), String> {
     match sources.iter().find(|s| parse_cidr(s).is_none()) {
-        Some(bad) => Err(format!(
+        Some(bad) => Err(vpn_i18n::tr!(
             "{bad:?} is not an IP address or CIDR block (like 203.0.113.0/24)"
         )),
         None => Ok(()),
@@ -1169,7 +1201,7 @@ pub fn normalize_dns_name(name: &str) -> Result<String, String> {
     if ok {
         Ok(name)
     } else {
-        Err(format!(
+        Err(vpn_i18n::tr!(
             "{name:?} is not a fully qualified host name (like vpn.example.com)"
         ))
     }

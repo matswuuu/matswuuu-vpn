@@ -22,6 +22,7 @@ import {
   TextField,
   useLayout,
 } from "../m3/components";
+import { useT } from "../i18n";
 import { UserList } from "./UserList";
 import { TunnelCard } from "./TunnelCard";
 
@@ -43,6 +44,7 @@ const NO_OPTIONS: Advanced = {
 
 /** Adds a protocol user owned by `account` on a node it may use. */
 function AddUserPanel({ account, nodes }: { account: AccountItem; nodes: NodeItem[] }) {
+  const t = useT();
   const { run, busy, show } = useApp();
   const picked = useNodeProtocol(nodes);
   const { node, protocol } = picked;
@@ -61,40 +63,40 @@ function AddUserPanel({ account, nodes }: { account: AccountItem; nodes: NodeIte
       // Each backend only reads its own options.
       ...(advanced ? { ...opts, level: protocol.xray ? opts.level : "" } : {}),
     };
-    const r = await run(`Adding a user on ${node.name}…`, () => api.addUser(form));
+    const r = await run(t("accounts.addUser.busy", { node: node.name }), () => api.addUser(form));
     if (r.ok) show(r.value);
   };
 
   return (
     <div className="stack">
-      <SectionTitle>Add user</SectionTitle>
+      <SectionTitle>{t("accounts.addUser.title")}</SectionTitle>
       <NodeProtocolSelect
         nodes={nodes}
         {...picked}
-        empty="Nothing is installed on this node yet: click the node on the Network page to install a protocol."
+        empty={t("accounts.addUser.empty")}
       />
       <TextField
-        label="User name"
+        label={t("accounts.addUser.userName")}
         value={user}
         onChange={setUser}
         placeholder={account.name}
       />
-      <SwitchItem text="More options" checked={advanced} onChange={setAdvanced} />
+      <SwitchItem text={t("accounts.addUser.moreOptions")} checked={advanced} onChange={setAdvanced} />
       {advanced && protocol?.amneziawg && (
         <div className="stack">
           <TextField
-            label="Endpoint address"
+            label={t("accounts.addUser.endpointAddress")}
             value={opts.address}
             onChange={(v) => set("address", v)}
           />
           <TextField
-            label="Endpoint port"
+            label={t("accounts.addUser.endpointPort")}
             inputMode="numeric"
             value={opts.port}
             onChange={(v) => set("port", v)}
           />
           <TextField
-            label="Allowed IPs"
+            label={t("accounts.addUser.allowedIps")}
             value={opts.allowedIps}
             onChange={(v) => set("allowedIps", v)}
             placeholder="0.0.0.0/0, ::/0"
@@ -109,38 +111,38 @@ function AddUserPanel({ account, nodes }: { account: AccountItem; nodes: NodeIte
       {advanced && !protocol?.amneziawg && (
         <div className="stack">
           <TextField
-            label="Inbound tag"
+            label={t("accounts.addUser.inbound")}
             value={opts.inbound}
             onChange={(v) => set("inbound", v)}
           />
           <Select
-            label="Flow"
+            label={t("accounts.addUser.flow")}
             value={opts.flow}
             options={["auto", "none", "vision"]}
             onChange={(v) => set("flow", v)}
           />
           <TextField
-            label="Address in link"
+            label={t("accounts.addUser.addressInLink")}
             value={opts.address}
             onChange={(v) => set("address", v)}
           />
           <TextField
-            label="Port in link"
+            label={t("accounts.addUser.portInLink")}
             inputMode="numeric"
             value={opts.port}
             onChange={(v) => set("port", v)}
           />
           <TextField label="SNI" value={opts.sni} onChange={(v) => set("sni", v)} />
           <TextField
-            label="uTLS fingerprint"
+            label={t("accounts.addUser.fingerprint")}
             value={opts.fingerprint}
             onChange={(v) => set("fingerprint", v)}
             placeholder="chrome"
           />
-          <TextField label="REALITY short id" value={opts.shortId} onChange={(v) => set("shortId", v)} />
+          <TextField label={t("accounts.addUser.shortId")} value={opts.shortId} onChange={(v) => set("shortId", v)} />
           {protocol?.xray && (
             <TextField
-              label="User level (xray)"
+              label={t("accounts.addUser.level")}
               inputMode="numeric"
               value={opts.level}
               onChange={(v) => set("level", v)}
@@ -148,7 +150,7 @@ function AddUserPanel({ account, nodes }: { account: AccountItem; nodes: NodeIte
             />
           )}
           <TextField
-            label="Remark"
+            label={t("accounts.addUser.remark")}
             value={opts.remark}
             onChange={(v) => set("remark", v)}
           />
@@ -156,7 +158,7 @@ function AddUserPanel({ account, nodes }: { account: AccountItem; nodes: NodeIte
       )}
       <Actions>
         <Button variant="filled" icon="add" disabled={busy || !protocol} onClick={add}>
-          Add user
+          {t("accounts.addUser.button")}
         </Button>
       </Actions>
     </div>
@@ -165,21 +167,22 @@ function AddUserPanel({ account, nodes }: { account: AccountItem; nodes: NodeIte
 
 /** What an account may use, and its protocol users. */
 function AccountPanel({ account, session }: { account: AccountItem; session: SessionView }) {
+  const t = useT();
   const access = session.nodes.filter((n) => account.admin || account.nodes.includes(n.id));
   const users = session.users.filter((u) => u.account === account.id);
   return (
     <div className="stack">
       <div className="stack tight">
-        <SectionTitle>Access</SectionTitle>
-        {access.length === 0 && <EmptyState icon="dns">No nodes.</EmptyState>}
+        <SectionTitle>{t("accounts.access")}</SectionTitle>
+        {access.length === 0 && <EmptyState icon="dns">{t("accounts.noNodes")}</EmptyState>}
         {access.map((n) => (
           <ListItem key={n.id} icon="dns" avatar="secondary" headline={n.name} supporting={n.summary} />
         ))}
       </div>
       <Divider />
       <div className="stack tight">
-        <SectionTitle>Users</SectionTitle>
-        <UserList users={users} empty="None yet. Users added here are this account's subscriptions." />
+        <SectionTitle>{t("accounts.users")}</SectionTitle>
+        <UserList users={users} empty={t("accounts.usersEmpty")} />
       </div>
       {access.length > 0 && (
         <>
@@ -192,23 +195,25 @@ function AccountPanel({ account, session }: { account: AccountItem; session: Ses
 }
 
 export function AccountsPage({ hidden }: { hidden: boolean }) {
+  const t = useT();
   const session = useSession();
   const { confirmRun, busy, editAccount, showFrom } = useApp();
   const newKey = useNewKey();
   const { narrow } = useLayout();
   const [expanded, setExpanded] = useState<string | null>(null);
-  if (!session) return <Page title="Accounts" hidden={hidden} />;
+  if (!session) return <Page title={t("accounts.title")} hidden={hidden} />;
 
   const remove = (a: AccountItem) =>
     confirmRun(
       {
-        title: "Delete account",
-        text: `Delete the account ${q(a.name)}? Its key and subscription URL stop working${
-          a.users > 0 ? `, and its ${a.users} subscription(s) are removed from the nodes` : ""
-        }.`,
-        ok: "Delete",
+        title: t("accounts.deleteTitle"),
+        text:
+          a.users > 0
+            ? t("accounts.deleteTextUsers", { name: q(a.name), count: a.users })
+            : t("accounts.deleteText", { name: q(a.name) }),
+        ok: t("common.delete"),
       },
-      `Deleting account ${a.name}…`,
+      t("accounts.deleteBusy", { name: a.name }),
       () => api.deleteAccount(a.id),
     );
 
@@ -217,18 +222,18 @@ export function AccountsPage({ hidden }: { hidden: boolean }) {
 
   return (
     <Page
-      title="Accounts"
+      title={t("accounts.title")}
       hidden={hidden}
       fab={
         <ExtendedFab icon="add" disabled={busy} onClick={() => editAccount(null)}>
-          New account
+          {t("accounts.newAccount")}
         </ExtendedFab>
       }
     >
       <TunnelCard />
       {session.accounts.map((a) => {
         const open = a.id === expanded;
-        const tags = [...(a.admin ? ["Admin"] : []), ...(a.me ? ["You"] : [])];
+        const tags = [...(a.admin ? [t("accounts.tagAdmin")] : []), ...(a.me ? [t("accounts.tagYou")] : [])];
         return (
           <Card key={a.id} roomy>
             <ListItem
@@ -243,16 +248,16 @@ export function AccountsPage({ hidden }: { hidden: boolean }) {
             </ListItem>
             <Actions>
               <Action narrow={narrow} icon="qrCode" onClick={() => showFrom(() => api.subscription(a.id))}>
-                Subscription
+                {t("accounts.subscription")}
               </Action>
               <Action narrow={narrow} icon="key" disabled={busy} onClick={() => newKey(a, a.me)}>
-                New key
+                {t("accounts.newKey")}
               </Action>
               <Action narrow={narrow} icon="edit" disabled={busy} onClick={() => editAccount(a)}>
-                Edit
+                {t("common.edit")}
               </Action>
               <Action narrow={narrow} icon="delete" destructive disabled={busy || a.me} onClick={() => remove(a)}>
-                Delete
+                {t("common.delete")}
               </Action>
             </Actions>
             {open && <Divider />}
@@ -262,7 +267,7 @@ export function AccountsPage({ hidden }: { hidden: boolean }) {
       })}
       {unowned.length > 0 && (
         <Card kind="filled">
-          <SectionTitle>Users without an account</SectionTitle>
+          <SectionTitle>{t("accounts.unowned")}</SectionTitle>
           <UserList users={unowned} />
         </Card>
       )}

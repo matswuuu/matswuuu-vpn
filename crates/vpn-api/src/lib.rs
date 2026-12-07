@@ -63,6 +63,8 @@ pub use connector::{
 pub use placeholders as xray_placeholders;
 /// Custom upstream DNS servers for [`InstallRequest::set_dns`].
 pub use vpn_core::backend::dns;
+/// Opening ports in a server's own firewall (installs do it for their inbounds).
+pub use vpn_core::backend::firewall;
 /// Hiding the secrets of server configs, for [`VpnManager::server_config`].
 pub use vpn_core::backend::redact;
 /// Picking a REALITY target by probing well-known sites from the server.
@@ -380,7 +382,13 @@ pub struct RemoveUserRequest {
 pub enum ApiError {
     #[error(transparent)]
     Backend(#[from] BackendError),
-    #[error("no server host configured for {0}: set it in the manager config or pass an address")]
+    #[error(
+        "{}",
+        vpn_i18n::tr!(
+            "no server host configured for {0}: set it in the manager config or pass an address",
+            .0
+        )
+    )]
     MissingHost(Protocol),
 }
 
@@ -471,7 +479,9 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
         }
     }
 
-    pub async fn install(&self, request: &InstallRequest) -> Result<(), ApiError> {
+    /// Install the requested backend (see [`VpnBackend::install`]). Returns its notes: what
+    /// its ports were opened in, or why they couldn't be.
+    pub async fn install(&self, request: &InstallRequest) -> Result<Vec<String>, ApiError> {
         match request {
             InstallRequest::Xray { config } => Ok(self.xray.install(config).await?),
             InstallRequest::SingBox { config } => Ok(self.singbox.install(config).await?),
@@ -538,13 +548,14 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
         })
     }
 
-    /// Make the `protocol` instance on this server play `side` of `connector`.
+    /// Make the `protocol` instance on this server play `side` of `connector`. Returns notes
+    /// on opening the connector inbound's port in the firewall, if it has one.
     pub async fn apply_connector(
         &self,
         protocol: Protocol,
         connector: &Connector,
         side: ConnectorSide,
-    ) -> Result<(), ApiError> {
+    ) -> Result<Vec<String>, ApiError> {
         match protocol {
             Protocol::Xray => Ok(self.xray.apply_connector(connector, side).await?),
             Protocol::SingBox => Ok(self.singbox.apply_connector(connector, side).await?),
@@ -558,7 +569,7 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
         &self,
         settings: &SingBoxServerSettings,
         plan: &routing::RoutingPlan,
-    ) -> Result<(), ApiError> {
+    ) -> Result<Vec<String>, ApiError> {
         Ok(self.singbox.install_routed(settings, plan).await?)
     }
 

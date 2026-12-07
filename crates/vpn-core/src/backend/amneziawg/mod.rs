@@ -11,10 +11,12 @@ mod settings;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use vpn_i18n::tr;
 
 use async_trait::async_trait;
 
 use crate::backend::connector::{AwgPolicyRoute, LinuxInterface};
+use crate::backend::firewall::{self, PortRange, Proto};
 use crate::backend::service::{self, Package};
 use crate::backend::{awg_route, redact};
 use crate::backend::{
@@ -103,7 +105,7 @@ impl<R: CommandRunner> AmneziaWgBackend<R> {
             .and_then(|n| n.to_str())
             .and_then(|n| n.strip_suffix(".conf"))
             .ok_or_else(|| {
-                config_err(format!(
+                config_err(tr!(
                     "amneziawg config {} must be named <interface>.conf",
                     self.config_path.display()
                 ))
@@ -121,8 +123,8 @@ impl<R: CommandRunner> AmneziaWgBackend<R> {
         let Some(bytes) = self.runner.read_file(&self.config_path).await? else {
             return Ok(None);
         };
-        let text =
-            std::str::from_utf8(&bytes).map_err(|_| config_err("amneziawg config is not UTF-8"))?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| config_err(tr!("amneziawg config is not UTF-8")))?;
         let conf = conf::parse(text)?;
         Ok(Some((bytes, conf)))
     }
@@ -224,6 +226,18 @@ impl<R: CommandRunner> AmneziaWgBackend<R> {
     }
 }
 
+/// The port clients reach `conf`'s interface on, for the firewall: its `ListenPort`, UDP.
+/// WireGuard listens on every address, so there is no loopback to leave out.
+fn public_ports(conf: &Conf) -> Vec<(PortRange, Proto)> {
+    conf.interface
+        .get("ListenPort")
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .map(|p| (PortRange::from(p), Proto::Udp))
+        .into_iter()
+        .collect()
+}
+
 fn is_user(peer: &Section, user: &str) -> bool {
     peer.meta(META_NAME) == Some(user)
 }
@@ -235,7 +249,7 @@ fn free_address(conf: &Conf) -> Result<Ipv4Addr, BackendError> {
         .list("Address")
         .into_iter()
         .find_map(ipv4_net)
-        .ok_or_else(|| config_err("amneziawg config has no IPv4 Address"))?;
+        .ok_or_else(|| config_err(tr!("amneziawg config has no IPv4 Address")))?;
     let taken: Vec<Ipv4Addr> = conf
         .peers
         .iter()
@@ -251,7 +265,7 @@ fn free_address(conf: &Conf) -> Result<Ipv4Addr, BackendError> {
     (first..u32::from(broadcast(net, len)))
         .map(Ipv4Addr::from)
         .find(|ip| !taken.contains(ip))
-        .ok_or_else(|| config_err(format!("no free address left in {net}/{len}")))
+        .ok_or_else(|| config_err(tr!("no free address left in {net}/{len}")))
 }
 
 #[async_trait]
@@ -266,8 +280,12 @@ impl<R: CommandRunner + 'static> VpnBackend for AmneziaWgBackend<R> {
 
     /// Install AmneziaWG if needed and write the interface config from `settings`, keeping
     /// the peers (and, unless the settings set them, the server key and obfuscation
-    /// parameters, so existing client configs keep working). Then (re)start the interface.
-    async fn install(&self, settings: &AmneziaWgServerSettings) -> Result<(), BackendError> {
+    /// parameters, so existing client configs keep working). Then (re)start the interface and
+    /// open its port in the firewall (see [`VpnBackend::install`]).
+    async fn install(
+        &self,
+        settings: &AmneziaWgServerSettings,
+    ) -> Result<Vec<String>, BackendError> {
         settings.validate()?;
         let interface = self.interface()?;
         PACKAGE.install(&self.runner).await?;
@@ -277,7 +295,8 @@ impl<R: CommandRunner + 'static> VpnBackend for AmneziaWgBackend<R> {
         let conf = settings.resolve(existing.as_ref().map(|(_, c)| c))?;
         service::systemctl(&self.runner, "enable", &Self::service(&interface)).await?;
         self.apply(&conf, existing.as_ref().map(|(b, _)| b.as_slice()), true)
-            .await
+            .await?;
+        Ok(firewall::open_and_report(&self.runner, &public_ports(&conf)).await)
     }
 
     /// Add a peer with the first free address of the server's subnet. A user with the same
@@ -297,14 +316,14 @@ impl<R: CommandRunner + 'static> VpnBackend for AmneziaWgBackend<R> {
         let interface = &conf.interface;
         let server_private = interface
             .get("PrivateKey")
-            .ok_or_else(|| config_err("amneziawg config has no PrivateKey"))?;
+            .ok_or_else(|| config_err(tr!("amneziawg config has no PrivateKey")))?;
         let server_public_key = keys::wg_public_key(server_private)?;
         let port = match options.port {
             Some(port) => port,
             None => interface
                 .get("ListenPort")
                 .and_then(|p| p.parse().ok())
-                .ok_or_else(|| config_err("amneziawg config has no valid ListenPort"))?,
+                .ok_or_else(|| config_err(tr!("amneziawg config has no valid ListenPort")))?,
         };
         let mtu = interface.get("MTU").and_then(|m| m.parse().ok());
         let obfuscation = obfuscation_of(interface).into_iter().collect();
@@ -378,16 +397,17 @@ impl<R: CommandRunner + 'static> VpnBackend for AmneziaWgBackend<R> {
     /// The connector's inbound (the tun) goes to that instance first. AmneziaWG has no
     /// inbounds or outbounds otherwise: to send xray or sing-box traffic through an AmneziaWG
     /// tunnel, apply an interface connector with outbound `awg0` to that instance instead.
+    /// Being only A, it opens no ports.
     async fn apply_connector(
         &self,
         connector: &Connector,
         side: ConnectorSide,
-    ) -> Result<(), BackendError> {
+    ) -> Result<Vec<String>, BackendError> {
         let route = connector.outbound.as_any().downcast_ref::<AwgPolicyRoute>();
         let route = match (side, route) {
             (ConnectorSide::Outbound, Some(route)) => route,
             (ConnectorSide::Outbound, None) => {
-                return Err(BackendError::Unsupported(format!(
+                return Err(BackendError::Unsupported(tr!(
                     "amneziawg can only send its clients on through an amneziawg connector (into \
                      a sing-box or xray tun on this server), not a {} one; apply interface \
                      connectors to the xray or sing-box instance",
@@ -395,7 +415,7 @@ impl<R: CommandRunner + 'static> VpnBackend for AmneziaWgBackend<R> {
                 )))
             }
             _ => {
-                return Err(BackendError::Unsupported(format!(
+                return Err(BackendError::Unsupported(tr!(
                     "amneziawg can't be the receiving end (B) of a {} connector; it can only be \
                      A of an amneziawg connector",
                     connector.inbound.kind()
@@ -406,7 +426,8 @@ impl<R: CommandRunner + 'static> VpnBackend for AmneziaWgBackend<R> {
         let interface = self.interface()?;
         PACKAGE.ensure_installed(&self.runner).await?;
         let _guard = self.lock.lock().await;
-        awg_route::apply_route(&self.runner, &connector.id, &interface, route).await
+        awg_route::apply_route(&self.runner, &connector.id, &interface, route).await?;
+        Ok(Vec::new())
     }
 }
 
@@ -512,13 +533,19 @@ mod tests {
 
     #[tokio::test]
     async fn install_writes_config_and_restarts() {
-        let runner = FakeRunner::new(vec![CommandOutput::ok("")]);
+        let firewall = CommandOutput::ok("iptables\nip6tables\n");
+        let ok = || CommandOutput::ok("");
+        let runner = FakeRunner::new(vec![ok(), ok(), ok(), ok(), firewall]);
         let handle = runner.clone();
         let (_d, path) = temp_path();
-        backend(runner, &path)
+        let notes = backend(runner, &path)
             .install(&AmneziaWgServerSettings::default())
             .await
             .unwrap();
+        assert_eq!(
+            notes,
+            ["opened UDP 51820 in the server's firewall (iptables, ip6tables)"]
+        );
 
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# Managed by matswuuu-vpn"));
@@ -529,11 +556,47 @@ mod tests {
         assert!(conf.interface.get("H4").is_some());
 
         let calls = handle.calls();
-        assert_eq!(programs(&handle), ["sh", "systemctl", "systemctl", "sh"]);
+        assert_eq!(
+            programs(&handle),
+            ["sh", "systemctl", "systemctl", "sh", "sh"]
+        );
         assert_eq!(calls[1].1, ["enable", "awg-quick@awg0"]);
         assert_eq!(calls[2].1, ["restart", "awg-quick@awg0"]);
         assert_eq!(calls[3].1[3], "awg-quick@awg0");
+        // The port opens once the interface runs with the new config.
+        assert_eq!(
+            calls[4].1,
+            ["-c", firewall::OPEN_PORTS_SCRIPT, "sh", "51820/udp"]
+        );
         assert!(!path.with_extension("conf.tmp").exists());
+    }
+
+    /// A firewall that won't take the port leaves the install standing, and says why.
+    #[tokio::test]
+    async fn install_survives_a_firewall_failure() {
+        let ok = || CommandOutput::ok("");
+        let denied = CommandOutput::fail(1, "iptables: accepting 51820/udp failed");
+        let runner = FakeRunner::new(vec![ok(), ok(), ok(), ok(), denied]);
+        let (_d, path) = temp_path();
+        let notes = backend(runner, &path)
+            .install(&AmneziaWgServerSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("opening UDP 51820 in the server's firewall failed"));
+        assert!(notes[0].ends_with("iptables: accepting 51820/udp failed"));
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn listen_port_is_the_public_port() {
+        let conf = |text: &str| conf::parse(text).unwrap();
+        assert_eq!(
+            public_ports(&conf("[Interface]\nListenPort = 443\n")),
+            [(PortRange::from(443), Proto::Udp)]
+        );
+        assert!(public_ports(&conf("[Interface]\nAddress = 10.8.0.1/24\n")).is_empty());
+        assert!(public_ports(&conf("[Interface]\nListenPort = 0\n")).is_empty());
     }
 
     #[tokio::test]

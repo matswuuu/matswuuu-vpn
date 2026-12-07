@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{HashAlg, PrivateKey};
+use vpn_i18n::tr;
 
 use crate::api::{
     CloudServer, DnsConfig, FirewallProtocol, FirewallRule, ProviderConfig, ServerSize, SizeInfo,
@@ -184,18 +185,18 @@ pub struct KeyPair {
 
 pub fn new_ssh_key(comment: &str) -> Result<KeyPair, String> {
     let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).map_err(|e| format!("the random number generator failed: {e}"))?;
+    getrandom::fill(&mut seed).map_err(|e| tr!("the random number generator failed: {e}"))?;
     let mut key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
     seed.fill(0);
     key.set_comment(comment);
     let private = key
         .to_openssh(LineEnding::LF)
-        .map_err(|e| format!("encoding the SSH key: {e}"))?
+        .map_err(|e| tr!("encoding the SSH key: {e}"))?
         .to_string();
     let public = key
         .public_key()
         .to_openssh()
-        .map_err(|e| format!("encoding the SSH key: {e}"))?;
+        .map_err(|e| tr!("encoding the SSH key: {e}"))?;
     Ok(KeyPair { private, public })
 }
 
@@ -264,16 +265,16 @@ pub fn validate_admin_user(user: &str) -> Result<(), String> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
     if !ok {
-        return Err("user names are lowercase letters, digits, '_' and '-', starting with a letter, at most 32".into());
+        return Err(tr!(
+            "user names are lowercase letters, digits, '_' and '-', starting with a letter, at most 32"
+        ));
     }
     const RESERVED: [&str; 12] = [
         "root", "daemon", "bin", "sys", "sync", "nobody", "sshd", "ubuntu", "opc", "admin",
         "debian", "ec2-user",
     ];
     if RESERVED.contains(&user) {
-        return Err(format!(
-            "{user:?} is a system or image account; pick another"
-        ));
+        return Err(tr!("{user:?} is a system or image account; pick another"));
     }
     Ok(())
 }

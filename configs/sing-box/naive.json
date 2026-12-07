@@ -1,0 +1,46 @@
+{
+  "log": {
+    "level": "warn"
+  },
+  "inbounds": [
+    {
+      "type": "naive",
+      "tag": "naive",
+      "listen": "::",
+      "listen_port": 443,
+      "users": [
+        {
+          "username": "admin",
+          "password": "{{RANDOM_PASSWORD}}"
+        }
+      ],
+      "tls": {
+        "enabled": true,
+        "server_name": "vpn.example.com",
+        "certificate_provider": {
+          "type": "acme",
+          "domain": [
+            "vpn.example.com"
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "ip_is_private": true,
+        "action": "reject"
+      }
+    ]
+  }
+}

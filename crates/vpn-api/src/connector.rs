@@ -10,6 +10,7 @@ use vpn_core::backend::{
     AwgPolicyRoute, AwgTun, Connector, ConnectorSide, LinuxInterface, Protocol, Socks5, Socks5Auth,
     VlessKcp, VlessReality,
 };
+use vpn_i18n::tr;
 
 use crate::{ApiError, BackendError};
 
@@ -47,26 +48,25 @@ impl ConnectorType {
         let err = |msg: String| Err(ApiError::Backend(BackendError::Config(msg)));
         if self == Self::Amneziawg {
             if a != Protocol::AmneziaWg {
-                return err(format!(
+                return err(tr!(
                     "an amneziawg connector starts at AmneziaWG (A), not {a}"
                 ));
             }
             if !matches!(b, Protocol::SingBox | Protocol::Xray) {
-                return err(format!(
+                return err(tr!(
                     "an amneziawg connector ends at sing-box or xray (B), not {b}"
                 ));
             }
             if !same_server {
-                return err(
+                return err(tr!(
                     "an amneziawg connector needs A and B on the same server: the clients' \
                      packets are routed into a tun there"
-                        .into(),
-                );
+                ));
             }
             return Ok(());
         }
         if a == Protocol::AmneziaWg || b == Protocol::AmneziaWg {
-            return err(format!(
+            return err(tr!(
                 "AmneziaWG can only be A of an amneziawg connector, not an end of a {} one",
                 self.name()
             ));
@@ -302,7 +302,7 @@ fn endpoints(
         (None, Link::SameServer) => "127.0.0.1".into(),
         (None, Link::Remote { b_host: Some(host) }) => host.clone(),
         (None, Link::Remote { b_host: None }) => {
-            return Err(ApiError::Backend(BackendError::Config(format!(
+            return Err(ApiError::Backend(BackendError::Config(tr!(
                 "{kind} connector: B's host is unknown; set \"address\""
             ))))
         }
@@ -314,7 +314,7 @@ impl ConnectorSettings {
     /// Settings file of the given type (without a `type` field).
     pub fn from_json(kind: ConnectorType, bytes: &[u8]) -> Result<Self, ApiError> {
         let err = |e: serde_json::Error| {
-            ApiError::Backend(BackendError::Config(format!("connector settings: {e}")))
+            ApiError::Backend(BackendError::Config(tr!("connector settings: {e}")))
         };
         Ok(match kind {
             ConnectorType::Socks5 => Self::Socks5(serde_json::from_slice(bytes).map_err(err)?),
@@ -427,11 +427,10 @@ impl ConnectorSettings {
             }
             Self::Amneziawg(s) => {
                 if *link != Link::SameServer {
-                    return Err(ApiError::Backend(BackendError::Config(
+                    return Err(ApiError::Backend(BackendError::Config(tr!(
                         "amneziawg connector: A (AmneziaWG) and B (sing-box or xray) must be \
                          the same server"
-                            .into(),
-                    )));
+                    ))));
                 }
                 let tun = s.tun_name();
                 Connector::new(

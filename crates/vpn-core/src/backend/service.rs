@@ -2,6 +2,7 @@
 //! unit and replacing their config file safely.
 
 use std::path::Path;
+use vpn_i18n::tr;
 
 use serde_json::Value;
 
@@ -136,14 +137,14 @@ pub(crate) async fn read_json_config<R: CommandRunner + ?Sized>(
     match runner.read_file(path).await? {
         Some(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
-            .map_err(|e| config_err(format!("{backend} config: {e}"))),
+            .map_err(|e| config_err(tr!("{backend} config: {e}"))),
         None => Ok(None),
     }
 }
 
 /// The error for a config file that `install` has not written yet.
 pub(crate) fn config_not_found(backend: &str, path: &Path) -> BackendError {
-    config_err(format!(
+    config_err(tr!(
         "{backend} config {} not found; run install first",
         path.display()
     ))

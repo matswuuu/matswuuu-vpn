@@ -17,6 +17,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use vpn_api::runner::ssh_client::ConnectError;
 use vpn_api::SshAuth;
+use vpn_i18n::tr;
 
 use super::bootstrap::{self, Bootstrap};
 use super::{
@@ -75,7 +76,7 @@ pub(crate) fn check_name(what: &str, name: &str) -> ApiResult<()> {
     if ok {
         Ok(())
     } else {
-        Err(ApiErr::bad_request(format!(
+        Err(ApiErr::bad_request(tr!(
             "{what} names are 1-63 letters, digits, '.', '_' and '-'"
         )))
     }
@@ -112,7 +113,7 @@ async fn create_provider(
 ) -> ApiResult<(StatusCode, Json<Provider>)> {
     caller.admin()?;
     let name = spec.name.trim().to_string();
-    check_name("provider", &name)?;
+    check_name(&tr!("provider"), &name)?;
     validate_config(&spec.config).map_err(ApiErr::bad_request)?;
     let record = ProviderRecord {
         id: secrets::new_id(),
@@ -136,7 +137,7 @@ async fn update_provider(
 ) -> ApiResult<Json<Provider>> {
     caller.admin()?;
     let name = spec.name.trim().to_string();
-    check_name("provider", &name)?;
+    check_name(&tr!("provider"), &name)?;
     let view = s
         .mutate(|st| {
             let p = st
@@ -145,9 +146,9 @@ async fn update_provider(
                 .find(|p| p.id == id)
                 .or_404("provider")?;
             if p.config.kind() != spec.config.kind() {
-                return Err(ApiErr::bad_request(
-                    "a provider can't change its kind; add a new one",
-                ));
+                return Err(ApiErr::bad_request(tr!(
+                    "a provider can't change its kind; add a new one"
+                )));
             }
             let mut config = spec.config;
             config.keep_secrets(&p.config);
@@ -169,9 +170,9 @@ async fn delete_provider(
     s.mutate(|st| {
         st.provider(&id).or_404("provider")?;
         if st.cloud_servers.iter().any(|v| v.server.provider == id) {
-            return Err(ApiErr::conflict(
-                "the provider still has servers here: delete or forget them first",
-            ));
+            return Err(ApiErr::conflict(tr!(
+                "the provider still has servers here: delete or forget them first"
+            )));
         }
         st.providers.retain(|p| p.id != id);
         Ok(())
@@ -208,7 +209,7 @@ async fn get_server(
 
 fn check_rules(rules: &[FirewallRule], ssh_sources: &[String]) -> ApiResult<()> {
     if rules.len() > MAX_FIREWALL_RULES {
-        return Err(ApiErr::bad_request(format!(
+        return Err(ApiErr::bad_request(tr!(
             "at most {MAX_FIREWALL_RULES} firewall rules"
         )));
     }
@@ -241,7 +242,7 @@ async fn create_server(
 ) -> ApiResult<(StatusCode, Json<NewCloudServer>)> {
     caller.admin()?;
     let name = spec.name.trim().to_string();
-    check_name("server", &name)?;
+    check_name(&tr!("server"), &name)?;
     let user = spec
         .user
         .as_deref()
@@ -252,9 +253,9 @@ async fn create_server(
     validate_admin_user(&user).map_err(ApiErr::bad_request)?;
     let ssh_port = spec.ssh_port.unwrap_or_else(random_ssh_port);
     if ssh_port == 0 || ssh_port == 22 {
-        return Err(ApiErr::bad_request(
-            "pick an SSH port other than 22 (and not 0)",
-        ));
+        return Err(ApiErr::bad_request(tr!(
+            "pick an SSH port other than 22 (and not 0)"
+        )));
     }
     check_rules(&spec.firewall, &spec.ssh_sources)?;
     let id = secrets::new_id();
@@ -275,7 +276,7 @@ async fn create_server(
         provider: provider_record.id.clone(),
         size: spec.size,
         status: CloudServerStatus::Provisioning,
-        message: Some("creating it at the provider".into()),
+        message: Some(tr!("creating it at the provider")),
         public_ip: None,
         ssh_port,
         user: user.clone(),
@@ -314,7 +315,7 @@ async fn create_server(
     let size = spec.size;
     let task = tokio::spawn({
         let (s, id, name) = (s.clone(), id.clone(), name.clone());
-        async move {
+        vpn_i18n::scoped(async move {
             let created = provider
                 .create(&CreateRequest {
                     id: &id,
@@ -330,7 +331,7 @@ async fn create_server(
                         Ok(data) => {
                             let v = st.cloud_server_mut(&id).or_404("server")?;
                             v.provider_data = data.clone();
-                            v.server.message = Some("starting".into());
+                            v.server.message = Some(tr!("starting"));
                         }
                         Err(_) => st.cloud_servers.retain(|v| v.server.id != id),
                     }
@@ -343,10 +344,10 @@ async fn create_server(
                 spawn_provision(&s, id.clone());
             }
             created.map_err(provider_failed)
-        }
+        })
     });
     task.await
-        .map_err(|e| ApiErr::internal(format!("creating the server: {e}")))??;
+        .map_err(|e| ApiErr::internal(tr!("creating the server: {e}")))??;
     let server = s
         .read(|st| st.cloud_server(&id).map(|v| v.server.clone()))
         .await?
@@ -370,16 +371,16 @@ async fn import_server(
 ) -> ApiResult<(StatusCode, Json<CloudServer>)> {
     caller.admin()?;
     let name = spec.name.trim().to_string();
-    check_name("server", &name)?;
+    check_name(&tr!("server"), &name)?;
     validate_admin_user(&spec.user).map_err(ApiErr::bad_request)?;
     if spec.ssh_port == 0 {
-        return Err(ApiErr::bad_request("SSH ports are 1-65535"));
+        return Err(ApiErr::bad_request(tr!("SSH ports are 1-65535")));
     }
     check_rules(&spec.firewall, &spec.ssh_sources)?;
     if !spec.provider_data.is_object() {
-        return Err(ApiErr::bad_request(
-            "provider_data is what the provider returned when it created the server",
-        ));
+        return Err(ApiErr::bad_request(tr!(
+            "provider_data is what the provider returned when it created the server"
+        )));
     }
     let server = CloudServer {
         id: secrets::new_id(),
@@ -387,7 +388,7 @@ async fn import_server(
         provider: spec.provider.clone(),
         size: spec.size,
         status: CloudServerStatus::Ready,
-        message: Some("set up by a client".into()),
+        message: Some(tr!("set up by a client")),
         public_ip: spec.public_ip,
         ssh_port: spec.ssh_port,
         user: spec.user,
@@ -409,9 +410,9 @@ async fn import_server(
                 .iter()
                 .any(|v| v.server.node.as_deref() == Some(node))
             {
-                return Err(ApiErr::conflict(
-                    "that node is another cloud server already",
-                ));
+                return Err(ApiErr::conflict(tr!(
+                    "that node is another cloud server already"
+                )));
             }
         }
         st.cloud_servers.push(CloudServerRecord {
@@ -452,9 +453,9 @@ async fn delete_server(
                 && v.provider_data.is_null()
                 && v.server.status == CloudServerStatus::Provisioning
             {
-                return Err(ApiErr::conflict(
-                    "the provider is still creating the server; try again in a moment",
-                ));
+                return Err(ApiErr::conflict(tr!(
+                    "the provider is still creating the server; try again in a moment"
+                )));
             }
             let own_machine = v
                 .server
@@ -463,10 +464,10 @@ async fn delete_server(
                 .and_then(|n| st.node(n))
                 .is_some_and(|n| n.kind == NodeKind::Local);
             if own_machine && !q.forget {
-                return Err(ApiErr::conflict(
+                return Err(ApiErr::conflict(tr!(
                     "this is the machine vpn-server runs on, which can't delete itself: forget \
-                     it here and terminate it at the provider",
-                ));
+                     it here and terminate it at the provider"
+                )));
             }
             // Its own machine stays a node: forgetting only stops managing its firewall.
             let mut cleanup = match v.server.node.as_deref().filter(|_| !own_machine) {
@@ -481,7 +482,7 @@ async fn delete_server(
             let start = v.server.status != CloudServerStatus::Deleting;
             v.server.node = None;
             v.server.status = CloudServerStatus::Deleting;
-            v.server.message = Some("deleting it at the provider".into());
+            v.server.message = Some(tr!("deleting it at the provider"));
             let server = v.server.clone();
             if let Some(c) = v.take_dns() {
                 cleanup.push(c.id.clone());
@@ -557,9 +558,9 @@ async fn apply_host_firewall(conn: &NodeConn, rules: &[FirewallRule]) -> Result<
     if out.success() {
         Ok(())
     } else {
-        Err(NodeError::Failed(format!(
-            "loading the firewall: {}",
-            out.error_text()
+        Err(NodeError::Failed(tr!(
+            "loading the firewall: {e}",
+            e = out.error_text()
         )))
     }
 }
@@ -582,7 +583,7 @@ async fn set_firewall(
         })
         .await??;
     if v.server.status == CloudServerStatus::Deleting {
-        return Err(ApiErr::conflict("the server is being deleted"));
+        return Err(ApiErr::conflict(tr!("the server is being deleted")));
     }
     let mut server = v.server.clone();
     server.firewall = spec.rules;
@@ -612,7 +613,7 @@ async fn set_firewall(
         provider
             .set_rules(&v.provider_data, &rules)
             .await
-            .map_err(|e| provider_failed(format!("updating the provider's network rules: {e}")))?;
+            .map_err(|e| provider_failed(tr!("updating the provider's network rules: {e}")))?;
     }
     let view = firewall_view(&server, applied);
     s.mutate(|st| {
@@ -673,7 +674,7 @@ impl From<ApiErr> for Stop {
 
 fn spawn_provision(s: &Shared, id: String) {
     let s = s.clone();
-    tokio::spawn(async move {
+    tokio::spawn(vpn_i18n::scoped(async move {
         if let Err(Stop::Failed(message)) = provision(&s, &id).await {
             eprintln!("vpn-server: setting up server {id} failed: {message}");
             let _ = update(&s, &id, |v| {
@@ -682,7 +683,7 @@ fn spawn_provision(s: &Shared, id: String) {
             })
             .await;
         }
-    });
+    }));
 }
 
 /// Change record `id`, unless it is gone or being deleted.
@@ -721,7 +722,7 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
     let t = s.cloud_timings;
     let v = current(s, id).await?;
     if v.provider_data.is_null() {
-        return Err(Stop::Failed(format!(
+        return Err(Stop::Failed(tr!(
             "interrupted while it was being created: look for an instance tagged vpn-server={id} \
              at the provider, delete it there, and forget this one"
         )));
@@ -737,12 +738,10 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
             Ok(state) => match (state.phase, state.public_ip) {
                 (Phase::Running, Some(ip)) => break ip,
                 (Phase::Gone, _) => {
-                    return Err(Stop::Failed("the provider deleted the server".into()))
+                    return Err(Stop::Failed(tr!("the provider deleted the server")))
                 }
                 (Phase::Stopped, _) => {
-                    return Err(Stop::Failed(
-                        "the server was stopped at the provider".into(),
-                    ))
+                    return Err(Stop::Failed(tr!("the server was stopped at the provider")))
                 }
                 _ => {}
             },
@@ -750,7 +749,7 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
             Err(e) => eprintln!("vpn-server: server {id}: {e}"),
         }
         if Instant::now() > deadline {
-            return Err(Stop::Failed(format!(
+            return Err(Stop::Failed(tr!(
                 "the server did not start within {} minutes",
                 minutes(t.boot)
             )));
@@ -760,8 +759,9 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
     update(s, id, |v| {
         v.server.public_ip = Some(ip.clone());
         v.server.status = CloudServerStatus::Configuring;
-        v.server.message =
-            Some("running; waiting for its first-boot setup (the protection)".into());
+        v.server.message = Some(tr!(
+            "running; waiting for its first-boot setup (the protection)"
+        ));
     })
     .await?;
     super::dns::routes::ensure_record(s, id).await;
@@ -775,7 +775,7 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
             Ok(Some(console)) => {
                 report = ConsoleReport::parse(&console);
                 if let Some(reason) = &report.failed {
-                    return Err(Stop::Failed(format!(
+                    return Err(Stop::Failed(tr!(
                         "the first-boot setup failed {reason}; see /var/log/vpn-server-bootstrap.log on the server"
                     )));
                 }
@@ -788,7 +788,7 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
             Err(e) => eprintln!("vpn-server: server {id}: reading the console: {e}"),
         }
         if Instant::now() > deadline {
-            return Err(Stop::Failed(format!(
+            return Err(Stop::Failed(tr!(
                 "the first-boot setup did not finish within {} minutes",
                 minutes(t.setup)
             )));
@@ -804,10 +804,9 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
         update(s, id, |v| {
             v.server.status = CloudServerStatus::Ready;
             v.server.message = Some(if report.done {
-                "set up; not added as a node, so not checked over SSH".into()
+                tr!("set up; not added as a node, so not checked over SSH")
             } else {
-                "running; not added as a node, so this server can't tell whether its setup finished"
-                    .into()
+                tr!("running; not added as a node, so this server can't tell whether its setup finished")
             });
         })
         .await?;
@@ -829,6 +828,7 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
         dns_data: serde_json::Value::Null,
         country: None,
         detected_country: None,
+        position: None,
     };
     let deadline = Instant::now() + t.setup;
     loop {
@@ -841,7 +841,7 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
             Err(NodeError::Connect(ConnectError::UnknownHostKey { fingerprint, .. })) => {
                 // The provider shows no console to learn the key from: add the node untrusted,
                 // like any new node.
-                let message = format!(
+                let message = tr!(
                     "added as a node, not checked: trust its SSH host key {fingerprint} \
                      (compare it with the server's console) with PUT /nodes/{}/host-key",
                     node.id
@@ -850,13 +850,13 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
                 return Ok(());
             }
             Err(NodeError::Connect(ConnectError::HostKeyChanged { actual, .. })) => {
-                return Err(Stop::Failed(format!(
+                return Err(Stop::Failed(tr!(
                     "the server's SSH host key {actual} is not the one it reported on its console; \
                      someone may be in between"
                 )));
             }
             Err(e) if Instant::now() > deadline => {
-                return Err(Stop::Failed(format!("checking it over SSH failed: {e}")));
+                return Err(Stop::Failed(tr!("checking it over SSH failed: {e}")));
             }
             Err(e) => eprintln!("vpn-server: server {id}: not ready over SSH yet: {e}"),
         }
@@ -945,14 +945,14 @@ async fn register(
 
 fn spawn_delete(s: &Shared, id: String) {
     let s = s.clone();
-    tokio::spawn(async move {
+    tokio::spawn(vpn_i18n::scoped(async move {
         if let Err(message) = delete(&s, &id).await {
             eprintln!("vpn-server: deleting server {id} failed: {message}");
             let _ = s
                 .mutate(|st| {
                     if let Some(v) = st.cloud_server_mut(&id) {
                         v.server.status = CloudServerStatus::Failed;
-                        v.server.message = Some(format!(
+                        v.server.message = Some(tr!(
                             "deleting it failed: {message}. Delete it again to retry, or forget it"
                         ));
                     }
@@ -960,7 +960,7 @@ fn spawn_delete(s: &Shared, id: String) {
                 })
                 .await;
         }
-    });
+    }));
 }
 
 async fn delete(s: &Shared, id: &str) -> Result<(), String> {
@@ -975,7 +975,7 @@ async fn delete(s: &Shared, id: &str) -> Result<(), String> {
     };
     let (_, provider) = provider_of(s, &v.server.provider)
         .await
-        .map_err(|e| format!("its provider: {}", e.body.message))?;
+        .map_err(|e| tr!("its provider: {e}", e = e.body.message))?;
     loop {
         match provider.delete(&v.provider_data).await {
             Ok(true) => break,
@@ -984,7 +984,7 @@ async fn delete(s: &Shared, id: &str) -> Result<(), String> {
             Err(e) => eprintln!("vpn-server: deleting server {id}: {e}"),
         }
         if Instant::now() > deadline {
-            return Err(format!(
+            return Err(tr!(
                 "the provider did not finish within {} minutes",
                 minutes(t.delete)
             ));

@@ -40,6 +40,7 @@
 use crate::backend::connector::{AwgPolicyRoute, AwgTun, Connector, ConnectorSide};
 use crate::error::{config_err, BackendError};
 use crate::runner::CommandRunner;
+use vpn_i18n::tr;
 
 /// Where the route scripts live.
 pub const LIB_DIR: &str = "/usr/local/lib/matswuuu-vpn";
@@ -204,7 +205,7 @@ pub(crate) async fn install_b_hook<R: CommandRunner + ?Sized>(
         dropin_path(unit, &connector.id),
         b_dropin(unit, &connector.id),
     ];
-    runner.run("bash", &args).await?.check(format!(
+    runner.run("bash", &args).await?.check(tr!(
         "installing the {unit} hook of connector {:?}",
         connector.id
     ))?;
@@ -251,7 +252,7 @@ exit 0"#;
     let out = runner
         .run("sh", &args)
         .await?
-        .check("listing amneziawg connectors")?;
+        .check(tr!("listing amneziawg connectors"))?;
     Ok(parse_installed(&out.stdout))
 }
 
@@ -263,18 +264,19 @@ fn check_conflicts(
 ) -> Result<(), BackendError> {
     for other in others.iter().filter(|o| o.id != id) {
         let clash = if other.table == route.table {
-            format!("routing table {}", route.table)
+            tr!("routing table {}", route.table)
         } else if other.priority == route.priority {
-            format!("ip rule priority {}", route.priority)
+            tr!("ip rule priority {}", route.priority)
         } else if other.tun == route.tun {
-            format!("tun {}", route.tun)
+            tr!("tun {}", route.tun)
         } else {
             continue;
         };
-        return Err(config_err(format!(
+        return Err(config_err(tr!(
             "amneziawg connector {:?} (from {}) already uses {clash}; give connector {id:?} \
              another one",
-            other.id, other.interface
+            other.id,
+            other.interface
         )));
     }
     Ok(())
@@ -302,7 +304,7 @@ pub(crate) async fn apply_route<R: CommandRunner + ?Sized>(
     runner
         .run("bash", &args)
         .await?
-        .check(format!("amneziawg connector {id:?}"))?;
+        .check(tr!("amneziawg connector {id:?}"))?;
     Ok(())
 }
 

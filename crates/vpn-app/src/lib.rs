@@ -29,8 +29,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use vpn_api::runner::ssh_client::ConnectError;
 use vpn_api::{AddUserRequest, ConnectorType, Protocol};
+use vpn_i18n::tr;
 use vpn_server::api::{
-    default_ssh_port, default_ssh_user, Account, CloudServerImport, MigrationImport,
+    default_ssh_port, default_ssh_user, Account, CloudServerImport, MapPositions, MigrationImport,
     NewProtocolUser, NodeKind, NodeSpec, OracleConfig, OracleShapes, ProtocolUser, ProviderConfig,
 };
 
@@ -187,9 +188,9 @@ impl App {
                 let _ = std::fs::rename(&store_path, &backup);
                 (
                     Store::default(),
-                    Some(format!(
-                        "could not read saved state: {e}; moved it to {}",
-                        backup.display()
+                    Some(tr!(
+                        "could not read saved state: {e}; moved it to {backup}",
+                        backup = backup.display()
                     )),
                 )
             }
@@ -227,19 +228,19 @@ impl App {
         lock(&self.session)
             .as_ref()
             .map(f)
-            .ok_or_else(|| "log in to a vpn-server first".into())
+            .ok_or_else(|| tr!("log in to a vpn-server first").into())
     }
 
     /// Read the protocol user `id` of the open session.
     fn user<R>(&self, id: &str, f: impl FnOnce(&Session, &ProtocolUser) -> R) -> CmdResult<R> {
         self.session(|s| s.user(id).map(|u| f(s, u)))?
-            .ok_or_else(|| "that user is gone".into())
+            .ok_or_else(|| tr!("that user is gone").into())
     }
 
     /// Read the account `id` of the open session.
     fn account<R>(&self, id: &str, f: impl FnOnce(&Session, &Account) -> R) -> CmdResult<R> {
         self.session(|s| s.account(id).map(|a| f(s, a)))?
-            .ok_or_else(|| "that account is gone".into())
+            .ok_or_else(|| tr!("that account is gone").into())
     }
 
     /// A saved login.
@@ -247,7 +248,7 @@ impl App {
         lock(&self.store)
             .remote(id)
             .cloned()
-            .ok_or_else(|| "that login is gone".into())
+            .ok_or_else(|| tr!("that login is gone").into())
     }
 
     /// A client for the open server, and the session's login id.
@@ -280,7 +281,7 @@ impl App {
                 self.apply(id, snapshot);
                 None
             }
-            Err(e) => Some(format!(
+            Err(e) => Some(tr!(
                 "{what}, but reloading from the server failed: {}",
                 OpError::from(e)
             )),
@@ -296,7 +297,7 @@ impl App {
     {
         let (client, id) = self.client()?;
         let value = op(client.clone()).await?;
-        let reload = self.reload(&client, &id, "done").await;
+        let reload = self.reload(&client, &id, &tr!("done")).await;
         Ok((value, reload))
     }
 
@@ -315,8 +316,8 @@ impl App {
         let (client, id) = self.client()?;
         progress.step(what);
         let value = op(client.clone()).await?;
-        progress.step("Reloading from the server");
-        let reload = self.reload(&client, &id, "done").await;
+        progress.step(tr!("Reloading from the server"));
+        let reload = self.reload(&client, &id, &tr!("done")).await;
         Ok((value, reload))
     }
 
@@ -335,11 +336,15 @@ impl App {
                 ServerUrl::parse(&remote.url).map_or_else(|_| remote.url.clone(), |u| u.host);
             remote.name = format!("{}@{host}", account.name);
         }
-        let info = format!(
+        let info = tr!(
             "logged in to {} as {}{}",
             remote.name,
             account.name,
-            if account.admin { " (admin)" } else { "" }
+            if account.admin {
+                tr!(" (admin)")
+            } else {
+                String::new()
+            }
         );
         let server = {
             let mut store = lock(&self.store);
@@ -447,6 +452,14 @@ fn templates() -> Templates {
     }
 }
 
+/// The language the UI shows (`en-US`, `ru`), from its settings or the device's: messages from
+/// here, and from the server, are worded in it. Returns the view in it.
+#[tauri::command]
+fn set_locale(state: State<'_, App>, locale: &str) -> AppView {
+    vpn_i18n::set_locale(vpn_i18n::Locale::from_tag(locale).unwrap_or_default());
+    state.view()
+}
+
 #[tauri::command]
 fn init(state: State<'_, App>, tunnel: State<'_, Tunnel>) -> InitData {
     let last = {
@@ -507,7 +520,7 @@ fn remove_remote(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
     let endpoint = ServerUrl::parse(&remote.url).ok().map(|u| u.endpoint());
     lock(&state.store).remove_remote(&id, endpoint.as_deref());
     let error = state.save();
-    Ok(state.done((), format!("login {:?} removed", remote.name), error))
+    Ok(state.done((), tr!("login {:?} removed", remote.name), error))
 }
 
 /// The vpn-server versions "Create a new server" can install, newest first.
@@ -553,21 +566,22 @@ async fn deploy(app: AppHandle, state: State<'_, App>, form: DeployForm) -> CmdR
     Ok(match login {
         Ok(snapshot) => {
             let mut done = state.enter(remote, snapshot);
-            done.info = Some(format!(
+            done.info = Some(tr!(
                 "vpn-server is running at {}; its admin key is saved in this app. Open TCP \
                  port {} in the machine's firewall if clients can't reach it.",
-                deployed.url, options.port
+                deployed.url,
+                options.port
             ));
             done
         }
         Err(e) => {
             lock(&state.store).remotes.push(remote);
             let save_error = state.save();
-            let error = format!(
+            let error = tr!(
                 "vpn-server was installed at {}, but logging in failed: {e}. The login is saved \
                  on the Workspace page; open the port in the firewall and press Open.{}",
                 deployed.url,
-                save_error.map_or_else(String::new, |e| format!(" ({e})"))
+                save_error.map_or_else(String::new, |e| tr!(" ({e})"))
             );
             state.done((), None, Some(error))
         }
@@ -581,7 +595,7 @@ async fn first_login(
     node: Option<NodeSpec>,
     progress: &Progress,
 ) -> Result<Snapshot, OpError> {
-    progress.step("Waiting for vpn-server to answer");
+    progress.step(tr!("Waiting for vpn-server to answer"));
     let (client, snapshot) = wait_until_up(deployed).await?;
     let has_local = snapshot.nodes.iter().any(|n| {
         n.connection
@@ -590,7 +604,7 @@ async fn first_login(
     });
     match node {
         Some(spec) if !has_local => {
-            progress.step("Adding this machine as a node");
+            progress.step(tr!("Adding this machine as a node"));
             client.create_node(&spec).await?;
             Ok(client.snapshot().await?)
         }
@@ -631,7 +645,7 @@ async fn wait_until_up(deployed: &ops::Deployed) -> Result<(Client, Snapshot), O
             }
             Err(RemoteError::Other(e)) if timed_out(&e) => {
                 let port = ServerUrl::parse(&deployed.url).map_or(0, |u| u.port);
-                return Err(OpError::Failed(format!(
+                return Err(OpError::Failed(tr!(
                     "{e}: vpn-server runs, but a firewall drops connections to TCP port {port}. \
                      Allow incoming TCP {port} at the hosting provider (security group, cloud \
                      firewall) and in the machine's own firewall"
@@ -662,12 +676,12 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
         )
     })?;
     if !admin {
-        return Err("only admins can move the server".into());
+        return Err(tr!("only admins can move the server").into());
     }
     let plan = form.parse(has_local)?;
     let old_url = ServerUrl::parse(&old.url)?;
     if vpn_api::bare_host(&plan.machine.host).eq_ignore_ascii_case(&old_url.host) {
-        return Err(format!(
+        return Err(tr!(
             "{} is where the server runs now: pick another machine",
             plan.machine.host
         )
@@ -682,7 +696,7 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
         .as_ref()
         .and_then(|m| m.moved_to.as_ref())
     {
-        return Err(format!("this server has moved to {to} already").into());
+        return Err(tr!("this server has moved to {to} already").into());
     }
 
     let known = lock(&state.known_hosts).clone();
@@ -690,21 +704,19 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
     let steps = ops::DEPLOY_STEPS + 5 + u32::from(plan.remove_old) + u32::from(plan.add_node);
     let progress = Progress::to_window(app, steps);
     let deployed = deploy_over_ssh(&plan.machine, &known, &plan.options, &progress).await?;
-    progress.step("Waiting for the new vpn-server to answer");
+    progress.step(tr!("Waiting for the new vpn-server to answer"));
     let (new_client, _) = wait_until_up(&deployed).await.map_err(|e| {
-        format!(
+        tr!(
             "vpn-server was installed on {}, but this app can't reach it at {}: {e}. Nothing \
              changed on the old server; move again once it can be reached.",
-            plan.machine.host, deployed.url
+            plan.machine.host,
+            deployed.url
         )
     })?;
 
-    progress.step(format!(
-        "Freezing {} and exporting what it keeps",
-        old_url.host
-    ));
+    progress.step(tr!("Freezing {} and exporting what it keeps", old_url.host));
     let bundle = old_client.export_migration().await?;
-    progress.step("Handing everything over to the new server");
+    progress.step(tr!("Handing everything over to the new server"));
     let import = MigrationImport {
         bundle,
         local_node: plan.local_node.clone(),
@@ -714,14 +726,14 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
         Ok(imported) => imported,
         Err(e) => {
             let undo = match old_client.cancel_migration().await {
-                Ok(()) => "The old server manages everything again.".to_string(),
-                Err(c) => format!(
+                Ok(()) => tr!("The old server manages everything again."),
+                Err(c) => tr!(
                     "Unfreezing the old server failed too ({}): try again, or cancel the move on \
                      the Workspace page.",
                     OpError::from(c)
                 ),
             };
-            return Err(format!(
+            return Err(tr!(
                 "handing over to {} failed: {}. {undo}",
                 deployed.url,
                 OpError::from(e)
@@ -733,17 +745,17 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
 
     // The new server has everything now, with the old keys: the rest only reports problems.
     let mut problems = Vec::new();
-    progress.step("Recording the new address on the old server");
+    progress.step(tr!("Recording the new address on the old server"));
     let completed = match old_client.complete_migration(&deployed.url).await {
         Ok(_) => true,
         Err(e) => {
-            problems.push(format!(
+            problems.push(tr!(
                 "recording the new address on the old server failed ({}); it stays frozen{}",
                 OpError::from(e),
                 if plan.remove_old {
-                    " and was not removed from its machine"
+                    tr!(" and was not removed from its machine")
                 } else {
-                    ""
+                    String::new()
                 }
             ));
             false
@@ -753,13 +765,13 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
     // them anymore).
     let mut removed = None;
     if completed && plan.remove_old {
-        progress.step(format!("Removing vpn-server from {}", old_url.host));
+        progress.step(tr!("Removing vpn-server from {}", old_url.host));
         match old_client
             .uninstall_migrated(plan.remove_old_protocols())
             .await
         {
             Ok(u) => removed = Some(u),
-            Err(e) => problems.push(format!(
+            Err(e) => problems.push(tr!(
                 "removing vpn-server from the old machine failed ({}); it stays there, \
                  read-only: remove it by hand",
                 OpError::from(e)
@@ -782,9 +794,9 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
             dns: None,
             country: None,
         };
-        progress.step("Adding the new machine as a node");
+        progress.step(tr!("Adding the new machine as a node"));
         if let Err(e) = client.create_node(&spec).await {
-            problems.push(format!(
+            problems.push(tr!(
                 "adding the new machine as a node failed ({}); add it on the Nodes page",
                 OpError::from(e)
             ));
@@ -806,21 +818,23 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
     let old_fate = match &removed {
         Some(u) => {
             let protocols = if plan.remove_old_protocols() {
-                "Its machine's VPN protocols were uninstalled; "
+                tr!("Its machine's VPN protocols were uninstalled; ")
             } else {
-                ""
+                String::new()
             };
-            format!(
+            tr!(
                 "{protocols}vpn-server is being removed from the old machine: {}. Tell the other \
                  accounts the new address.",
                 u.removing.join(", ")
             )
         }
-        None => "The old server answers read-only and serves the old subscriptions until you \
-                 stop it there (systemctl disable --now vpn-server)."
-            .to_string(),
+        None => tr!(
+            "The old server answers read-only and serves the old subscriptions until you \
+             stop it there (systemctl disable --now vpn-server)."
+        ),
     };
-    let mut info = format!(
+    let mut info =
+        tr!(
         "vpn-server moved to {} with {} account(s), {} node(s) and {} VPN user(s); the same keys \
          log in there. Subscription URLs now start with the new address: subscribers import theirs \
          again. {old_fate} Open TCP port {} on the new machine if clients can't reach it.",
@@ -838,17 +852,17 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
         info.push_str(note.trim_end_matches('.'));
         info.push('.');
     }
-    progress.step("Opening the server at its new address");
+    progress.step(tr!("Opening the server at its new address"));
     let snapshot = match client.snapshot().await {
         Ok(s) => s,
         Err(e) => {
             *lock(&state.session) = None;
             lock(&state.store).workspace = None;
             let save_error = state.save();
-            problems.push(format!(
+            problems.push(tr!(
                 "opening it failed: {}. The login now points there; press Open on the Workspace page{}",
                 OpError::from(e),
-                save_error.map_or_else(String::new, |e| format!(" ({e})"))
+                save_error.map_or_else(String::new, |e| tr!(" ({e})"))
             ));
             return Ok(state.done((), info, Some(problems.join("; "))));
         }
@@ -856,7 +870,7 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
     let mut done = state.enter(remote, snapshot);
     done.info = Some(info);
     if !problems.is_empty() {
-        done.error = Some(format!("{}.", problems.join("; ")));
+        done.error = Some(tr!("{}.", problems.join("; ")));
     }
     Ok(done)
 }
@@ -866,13 +880,13 @@ async fn migrate(app: AppHandle, state: State<'_, App>, form: MigrateForm) -> Cm
 #[tauri::command]
 async fn follow_move(state: State<'_, App>) -> CmdResult<Done<()>> {
     let (old, moved_to) = state.session(|s| (s.server.clone(), s.moved_to()))?;
-    let moved_to = moved_to.ok_or("this server has not moved")?;
+    let moved_to = moved_to.ok_or_else(|| tr!("this server has not moved"))?;
     let client = Client::new(&moved_to, &old.key, &lock(&state.store).known_certs)?;
     let snapshot = client.snapshot().await?;
     lock(&state.store).repoint(&old.url, &moved_to);
     let remote = state.saved_remote(&old.id)?;
     let mut done = state.enter(remote, snapshot);
-    done.info = Some(format!(
+    done.info = Some(tr!(
         "the server moved to {moved_to}: this login opens it there from now on"
     ));
     Ok(done)
@@ -886,7 +900,7 @@ async fn cancel_migration(state: State<'_, App>) -> CmdResult<Done<()>> {
         .await?;
     Ok(state.done(
         (),
-        "the move was cancelled: this server manages everything again".to_string(),
+        tr!("the move was cancelled: this server manages everything again"),
         error,
     ))
 }
@@ -903,7 +917,7 @@ async fn wait_for_restart(client: &Client, old: Option<&str>) -> Result<String, 
     loop {
         let why = match client.me().await {
             Ok(me) if old != Some(me.server.version.as_str()) => return Ok(me.server.version),
-            Ok(me) => format!("it still runs {}", me.server.version),
+            Ok(me) => tr!("it still runs {}", me.server.version),
             Err(e) => OpError::from(e).to_string(),
         };
         if start.elapsed() > RESTART_WAIT {
@@ -916,7 +930,7 @@ async fn wait_for_restart(client: &Client, old: Option<&str>) -> Result<String, 
 /// The open server, which the caller must be an admin of.
 fn admin_client(state: &App, what: &str) -> CmdResult<(Client, String)> {
     if !state.session(|s| s.snapshot.me.account.admin)? {
-        return Err(format!("only admins can {what}").into());
+        return Err(tr!("only admins can {what}").into());
     }
     state.client()
 }
@@ -924,24 +938,26 @@ fn admin_client(state: &App, what: &str) -> CmdResult<(Client, String)> {
 /// Update the open vpn-server to the newest release: it installs it and restarts into it.
 #[tauri::command]
 async fn update_server(app: AppHandle, state: State<'_, App>) -> CmdResult<Done<()>> {
-    let (client, id) = admin_client(&state, "update the server")?;
+    let (client, id) = admin_client(&state, &tr!("update the server"))?;
     let progress = Progress::to_window(app, 3);
-    progress.step("Downloading and checking the new version on the server");
+    progress.step(tr!(
+        "Downloading and checking the new version on the server"
+    ));
     let started = client.update_server(None).await?;
-    progress.step(format!("Restarting into {}", started.to));
+    progress.step(tr!("Restarting into {}", started.to));
     let waited = wait_for_restart(&client, Some(&started.from)).await;
-    progress.step("Reloading from the server");
-    let reload = state.reload(&client, &id, "updated").await;
+    progress.step(tr!("Reloading from the server"));
+    let reload = state.reload(&client, &id, &tr!("updated")).await;
     Ok(match waited {
         Ok(version) => state.done(
             (),
-            format!("vpn-server was updated from {} to {version}", started.from),
+            tr!("vpn-server was updated from {} to {version}", started.from),
             reload,
         ),
         Err(e) => state.done(
             (),
             None,
-            Some(format!(
+            Some(tr!(
                 "{} was installed, but the server did not come back with it ({e}): look at \
                  journalctl -u vpn-server on the server",
                 started.to
@@ -953,21 +969,21 @@ async fn update_server(app: AppHandle, state: State<'_, App>) -> CmdResult<Done<
 /// Look for a new vpn-server release now.
 #[tauri::command]
 async fn check_server_update(state: State<'_, App>) -> CmdResult<Done<()>> {
-    admin_client(&state, "update the server")?;
+    admin_client(&state, &tr!("update the server"))?;
     let (status, reload) = state
         .remote(|c| async move { c.check_update().await })
         .await?;
     let (info, error) = match (&status.latest, &status.error) {
         (_, Some(e)) => (None, Some(e.clone())),
         (Some(latest), None) if status.available => (
-            Some(format!(
+            Some(tr!(
                 "vpn-server {latest} is out (this server runs {})",
                 status.version
             )),
             None,
         ),
         _ => (
-            Some(format!("vpn-server {} is up to date", status.version)),
+            Some(tr!("vpn-server {} is up to date", status.version)),
             None,
         ),
     };
@@ -977,17 +993,19 @@ async fn check_server_update(state: State<'_, App>) -> CmdResult<Done<()>> {
 /// Turn automatic updates of the open vpn-server on or off.
 #[tauri::command]
 async fn set_auto_update(state: State<'_, App>, auto: bool) -> CmdResult<Done<()>> {
-    admin_client(&state, "change how the server updates")?;
+    admin_client(&state, &tr!("change how the server updates"))?;
     let (_, reload) = state
         .remote(|c| async move { c.set_auto_update(auto).await })
         .await?;
     let info = if auto {
-        "automatic updates are on: the server looks for a new release every hour and installs \
-         it right away"
+        tr!(
+            "automatic updates are on: the server looks for a new release every hour and installs \
+             it right away"
+        )
     } else {
-        "automatic updates are off"
+        tr!("automatic updates are off")
     };
-    Ok(state.done((), info.to_string(), reload))
+    Ok(state.done((), info, reload))
 }
 
 /// Update a vpn-server too old to update itself: replace its binary over SSH and restart it.
@@ -998,31 +1016,31 @@ async fn update_over_ssh(
     state: State<'_, App>,
     form: DeployForm,
 ) -> CmdResult<Done<()>> {
-    let (client, id) = admin_client(&state, "update the server")?;
+    let (client, id) = admin_client(&state, &tr!("update the server"))?;
     let (machine, options) = form.parse()?;
     let old = state.session(|s| s.snapshot.me.server.version.clone())?;
     let known = lock(&state.known_hosts).clone();
     let progress = Progress::to_window(app, ops::UPGRADE_STEPS + 1);
     let printed = ops::upgrade_server(&machine, &known, &options.source, &progress).await?;
-    progress.step("Waiting for the server to answer");
+    progress.step(tr!("Waiting for the server to answer"));
     // The same version again is fine too: whatever answers runs the new binary.
     let waited = wait_for_restart(&client, None).await;
-    let reload = state.reload(&client, &id, "updated").await;
+    let reload = state.reload(&client, &id, &tr!("updated")).await;
     Ok(match waited {
         Ok(version) => {
-            let mut info = format!("vpn-server was updated from {old} to {version}");
+            let mut info = tr!("vpn-server was updated from {old} to {version}");
             let supports = state
                 .session(|s| s.snapshot.update.is_some())
                 .unwrap_or(false);
             if supports {
-                info.push_str("; from now on it can update itself");
+                info.push_str(&tr!("; from now on it can update itself"));
             }
             state.done((), info, reload)
         }
         Err(e) => state.done(
             (),
             None,
-            Some(format!(
+            Some(tr!(
                 "{printed} was installed on {} and its service restarted, but the server does \
                  not answer ({e})",
                 machine.host
@@ -1103,11 +1121,11 @@ async fn deploy_cloud(
         Err(e) => {
             lock(&state.store).remotes.push(remote);
             let save_error = state.save();
-            let error = format!(
+            let error = tr!(
                 "vpn-server was installed at {}, but logging in failed: {e}. The login is saved \
                  on the Workspace page; press Open to try again.{}",
                 deployed.url,
-                save_error.map_or_else(String::new, |e| format!(" ({e})"))
+                save_error.map_or_else(String::new, |e| tr!(" ({e})"))
             );
             return Ok(state.done(shown, None, Some(error)));
         }
@@ -1117,7 +1135,7 @@ async fn deploy_cloud(
     let mut error = None;
     let mut snapshot = snapshot;
     if form.keep_provider {
-        progress.step("Saving the Oracle Cloud account on the new server");
+        progress.step(tr!("Saving the Oracle Cloud account on the new server"));
         let client = Client::new(&deployed.url, &deployed.key, &certs)?;
         let handed = async {
             let provider = client.create_provider(&plan.provider).await?;
@@ -1151,7 +1169,7 @@ async fn deploy_cloud(
         match handed {
             Ok(s) => snapshot = s,
             Err(e) => {
-                error = Some(format!(
+                error = Some(tr!(
                     "vpn-server is running at {}, but saving the Oracle Cloud account on it \
                      failed: {}. Add it on the Nodes page.",
                     deployed.url,
@@ -1161,7 +1179,7 @@ async fn deploy_cloud(
         }
     }
     let mut done = state.enter(remote, snapshot);
-    done.info = Some(format!(
+    done.info = Some(tr!(
         "vpn-server is running at {} on a new Oracle Cloud server; its admin key is saved in \
          this app. Save the server's SSH key now: it is shown only once.",
         deployed.url
@@ -1188,7 +1206,7 @@ async fn deploy_over_ssh(
         match ops::deploy_server(machine, known, options, progress).await {
             Err(OpError::Connect(ConnectError::Other(e))) if attempt < 6 => {
                 attempt += 1;
-                progress.note(format!("Waiting for SSH on {} ({e})", machine.endpoint()));
+                progress.note(tr!("Waiting for SSH on {} ({e})", machine.endpoint()));
                 progress.rewind(mark);
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
@@ -1210,21 +1228,21 @@ async fn trust(
     match trust {
         TrustKind::Ssh => {
             lock(&state.known_hosts).insert(endpoint.clone(), fingerprint);
-            Ok(state.done((), format!("{endpoint} trusted"), None))
+            Ok(state.done((), tr!("{endpoint} trusted"), None))
         }
         TrustKind::Cert => {
             lock(&state.store)
                 .known_certs
                 .insert(endpoint.clone(), fingerprint);
             let error = state.save();
-            Ok(state.done((), format!("{endpoint} trusted"), error))
+            Ok(state.done((), tr!("{endpoint} trusted"), error))
         }
         TrustKind::Node => {
-            let node = node.ok_or("no node to trust the key of")?;
+            let node = node.ok_or_else(|| tr!("no node to trust the key of"))?;
             let (_, error) = state
                 .remote(|c| async move { c.set_host_key(&node, Some(fingerprint)).await })
                 .await?;
-            Ok(state.done((), format!("{endpoint} trusted"), error))
+            Ok(state.done((), tr!("{endpoint} trusted"), error))
         }
     }
 }
@@ -1240,7 +1258,7 @@ fn node_name(state: &App, id: &str) -> CmdResult<String> {
                 .find(|n| n.id == id)
                 .map(|n| n.name.clone())
         })?
-        .ok_or_else(|| "that node is gone".into())
+        .ok_or_else(|| tr!("that node is gone").into())
 }
 
 /// Create a node (`id: None`) or change one; returns its id.
@@ -1254,9 +1272,9 @@ async fn save_node(
     let spec = form.spec(id.is_none())?;
     let name = spec.name.clone();
     let what = if id.is_none() {
-        format!("Connecting to {name:?} and adding it as a node")
+        tr!("Connecting to {name:?} and adding it as a node")
     } else {
-        format!("Saving node {name:?}")
+        tr!("Saving node {name:?}")
     };
     let (node, error) = state
         .remote_steps(app, what, |c| async move {
@@ -1269,13 +1287,13 @@ async fn save_node(
     // The node is added even when its DNS record is refused: say so.
     let dns_error = node.dns.as_ref().and_then(|d| {
         let e = d.error.as_ref()?;
-        Some(format!(
+        Some(tr!(
             "node {name:?} saved, but making its DNS record {} failed: {e}. Try again with DNS \
              on its card.",
             d.name
         ))
     });
-    Ok(state.done(node.id, format!("node {name:?} saved"), dns_error.or(error)))
+    Ok(state.done(node.id, tr!("node {name:?} saved"), dns_error.or(error)))
 }
 
 /// Point a node's DNS record at it (a new name replaces the old record).
@@ -1288,7 +1306,7 @@ async fn set_node_dns(
 ) -> CmdResult<Done<()>> {
     let spec = form.spec()?;
     let name = node_name(&state, &id)?;
-    let what = format!("Pointing the DNS record at {name}");
+    let what = tr!("Pointing the DNS record at {name}");
     let (node, error) = state
         .remote_steps(
             app,
@@ -1297,8 +1315,8 @@ async fn set_node_dns(
         )
         .await?;
     let info = match node.dns.and_then(|d| d.ip.map(|ip| (d.name, ip))) {
-        Some((record, ip)) => format!("{record} points at {name} ({ip})"),
-        None => format!("DNS record of {name} saved"),
+        Some((record, ip)) => tr!("{record} points at {name} ({ip})"),
+        None => tr!("DNS record of {name} saved"),
     };
     Ok(state.done((), info, error))
 }
@@ -1310,7 +1328,7 @@ async fn delete_node_dns(state: State<'_, App>, id: String) -> CmdResult<Done<()
     let ((), error) = state
         .remote(|c| async move { c.delete_node_dns(&id).await })
         .await?;
-    Ok(state.done((), format!("DNS record of {name} deleted"), error))
+    Ok(state.done((), tr!("DNS record of {name} deleted"), error))
 }
 
 #[tauri::command]
@@ -1318,21 +1336,17 @@ async fn forget_host_key(state: State<'_, App>, id: String) -> CmdResult<Done<()
     let (node, error) = state
         .remote(|c| async move { c.set_host_key(&id, None).await })
         .await?;
-    Ok(state.done(
-        (),
-        format!("host key of node {:?} forgotten", node.name),
-        error,
-    ))
+    Ok(state.done((), tr!("host key of node {:?} forgotten", node.name), error))
 }
 
 #[tauri::command]
 async fn check_node(app: AppHandle, state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
     let name = node_name(&state, &id)?;
-    let what = format!("Connecting to {name} over SSH");
+    let what = tr!("Connecting to {name} over SSH");
     let (result, error) = state
         .remote_steps(app, what, |c| async move { c.check_node(&id).await })
         .await?;
-    Ok(state.done((), format!("{name}: connected\n{}", result.info), error))
+    Ok(state.done((), tr!("{name}: connected\n{}", result.info), error))
 }
 
 /// Forget a node on the vpn-server (nothing changes on the node).
@@ -1342,7 +1356,7 @@ async fn delete_node(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
     let ((), error) = state
         .remote(|c| async move { c.delete_node(&id).await })
         .await?;
-    Ok(state.done((), format!("node {name:?} deleted"), error))
+    Ok(state.done((), tr!("node {name:?} deleted"), error))
 }
 
 /// `node`'s name and the label of its protocol `protocol`.
@@ -1353,7 +1367,7 @@ fn protocol_name(state: &App, node: &str, protocol: &str) -> CmdResult<(String, 
             let p = n.protocols.iter().find(|p| p.id == protocol)?;
             Some((n.name.clone(), p.label()))
         })?
-        .ok_or_else(|| "that protocol is gone".into())
+        .ok_or_else(|| tr!("that protocol is gone").into())
 }
 
 /// Remove a protocol from its node: its service, config, users and connectors, and the
@@ -1366,7 +1380,7 @@ async fn uninstall_protocol(
     protocol: String,
 ) -> CmdResult<Done<String>> {
     let (name, label) = protocol_name(&state, &node, &protocol)?;
-    let what = format!("Uninstalling {label} from {name}");
+    let what = tr!("Uninstalling {label} from {name}");
     let (done, error) = state
         .remote_steps(app, what, |c| async move {
             c.uninstall_protocol(&node, &protocol).await
@@ -1374,10 +1388,10 @@ async fn uninstall_protocol(
         .await?;
     let mut details = done.report;
     if !done.leftovers.is_empty() {
-        details.push_str("\n\nConnectors left on other protocols:\n");
+        details.push_str(&tr!("\n\nConnectors left on other protocols:\n"));
         details.push_str(&done.leftovers.join("\n"));
     }
-    Ok(state.done(details, format!("{label} uninstalled from {name}"), error))
+    Ok(state.done(details, tr!("{label} uninstalled from {name}"), error))
 }
 
 /// A protocol's config file as it is on its node, with its secrets hidden.
@@ -1401,10 +1415,10 @@ async fn protocol_config(
 ) -> CmdResult<Done<ProtocolConfigView>> {
     let (name, label) = protocol_name(&state, &node, &protocol)?;
     let (client, _) = state.client()?;
-    Progress::to_window(app, 1).step(format!("Reading the {label} config from {name}"));
+    Progress::to_window(app, 1).step(tr!("Reading the {label} config from {name}"));
     let config = client.protocol_config(&node, &protocol).await?;
     let view = ProtocolConfigView {
-        title: format!("{label} on {name}"),
+        title: tr!("{label} on {name}"),
         path: config.path,
         text: config.text,
     };
@@ -1422,7 +1436,7 @@ async fn forget_protocol(
     let ((), error) = state
         .remote(|c| async move { c.forget_protocol(&node, &protocol).await })
         .await?;
-    Ok(state.done((), format!("{label} on {name} forgotten"), error))
+    Ok(state.done((), tr!("{label} on {name} forgotten"), error))
 }
 
 // ---- cloud accounts and servers -----------------------------------------------------------
@@ -1457,7 +1471,7 @@ async fn save_provider(
                         c.shapes.clone()
                     })
             })?
-            .ok_or("that cloud account is gone")?,
+            .ok_or_else(|| tr!("that cloud account is gone"))?,
     };
     let spec = form.spec(id.is_none(), shapes)?;
     let name = spec.name.clone();
@@ -1469,7 +1483,7 @@ async fn save_provider(
             }
         })
         .await?;
-    Ok(state.done(provider.id, format!("cloud account {name:?} saved"), error))
+    Ok(state.done(provider.id, tr!("cloud account {name:?} saved"), error))
 }
 
 #[tauri::command]
@@ -1477,7 +1491,7 @@ async fn delete_provider(state: State<'_, App>, id: String) -> CmdResult<Done<()
     let ((), error) = state
         .remote(|c| async move { c.delete_provider(&id).await })
         .await?;
-    Ok(state.done((), "cloud account deleted".to_string(), error))
+    Ok(state.done((), tr!("cloud account deleted"), error))
 }
 
 /// Add the server's DNS provider, or change it.
@@ -1496,7 +1510,7 @@ async fn save_dns_provider(state: State<'_, App>, form: DnsProviderForm) -> CmdR
     let (_, error) = state
         .remote(|c| async move { c.set_dns_provider(&config).await })
         .await?;
-    Ok(state.done((), format!("DNS provider {label} saved"), error))
+    Ok(state.done((), tr!("DNS provider {label} saved"), error))
 }
 
 #[tauri::command]
@@ -1504,7 +1518,7 @@ async fn delete_dns_provider(state: State<'_, App>) -> CmdResult<Done<()>> {
     let ((), error) = state
         .remote(|c| async move { c.delete_dns_provider().await })
         .await?;
-    Ok(state.done((), "DNS provider removed".to_string(), error))
+    Ok(state.done((), tr!("DNS provider removed"), error))
 }
 
 /// Rent a new server through the vpn-server, which adds it as a node once it is set up.
@@ -1516,7 +1530,7 @@ async fn create_cloud_server(
     form: CloudServerForm,
 ) -> CmdResult<Done<Shown>> {
     let spec = form.spec()?;
-    let what = format!("Ordering {:?} from the cloud provider", spec.name);
+    let what = tr!("Ordering {:?} from the cloud provider", spec.name);
     let (created, error) = state
         .remote_steps(
             app,
@@ -1528,7 +1542,7 @@ async fn create_cloud_server(
     let shown = Shown::ssh_key(&s.name, &created.ssh_private_key, None);
     Ok(state.done(
         shown,
-        format!(
+        tr!(
             "{} is starting; it becomes a node in a few minutes. Save its SSH key now: it is \
              shown only once.",
             s.name
@@ -1548,11 +1562,11 @@ async fn delete_cloud_server(
         .remote(|c| async move { c.delete_cloud_server(&id, forget).await })
         .await?;
     let info = if forget {
-        "forgotten; the server keeps running at the provider"
+        tr!("forgotten; the server keeps running at the provider")
     } else {
-        "the server is being deleted at the provider"
+        tr!("the server is being deleted at the provider")
     };
-    Ok(state.done((), info.to_string(), error))
+    Ok(state.done((), info, error))
 }
 
 /// Replace a cloud server's firewall, on the server itself and at the provider.
@@ -1564,7 +1578,7 @@ async fn set_firewall(
     form: FirewallForm,
 ) -> CmdResult<Done<()>> {
     let spec = form.spec()?;
-    let what = "Applying the firewall on the server and at the provider";
+    let what = tr!("Applying the firewall on the server and at the provider");
     let (firewall, error) = state
         .remote_steps(
             app,
@@ -1576,16 +1590,16 @@ async fn set_firewall(
         .applied
         .iter()
         .map(|a| match a.as_str() {
-            "provider" => "at the provider",
-            "host" => "on the server",
-            other => other,
+            "provider" => tr!("at the provider"),
+            "host" => tr!("on the server"),
+            other => other.to_string(),
         })
         .collect::<Vec<_>>()
-        .join(" and ");
+        .join(&tr!(" and "));
     let info = if places.is_empty() {
-        "firewall saved; it applies once the server is ready".to_string()
+        tr!("firewall saved; it applies once the server is ready")
     } else {
-        format!("firewall applied {places}")
+        tr!("firewall applied {places}")
     };
     Ok(state.done((), info, error))
 }
@@ -1605,15 +1619,16 @@ async fn install(
 ) -> CmdResult<Done<()>> {
     let (spec, label) = form.spec()?;
     let name = node_name(&state, &node)?;
-    let what = format!("Installing and configuring {label} on {name}");
-    let (_, error) = state
+    let what = tr!("Installing and configuring {label} on {name}");
+    let (installed, error) = state
         .remote_steps(app, what, |c| async move { c.install(&node, &spec).await })
         .await?;
-    Ok(state.done(
-        (),
-        format!("{label} installed and configured on {name}"),
-        error,
-    ))
+    // The notes say whether clients get through the node's firewall.
+    let info = std::iter::once(tr!("{label} installed and configured on {name}"))
+        .chain(installed.notes)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(state.done((), info, error))
 }
 
 #[tauri::command]
@@ -1629,7 +1644,7 @@ async fn install_connector(
     form: ConnectorForm,
 ) -> CmdResult<Done<()>> {
     let spec = form.spec()?;
-    let what = "Configuring both ends of the connector";
+    let what = tr!("Configuring both ends of the connector");
     let (result, error) = state
         .remote_steps(
             app,
@@ -1639,10 +1654,10 @@ async fn install_connector(
         .await?;
     Ok(state.done(
         (),
-        format!(
+        tr!(
             "connector {:?} installed: {}",
             result.id,
-            result.steps.join(", then ")
+            result.steps.join(&tr!(", then "))
         ),
         error,
     ))
@@ -1659,11 +1674,33 @@ async fn forget_connector(state: State<'_, App>, id: String) -> CmdResult<Done<(
                 .find(|c| c.id == id)
                 .map(|c| format!("{} {:?}", view::connector_kind(c.kind), c.name))
         })?
-        .ok_or_else(|| CmdError::from("that connector is gone"))?;
+        .ok_or_else(|| CmdError::from(tr!("that connector is gone")))?;
     let ((), error) = state
         .remote(|c| async move { c.forget_connector(&id).await })
         .await?;
-    Ok(state.done((), format!("connector {label} forgotten"), error))
+    Ok(state.done((), tr!("connector {label} forgotten"), error))
+}
+
+/// Keep where the nodes are on the network map on the vpn-server, for every admin's app;
+/// `None` if the server is too old to keep them (the UI keeps them on this device then).
+/// Nothing is reloaded: only the places change.
+#[tauri::command]
+async fn save_map_positions(
+    state: State<'_, App>,
+    positions: MapPositions,
+) -> CmdResult<Option<AppView>> {
+    let (client, id) = state.client()?;
+    if client.set_map_positions(&positions).await?.is_none() {
+        return Ok(None);
+    }
+    if let Some(s) = lock(&state.session).as_mut() {
+        if s.server.id == id {
+            for node in &mut s.snapshot.nodes {
+                node.position = positions.get(&node.id).copied();
+            }
+        }
+    }
+    Ok(Some(state.view()))
 }
 
 // ---- split routing ------------------------------------------------------------------------
@@ -1686,16 +1723,17 @@ async fn set_routing(
 ) -> CmdResult<Done<()>> {
     let spec = form.spec()?;
     let (_, label) = protocol_of(&state, &node, &protocol)?;
-    let what = format!("Setting up split routing on {label}");
+    let what = tr!("Setting up split routing on {label}");
     let (routing, error) = state
         .remote_steps(app, what, |c| async move {
             c.set_routing(&node, &protocol, &spec).await
         })
         .await?;
-    let info = std::iter::once(format!(
+    let none = tr!("none");
+    let info = std::iter::once(tr!(
         "split routing on {label}: {} exit(s), default {}",
         routing.exits.len(),
-        routing.final_tag.as_deref().unwrap_or("none")
+        routing.final_tag.as_deref().unwrap_or(none.as_str())
     ))
     .chain(routing.warnings.iter().cloned())
     .collect::<Vec<_>>()
@@ -1716,8 +1754,12 @@ async fn remove_routing(
     let ((), error) = state
         .remote(|c| async move { c.delete_routing(&node, &protocol, forget).await })
         .await?;
-    let what = if forget { "forgotten" } else { "removed" };
-    Ok(state.done((), format!("split routing on {label} {what}"), error))
+    let what = if forget {
+        tr!("forgotten")
+    } else {
+        tr!("removed")
+    };
+    Ok(state.done((), tr!("split routing on {label} {what}"), error))
 }
 
 /// Ask a node which country it is in, from the node itself.
@@ -1728,13 +1770,13 @@ async fn detect_country(
     id: String,
 ) -> CmdResult<Done<Option<String>>> {
     let name = node_name(&state, &id)?;
-    let what = format!("Asking {name} where it is");
+    let what = tr!("Asking {name} where it is");
     let (node, error) = state
         .remote_steps(app, what, |c| async move { c.detect_country(&id).await })
         .await?;
     let info = match &node.detected_country {
-        Some(code) => format!("{name} is in {code}"),
-        None => format!("{name} could not tell its country"),
+        Some(code) => tr!("{name} is in {code}"),
+        None => tr!("{name} could not tell its country"),
     };
     Ok(state.done(node.detected_country, info, error))
 }
@@ -1748,7 +1790,7 @@ fn protocol_of(state: &App, node: &str, protocol: &str) -> CmdResult<(Protocol, 
             s.protocol(node, protocol)
                 .map(|(n, p)| (p.protocol, format!("{} · {}", n.name, p.label())))
         })?
-        .ok_or_else(|| "choose a node and a protocol installed on it".into())
+        .ok_or_else(|| tr!("choose a node and a protocol installed on it").into())
 }
 
 /// Add the protocol user `body` to `label` (`node · protocol`); returns its name and config.
@@ -1758,7 +1800,7 @@ async fn add_protocol_user(
     body: NewProtocolUser,
     label: &str,
 ) -> CmdResult<(String, Shown, Option<String>)> {
-    let what = format!("Adding the user to {label}");
+    let what = tr!("Adding the user to {label}");
     let (user, error) = state
         .remote_steps(app, what, |c| async move { c.add_user(&body).await })
         .await?;
@@ -1781,7 +1823,7 @@ async fn add_user(
         request: form.request(protocol)?,
     };
     let (name, shown, error) = add_protocol_user(app, &state, body, &label).await?;
-    Ok(state.done(shown, format!("{name} added to {label}"), error))
+    Ok(state.done(shown, tr!("{name} added to {label}"), error))
 }
 
 /// Subscribe the logged-in account to `protocol` of `node`.
@@ -1801,7 +1843,7 @@ async fn subscribe(
         account: Some(me.id),
     };
     let (_, shown, error) = add_protocol_user(app, &state, body, &label).await?;
-    Ok(state.done(shown, format!("subscribed to {label}"), error))
+    Ok(state.done(shown, tr!("subscribed to {label}"), error))
 }
 
 /// A protocol user's share link and config.
@@ -1821,7 +1863,7 @@ async fn delete_user(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
     let ((), error) = state
         .remote(|c| async move { c.delete_user(&id).await })
         .await?;
-    Ok(state.done((), format!("{name} removed"), error))
+    Ok(state.done((), tr!("{name} removed"), error))
 }
 
 // ---- accounts, keys and subscription URLs -------------------------------------------------
@@ -1841,7 +1883,7 @@ async fn new_subscription_url(state: State<'_, App>, account: String) -> CmdResu
     let shown = state.session(|s| Shown::subscription(s, &account))?;
     Ok(state.done(
         shown,
-        format!("new subscription URL for {}", account.name),
+        tr!("new subscription URL for {}", account.name),
         error,
     ))
 }
@@ -1874,12 +1916,12 @@ async fn new_key(state: State<'_, App>, account: String) -> CmdResult<Done<Shown
     // The old key is gone now: keep the new one even if reloading fails.
     let client = if mine { client.with_key(&key) } else { client };
     let error = state
-        .reload(&client, &id, "new key issued")
+        .reload(&client, &id, &tr!("new key issued"))
         .await
         .or(save_error);
     Ok(state.done(
         Shown::key(&url, &name, &key),
-        format!("new API key for {name}"),
+        tr!("new API key for {name}"),
         error,
     ))
 }
@@ -1900,13 +1942,13 @@ async fn save_account(
                 .await?;
             let url = state.session(|s| s.server.url.clone())?;
             let shown = Shown::key(&url, &created.account.name, &created.key);
-            Ok(state.done(Some(shown), format!("account {name:?} created"), error))
+            Ok(state.done(Some(shown), tr!("account {name:?} created"), error))
         }
         Some(id) => {
             let (_, error) = state
                 .remote(|c| async move { c.update_account(&id, &spec).await })
                 .await?;
-            Ok(state.done(None, format!("account {name:?} saved"), error))
+            Ok(state.done(None, tr!("account {name:?} saved"), error))
         }
     }
 }
@@ -1918,7 +1960,7 @@ async fn delete_account(state: State<'_, App>, id: String) -> CmdResult<Done<()>
     let ((), error) = state
         .remote(|c| async move { c.delete_account(&id).await })
         .await?;
-    Ok(state.done((), format!("account {name:?} deleted"), error))
+    Ok(state.done((), tr!("account {name:?} deleted"), error))
 }
 
 // ---- this device's VPN connection ---------------------------------------------------------
@@ -1990,6 +2032,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            set_locale,
             init,
             login,
             open_remote,
@@ -2029,6 +2072,7 @@ pub fn run() {
             check_connector,
             install_connector,
             forget_connector,
+            save_map_positions,
             check_routing,
             set_routing,
             remove_routing,
@@ -2046,9 +2090,47 @@ pub fn run() {
             connect,
             disconnect,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running matswuuu-vpn");
+        .build(tauri::generate_context!())
+        .expect("error while building matswuuu-vpn")
+        .run(on_event);
 }
+
+/// Android: closing the app (swiping it away from the recents screen, or backing out of it)
+/// destroys its only window, which would end the process, and with it the connection: the
+/// core and tun2proxy run in it. While connected the exit is prevented, the VPN service in
+/// the foreground keeps the process alive, and reopening the app gets a new window for it.
+#[cfg(target_os = "android")]
+fn on_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
+    use tauri::Manager;
+    match event {
+        // `code` is `None` only when the last window went away, not for an `exit` asked for.
+        tauri::RunEvent::ExitRequested {
+            code: None, api, ..
+        } => {
+            let connected = app
+                .try_state::<Tunnel>()
+                .is_some_and(|t| !matches!(t.status(), TunnelStatus::Off { .. }));
+            if connected {
+                api.prevent_exit();
+            }
+        }
+        tauri::RunEvent::ActivityRequested { activity_id, .. } => {
+            let Some(config) = app.config().app.windows.first() else {
+                return;
+            };
+            let built = tauri::WebviewWindowBuilder::from_config(app, config)
+                .map(|b| b.activity_id(activity_id))
+                .and_then(|b| b.build());
+            if let Err(e) = built {
+                eprintln!("could not open the app's window again: {e}");
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn on_event(_app: &tauri::AppHandle, _event: tauri::RunEvent) {}
 
 #[cfg(test)]
 mod tests {

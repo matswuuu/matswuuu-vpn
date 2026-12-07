@@ -29,6 +29,7 @@ import { q, useApp, useSession } from "../context";
 import { ConnectorDialog, type ConnectorDraft } from "../dialogs/ConnectorDialog";
 import { RoutingEditor } from "../dialogs/RoutingEditor";
 import { Actions, Button, EmptyState, ExtendedFab, Icon, IconButton, Page, useLayout } from "../m3/components";
+import { useT } from "../i18n";
 import { useInstallState } from "./InstallPanel";
 import { CloudDeleteDialog, NodeMenu, PendingServer, ProvidersDialog, useCloudPolling } from "./NodeTools";
 
@@ -256,44 +257,96 @@ function routeEdgesOf(nodes: NodeItem[], positions: Positions, routings: Routing
 
 // ---- saved places ---------------------------------------------------------------------------
 
+// Places kept on this device: by older apps, and now only for vpn-servers too old to keep them.
 const storageKey = (server: string) => `network-map:${server}`;
 
-function loadPositions(key: string): Positions {
+function loadLocal(server: string): Positions {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(key) ?? "{}");
+    const value: unknown = JSON.parse(localStorage.getItem(storageKey(server)) ?? "{}");
     return value && typeof value === "object" ? (value as Positions) : {};
   } catch {
     return {};
   }
 }
 
-/** Node places on the map of one vpn-server, kept on this device. */
-function usePositions(key: string): [Positions, (p: Positions) => void] {
-  const [saved, setSaved] = useState<{ key: string; positions: Positions }>(() => ({
-    key,
-    positions: loadPositions(key),
-  }));
-  const current = saved.key === key ? saved.positions : loadPositions(key);
-  const set = useCallback(
-    (positions: Positions) => {
-      setSaved({ key, positions });
-      try {
-        if (Object.keys(positions).length === 0) localStorage.removeItem(key);
-        else localStorage.setItem(key, JSON.stringify(positions));
-      } catch {
-        // Storage full or off: the places last until the app closes.
-      }
+function storeLocal(server: string, positions: Positions) {
+  try {
+    if (Object.keys(positions).length === 0) localStorage.removeItem(storageKey(server));
+    else localStorage.setItem(storageKey(server), JSON.stringify(positions));
+  } catch {
+    // Storage full or off: the places last until the app closes.
+  }
+}
+
+/**
+ * Node places on the map of one vpn-server, kept on the server so every admin's app shows
+ * the same map. `move` only shows a place (while dragging); `save` also keeps it.
+ */
+function usePositions(
+  server: string,
+  nodes: NodeItem[],
+): { positions: Positions; move: (p: Positions) => void; save: (p: Positions) => void } {
+  const { setView, attempt } = useApp();
+  const stored = useMemo(() => {
+    const out: Positions = {};
+    for (const n of nodes) if (n.position) out[n.id] = n.position;
+    return out;
+  }, [nodes]);
+  const storedNone = Object.keys(stored).length === 0;
+  // Places shown that the server doesn't have (yet): being dragged or saved, not saved, or
+  // kept on this device because the server can't keep them. `offer`: kept on this device by
+  // an older app, to be moved to the server.
+  const [draft, setDraft] = useState<{ server: string; positions: Positions; offer?: boolean } | null>(null);
+  const [opened, setOpened] = useState<string | null>(null);
+  if (opened !== server) {
+    // A server opened: show the places kept on this device while it has none.
+    setOpened(server);
+    const local = storedNone ? loadLocal(server) : {};
+    setDraft(Object.keys(local).length > 0 ? { server, positions: local, offer: true } : null);
+  }
+  const positions = draft?.server === server ? draft.positions : stored;
+
+  // Counts moves and saves, so a save done after another move leaves that one shown.
+  const edits = useRef(0);
+  const move = useCallback(
+    (p: Positions) => {
+      edits.current++;
+      setDraft({ server, positions: p });
     },
-    [key],
+    [server],
   );
-  return [current, set];
+  const save = useCallback(
+    (p: Positions) => {
+      const edit = ++edits.current;
+      setDraft({ server, positions: p });
+      void attempt(() => api.saveMapPositions(p)).then((r) => {
+        if (r.ok && r.value) {
+          storeLocal(server, {});
+          setView(r.value);
+          if (edit === edits.current) setDraft((d) => (d?.server === server ? null : d));
+        } else storeLocal(server, p);
+      });
+    },
+    [server, attempt, setView],
+  );
+
+  const offer = draft?.offer && draft.server === server ? draft.positions : null;
+  useEffect(() => {
+    if (offer) save(offer);
+  }, [offer, save]);
+  // The server's places win over ones left on this device.
+  useEffect(() => {
+    if (!storedNone) storeLocal(server, {});
+  }, [server, storedNone]);
+
+  return { positions, move, save };
 }
 
 // ---- interaction ----------------------------------------------------------------------------
 
 type Drag =
   | { kind: "pan"; start: Point; origin: Point; moved: boolean; edge: string | null }
-  | { kind: "node"; id: string; grab: Point; start: Point; base: Positions; moved: boolean }
+  | { kind: "node"; id: string; grab: Point; start: Point; base: Positions; moved: boolean; last?: Positions }
   | { kind: "link"; from: Port; start: Point; moved: boolean; over: Port | null }
   | { kind: "pinch"; k: number; dist: number; anchor: Point };
 
@@ -319,6 +372,7 @@ function ends(a: Port, b: Port): ConnectorDraft | null {
 }
 
 export function NetworkPage({ hidden }: { hidden: boolean }) {
+  const t = useT();
   const session = useSession();
   const { editNode } = useApp();
   // The node whose menu is open.
@@ -330,7 +384,7 @@ export function NetworkPage({ hidden }: { hidden: boolean }) {
   const cloud = session?.cloud ?? null;
   useCloudPolling(!hidden && (cloud?.servers.some((s) => s.busy) ?? false));
   const closeMenu = useCallback(() => setMenu(null), []);
-  if (!session) return <Page title="Network" hidden={hidden} />;
+  if (!session) return <Page title={t("nav.network")} hidden={hidden} />;
 
   // Cloud servers that are no node (yet): starting, failed, being deleted.
   const pending = (cloud?.servers ?? []).filter((s) => !session.nodes.some((n) => n.id === s.node));
@@ -339,12 +393,12 @@ export function NetworkPage({ hidden }: { hidden: boolean }) {
 
   return (
     <Page
-      title="Network"
+      title={t("nav.network")}
       hidden={hidden}
       fill
       fab={
         <ExtendedFab icon="add" onClick={() => editNode(null)}>
-          Add node
+          {t("network.addNode")}
         </ExtendedFab>
       }
     >
@@ -352,15 +406,13 @@ export function NetworkPage({ hidden }: { hidden: boolean }) {
         <div className="graph-empty">
           <div className="graph-empty-content">
             <EmptyState icon="hub">
-              {cloud
-                ? "No nodes yet. Add a machine you have with its address and an SSH key or password, or rent a new cloud server. Then click a node to install a protocol on it, and connect them here."
-                : "No nodes yet. Add one with its address and an SSH key or password; the vpn-server connects to it. Then click a node to install a protocol on it, and connect them here."}
+              {cloud ? t("network.emptyCloud") : t("network.empty")}
             </EmptyState>
             {pendingCards}
             {hasProviders && (
               <Actions start>
                 <Button variant="tonal" icon="cloud" onClick={() => setProviders(true)}>
-                  Cloud and DNS
+                  {t("network.cloudAndDns")}
                 </Button>
               </Actions>
             )}
@@ -396,11 +448,12 @@ function NetworkMap({
   onOpenNode: (id: string) => void;
   onProviders?: () => void;
 }) {
+  const t = useT();
   const { view: appView, confirmRun, busy } = useApp();
   const { narrow } = useLayout();
   const { nodes, connectors, routings } = session;
   const server = appView.remotes.find((r) => r.active)?.id ?? session.name;
-  const [saved, setSaved] = usePositions(storageKey(server));
+  const { positions: saved, move, save } = usePositions(server, nodes);
   const links = useMemo(() => [...connectors, ...routingLinks(routings)], [connectors, routings]);
   const positions = useMemo(() => placeAll(nodes, links, saved), [nodes, links, saved]);
   const edges = useMemo(() => edgesOf(nodes, positions, connectors), [nodes, positions, connectors]);
@@ -481,7 +534,7 @@ function NetworkMap({
 
   const arrange = () => {
     fitNext.current = true;
-    setSaved({});
+    save({});
   };
 
   // Scrolling pans; with Ctrl (and pinching on a touchpad) it zooms.
@@ -584,7 +637,8 @@ function NetworkMap({
       setViewport((v) => ({ ...v, x: d.origin.x + at.x - d.start.x, y: d.origin.y + at.y - d.start.y }));
     } else if (d.kind === "node") {
       const m = toMap(at);
-      setSaved({ ...d.base, [d.id]: { x: Math.round(m.x - d.grab.x), y: Math.round(m.y - d.grab.y) } });
+      d.last = { ...d.base, [d.id]: { x: Math.round(m.x - d.grab.x), y: Math.round(m.y - d.grab.y) } };
+      move(d.last);
     } else {
       const over = portOf(document.elementFromPoint(e.clientX, e.clientY));
       d.over = over && ends(d.from, over) ? over : null;
@@ -603,6 +657,11 @@ function NetworkMap({
     drag.current = null;
     setPanning(false);
     setLink(null);
+    if (d?.kind === "node" && d.last) {
+      // Keep where it was dropped.
+      save(d.last);
+      return;
+    }
     if (!d || cancelled) return;
     if (d.kind === "link") {
       if (!d.moved) choosePort(d.from);
@@ -655,11 +714,11 @@ function NetworkMap({
   const forget = (c: ConnectorItem) =>
     confirmRun(
       {
-        title: "Forget connector",
-        text: `Remove ${q(c.name)} (${c.subtitle}) from the map? Only the vpn-server forgets it: both nodes keep what it added to their configs, so traffic keeps flowing that way until the protocols are reinstalled.`,
-        ok: "Forget",
+        title: t("network.forgetTitle"),
+        text: t("network.forgetText", { name: q(c.name), subtitle: c.subtitle }),
+        ok: t("network.forgetOk"),
       },
-      `Forgetting ${c.name}…`,
+      t("network.forgetting", { name: c.name }),
       () => api.forgetConnector(c.id),
       { onDone: () => setSelected(null) },
     );
@@ -669,10 +728,10 @@ function NetworkMap({
     return `${node?.name ?? "?"} · ${node?.protocols.find((p) => p.id === port.protocol)?.label ?? "?"}`;
   };
   const hint = pending
-    ? `Now choose an ${pending.side === "out" ? "input (left side)" : "output (right side)"} to connect ${place(pending)} to. Esc cancels.`
+    ? t(pending.side === "out" ? "network.hintChooseInput" : "network.hintChooseOutput", { place: place(pending) })
     : narrow
-      ? "Tap a node to manage it. Drag from an output (right) to an input (left) to connect two protocols."
-      : "Click a node to manage it and install protocols. Drag from a protocol's output (right) to another's input (left): traffic leaving the first goes on through the second. Drag cards to move them; scroll to pan, Ctrl + scroll to zoom.";
+      ? t("network.hintNarrow")
+      : t("network.hintWide");
 
   return (
     <>
@@ -711,22 +770,22 @@ function NetworkMap({
 
         {nodes.map((n) => {
           const at = positions[n.id]!;
-          const where = n.local ? "This server" : n.cloud ? "Cloud server" : (n.connection?.host ?? "");
+          const where = n.local ? t("network.thisServer") : n.cloud ? t("network.cloudServer") : (n.connection?.host ?? "");
           const tag = [n.country, where].filter(Boolean).join(" · ");
           return (
             <section
               key={n.id}
               className={cx("graph-node", n.local && "local")}
               style={{ left: at.x, top: at.y, width: NODE_W }}
-              aria-label={`Node ${n.name}`}
+              aria-label={t("network.nodeLabel", { name: n.name })}
             >
               <div
                 className="graph-node-head"
                 data-node-head={n.id}
-                title={`${n.subtitle}\nClick to manage the node and install protocols; drag to move it.`}
+                title={t("network.nodeHeadTitle", { subtitle: n.subtitle })}
                 role="button"
                 tabIndex={0}
-                aria-label={`Manage ${n.name}`}
+                aria-label={t("network.manageNode", { name: n.name })}
                 onKeyDown={(e) => {
                   if (e.key !== "Enter" && e.key !== " ") return;
                   e.preventDefault();
@@ -741,7 +800,7 @@ function NetworkMap({
                   {tag && <span className="label-medium">{tag}</span>}
                 </span>
               </div>
-              {n.protocols.length === 0 && <div className="graph-row empty body-small">Nothing installed</div>}
+              {n.protocols.length === 0 && <div className="graph-row empty body-small">{t("network.nothingInstalled")}</div>}
               {n.protocols.map((p) => {
                 const users = usersOn(n.id, p.id);
                 const port = (side: Side) => {
@@ -761,8 +820,8 @@ function NetworkMap({
                       data-port={side}
                       data-node={n.id}
                       data-protocol={p.id}
-                      aria-label={`${side === "out" ? "Output" : "Input"} of ${n.name} · ${p.label}`}
-                      title={side === "out" ? "Output: drag to an input to send this traffic on" : "Input: drag to an output to take its traffic"}
+                      aria-label={t(side === "out" ? "network.outputLabel" : "network.inputLabel", { node: n.name, protocol: p.label })}
+                      title={side === "out" ? t("network.outputTitle") : t("network.inputTitle")}
                       disabled={busy}
                       onClick={onPortClick}
                     />
@@ -773,7 +832,7 @@ function NetworkMap({
                     {port("in")}
                     <span className="graph-row-label body-medium">{p.label}</span>
                     {users > 0 && (
-                      <span className="graph-row-users label-medium" title={`${users} user(s)`}>
+                      <span className="graph-row-users label-medium" title={t("network.users", { count: users })}>
                         <Icon name="person" small />
                         {users}
                       </span>
@@ -807,28 +866,31 @@ function NetworkMap({
             type="button"
             className="graph-edge-label kind-routing"
             style={{ left: e.mid.x, top: e.mid.y }}
-            title={`Split routing of ${e.routing.label} → ${e.exit.label} (${e.exit.tag})${e.isDefault ? ", the default exit" : ""}. Click to edit.`}
+            title={t(e.isDefault ? "network.routeTitleDefault" : "network.routeTitle", {
+              entry: e.routing.label,
+              exit: e.exit.label,
+              tag: e.exit.tag,
+            })}
             onClick={() => editRouting(e.routing)}
           >
-            {e.exit.country ?? "?"}
-            {e.isDefault ? " · default" : ""}
+            {e.isDefault ? t("network.routeDefault", { country: e.exit.country ?? "?" }) : (e.exit.country ?? "?")}
           </button>
         ))}
       </div>
 
-      <div className="graph-toolbar" role="toolbar" aria-label="Map">
-        <IconButton icon="add" label="Zoom in" onClick={() => zoomAt(1.25)} />
-        <IconButton icon="remove" label="Zoom out" onClick={() => zoomAt(0.8)} />
-        <IconButton icon="fitScreen" label="Fit to screen" onClick={() => void fit()} />
-        <IconButton icon="autoArrange" label="Arrange automatically" onClick={arrange} />
-        {onProviders && <IconButton icon="cloud" label="Cloud and DNS providers" onClick={onProviders} />}
+      <div className="graph-toolbar" role="toolbar" aria-label={t("network.map")}>
+        <IconButton icon="add" label={t("network.zoomIn")} onClick={() => zoomAt(1.25)} />
+        <IconButton icon="remove" label={t("network.zoomOut")} onClick={() => zoomAt(0.8)} />
+        <IconButton icon="fitScreen" label={t("network.fit")} onClick={() => void fit()} />
+        <IconButton icon="autoArrange" label={t("network.arrange")} onClick={arrange} />
+        {onProviders && <IconButton icon="cloud" label={t("network.providers")} onClick={onProviders} />}
       </div>
 
       {(selectedEdge || pendingServers.length > 0) && (
       <div className="graph-side">
       {pendingServers}
       {selectedEdge && (
-        <div className="graph-panel" role="region" aria-label="Connector">
+        <div className="graph-panel" role="region" aria-label={t("network.connector")}>
           <div className="graph-panel-text">
             <span className={cx("graph-swatch", `kind-${selectedEdge.connector.kind}`)} />
             <div>
@@ -845,12 +907,12 @@ function NetworkMap({
                 setDraft({ a: c.a, b: c.b, kind: c.kind, name: c.name, port: c.port });
               }}
             >
-              Reinstall
+              {t("network.reinstall")}
             </Button>
             <Button icon="delete" destructive disabled={busy} onClick={() => forget(selectedEdge.connector)}>
-              Forget
+              {t("network.forget")}
             </Button>
-            <IconButton icon="close" label="Close" onClick={() => setSelected(null)} />
+            <IconButton icon="close" label={t("common.close")} onClick={() => setSelected(null)} />
           </Actions>
         </div>
       )}

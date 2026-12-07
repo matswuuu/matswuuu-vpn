@@ -1,0 +1,4 @@
+"no config to run" = "no config to run";
+"could not load the VPN configuration: %@" = "could not load the VPN configuration: %@";
+"could not save the VPN configuration: %@" = "could not save the VPN configuration: %@";
+"could not start the VPN: %@" = "could not start the VPN: %@";

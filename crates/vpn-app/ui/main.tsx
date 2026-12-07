@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client";
 import "@fontsource-variable/roboto/wght.css";
 import "./m3/m3.css";
 import { App } from "./app";
+import { I18nProvider } from "./i18n";
+import { SettingsProvider } from "./settings";
 
 async function start() {
   // In a plain browser (`npm run dev`) there is no Rust side: use a fake one.
@@ -10,7 +12,11 @@ async function start() {
 
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
-      <App />
+      <SettingsProvider>
+        <I18nProvider>
+          <App />
+        </I18nProvider>
+      </SettingsProvider>
     </StrictMode>,
   );
 }

@@ -94,6 +94,9 @@ pub struct NodeRecord {
     /// Country the node reported when asked from the node itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_country: Option<String>,
+    /// Where its card is on the network map, shared by every admin's app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<api::MapPosition>,
 }
 
 impl NodeRecord {
@@ -148,6 +151,7 @@ impl NodeRecord {
             country: self.effective_country().map(str::to_string),
             country_override: self.country.clone().filter(|_| admin),
             detected_country: self.detected_country.clone(),
+            position: self.position.filter(|_| admin),
         }
     }
 }
@@ -352,7 +356,7 @@ impl State {
             except != DnsOwner::Node(&n.id) && n.dns.as_ref().is_some_and(|d| d.name == name)
         });
         if let Some(n) = node {
-            return Some(format!("node {:?}", n.name));
+            return Some(vpn_i18n::tr!("node {:?}", n.name));
         }
         self.cloud_servers
             .iter()
@@ -360,7 +364,7 @@ impl State {
                 except != DnsOwner::CloudServer(&v.server.id)
                     && v.server.dns.as_ref().is_some_and(|d| d.name == name)
             })
-            .map(|v| format!("server {:?}", v.server.name))
+            .map(|v| vpn_i18n::tr!("server {:?}", v.server.name))
     }
 
     /// Queue `cleanup` for deleting; returns the ids queued.
@@ -493,23 +497,24 @@ impl State {
         self.connectors
             .iter()
             .filter_map(|c| match (here(&c.a), here(&c.b)) {
-                (false, true) if c.kind == api::ConnectorType::Amneziawg => Some(format!(
+                (false, true) if c.kind == api::ConnectorType::Amneziawg => Some(vpn_i18n::tr!(
                     "{}: {} still routes its clients into this protocol's tun: fail-closed they \
                      have no internet, otherwise they leave the node directly; install the \
                      connector again, or uninstall AmneziaWG to remove its routing",
                     c.name,
                     name(&c.a)?
                 )),
-                (false, true) => Some(format!(
+                (false, true) => Some(vpn_i18n::tr!(
                     "{}: {} still sends its traffic here, which now goes nowhere; reinstall it",
                     c.name,
                     name(&c.a)?
                 )),
-                (true, false) => Some(format!(
+                (true, false) => Some(vpn_i18n::tr!(
                     "{}: {} keeps its inbound{}; reinstall it to close it",
                     c.name,
                     name(&c.b)?,
-                    c.port.map_or_else(String::new, |p| format!(" on port {p}"))
+                    c.port
+                        .map_or_else(String::new, |p| vpn_i18n::tr!(" on port {p}"))
                 )),
                 _ => None,
             })
@@ -531,9 +536,9 @@ pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> 
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
-            .map_err(|e| format!("{}: {e}", path.display())),
+            .map_err(|e| vpn_i18n::tr!("{}: {e}", path.display(), e = e)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+        Err(e) => Err(vpn_i18n::tr!("{}: {e}", path.display(), e = e)),
     }
 }
 
@@ -545,7 +550,7 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
 
 /// Write `data` to `path` atomically, readable by the owner only.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
-    let err = |e: std::io::Error| format!("writing {}: {e}", path.display());
+    let err = |e: std::io::Error| vpn_i18n::tr!("writing {}: {e}", path.display(), e = e);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(err)?;
     }
@@ -587,6 +592,7 @@ impl NodeRecord {
             dns_data: serde_json::Value::Null,
             country: None,
             detected_country: None,
+            position: None,
         }
     }
 }

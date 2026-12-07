@@ -23,6 +23,7 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use vpn_api::{AddUserResponse, Protocol};
+use vpn_i18n::tr;
 
 use super::config::{self, LocalSocks};
 use super::Tail;
@@ -132,9 +133,13 @@ pub fn main(args: &[String]) -> i32 {
         args.first().and_then(|p| p.parse::<u16>().ok()),
         args.get(1),
     ) else {
-        eprintln!("usage: {HELPER_ARG} PORT TOKEN");
+        eprintln!("usage: {HELPER_ARG} PORT TOKEN [LOCALE]");
         return 2;
     };
+    // The app's language, so what the helper says is shown in it.
+    if let Some(tag) = args.get(2) {
+        vpn_i18n::set_locale(vpn_i18n::Locale::from_tag(tag).unwrap_or_default());
+    }
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -181,14 +186,14 @@ pub async fn read_msg<T: for<'de> Deserialize<'de>, R: AsyncRead + Unpin>(
         None => Ok(None),
         Some(line) => serde_json::from_str(&line)
             .map(Some)
-            .map_err(|e| format!("bad message: {e}")),
+            .map_err(|e| tr!("bad message: {e}")),
     }
 }
 
 async fn serve(port: u16, token: String) -> Result<(), String> {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
-        .map_err(|e| format!("could not reach the app: {e}"))?;
+        .map_err(|e| tr!("could not reach the app: {e}"))?;
     let (read, write) = stream.into_split();
     let mut lines: Lines<BufReader<OwnedReadHalf>> = BufReader::new(read).lines();
     let mut out = Out(write);
@@ -231,7 +236,7 @@ async fn serve(port: u16, token: String) -> Result<(), String> {
 fn check_strings(v: &Value) -> Result<(), String> {
     match v {
         Value::String(s) if s.chars().any(char::is_control) => {
-            Err(format!("the config has a control character in {s:?}"))
+            Err(tr!("the config has a control character in {s:?}"))
         }
         Value::Array(a) => a.iter().try_for_each(check_strings),
         Value::Object(o) => o.values().try_for_each(check_strings),
@@ -320,7 +325,7 @@ fn spawn(
     cmd.creation_flags(windows_flags::CREATE_NO_WINDOW);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("could not start {name} ({}): {e}", program.display()))?;
+        .map_err(|e| tr!("could not start {name} ({}): {e}", program.display()))?;
     let tail = Arc::new(Mutex::new(Tail::new(20)));
     let pipes: [Option<Box<dyn AsyncRead + Unpin + Send>>; 2] = [
         child.stdout.take().map(|s| Box::new(s) as _),
@@ -365,10 +370,10 @@ fn core(name: &str, dev: Option<&PathBuf>) -> Result<PathBuf, String> {
             return Ok(path.clone());
         }
     }
-    Err(format!(
+    Err(tr!(
         "{name} is not bundled with this build of the app (scripts/fetch-cores.sh fetches it){}",
         if cfg!(debug_assertions) {
-            format!(", and there is no {name} in PATH")
+            tr!(", and there is no {name} in PATH")
         } else {
             String::new()
         }
@@ -412,7 +417,7 @@ impl Awg {
             .command(up)
             .output()
             .await
-            .map_err(|e| format!("could not run {}: {e}", self.tool.display()))?;
+            .map_err(|e| tr!("could not run {}: {e}", self.tool.display()))?;
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -421,7 +426,7 @@ impl Awg {
         if out.status.success() {
             Ok(text)
         } else {
-            Err(format!(
+            Err(tr!(
                 "{} {} failed ({}):\n{}",
                 self.tool.display(),
                 if up { "up" } else { "down" },
@@ -485,18 +490,18 @@ impl Cores {
                 )?;
                 let _ = out
                     .send(&FromHelper::Progress {
-                        step: "Starting xray…".into(),
+                        step: tr!("Starting xray…"),
                     })
                     .await;
                 let args = ["run".into(), "-c".into(), path.into_os_string()];
                 self.procs.push(spawn(name, &xray, &args, dir, log)?);
                 let quit = || self.procs.last_mut().and_then(Proc::quit);
-                super::wait_for_port("the core", socks.port, quit).await?;
-                self.detail = "sing-box TUN → xray".into();
+                super::wait_for_port(&tr!("the core"), socks.port, quit).await?;
+                self.detail = tr!("sing-box TUN → xray");
                 config::singbox_tun(config::socks_outbound(&socks), &request.exclude, interface)
             }
             AddUserResponse::SingBox(c) => {
-                self.detail = "sing-box TUN".into();
+                self.detail = tr!("sing-box TUN");
                 config::singbox_tun(config::singbox_outbound(c), &request.exclude, interface)
             }
             AddUserResponse::AmneziaWg(c) => return self.awg_up(c, dir, out, log).await,
@@ -506,7 +511,7 @@ impl Cores {
         let path = write_private(dir, "sing-box.json", &json_bytes(&singbox_config)?)?;
         let _ = out
             .send(&FromHelper::Progress {
-                step: "Starting the TUN (sing-box)…".into(),
+                step: tr!("Starting the TUN (sing-box)…"),
             })
             .await;
         let args = ["run".into(), "-c".into(), path.into_os_string()];
@@ -528,34 +533,38 @@ impl Cores {
         out: &mut Out,
         log: &mpsc::UnboundedSender<String>,
     ) -> Result<(), String> {
-        let tool = amneziawg_tool().ok_or(if cfg!(windows) {
-            "AmneziaWG isn't installed: install the AmneziaWG app for Windows"
-        } else {
-            "awg-quick isn't installed: install amneziawg-tools (and the amneziawg kernel module \
-             or amneziawg-go)"
+        let tool = amneziawg_tool().ok_or_else(|| {
+            if cfg!(windows) {
+                tr!("AmneziaWG isn't installed: install the AmneziaWG app for Windows")
+            } else {
+                tr!(
+                    "awg-quick isn't installed: install amneziawg-tools (and the amneziawg kernel module \
+                     or amneziawg-go)"
+                )
+            }
         })?;
         #[allow(unused_mut)]
         let mut c = c.clone();
         #[cfg(target_os = "linux")]
         if !c.dns.is_empty() && find_system("resolvconf").is_none() {
             c.dns.clear();
-            let _ = log.send(
-                "awg-quick: DNS servers of the config not set: resolvconf is not installed".into(),
-            );
+            let _ = log.send(tr!(
+                "awg-quick: DNS servers of the config not set: resolvconf is not installed"
+            ));
         }
         let _ = log;
         let conf = write_private(dir, &format!("{AWG_NAME}.conf"), c.conf().as_bytes())?;
         let _ = out
             .send(&FromHelper::Progress {
-                step: format!("Bringing up {AWG_NAME}…"),
+                step: tr!("Bringing up {AWG_NAME}…"),
             })
             .await;
         let awg = Awg { tool, conf };
         awg.run(true).await?;
         self.detail = if cfg!(windows) {
-            format!("AmneziaWG tunnel service {AWG_NAME}")
+            tr!("AmneziaWG tunnel service {AWG_NAME}")
         } else {
-            format!("awg-quick, interface {AWG_NAME}")
+            tr!("awg-quick, interface {AWG_NAME}")
         };
         self.awg = Some(awg);
         Ok(())

@@ -3,6 +3,7 @@ import { api, type ConnectorEnd, type ConnectorKind, type Template } from "../ap
 import { useApp, useSession } from "../context";
 import { startFrom, TemplateEditor, type TemplateChoice } from "../forms";
 import { useForm, useSubmit } from "../hooks";
+import { useT } from "../i18n";
 import { Dialog, FormError, Hint, Select } from "../m3/components";
 import { awgSources, awgTargets, CONNECTOR_KINDS } from "../pages/ConnectorPanel";
 
@@ -50,6 +51,7 @@ function withIdentity(template: Template | undefined, id: string, port: number |
 }
 
 export function ConnectorDialog({ draft, onClose }: { draft: ConnectorDraft; onClose: () => void }) {
+  const t = useT();
   const { init } = useApp();
   const session = useSession();
   const { error, submit } = useSubmit();
@@ -90,35 +92,33 @@ export function ConnectorDialog({ draft, onClose }: { draft: ConnectorDraft; onC
   const awg = form.kind === "amneziawg";
   const text = awg
     ? fitsAwg
-      ? `The AmneziaWG clients of ${place(draft.a)} go into a tun of ${place(draft.b)}, whose routing (split routing included) then applies to them. ${place(draft.b)} gets the tun first and is restarted, then the AmneziaWG side gets the policy routing.`
-      : "An amneziawg connector goes from an AmneziaWG protocol (A) to sing-box or xray (B) on the same node: draw it between those."
+      ? t("nodes.connector.awgText", { a: place(draft.a), b: place(draft.b) })
+      : t("nodes.connector.awgWrong")
     : same
-      ? `${place(draft.a)} gets both ends: what comes in through the connector leaves as before, everything else goes through it. It is restarted.`
-      : `Traffic leaving ${place(draft.a)} goes on through ${place(draft.b)}. ${place(draft.b)} gets the inbound first, then ${place(draft.a)} the outbound; both are restarted.`;
+      ? t("nodes.connector.sameText", { a: place(draft.a) })
+      : t("nodes.connector.text", { a: place(draft.a), b: place(draft.b) });
 
   const install = () =>
     void submit(
-      "Installing the connector…",
+      t("nodes.connector.installing"),
       () => api.installConnector({ kind: form.kind, settings: form.settings, a: draft.a, b: draft.b }),
       onClose,
     );
 
   return (
     <Dialog
-      title={draft.name ? "Reinstall connector" : "Connect"}
+      title={draft.name ? t("nodes.connector.reinstallTitle") : t("nodes.connector.connectTitle")}
       fullScreenWhenCompact
-      confirmText="Install"
+      confirmText={t("nodes.connector.install")}
       confirmDisabled={awg && !fitsAwg}
       onConfirm={install}
       onDismiss={onClose}
     >
       <Hint>{text}</Hint>
       {draft.name && (
-        <Hint>
-          The vpn-server keeps no connector settings, so this starts from an example with the same id: installing it replaces what the connector added on both ends.
-        </Hint>
+        <Hint>{t("nodes.connector.reinstallHint")}</Hint>
       )}
-      <Select label="Connector type" value={form.kind} options={CONNECTOR_KINDS} onChange={(k) => patch(fill(k))} />
+      <Select label={t("nodes.connector.type")} value={form.kind} options={CONNECTOR_KINDS} onChange={(k) => patch(fill(k))} />
       <TemplateEditor
         templates={templates}
         value={form}
@@ -134,7 +134,7 @@ export function ConnectorDialog({ draft, onClose }: { draft: ConnectorDraft; onC
               : change,
           )
         }
-        label="Connector settings (JSON)"
+        label={t("nodes.connector.settings")}
         rows={10}
       />
       {error && <FormError>{error}</FormError>}

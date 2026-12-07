@@ -1,6 +1,7 @@
 //! The inbounds of xray and sing-box JSON configs and the users in them.
 
 use serde_json::{json, Map, Value};
+use vpn_i18n::tr;
 
 use super::template::UserLayout;
 use super::xray::{Flow, VISION_FLOW};
@@ -20,25 +21,26 @@ pub(crate) fn position_tagged(inbounds: &[Value], tag_: &str) -> Result<usize, B
     inbounds
         .iter()
         .position(|i| tag(i) == Some(tag_))
-        .ok_or_else(|| config_err(format!("inbound with tag {tag_:?} not found")))
+        .ok_or_else(|| config_err(tr!("inbound with tag {tag_:?} not found")))
 }
 
 /// The config's `inbounds` array.
 pub(crate) fn inbounds_mut(root: &mut Value) -> Result<&mut Vec<Value>, BackendError> {
     root.get_mut("inbounds")
         .and_then(Value::as_array_mut)
-        .ok_or_else(|| config_err("config has no inbounds array"))
+        .ok_or_else(|| config_err(tr!("config has no inbounds array")))
 }
 
 impl UserLayout {
-    /// Field naming a protocol user, e.g. `email`.
-    fn name_key(self) -> &'static str {
-        self.names[0]
+    /// The name of user `entry`: its first naming field (e.g. `email`, or `name` and then
+    /// `username` in sing-box) it has.
+    fn name_of(self, entry: &Value) -> Option<&str> {
+        self.names.iter().find_map(|key| entry.get(*key)?.as_str())
     }
 
     /// Whether `entry` is the user named `user`.
     pub fn is_user(self, entry: &Value, user: &str) -> bool {
-        entry.get(self.name_key()).and_then(Value::as_str) == Some(user)
+        self.name_of(entry) == Some(user)
     }
 
     /// The users array of `inbound`, if it has one.
@@ -50,7 +52,7 @@ impl UserLayout {
 
     /// The users array of `inbound`, created (with the objects leading to it) if missing.
     pub fn users_or_insert(self, inbound: &mut Value) -> Result<&mut Vec<Value>, BackendError> {
-        let not_object = |what: &str| config_err(format!("inbound {what} must be an object"));
+        let not_object = |what: &str| config_err(tr!("inbound {what} must be an object"));
         let mut segments = self.users.trim_start_matches('/').split('/').peekable();
         let mut map: &mut Map<String, Value> =
             inbound.as_object_mut().ok_or_else(|| not_object("entry"))?;
@@ -60,7 +62,7 @@ impl UserLayout {
                     .entry(segment)
                     .or_insert_with(|| json!([]))
                     .as_array_mut()
-                    .ok_or_else(|| config_err(format!("inbound {segment} must be an array")));
+                    .ok_or_else(|| config_err(tr!("inbound {segment} must be an array")));
             }
             map = map
                 .entry(segment)
@@ -120,9 +122,8 @@ impl UserLayout {
                 .unwrap_or_default();
             let users = self.users_or_insert(inbound)?;
             for mut user in old_users {
-                let listed = user
-                    .get(self.name_key())
-                    .and_then(Value::as_str)
+                let listed = self
+                    .name_of(&user)
                     .is_some_and(|name| users.iter().any(|u| self.is_user(u, name)));
                 if listed {
                     continue;
@@ -149,7 +150,7 @@ pub(crate) fn resolve_flow(
 ) -> Result<Option<&'static str>, BackendError> {
     match requested {
         Some(Flow::None) => Ok(None),
-        Some(Flow::Vision) if !supports_vision => Err(config_err(format!(
+        Some(Flow::Vision) if !supports_vision => Err(config_err(tr!(
             "inbound {tag:?} does not support the vision flow (needs {requirement})"
         ))),
         Some(Flow::Vision) => Ok(Some(VISION_FLOW)),
@@ -165,7 +166,7 @@ pub(crate) fn pick_short_id(
     field: &str,
 ) -> Result<Option<String>, BackendError> {
     match requested {
-        Some(id) if !short_ids.contains(id) => Err(config_err(format!(
+        Some(id) if !short_ids.contains(id) => Err(config_err(tr!(
             "short id {id:?} is not in the inbound's reality {field}"
         ))),
         Some(id) => Ok(Some(id.clone())),

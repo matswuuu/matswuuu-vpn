@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use vpn_i18n::tr;
 
 use async_trait::async_trait;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
@@ -31,16 +32,19 @@ pub struct SshLogin<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectError {
     /// First connection to `endpoint`: the user has to decide whether to trust the key.
-    #[error("{endpoint}: unknown host key {fingerprint}")]
+    #[error("{}", tr!("{endpoint}: unknown host key {fingerprint}"))]
     UnknownHostKey {
         endpoint: String,
         fingerprint: String,
     },
     /// The server presented a different key than the one trusted before.
     #[error(
-        "{endpoint}: HOST KEY CHANGED (trusted {expected}, server sent {actual}). \
-         This can mean someone is intercepting the connection. If the server was \
-         reinstalled, forget its host key in the server settings."
+        "{}",
+        tr!(
+            "{endpoint}: HOST KEY CHANGED (trusted {expected}, server sent {actual}). \
+             This can mean someone is intercepting the connection. If the server was \
+             reinstalled, forget its host key in the server settings."
+        )
     )]
     HostKeyChanged {
         endpoint: String,
@@ -87,7 +91,7 @@ pub struct SshSession {
 }
 
 fn other(context: &str, e: impl std::fmt::Display) -> ConnectError {
-    ConnectError::Other(format!("{context}: {e}"))
+    ConnectError::Other(tr!("{context}: {e}"))
 }
 
 impl SshSession {
@@ -111,7 +115,7 @@ impl SshSession {
         let connecting = client::connect(config, (host.to_string(), login.port), handler);
         let result = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
             .await
-            .map_err(|_| ConnectError::Other(format!("{endpoint}: connection timed out")))?;
+            .map_err(|_| ConnectError::Other(tr!("{endpoint}: connection timed out")))?;
         let mut handle = match result {
             Ok(handle) => handle,
             Err(e) => {
@@ -169,7 +173,7 @@ impl SshSession {
             }
         };
         if !ok {
-            return Err(ConnectError::Other(format!(
+            return Err(ConnectError::Other(tr!(
                 "{endpoint}: authentication as {user:?} failed"
             )));
         }
@@ -253,7 +257,7 @@ impl RemoteShell for SshSession {
                     ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status as i32),
                     ChannelMsg::ExitSignal { signal_name, .. } => {
                         stderr.extend_from_slice(
-                            format!("\nkilled by signal {signal_name:?}").as_bytes(),
+                            tr!("\nkilled by signal {signal_name:?}").as_bytes(),
                         );
                         status = Some(-1);
                     }
@@ -271,7 +275,7 @@ impl RemoteShell for SshSession {
             return Err(BackendError::CommandFailed {
                 program: "ssh".into(),
                 code: None,
-                stderr: "the server refused to run the command".into(),
+                stderr: tr!("the server refused to run the command"),
             });
         }
         // A command that exits without reading its input closes the channel under the writer;

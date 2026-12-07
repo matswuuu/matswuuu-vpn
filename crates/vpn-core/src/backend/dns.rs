@@ -31,6 +31,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 use std::str::FromStr;
+use vpn_i18n::tr;
 
 use serde_json::{json, Map, Value};
 
@@ -149,7 +150,7 @@ impl fmt::Display for DnsServer {
 }
 
 fn invalid(s: &str, why: impl fmt::Display) -> BackendError {
-    config_err(format!("DNS server {s:?}: {why}"))
+    config_err(tr!("DNS server {s:?}: {why}"))
 }
 
 impl FromStr for DnsServer {
@@ -158,7 +159,7 @@ impl FromStr for DnsServer {
     fn from_str(input: &str) -> Result<Self, BackendError> {
         let s = input.trim();
         if s.is_empty() {
-            return Err(config_err("empty DNS server"));
+            return Err(config_err(tr!("empty DNS server")));
         }
         if s.eq_ignore_ascii_case("local") || s.eq_ignore_ascii_case("localhost") {
             return Ok(Self {
@@ -174,9 +175,7 @@ impl FromStr for DnsServer {
                     .ok_or_else(|| {
                         invalid(
                             s,
-                            format!(
-                                "unknown scheme {scheme:?}; use udp, tcp, tls, https, quic or h3"
-                            ),
+                            tr!("unknown scheme {scheme:?}; use udp, tcp, tls, https, quic or h3"),
                         )
                     })?;
                 (transport, rest)
@@ -191,29 +190,24 @@ impl FromStr for DnsServer {
             Some(p) if !transport.has_path() => {
                 return Err(invalid(
                     s,
-                    format!("only https:// and h3:// servers take a path, not {p:?}"),
+                    tr!("only https:// and h3:// servers take a path, not {p:?}"),
                 ))
             }
             Some(p) if !p.chars().all(|c| c.is_ascii_graphic()) || p.contains(['?', '#']) => {
-                return Err(invalid(s, format!("invalid path {p:?}")))
+                return Err(invalid(s, tr!("invalid path {p:?}")))
             }
             Some("/") | None => None,
             Some(p) => Some(p.to_string()),
         };
         let (host, port) =
-            split_host_port(authority).ok_or_else(|| invalid(s, "invalid address"))?;
+            split_host_port(authority).ok_or_else(|| invalid(s, tr!("invalid address")))?;
         let host = match host.parse::<IpAddr>() {
             Ok(ip) => DnsHost::Ip(ip),
             Err(_) if is_domain(host) => DnsHost::Domain(host.to_ascii_lowercase()),
-            Err(_) => {
-                return Err(invalid(
-                    s,
-                    format!("{host:?} is no IP address or domain name"),
-                ))
-            }
+            Err(_) => return Err(invalid(s, tr!("{host:?} is no IP address or domain name"))),
         };
         if transport == DnsTransport::Udp && matches!(host, DnsHost::Domain(_)) {
-            return Err(invalid(s, "plain DNS needs an IP address"));
+            return Err(invalid(s, tr!("plain DNS needs an IP address")));
         }
         let port = match port {
             None => None,
@@ -221,7 +215,7 @@ impl FromStr for DnsServer {
                 p.parse::<u16>()
                     .ok()
                     .filter(|p| *p != 0)
-                    .ok_or_else(|| invalid(s, format!("invalid port {p:?}")))?,
+                    .ok_or_else(|| invalid(s, tr!("invalid port {p:?}")))?,
             ),
         };
         Ok(Self {
@@ -271,7 +265,7 @@ pub fn parse_servers<S: AsRef<str>>(list: &[S]) -> Result<Vec<DnsServer>, Backen
         .map(|s| s.as_ref().parse())
         .collect::<Result<Vec<DnsServer>, _>>()?;
     if servers.is_empty() {
-        return Err(config_err("no DNS servers given"));
+        return Err(config_err(tr!("no DNS servers given")));
     }
     Ok(servers)
 }
@@ -282,7 +276,7 @@ fn root_mut<'a>(
 ) -> Result<&'a mut Map<String, Value>, BackendError> {
     config
         .as_object_mut()
-        .ok_or_else(|| config_err(format!("{backend} settings must be a JSON object")))
+        .ok_or_else(|| config_err(tr!("{backend} settings must be a JSON object")))
 }
 
 impl DnsServer {
@@ -310,7 +304,7 @@ impl DnsServer {
             ),
             DnsTransport::Quic => format!("quic+local://{host}{port}"),
             DnsTransport::Tls | DnsTransport::H3 => {
-                return Err(config_err(format!(
+                return Err(config_err(tr!(
                     "DNS server {self}: xray has no DNS over {}; use https:// or quic://",
                     if self.transport == DnsTransport::Tls {
                         "TLS"
@@ -345,7 +339,7 @@ impl DnsServer {
     fn plain_ip(&self) -> Result<String, BackendError> {
         match (&self.transport, &self.host, self.port) {
             (DnsTransport::Udp, Some(DnsHost::Ip(ip)), None) => Ok(ip.to_string()),
-            _ => Err(config_err(format!(
+            _ => Err(config_err(tr!(
                 "DNS server {self}: AmneziaWG clients take plain IP addresses only (port 53)"
             ))),
         }

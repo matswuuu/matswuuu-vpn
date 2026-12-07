@@ -1,0 +1,22 @@
+[package]
+name = "vpn-i18n"
+version.workspace = true
+edition.workspace = true
+description = "Translations of the messages the app, the server and their shared code show to people"
+
+[features]
+# A locale per task (`scope`, `scoped`): the server answers each request in its caller's language.
+tokio = ["dep:tokio"]
+# `Text` (a message rendered later) as JSON, to keep it.
+serde = ["dep:serde"]
+
+[dependencies]
+vpn-i18n-macros = { path = "../vpn-i18n-macros" }
+serde = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

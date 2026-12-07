@@ -12,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::TcpListener;
 use vpn_api::AddUserResponse;
+use vpn_i18n::tr;
 
 use super::config::random_hex;
 use super::helper::{
@@ -32,13 +33,16 @@ pub fn support() -> TunnelSupport {
         amneziawg,
         note: (!amneziawg).then(|| {
             if cfg!(windows) {
-                "AmneziaWG users connect through the AmneziaWG app for Windows; install it to \
-                 connect them here."
+                tr!(
+                    "AmneziaWG users connect through the AmneziaWG app for Windows; install it to \
+                     connect them here."
+                )
             } else {
-                "AmneziaWG users connect through awg-quick; install amneziawg-tools to connect \
-                 them here."
+                tr!(
+                    "AmneziaWG users connect through awg-quick; install amneziawg-tools to connect \
+                     them here."
+                )
             }
-            .into()
         }),
     }
 }
@@ -70,20 +74,26 @@ pub async fn start(
 ) -> Result<(Running, String), String> {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
-        .map_err(|e| format!("could not open a local port: {e}"))?;
+        .map_err(|e| tr!("could not open a local port: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let token = random_hex();
 
-    progress("Waiting for permission to change the network settings…");
-    let mut launch = launch(&[HELPER_ARG.into(), port.to_string(), token.clone()])?;
+    let waiting = tr!("Waiting for permission to change the network settings…");
+    progress(&waiting);
+    let mut launch = launch(&[
+        HELPER_ARG.into(),
+        port.to_string(),
+        token.clone(),
+        vpn_i18n::current().tag().into(),
+    ])?;
     let stream = tokio::select! {
         accepted = listener.accept() => accepted.map_err(|e| e.to_string())?.0,
         launched = &mut launch => return Err(match launched {
-            Ok(()) => "the helper quit before it started".into(),
+            Ok(()) => tr!("the helper quit before it started"),
             Err(e) => e,
         }),
         () = tokio::time::sleep(PERMISSION_TIMEOUT) => {
-            return Err("no permission to change the network settings was given in time".into())
+            return Err(tr!("no permission to change the network settings was given in time"))
         }
     };
     drop(listener);
@@ -94,7 +104,7 @@ pub async fn start(
     let started = tokio::time::timeout(START_TIMEOUT, async {
         match read_msg::<FromHelper, _>(&mut lines).await? {
             Some(FromHelper::Hello { token: t }) if t == token => {}
-            _ => return Err("something else answered in place of the helper".to_string()),
+            _ => return Err(tr!("something else answered in place of the helper")),
         }
         let request = HelperRequest {
             config,
@@ -115,12 +125,12 @@ pub async fn start(
                 Some(FromHelper::Ready { detail }) => return Ok(detail),
                 Some(FromHelper::Failed { message }) => return Err(message),
                 Some(FromHelper::Hello { .. } | FromHelper::Stopped) => {}
-                None => return Err(with_logs("the helper quit", &logs)),
+                None => return Err(with_logs(&tr!("the helper quit"), &logs)),
             }
         }
     })
     .await
-    .unwrap_or_else(|_| Err("the helper didn't connect in time".into()));
+    .unwrap_or_else(|_| Err(tr!("the helper didn't connect in time")));
     let detail = match started {
         Ok(detail) => detail,
         Err(e) => {
@@ -137,7 +147,7 @@ pub async fn start(
                     Ok(Some(FromHelper::Log { line })) => logs.push(line),
                     Ok(Some(FromHelper::Failed { message })) => break Some(message),
                     Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => break Some(with_logs("the helper quit", &logs)),
+                    Ok(None) | Err(_) => break Some(with_logs(&tr!("the helper quit"), &logs)),
                 },
             }
         };
@@ -165,14 +175,14 @@ fn with_logs(what: &str, logs: &Tail) -> String {
     if logs.is_empty() {
         what.into()
     } else {
-        format!("{what}:\n{}", logs.text())
+        tr!("{what}:\n{}", logs.text())
     }
 }
 
 async fn send(write: &mut OwnedWriteHalf, msg: &ToHelper) -> Result<(), String> {
     write_msg(write, msg)
         .await
-        .map_err(|e| format!("lost the helper: {e}"))
+        .map_err(|e| tr!("lost the helper: {e}"))
 }
 
 /// Debug builds: cores in `PATH`, used when none are bundled.
@@ -203,7 +213,7 @@ fn helper_program() -> Result<PathBuf, String> {
             return Ok(appimage);
         }
     }
-    std::env::current_exe().map_err(|e| format!("can't find the app's own binary: {e}"))
+    std::env::current_exe().map_err(|e| tr!("can't find the app's own binary: {e}"))
 }
 
 #[cfg(unix)]
@@ -234,7 +244,7 @@ fn launch(args: &[String]) -> Result<Launch, String> {
         let script = format!(
             "do shell script {} with prompt {} with administrator privileges",
             applescript_quote(&line),
-            applescript_quote("matswuuu-vpn wants to connect the VPN.")
+            applescript_quote(&tr!("matswuuu-vpn wants to connect the VPN."))
         );
         cmd = Command::new("/usr/bin/osascript");
         cmd.arg("-e").arg(script);
@@ -242,7 +252,9 @@ fn launch(args: &[String]) -> Result<Launch, String> {
     } else {
         let pkexec = which("pkexec")
             .or_else(|| super::helper::find_system("pkexec"))
-            .ok_or("connecting needs pkexec (polkit) to ask for the administrator password")?;
+            .ok_or_else(|| {
+                tr!("connecting needs pkexec (polkit) to ask for the administrator password")
+            })?;
         cmd = Command::new(pkexec);
         cmd.arg(&program).args(args);
         asked = true;
@@ -252,7 +264,7 @@ fn launch(args: &[String]) -> Result<Launch, String> {
         .stderr(Stdio::piped());
     let child = cmd
         .spawn()
-        .map_err(|e| format!("could not start the helper: {e}"))?;
+        .map_err(|e| tr!("could not start the helper: {e}"))?;
     Ok(Box::pin(async move {
         let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
         if out.status.success() {
@@ -262,11 +274,11 @@ fn launch(args: &[String]) -> Result<Launch, String> {
         // pkexec: 126 dismissed, 127 not authorized; osascript: -128 canceled.
         let refused = matches!(out.status.code(), Some(126 | 127)) || stderr.contains("-128");
         Err(if asked && refused {
-            "permission to change the network settings was not given".into()
+            tr!("permission to change the network settings was not given")
         } else if stderr.is_empty() {
-            format!("the helper failed ({})", out.status)
+            tr!("the helper failed ({})", out.status)
         } else {
-            format!("the helper failed: {stderr}")
+            tr!("the helper failed: {stderr}")
         })
     }))
 }
@@ -322,9 +334,9 @@ fn runas(program: &std::path::Path, params: &str) -> Result<(), String> {
         // SAFETY: no arguments.
         let error = unsafe { GetLastError() };
         return Err(if error == ERROR_CANCELLED {
-            "permission to change the network settings was not given".into()
+            tr!("permission to change the network settings was not given")
         } else {
-            format!("could not start the helper (Windows error {error})")
+            tr!("could not start the helper (Windows error {error})")
         });
     }
     if !info.hProcess.is_null() {

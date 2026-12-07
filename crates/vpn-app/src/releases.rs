@@ -44,7 +44,7 @@ fn parse(json: &[u8]) -> Result<Vec<ServerRelease>, String> {
 
 /// The releases with a vpn-server build, newest first.
 pub async fn server_releases() -> Result<Vec<ServerRelease>, String> {
-    let fail = |e: &dyn std::fmt::Display| format!("listing the releases of {REPO}: {e}");
+    let fail = |e: &dyn std::fmt::Display| vpn_i18n::tr!("listing the releases of {REPO}: {e}");
     let request = Request::get(format!("/repos/{REPO}/releases?per_page=50"))
         .header(hyper::header::HOST, API_HOST)
         .header(hyper::header::USER_AGENT, "matswuuu-vpn-app")
@@ -76,7 +76,7 @@ pub async fn server_releases() -> Result<Vec<ServerRelease>, String> {
     };
     let (status, body) = tokio::time::timeout(TIMEOUT, exchange)
         .await
-        .map_err(|_| fail(&"GitHub did not answer in time"))??;
+        .map_err(|_| fail(&vpn_i18n::tr!("GitHub did not answer in time")))??;
     if !status.is_success() {
         let message = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()

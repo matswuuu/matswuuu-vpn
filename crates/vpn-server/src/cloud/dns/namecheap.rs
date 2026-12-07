@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use hyper::Method;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
+use vpn_i18n::tr;
 
 use super::{zone_candidates, DnsProvider};
 use crate::api::NamecheapConfig;
@@ -30,20 +31,19 @@ static EDITS: Mutex<()> = Mutex::const_new(());
 pub fn validate(config: &NamecheapConfig) -> Result<(), String> {
     let plain = |s: &str| !s.trim().is_empty() && !s.contains(char::is_whitespace);
     if !plain(&config.api_user) {
-        return Err("the Namecheap API user is missing or has spaces in it".into());
+        return Err(tr!("the Namecheap API user is missing or has spaces in it"));
     }
     if !plain(&config.api_key) {
-        return Err("the Namecheap API key is missing or has spaces in it".into());
+        return Err(tr!("the Namecheap API key is missing or has spaces in it"));
     }
     if config.username.as_deref().is_some_and(|u| !plain(u)) {
-        return Err("the Namecheap user name has spaces in it".into());
+        return Err(tr!("the Namecheap user name has spaces in it"));
     }
     if config.client_ip.trim().parse::<Ipv4Addr>().is_err() {
-        return Err(
+        return Err(tr!(
             "client_ip is the public IPv4 address this server calls Namecheap from (whitelist \
              it under API Access)"
-                .into(),
-        );
+        ));
     }
     Ok(())
 }
@@ -138,9 +138,9 @@ impl Namecheap {
         }
         let errors = errors(&xml);
         Err(if errors.is_empty() {
-            format!("Namecheap answered {}: {}", response.status, xml.trim())
+            tr!("Namecheap answered {}: {}", response.status, xml.trim())
         } else {
-            format!("Namecheap: {}", errors.join("; "))
+            tr!("Namecheap: {e}", e = errors.join("; "))
         })
     }
 
@@ -186,10 +186,7 @@ impl Namecheap {
         if ok {
             Ok(())
         } else {
-            Err(format!(
-                "Namecheap did not take the records: {}",
-                xml.trim()
-            ))
+            Err(tr!("Namecheap did not take the records: {}", xml.trim()))
         }
     }
 
@@ -209,7 +206,7 @@ impl Namecheap {
                 }
             }
         }
-        Err(format!(
+        Err(tr!(
             "no domain of this Namecheap account holds {name}: {}",
             failures.join("; ")
         ))
@@ -261,7 +258,7 @@ impl DnsProvider for Namecheap {
 /// would lose records.
 fn refuse_unkeepable(hosts: &Hosts) -> Result<(), String> {
     match hosts.hosts.iter().find(|h| h.kind == "CAA") {
-        Some(h) => Err(format!(
+        Some(h) => Err(tr!(
             "the domain has a CAA record ({}), which can't be kept when records are changed \
              through Namecheap's API; change this record by hand",
             h.name
@@ -274,9 +271,9 @@ fn parse_hosts(xml: &str, domain: &str) -> Result<Hosts, String> {
     let result = tags(xml, "DomainDNSGetHostsResult")
         .into_iter()
         .next()
-        .ok_or_else(|| format!("Namecheap did not show the records of {domain}"))?;
+        .ok_or_else(|| tr!("Namecheap did not show the records of {domain}"))?;
     if attr(&result, "IsUsingOurDNS").is_some_and(|v| v.eq_ignore_ascii_case("false")) {
-        return Err(format!(
+        return Err(tr!(
             "{domain} does not use Namecheap's DNS (BasicDNS, PremiumDNS or FreeDNS)"
         ));
     }

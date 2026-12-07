@@ -1,20 +1,21 @@
 use thiserror::Error;
+use vpn_i18n::tr;
 
 #[derive(Debug, Error)]
 pub enum BackendError {
-    #[error("unsupported: {0}")]
+    #[error("{}", tr!("unsupported: {0}", .0))]
     Unsupported(String),
-    #[error("command `{program}` failed (code {code:?}): {stderr}")]
+    #[error("{}", tr!("command `{program}` failed (code {code:?}): {stderr}"))]
     CommandFailed {
         program: String,
         code: Option<i32>,
         stderr: String,
     },
-    #[error("backend `{backend}` is not installed")]
+    #[error("{}", tr!("backend `{backend}` is not installed"))]
     NotInstalled { backend: &'static str },
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    #[error("config error: {0}")]
+    #[error("{}", tr!("config error: {0}", .0))]
     Config(String),
 }
 

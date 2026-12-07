@@ -15,6 +15,7 @@ use std::time::Duration;
 use tauri::AppHandle;
 use tauri_plugin_vpn_tunnel::{StartArgs, VpnTunnelExt};
 use vpn_api::AddUserResponse;
+use vpn_i18n::tr;
 
 use super::config::{self, TUN_ADDRESS4, TUN_ADDRESS6, TUN_DNS, TUN_MTU, TUN_PREFIX4, TUN_PREFIX6};
 use super::{OnEnd, TunnelSupport, Watch};
@@ -31,6 +32,7 @@ fn start_args(session: &str) -> StartArgs {
         routes: Vec::new(),
         config: None,
         server: None,
+        locale: vpn_i18n::current().tag().into(),
     }
 }
 
@@ -100,7 +102,7 @@ mod android {
         if path.is_file() {
             Ok(path)
         } else {
-            Err(format!(
+            Err(tr!(
                 "{name} is not part of this build of the app (it is packaged for arm64-v8a and \
                  x86_64 devices; scripts/fetch-cores.sh --android fetches it)"
             ))
@@ -115,10 +117,11 @@ mod android {
         on_end: OnEnd,
     ) -> Result<(Running, String), String> {
         let tunnel = app.vpn_tunnel();
-        progress("Asking for permission to set up a VPN…");
+        let asking = tr!("Asking for permission to set up a VPN…");
+        progress(&asking);
         let prepared = tunnel.prepare().await?;
         if !prepared.granted {
-            return Err("the VPN was not allowed".into());
+            return Err(tr!("the VPN was not allowed"));
         }
         let libs = PathBuf::from(prepared.native_library_dir.unwrap_or_default());
         let socks = LocalSocks::new(super::super::free_port()?);
@@ -149,7 +152,8 @@ mod android {
         std::fs::write(&path, serde_json::to_vec(&json).map_err(|e| e.to_string())?)
             .map_err(|e| format!("{}: {e}", path.display()))?;
 
-        progress(&format!("Starting {name}…"));
+        let starting = tr!("Starting {name}…");
+        progress(&starting);
         let mut child = Command::new(&program)
             .arg("run")
             .arg("-c")
@@ -160,16 +164,19 @@ mod android {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| format!("could not start {name}: {e}"))?;
+            .map_err(|e| tr!("could not start {name}: {e}"))?;
         let tail = Arc::new(Mutex::new(Tail::new(15)));
         if let Some(stderr) = child.stderr.take() {
             collect(stderr, tail.clone());
         }
         wait_for_port(name, socks.port, || quit(&mut child, name, &tail)).await?;
 
-        progress("Setting up the VPN…");
+        let setting_up = tr!("Setting up the VPN…");
+        progress(&setting_up);
         let fd = match tunnel.start(&start_args(&label(&config))).await {
-            Ok(started) => started.fd.ok_or("the VPN service gave no tunnel")?,
+            Ok(started) => started
+                .fd
+                .ok_or_else(|| tr!("the VPN service gave no tunnel"))?,
             Err(e) => return Err(e),
         };
 
@@ -196,9 +203,9 @@ mod android {
                 tokio::select! {
                     _ = &mut stopped => break None,
                     result = &mut tun => break Some(match result {
-                        Ok(Ok(_)) => "the VPN was closed".to_string(),
-                        Ok(Err(e)) => format!("the tunnel failed: {e}"),
-                        Err(e) => format!("the tunnel failed: {e}"),
+                        Ok(Ok(_)) => tr!("the VPN was closed"),
+                        Ok(Err(e)) => tr!("the tunnel failed: {e}"),
+                        Err(e) => tr!("the tunnel failed: {e}"),
                     }),
                     () = tokio::time::sleep(Duration::from_millis(500)) => {
                         if let Some(why) = quit(&mut child, name, &tail) {
@@ -221,7 +228,7 @@ mod android {
                 watch,
                 probe: Probe::Socks(socks),
             },
-            format!("{name} + Android VPN"),
+            tr!("{name} + Android VPN"),
         ))
     }
 
@@ -252,17 +259,19 @@ mod android {
             ..start_args(session)
         };
 
-        progress("Setting up the VPN…");
+        let setting_up = tr!("Setting up the VPN…");
+        progress(&setting_up);
         let tunnel = app.vpn_tunnel();
         let fd = tunnel
             .start(&args)
             .await?
             .fd
-            .ok_or("the VPN service gave no tunnel")?;
+            .ok_or_else(|| tr!("the VPN service gave no tunnel"))?;
         // SAFETY: the plugin detached the fd for us; nothing else owns it.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
 
-        progress("Starting AmneziaWG…");
+        let starting = tr!("Starting AmneziaWG…");
+        progress(&starting);
         let started = spawn_awg(&program, fd, &settings).await;
         let (mut child, stdin, handshake, tail) = match started {
             Ok(started) => started,
@@ -271,14 +280,15 @@ mod android {
                 return Err(e);
             }
         };
-        progress("Waiting for the server to answer…");
+        let waiting = tr!("Waiting for the server to answer…");
+        progress(&waiting);
         let answered = tokio::select! {
             shook = handshake => match shook {
                 Ok(()) => Ok(()),
                 // stdout closed: it quit.
                 Err(_) => Err(wait_quit(&mut child, NAME, &tail).await),
             },
-            () = tokio::time::sleep(HANDSHAKE_TIMEOUT) => Err(format!(
+            () = tokio::time::sleep(HANDSHAKE_TIMEOUT) => Err(tr!(
                 "the server didn't answer the AmneziaWG handshake in {} s (is it reachable, and \
                  are the keys and obfuscation parameters still the server's?)",
                 HANDSHAKE_TIMEOUT.as_secs()
@@ -308,7 +318,7 @@ mod android {
                         if ticks.is_multiple_of(4) {
                             if let Ok(s) = watcher.vpn_tunnel().status().await {
                                 if s.state == "disconnected" {
-                                    break Some("the VPN was turned off".into());
+                                    break Some(tr!("the VPN was turned off"));
                                 }
                             }
                         }
@@ -328,7 +338,7 @@ mod android {
                 watch,
                 probe: Probe::Checked,
             },
-            "AmneziaWG + Android VPN".into(),
+            tr!("AmneziaWG + Android VPN"),
         ))
     }
 
@@ -363,7 +373,7 @@ mod android {
         let spawned = cmd.spawn();
         // The child has its own copy now (or none, if it didn't start).
         drop(fd);
-        let mut child = spawned.map_err(|e| format!("could not start AmneziaWG: {e}"))?;
+        let mut child = spawned.map_err(|e| tr!("could not start AmneziaWG: {e}"))?;
         let tail = Arc::new(Mutex::new(Tail::new(15)));
         if let Some(stderr) = child.stderr.take() {
             collect(stderr, tail.clone());
@@ -382,7 +392,10 @@ mod android {
                 }
             });
         }
-        let mut stdin = child.stdin.take().ok_or("no stdin for AmneziaWG")?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| tr!("no stdin for AmneziaWG"))?;
         // The settings, then the blank line that ends them.
         let written = async {
             stdin.write_all(settings.as_bytes()).await?;
@@ -391,7 +404,7 @@ mod android {
         };
         if let Err(e) = written.await {
             let why = wait_quit(&mut child, "AmneziaWG", &tail).await;
-            return Err(format!("could not configure AmneziaWG ({e}): {why}"));
+            return Err(tr!("could not configure AmneziaWG ({e}): {why}"));
         }
         Ok((child, stdin, handshake, tail))
     }
@@ -420,7 +433,7 @@ mod android {
             crate::lock(tail).quit(name, status)
         } else {
             let _ = child.kill().await;
-            format!("{name} stopped answering")
+            tr!("{name} stopped answering")
         }
     }
 }
@@ -434,18 +447,16 @@ pub use ios::*;
 mod ios {
     use super::*;
 
-    const AMNEZIAWG_NOTE: &str =
-        "AmneziaWG users can't connect from this app on iPhone and iPad yet: import their \
-         config into the AmneziaVPN or AmneziaWG app.";
-
     pub fn support() -> TunnelSupport {
         TunnelSupport {
             xray: true,
             // VLESS, VMess and Trojan users run on xray; Shadowsocks, Hysteria2 and TUIC don't.
             sing_box: true,
             amneziawg: false,
-            note: Some(format!(
-                "{AMNEZIAWG_NOTE} sing-box users connect when they use VLESS, VMess or Trojan."
+            note: Some(tr!(
+                "AmneziaWG users can't connect from this app on iPhone and iPad yet: import their \
+                 config into the AmneziaVPN or AmneziaWG app. sing-box users connect when they use \
+                 VLESS, VMess or Trojan."
             )),
         }
     }
@@ -477,11 +488,17 @@ mod ios {
         let xray = match &config {
             AddUserResponse::Xray(c) => c.clone(),
             AddUserResponse::SingBox(c) => config::xray_from_singbox(c)?,
-            AddUserResponse::AmneziaWg(_) => return Err(AMNEZIAWG_NOTE.into()),
+            AddUserResponse::AmneziaWg(_) => {
+                return Err(tr!(
+                "AmneziaWG users can't connect from this app on iPhone and iPad yet: import their \
+                     config into the AmneziaVPN or AmneziaWG app."
+            ))
+            }
         };
         let json = serde_json::to_string(&config::xray_tun(&xray)).map_err(|e| e.to_string())?;
         let tunnel = app.vpn_tunnel();
-        progress("Starting the VPN…");
+        let starting = tr!("Starting the VPN…");
+        progress(&starting);
         let mut args = start_args(&label(&config));
         args.config = Some(json);
         args.server = Some(xray.address.clone());
@@ -496,16 +513,14 @@ mod ios {
                     break;
                 }
                 "disconnected" | "invalid" => {
-                    return Err(status
-                        .error
-                        .unwrap_or_else(|| "the VPN did not start".into()))
+                    return Err(status.error.unwrap_or_else(|| tr!("the VPN did not start")))
                 }
                 _ => {}
             }
         }
         if !connected {
             let _ = tunnel.stop().await;
-            return Err("the VPN didn't connect in 30 s".into());
+            return Err(tr!("the VPN didn't connect in 30 s"));
         }
 
         let watcher = app.clone();
@@ -529,7 +544,7 @@ mod ios {
                 app: app.clone(),
                 watch,
             },
-            "xray in the iOS VPN".into(),
+            tr!("xray in the iOS VPN"),
         ))
     }
 }

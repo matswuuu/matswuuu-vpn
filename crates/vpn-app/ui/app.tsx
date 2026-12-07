@@ -1,6 +1,7 @@
 // The window: navigation, the pages, and the dialogs every page shares.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { BackLevel, useBack } from "./back";
 import {
   api,
   cmdError,
@@ -21,6 +22,7 @@ import {
 } from "./api";
 import { Ctx, type AppContext, type PageName, type RunOptions, type RunResult } from "./context";
 import { useTauriEvent } from "./hooks";
+import { useT, type MessageKey } from "./i18n";
 import { Navigation, Snackbar, Spinner, useLayout, type Destination } from "./m3/components";
 import { AccountEditor } from "./dialogs/AccountEditor";
 import {
@@ -38,20 +40,22 @@ import { ProviderEditor } from "./dialogs/ProviderEditor";
 import { ResultDialog } from "./dialogs/ResultDialog";
 import { AccountsPage } from "./pages/AccountsPage";
 import { NetworkPage } from "./pages/NetworkPage";
+import { SettingsPage } from "./pages/SettingsPage";
 import { SubscriptionsPage } from "./pages/SubscriptionsPage";
 import { WorkspacePage } from "./pages/WorkspacePage";
 
-const DESTINATIONS: Record<PageName, Destination<PageName>> = {
-  workspace: { page: "workspace", label: "Workspace", icon: "cloud", activeIcon: "cloudFill" },
-  network: { page: "network", label: "Network", icon: "hub", activeIcon: "hubFill" },
-  accounts: { page: "accounts", label: "Accounts", icon: "group", activeIcon: "groupFill" },
-  subscriptions: { page: "subscriptions", label: "Subscriptions", icon: "rss", activeIcon: "rssFill" },
+const DESTINATIONS: Record<PageName, Omit<Destination<PageName>, "label"> & { label: MessageKey }> = {
+  workspace: { page: "workspace", label: "nav.workspace", icon: "cloud", activeIcon: "cloudFill" },
+  network: { page: "network", label: "nav.network", icon: "hub", activeIcon: "hubFill" },
+  accounts: { page: "accounts", label: "nav.accounts", icon: "group", activeIcon: "groupFill" },
+  subscriptions: { page: "subscriptions", label: "nav.subscriptions", icon: "rss", activeIcon: "rssFill" },
+  settings: { page: "settings", label: "nav.settings", icon: "settings", activeIcon: "settingsFill" },
 };
 
-/** Pages shown when logged out, to admins and to other accounts. */
+/** Pages shown when logged out, to admins and to other accounts; the app's settings always last. */
 function pagesFor(session: SessionView | null): PageName[] {
-  if (!session) return ["workspace"];
-  return session.admin ? ["workspace", "network", "accounts"] : ["workspace", "subscriptions"];
+  const server: PageName[] = !session ? [] : session.admin ? ["network", "accounts"] : ["subscriptions"];
+  return ["workspace", ...server, "settings"];
 }
 
 const shorten = (s: string, max = 300) => (s.length <= max ? s : s.slice(0, max) + "…");
@@ -62,12 +66,26 @@ interface Toast {
 }
 
 export function App() {
+  const t = useT();
   const [init, setInit] = useState<InitData | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
+  // The Rust side words its messages in the UI's language from the start.
+  const locale = t.locale;
+  const started = useRef(false);
   useEffect(() => {
-    api.init().then(setInit, (e) => setFatal(errorText(e)));
-  }, []);
-  if (fatal) return <p className="body-large" style={{ padding: 24 }}>Could not start: {fatal}</p>;
+    if (started.current) return;
+    started.current = true;
+    api
+      .setLocale(locale)
+      .then(() => api.init())
+      .then(setInit, (e) => setFatal(errorText(e)));
+  }, [locale]);
+  if (fatal)
+    return (
+      <p className="body-large" style={{ padding: 24 }}>
+        {t("app.couldNotStart", { error: fatal })}
+      </p>
+    );
   if (!init)
     return (
       <div style={{ display: "grid", placeItems: "center", height: "100%" }}>
@@ -78,6 +96,7 @@ export function App() {
 }
 
 function Shell({ init }: { init: InitData }) {
+  const t = useT();
   const { wide } = useLayout();
   const [view, setView] = useState<AppView>(init.view);
   const [page, setPage] = useState<PageName>("workspace");
@@ -112,48 +131,61 @@ function Shell({ init }: { init: InitData }) {
   // A change may have come before listening started.
   useEffect(() => void api.tunnelStatus().then(setTunnel), []);
 
+  // Another language: the Rust side words its messages in it from now on, and what is shown
+  // already (statuses, labels, the server's texts) is fetched again in it.
+  const shownLocale = useRef(t.locale);
+  useEffect(() => {
+    if (shownLocale.current === t.locale) return;
+    shownLocale.current = t.locale;
+    void api.setLocale(t.locale).then((v) => {
+      setView(v);
+      if (v.session) api.refresh().then(setView, () => {});
+      void api.tunnelStatus().then(setTunnel);
+    });
+  }, [t.locale]);
+
   const connect = useCallback(
     (user: UserItem) => {
       const go = () =>
         api.connect(user.id).then(
           (status) => {
             setTunnel(status);
-            if (status.state === "on") say(`Connected through ${status.label}`, false);
+            if (status.state === "on") say(t("app.connectedThrough", { label: status.label }), false);
           },
           fail,
         );
       if (tunnel.state === "on" && tunnel.user !== user.id) {
         setConfirm({
-          title: "Switch connection",
-          text: `This device is connected through ${tunnel.label}. Disconnect and connect through ${user.name} · ${user.label} instead?`,
-          ok: "Switch",
+          title: t("app.switchTitle"),
+          text: t("app.switchText", { current: tunnel.label, user: user.name, label: user.label }),
+          ok: t("app.switchOk"),
           action: () => void go(),
         });
       } else {
         void go();
       }
     },
-    [tunnel, say, fail],
+    [tunnel, say, fail, t],
   );
 
   const disconnect = useCallback(() => {
     api.disconnect().then(
       (status) => {
         setTunnel(status);
-        say("Disconnected", false);
+        say(t("app.disconnected"), false);
       },
       fail,
     );
-  }, [say, fail]);
+  }, [say, fail, t]);
 
   // Long commands report their steps under the busy overlay.
   useTauriEvent(onProgress, (event) => setBusy((b) => (b === null ? b : applyProgress(b, event))));
 
   const pages = useMemo(() => pagesFor(view.session), [view.session]);
   // Logging out or losing admin rights leaves pages that no longer exist: go to the first
-  // after the Workspace page, or to it when it is the only one.
+  // server page after the Workspace page, or to it when there is none.
   useEffect(() => {
-    if (!pages.includes(page)) setPage(pages[1] ?? "workspace");
+    if (!pages.includes(page)) setPage(pages.find((p) => p !== "workspace" && p !== "settings") ?? "workspace");
   }, [pages, page]);
 
   const run = useCallback(
@@ -222,8 +254,8 @@ function Shell({ init }: { init: InitData }) {
       },
       copy: (text) => {
         writeText(text).then(
-          () => say("Copied to the clipboard", false),
-          (e) => say(`Could not copy: ${e}`, true),
+          () => say(t("app.copied"), false),
+          (e) => say(t("app.couldNotCopy", { error: String(e) }), true),
         );
       },
       setView,
@@ -235,7 +267,7 @@ function Shell({ init }: { init: InitData }) {
       connect,
       disconnect,
     }),
-    [init, view, isBusy, run, say, fail, tunnel, connect, disconnect],
+    [init, view, isBusy, run, say, fail, tunnel, connect, disconnect, t],
   );
 
   // Report a broken state file, and reopen the server used last.
@@ -245,17 +277,21 @@ function Shell({ init }: { init: InitData }) {
     started.current = true;
     if (init.loadError) say(init.loadError, true);
     const last = init.view.remotes.find((r) => r.id === init.last);
-    if (last) void run(`Logging in to ${last.url}…`, () => api.openRemote(last.id), { enter: true });
-  }, [init, run, say]);
+    if (last) void run(t("app.loggingIn", { url: last.url }), () => api.openRemote(last.id), { enter: true });
+  }, [init, run, say, t]);
 
   const onTrusted = () => {
     if (!trust) return;
     const { error, retry, reject } = trust;
     setTrust(null);
-    void run("Trusting…", () => api.trust(error)).then((r) => (r.ok ? retry() : reject()));
+    void run(t("app.trusting"), () => api.trust(error)).then((r) => (r.ok ? retry() : reject()));
   };
 
-  const destinations = pages.map((p) => DESTINATIONS[p]);
+  // Back leaves another tab for the Workspace page; while busy it does nothing.
+  useBack(BackLevel.tab, () => setPage("workspace"), page !== "workspace");
+  useBack(BackLevel.busy, () => {}, isBusy);
+
+  const destinations = pages.map((p) => ({ ...DESTINATIONS[p], label: t(DESTINATIONS[p].label) }));
   // Above the navigation bar, and above the FAB of the Network and Accounts pages.
   const fab = page === "network" || page === "accounts";
   const snackbarBottom = `calc(env(safe-area-inset-bottom) + ${(wide ? 0 : 80) + 16 + (fab ? 72 : 0)}px)`;
@@ -269,6 +305,7 @@ function Shell({ init }: { init: InitData }) {
           <NetworkPage hidden={page !== "network"} />
           <AccountsPage hidden={page !== "accounts"} />
           <SubscriptionsPage hidden={page !== "subscriptions"} />
+          <SettingsPage hidden={page !== "settings"} />
         </div>
         {!wide && <Navigation rail={false} destinations={destinations} current={page} onNavigate={setPage} />}
       </div>
@@ -322,7 +359,7 @@ function Shell({ init }: { init: InitData }) {
           error={trust.error}
           onTrust={onTrusted}
           onReject={() => {
-            say(`${trust.error.endpoint} not trusted`, true);
+            say(t("app.notTrusted", { endpoint: trust.error.endpoint }), true);
             setTrust(null);
             trust.reject();
           }}

@@ -42,7 +42,8 @@ pub struct InitResult {
 /// run again: existing settings stay unless given, and keys only change when asked.
 pub fn init(data: &DataDir, options: &InitOptions) -> Result<InitResult, String> {
     let admin = ADMIN_NAME;
-    std::fs::create_dir_all(&data.0).map_err(|e| format!("{}: {e}", data.0.display()))?;
+    std::fs::create_dir_all(&data.0)
+        .map_err(|e| vpn_i18n::tr!("{}: {e}", data.0.display(), e = e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -101,10 +102,11 @@ pub fn init(data: &DataDir, options: &InitOptions) -> Result<InitResult, String>
 
 /// Run the server until it is stopped.
 pub async fn serve(data: DataDir) -> Result<(), String> {
-    let config = ServerConfig::load(&data.config())?.ok_or_else(|| {
-        format!(
+    let config_path = data.config();
+    let config = ServerConfig::load(&config_path)?.ok_or_else(|| {
+        vpn_i18n::tr!(
             "{} not found: run `vpn-server init` first",
-            data.config().display()
+            config_path.display()
         )
     })?;
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -121,7 +123,7 @@ pub async fn serve(data: DataDir) -> Result<(), String> {
     if let Some(addr) = config.subscription_listen {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
-            .map_err(|e| format!("listening on {addr}: {e}"))?;
+            .map_err(|e| vpn_i18n::tr!("listening on {addr}: {e}"))?;
         eprintln!("vpn-server: subscriptions on http://{addr}");
         let app = subscription_router(server.clone());
         tokio::spawn(async move {
@@ -136,7 +138,9 @@ pub async fn serve(data: DataDir) -> Result<(), String> {
     if let Some((cert, key)) = config.tls_files(&data) {
         let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
             .await
-            .map_err(|e| format!("loading {} / {}: {e}", cert.display(), key.display()))?;
+            .map_err(|e| {
+                vpn_i18n::tr!("loading {} / {}: {e}", cert.display(), key.display(), e = e)
+            })?;
         eprintln!(
             "vpn-server {}: listening on https://{addr}",
             env!("CARGO_PKG_VERSION")
@@ -144,18 +148,18 @@ pub async fn serve(data: DataDir) -> Result<(), String> {
         axum_server::bind_rustls(addr, tls)
             .serve(app.into_make_service())
             .await
-            .map_err(|e| format!("serving on {addr}: {e}"))
+            .map_err(|e| vpn_i18n::tr!("serving on {addr}: {e}"))
     } else {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
-            .map_err(|e| format!("listening on {addr}: {e}"))?;
+            .map_err(|e| vpn_i18n::tr!("listening on {addr}: {e}"))?;
         eprintln!(
             "vpn-server {}: listening on http://{addr} (no TLS)",
             env!("CARGO_PKG_VERSION")
         );
         axum::serve(listener, app)
             .await
-            .map_err(|e| format!("serving on {addr}: {e}"))
+            .map_err(|e| vpn_i18n::tr!("serving on {addr}: {e}"))
     }
 }
 

@@ -71,7 +71,7 @@ impl TargetArgs {
 enum Backend {
     /// Xray (VLESS / VMess / Trojan)
     Xray(XrayArgs),
-    /// sing-box (VLESS / VMess / Trojan / Shadowsocks-2022 / Hysteria2 / TUIC)
+    /// sing-box (VLESS / VMess / Trojan / Shadowsocks-2022 / Hysteria2 / TUIC / NaiveProxy)
     SingBox(SingBoxArgs),
     /// AmneziaWG (WireGuard with DPI obfuscation)
     #[command(name = "amneziawg")]
@@ -270,7 +270,7 @@ async fn install_connector(args: &ConnectorInstallArgs) -> CliResult<()> {
             amneziawg,
             ..Default::default()
         })?;
-        manager
+        let notes = manager
             .apply_connector(step.protocol, &plan.connector, step.side)
             .await?;
         let server = match &step.target {
@@ -286,6 +286,9 @@ async fn install_connector(args: &ConnectorInstallArgs) -> CliResult<()> {
             "connector {:?}: {:?} side applied on {server}{instance}",
             plan.connector.id, step.side
         );
+        for note in notes {
+            eprintln!("{note}");
+        }
     }
     Ok(())
 }
@@ -483,8 +486,8 @@ enum FlowArg {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Output {
-    /// Share link (vless://, vmess://, trojan://, ss://, hysteria2://, tuic://), or for
-    /// AmneziaWG the client .conf.
+    /// Share link (vless://, vmess://, trojan://, ss://, hysteria2://, tuic://,
+    /// naive+https://, naive+quic://), or for AmneziaWG the client .conf.
     Link,
     /// Share link as a QR code drawn in the terminal.
     Qr,
@@ -640,10 +643,13 @@ async fn execute(
     let manager = VpnManager::new(config)?;
     match action {
         Action::Install(install) => {
-            manager
+            let notes = manager
                 .install(&install_request(protocol, &install)?)
                 .await?;
             eprintln!("{installed}");
+            for note in notes {
+                eprintln!("{note}");
+            }
         }
         Action::AddUser(request, output) => {
             let cfg = manager.add_user(&request).await?;

@@ -3,10 +3,12 @@ import { api, type AccountItem } from "../api";
 import { useNewSubscriptionUrl } from "../actions";
 import { useApp } from "../context";
 import { useSubmit } from "../hooks";
+import { useT } from "../i18n";
 import { Actions, Button, Checkbox, Dialog, FormError, SwitchItem, TextField } from "../m3/components";
 
 /** Editor of a vpn-server account; `account: null` creates one. */
 export function AccountEditor({ account, onClose }: { account: AccountItem | null; onClose: () => void }) {
+  const t = useT();
   const { view, show } = useApp();
   const newSubscriptionUrl = useNewSubscriptionUrl();
   const nodes = view.session?.nodes ?? [];
@@ -27,7 +29,7 @@ export function AccountEditor({ account, onClose }: { account: AccountItem | nul
   const save = () => {
     const form = { name, admin, nodes: nodes.filter((n) => access.has(n.id)).map((n) => n.id) };
     void submit(
-      `${isNew ? "Creating" : "Saving"} account ${name.trim()}…`,
+      t(isNew ? "accounts.editor.creating" : "accounts.editor.saving", { name: name.trim() }),
       () => api.saveAccount(account?.id ?? null, form),
       (shown) => {
         onClose();
@@ -38,28 +40,28 @@ export function AccountEditor({ account, onClose }: { account: AccountItem | nul
 
   return (
     <Dialog
-      title={isNew ? "New account" : "Edit account"}
+      title={isNew ? t("accounts.editor.newTitle") : t("accounts.editor.editTitle")}
       fullScreenWhenCompact
-      confirmText={isNew ? "Create" : "Save"}
+      confirmText={isNew ? t("accounts.editor.create") : t("common.save")}
       onConfirm={save}
       onDismiss={onClose}
     >
       <TextField
-        label="Name"
+        label={t("accounts.editor.name")}
         value={name}
         onChange={setName}
         placeholder="alice"
         autoFocus={isNew}
       />
       <SwitchItem
-        text="Admin"
+        text={t("accounts.editor.admin")}
         checked={admin}
         onChange={setAdmin}
       />
       {!admin && (
         <div className="field">
-          <span className="label-large field-label">Access to nodes</span>
-          {nodes.length === 0 && <span className="body-medium">No nodes yet.</span>}
+          <span className="label-large field-label">{t("accounts.editor.access")}</span>
+          {nodes.length === 0 && <span className="body-medium">{t("accounts.editor.noNodes")}</span>}
           {nodes.map((n) => (
             <Checkbox key={n.id} label={n.name} checked={access.has(n.id)} onChange={(on) => toggle(n.id, on)} />
           ))}
@@ -75,7 +77,7 @@ export function AccountEditor({ account, onClose }: { account: AccountItem | nul
               newSubscriptionUrl(account);
             }}
           >
-            New subscription URL
+            {t("accounts.editor.newSubscriptionUrl")}
           </Button>
         </Actions>
       )}

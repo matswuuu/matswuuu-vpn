@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use vpn_i18n::tr;
 
 use crate::backend::json::{str_at, strings_at};
 use crate::backend::validate_client_options;
@@ -7,13 +8,14 @@ use crate::backend::xray::{Flow, XHttpMode};
 use crate::error::{config_err, BackendError};
 
 /// Inbound `type`s whose `users` this backend manages.
-pub(crate) const USER_TYPES: [&str; 6] = [
+pub(crate) const USER_TYPES: [&str; 7] = [
     "vless",
     "vmess",
     "trojan",
     "shadowsocks",
     "hysteria2",
     "tuic",
+    "naive",
 ];
 
 pub(crate) fn is_user_type(inbound: &Value) -> bool {
@@ -64,6 +66,16 @@ pub enum InboundProtocol {
         #[serde(default)]
         congestion_control: Option<String>,
     },
+    /// NaiveProxy: HTTP/2 (or HTTP/3) CONNECT behind a real TLS certificate.
+    Naive {
+        /// `network: "udp"`: the inbound only takes QUIC (HTTP/3), so clients use it too.
+        /// Otherwise (TCP, or both) clients use HTTP/2.
+        #[serde(default)]
+        quic: bool,
+        /// `quic_congestion_control`, handed to QUIC clients.
+        #[serde(default)]
+        congestion_control: Option<String>,
+    },
 }
 
 impl InboundProtocol {
@@ -75,12 +87,19 @@ impl InboundProtocol {
             Self::Shadowsocks { .. } => "shadowsocks",
             Self::Hysteria2 { .. } => "hysteria2",
             Self::Tuic { .. } => "tuic",
+            Self::Naive { .. } => "naive",
         }
     }
 
     /// Runs over QUIC, so needs TLS and has no uTLS fingerprint or v2ray transport.
     pub fn is_quic(&self) -> bool {
         matches!(self, Self::Hysteria2 { .. } | Self::Tuic { .. })
+    }
+
+    /// Needs TLS with a certificate (not REALITY) and has no uTLS fingerprint or v2ray
+    /// transport: the QUIC protocols and naive (whose client is Chromium's own stack).
+    pub fn needs_tls(&self) -> bool {
+        self.is_quic() || matches!(self, Self::Naive { .. })
     }
 }
 
@@ -218,8 +237,17 @@ pub(crate) fn parse_inbound(v: &Value) -> Result<InboundSettings, BackendError> 
         "tuic" => InboundProtocol::Tuic {
             congestion_control: str_at(v, "/congestion_control").map(str::to_string),
         },
+        "naive" => {
+            let quic = str_at(v, "/network") == Some("udp");
+            InboundProtocol::Naive {
+                quic,
+                congestion_control: str_at(v, "/quic_congestion_control")
+                    .filter(|c| quic && !c.is_empty())
+                    .map(str::to_string),
+            }
+        }
         other => {
-            return Err(config_err(format!(
+            return Err(config_err(tr!(
                 "inbound {tag:?}: unsupported type {other:?}"
             )))
         }
@@ -229,7 +257,7 @@ pub(crate) fn parse_inbound(v: &Value) -> Result<InboundSettings, BackendError> 
         .and_then(Value::as_u64)
         .and_then(|p| u16::try_from(p).ok())
         .filter(|p| *p != 0)
-        .ok_or_else(|| config_err(format!("inbound {tag:?}: listen_port is required")))?;
+        .ok_or_else(|| config_err(tr!("inbound {tag:?}: listen_port is required")))?;
 
     let host = |t: &Value| {
         str_at(t, "/host")
@@ -258,7 +286,7 @@ pub(crate) fn parse_inbound(v: &Value) -> Result<InboundSettings, BackendError> 
                     .unwrap_or_default(),
             },
             other => {
-                return Err(config_err(format!(
+                return Err(config_err(tr!(
                     "inbound {tag:?}: unsupported transport {other:?}"
                 )))
             }
@@ -408,6 +436,38 @@ mod tests {
                 obfs_password: Some("o".into())
             }
         );
+    }
+
+    #[test]
+    fn parse_reads_naive_network() {
+        let naive = |network: Option<&str>| {
+            let mut v = json!({
+                "type": "naive",
+                "listen_port": 443,
+                "quic_congestion_control": "bbr",
+                "tls": { "enabled": true, "server_name": "vpn.example.com" }
+            });
+            if let Some(network) = network {
+                v["network"] = json!(network);
+            }
+            parse_inbound(&v).unwrap()
+        };
+        let h2 = InboundProtocol::Naive {
+            quic: false,
+            congestion_control: None,
+        };
+        assert_eq!(naive(None).protocol, h2);
+        assert_eq!(naive(Some("tcp")).protocol, h2);
+        let parsed = naive(Some("udp"));
+        assert_eq!(
+            parsed.protocol,
+            InboundProtocol::Naive {
+                quic: true,
+                congestion_control: Some("bbr".into()),
+            }
+        );
+        assert!(parsed.protocol.needs_tls() && !parsed.protocol.is_quic());
+        assert!(!parsed.supports_vision());
     }
 
     #[test]

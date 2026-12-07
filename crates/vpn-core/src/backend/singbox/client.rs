@@ -49,10 +49,21 @@ pub enum Credentials {
         password: String,
         congestion_control: Option<String>,
     },
+    Naive {
+        username: String,
+        password: String,
+        /// HTTP/3 (QUIC) instead of HTTP/2: the inbound listens on UDP only.
+        #[serde(default)]
+        quic: bool,
+        /// QUIC congestion control; only with `quic`.
+        #[serde(default)]
+        congestion_control: Option<String>,
+    },
 }
 
 impl Credentials {
-    /// sing-box outbound `type`, which is also the share link scheme (except `ss`).
+    /// sing-box outbound `type`, which is also the share link scheme (except `ss` and
+    /// `naive+https`/`naive+quic`).
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Vless { .. } => "vless",
@@ -61,7 +72,14 @@ impl Credentials {
             Self::Shadowsocks { .. } => "shadowsocks",
             Self::Hysteria2 { .. } => "hysteria2",
             Self::Tuic { .. } => "tuic",
+            Self::Naive { .. } => "naive",
         }
+    }
+
+    /// Whether this needs a sing-box built with the naive outbound (cronet), which the
+    /// sing-box-extended release this project installs and bundles is not.
+    pub fn needs_naive_outbound(&self) -> bool {
+        matches!(self, Self::Naive { .. })
     }
 }
 
@@ -177,7 +195,8 @@ impl ClientConfig for SingBoxClientConfig {
         Protocol::SingBox
     }
 
-    /// Share link (vless://, vmess://, trojan://, ss://, hysteria2://, tuic://).
+    /// Share link (vless://, vmess://, trojan://, ss://, hysteria2://, tuic://,
+    /// naive+https:// or naive+quic://).
     fn share_string(&self) -> String {
         link::share_link(self)
     }

@@ -5,6 +5,7 @@
 use async_trait::async_trait;
 use hyper::Method;
 use serde_json::{json, Value};
+use vpn_i18n::tr;
 
 use super::{zone_candidates, DnsProvider};
 use crate::api::CloudflareConfig;
@@ -16,11 +17,15 @@ const BASE: &str = "/client/v4";
 pub fn validate(config: &CloudflareConfig) -> Result<(), String> {
     let token = config.api_token.trim();
     if token.is_empty() || token.contains(char::is_whitespace) {
-        return Err("the Cloudflare API token is missing or has spaces in it".into());
+        return Err(tr!(
+            "the Cloudflare API token is missing or has spaces in it"
+        ));
     }
     if let Some(zone) = &config.zone_id {
         if zone.len() != 32 || !zone.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Cloudflare zone ids are 32 hex digits (see the zone's Overview)".into());
+            return Err(tr!(
+                "Cloudflare zone ids are 32 hex digits (see the zone's Overview)"
+            ));
         }
     }
     Ok(())
@@ -75,13 +80,13 @@ impl Cloudflare {
                 })
                 .collect();
             Err(if errors.is_empty() {
-                format!(
+                tr!(
                     "Cloudflare answered {}: {}",
                     response.status,
                     response.text()
                 )
             } else {
-                format!("Cloudflare: {}", errors.join("; "))
+                tr!("Cloudflare: {e}", e = errors.join("; "))
             })
         };
         Ok(Answer {
@@ -112,7 +117,7 @@ impl Cloudflare {
                 return Ok(id.to_string());
             }
         }
-        Err(format!(
+        Err(tr!(
             "no zone of this Cloudflare account (that the token may read) holds {name}"
         ))
     }
@@ -159,13 +164,13 @@ impl DnsProvider for Cloudflare {
         };
         let id = record["id"]
             .as_str()
-            .ok_or("Cloudflare did not say the record's id")?;
+            .ok_or_else(|| tr!("Cloudflare did not say the record's id"))?;
         Ok(json!({ "zone": zone, "record": id }))
     }
 
     async fn delete_a(&self, _name: &str, ip: &str, data: &Value) -> Result<(), String> {
         let (Some(zone), Some(id)) = (data["zone"].as_str(), data["record"].as_str()) else {
-            return Err("the record's zone and id are not known".into());
+            return Err(tr!("the record's zone and id are not known"));
         };
         let path = format!("/zones/{zone}/dns_records/{id}");
         let current = self.call(Method::GET, &path, None).await?;

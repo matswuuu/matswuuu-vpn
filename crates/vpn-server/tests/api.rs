@@ -382,6 +382,12 @@ async fn node_with_xray(api: &Api, dir: &Path, host: &str) -> (String, String) {
         .install(&node_id, xray_install(dir.join(format!("{host}.json"))))
         .await;
     assert_eq!(status, StatusCode::OK, "{protocol}");
+    // The install reports on the node's firewall (the fake node has none in the way).
+    assert_eq!(
+        protocol["notes"],
+        json!(["no firewall on the server needed opening for TCP 443"]),
+        "{protocol}"
+    );
     (node_id, protocol["id"].as_str().unwrap().to_string())
 }
 
@@ -778,9 +784,14 @@ async fn connectors_chain_two_nodes() {
         .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["id"], "a-to-b");
+    // B's inbound listens on every address: its port opens on B's firewall.
     assert_eq!(
         result["steps"],
-        json!(["inbound on vps (xray)", "outbound on vps (xray)"])
+        json!([
+            "inbound on vps (xray): no firewall on the server needed opening for TCP 10800 and \
+             UDP 10800",
+            "outbound on vps (xray)"
+        ])
     );
     let a_config = read_json(dir.path().join("203.0.113.10.json"));
     let b_config = read_json(dir.path().join("203.0.113.20.json"));
@@ -864,6 +875,61 @@ async fn connectors_chain_two_nodes() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, list) = api.admin("GET", "/connectors", None).await;
     assert_eq!(list, json!([]));
+}
+
+/// Node places on the network map are kept on the server, for every admin's app.
+#[tokio::test]
+async fn map_positions_are_kept_for_admins() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(dir.path());
+    let (a, _) = node_with_xray(&api, dir.path(), "203.0.113.10").await;
+    let (b, _) = node_with_xray(&api, dir.path(), "203.0.113.20").await;
+    let position = |nodes: &Value, id: &str| {
+        nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == id)
+            .unwrap()["position"]
+            .clone()
+    };
+    let (_, nodes) = api.admin("GET", "/nodes", None).await;
+    assert!(position(&nodes, &a).is_null() && position(&nodes, &b).is_null());
+
+    let (status, _) = api
+        .admin(
+            "PUT",
+            "/map/positions",
+            Some(json!({ a.clone(): { "x": 10, "y": -20 }, "gone": { "x": 0, "y": 0 } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, nodes) = api.admin("GET", "/nodes", None).await;
+    assert_eq!(position(&nodes, &a), json!({ "x": 10, "y": -20 }));
+    assert!(position(&nodes, &b).is_null());
+
+    // The whole map is replaced: left out, a node goes back to automatic.
+    api.admin(
+        "PUT",
+        "/map/positions",
+        Some(json!({ b.clone(): { "x": 300, "y": 0 } })),
+    )
+    .await;
+    let (_, nodes) = api.admin("GET", "/nodes", None).await;
+    assert!(position(&nodes, &a).is_null());
+    assert_eq!(position(&nodes, &b), json!({ "x": 300, "y": 0 }));
+
+    // Others neither see nor move them.
+    let (_, alice) = api
+        .create_account(json!({ "name": "alice", "nodes": [b] }))
+        .await;
+    let alice_key = alice["key"].as_str().unwrap().to_string();
+    let (_, nodes) = api.call("GET", "/nodes", Some(&alice_key), None).await;
+    assert!(position(&nodes, &b).is_null());
+    let (status, _) = api
+        .call("PUT", "/map/positions", Some(&alice_key), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 /// An amneziawg connector from AmneziaWG to sing-box on one node: stored like the others,

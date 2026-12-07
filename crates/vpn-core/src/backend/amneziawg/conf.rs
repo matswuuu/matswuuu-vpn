@@ -5,6 +5,7 @@
 //! dropped when the file is written back.
 
 use std::fmt::Write;
+use vpn_i18n::tr;
 
 use crate::error::BackendError;
 
@@ -76,8 +77,7 @@ pub(crate) fn parse(text: &str) -> Result<Conf, BackendError> {
         Interface,
         Peer,
     }
-    let err =
-        |n: usize, msg: &str| BackendError::Config(format!("amneziawg config line {n}: {msg}"));
+    let err = |n: usize, msg: String| BackendError::Config(tr!("amneziawg config line {n}: {msg}"));
     let mut conf = Conf::default();
     let mut seen_interface = false;
     let mut at = At::Start;
@@ -100,7 +100,7 @@ pub(crate) fn parse(text: &str) -> Result<Conf, BackendError> {
         }
         if line.starts_with('[') {
             match line.to_ascii_lowercase().as_str() {
-                "[interface]" if seen_interface => return Err(err(n, "second [Interface]")),
+                "[interface]" if seen_interface => return Err(err(n, tr!("second [Interface]"))),
                 "[interface]" => {
                     seen_interface = true;
                     at = At::Interface;
@@ -109,21 +109,21 @@ pub(crate) fn parse(text: &str) -> Result<Conf, BackendError> {
                     conf.peers.push(Section::default());
                     at = At::Peer;
                 }
-                _ => return Err(err(n, &format!("unknown section {line}"))),
+                _ => return Err(err(n, tr!("unknown section {line}"))),
             }
             continue;
         }
         // wg-quick drops everything after a `#`.
         let line = line.split('#').next().unwrap_or_default();
         let (Some(section), Some(entry)) = (section, key_value(line)) else {
-            return Err(err(n, "expected `Key = Value` inside a section"));
+            return Err(err(n, tr!("expected `Key = Value` inside a section")));
         };
         section.entries.push(entry);
     }
     if !seen_interface {
-        return Err(BackendError::Config(
-            "amneziawg config has no [Interface] section".into(),
-        ));
+        return Err(BackendError::Config(tr!(
+            "amneziawg config has no [Interface] section"
+        )));
     }
     Ok(conf)
 }

@@ -6,11 +6,13 @@ mod settings;
 mod template;
 
 use std::path::PathBuf;
+use vpn_i18n::tr;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::backend::firewall::{self, PortRange, Proto};
 use crate::backend::inbound::{self, pick_short_id, resolve_flow};
 use crate::backend::service::{self, ConfigCheck, Package};
 use crate::backend::{awg_route, redact};
@@ -122,7 +124,7 @@ impl<R: CommandRunner> SingBoxBackend<R> {
         &self,
         settings: &SingBoxServerSettings,
         plan: Option<&RoutingPlan>,
-    ) -> Result<(), BackendError> {
+    ) -> Result<Vec<String>, BackendError> {
         settings.validate()?;
         if let Some(plan) = plan {
             plan.validate()?;
@@ -139,16 +141,17 @@ impl<R: CommandRunner> SingBoxBackend<R> {
             routing::apply(&mut config, plan)?;
         }
         service::systemctl(&self.runner, "enable", NAME).await?;
-        self.apply_config(&config).await
+        self.apply_config(&config).await?;
+        Ok(firewall::open_and_report(&self.runner, &public_ports(&config, None)).await)
     }
 
     /// Install `settings` as [`VpnBackend::install`] does, with split routing `plan` merged in
-    /// (see [`routing::apply`]).
+    /// (see [`routing::apply`]). Returns the same notes.
     pub async fn install_routed(
         &self,
         settings: &SingBoxServerSettings,
         plan: &RoutingPlan,
-    ) -> Result<(), BackendError> {
+    ) -> Result<Vec<String>, BackendError> {
         self.install_with(settings, Some(plan)).await
     }
 
@@ -204,13 +207,14 @@ impl<R: CommandRunner> SingBoxBackend<R> {
         if matches!(inbound.protocol, InboundProtocol::Shadowsocks { .. }) {
             return Ok(ClientSecurity::None);
         }
-        if inbound.protocol.is_quic() && !matches!(inbound.security, Security::Tls(_)) {
-            return Err(config_err(format!(
+        if inbound.protocol.needs_tls() && !matches!(inbound.security, Security::Tls(_)) {
+            return Err(config_err(tr!(
                 "{} inbound {:?} needs tls (without reality)",
                 inbound.protocol.as_str(),
                 inbound.tag
             )));
         }
+        let naive = matches!(inbound.protocol, InboundProtocol::Naive { .. });
         Ok(match &inbound.security {
             Security::None => ClientSecurity::None,
             Security::Tls(tls) => ClientSecurity::Tls {
@@ -218,19 +222,20 @@ impl<R: CommandRunner> SingBoxBackend<R> {
                     .server_name
                     .clone()
                     .unwrap_or_else(|| tls.server_name.clone()),
-                fingerprint: (!inbound.protocol.is_quic()).then_some(fingerprint),
-                alpn: tls.alpn.clone(),
+                fingerprint: (!inbound.protocol.needs_tls()).then_some(fingerprint),
+                // A naive client negotiates ALPN itself (Chromium's stack).
+                alpn: if naive { Vec::new() } else { tls.alpn.clone() },
             },
             Security::Reality(reality) => {
                 if reality.server_name.is_empty() {
-                    return Err(config_err("reality inbound has no tls.server_name"));
+                    return Err(config_err(tr!("reality inbound has no tls.server_name")));
                 }
                 if let Some(name) = options
                     .server_name
                     .as_ref()
                     .filter(|n| **n != reality.server_name)
                 {
-                    return Err(config_err(format!(
+                    return Err(config_err(tr!(
                         "server name {name:?} is not the reality inbound's server_name {:?}",
                         reality.server_name
                     )));
@@ -238,7 +243,7 @@ impl<R: CommandRunner> SingBoxBackend<R> {
                 let private_key = reality
                     .private_key
                     .as_deref()
-                    .ok_or_else(|| config_err("reality inbound has no private_key"))?;
+                    .ok_or_else(|| config_err(tr!("reality inbound has no private_key")))?;
                 ClientSecurity::Reality {
                     server_name: reality.server_name.clone(),
                     fingerprint,
@@ -252,6 +257,57 @@ impl<R: CommandRunner> SingBoxBackend<R> {
             }
         })
     }
+}
+
+/// What a sing-box inbound or endpoint of type `kind` takes on its port: UDP for the QUIC
+/// protocols and WireGuard, TCP otherwise. Types with a `network` setting (shadowsocks, naive,
+/// direct) take what it says, both when it is unset.
+fn inbound_protos(kind: &str, network: Option<&str>) -> Vec<Proto> {
+    match kind {
+        "hysteria" | "hysteria2" | "tuic" | "naive-quic" | "wireguard" => vec![Proto::Udp],
+        "shadowsocks" | "naive" | "direct" => match network {
+            Some("tcp") => vec![Proto::Tcp],
+            Some("udp") => vec![Proto::Udp],
+            _ => vec![Proto::Tcp, Proto::Udp],
+        },
+        _ => vec![Proto::Tcp],
+    }
+}
+
+/// The ports other machines reach the inbounds (and WireGuard endpoints) of `config` on (only
+/// the inbound tagged `tag`, if given), for the firewall. Those without a `listen_port` (tun,
+/// redirect) or listening only on loopback are left out.
+fn public_ports(config: &Value, tag: Option<&str>) -> Vec<(PortRange, Proto)> {
+    let list = |key| {
+        config
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    let endpoints = if tag.is_some() {
+        None
+    } else {
+        Some(list("endpoints"))
+    };
+    let ports = list("inbounds")
+        .filter(|i| tag.is_none_or(|tag| i.get("tag").and_then(Value::as_str) == Some(tag)))
+        .chain(endpoints.into_iter().flatten())
+        .filter(|i| firewall::listens_publicly(i.get("listen").and_then(Value::as_str)))
+        .filter_map(|i| {
+            let port = i.get("listen_port").and_then(Value::as_u64)?;
+            let range = PortRange::from(u16::try_from(port).ok().filter(|p| *p != 0)?);
+            let kind = i.get("type").and_then(Value::as_str).unwrap_or("");
+            let network = i.get("network").and_then(Value::as_str);
+            Some(
+                inbound_protos(kind, network)
+                    .into_iter()
+                    .map(move |p| (range, p)),
+            )
+        })
+        .flatten()
+        .collect();
+    firewall::dedup(ports)
 }
 
 /// A new user of `inbound`: the entry for its `users` and the client's credentials.
@@ -289,13 +345,13 @@ fn new_user(
                 Some(16) => keys::random_base64::<16>()?,
                 Some(_) => keys::random_base64::<32>()?,
                 None => {
-                    return Err(BackendError::Unsupported(format!(
+                    return Err(BackendError::Unsupported(tr!(
                         "shadowsocks method {method:?} has no users; use a 2022-blake3-* method"
                     )))
                 }
             };
             if password.is_empty() {
-                return Err(config_err(format!(
+                return Err(config_err(tr!(
                     "shadowsocks inbound {:?} has no password",
                     inbound.tag
                 )));
@@ -330,6 +386,22 @@ fn new_user(
                 },
             )
         }
+        // Naive users are `username`/`password`, the name doubling as the login.
+        InboundProtocol::Naive {
+            quic,
+            congestion_control,
+        } => {
+            let password = keys::random_password()?;
+            (
+                json!({ "username": user, "password": password }),
+                Credentials::Naive {
+                    username: user.to_string(),
+                    password,
+                    quic: *quic,
+                    congestion_control: congestion_control.clone(),
+                },
+            )
+        }
     })
 }
 
@@ -340,7 +412,7 @@ fn find_inbound(inbounds: &[Value], tag: Option<&str>) -> Result<usize, BackendE
             .iter()
             .position(settings::is_user_type)
             .ok_or_else(|| {
-                config_err(format!(
+                config_err(tr!(
                     "no {} inbound in config",
                     settings::USER_TYPES.join("/")
                 ))
@@ -377,8 +449,9 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
 
     /// Install sing-box if needed and write `settings` as the server config, with placeholders
     /// replaced. Values a placeholder had in the previous config (same inbound tag) are reused,
-    /// and users of inbounds whose tag and type are unchanged are kept.
-    async fn install(&self, settings: &SingBoxServerSettings) -> Result<(), BackendError> {
+    /// and users of inbounds whose tag and type are unchanged are kept. Then the inbounds'
+    /// ports are opened in the firewall (see [`VpnBackend::install`]).
+    async fn install(&self, settings: &SingBoxServerSettings) -> Result<Vec<String>, BackendError> {
         self.install_with(settings, None).await
     }
 
@@ -400,7 +473,7 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
             &inbound.tag,
             inbound.supports_vision(),
             options.flow,
-            "vless without transport, with tls/reality",
+            &tr!("vless without transport, with tls/reality"),
         )?;
         let security = self.client_security(&inbound, options)?;
         let (entry, credentials) = new_user(user, &inbound, flow)?;
@@ -464,14 +537,20 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
         &self,
         connector: &Connector,
         side: ConnectorSide,
-    ) -> Result<(), BackendError> {
+    ) -> Result<Vec<String>, BackendError> {
         connector.validate()?;
         PACKAGE.ensure_installed(&self.runner).await?;
         let _guard = self.lock.lock().await;
         let mut root = self.read_config().await?;
         connector::apply(&mut root, connector, side)?;
         awg_route::install_b_hook(&self.runner, NAME, connector, side).await?;
-        self.apply_config(&root).await
+        self.apply_config(&root).await?;
+        let ports = if side.has_inbound() {
+            public_ports(&root, Some(&connector.inbound_tag()))
+        } else {
+            Vec::new()
+        };
+        Ok(firewall::open_and_report(&self.runner, &ports).await)
     }
 }
 
@@ -594,13 +673,103 @@ mod tests {
 
         let calls = handle.calls();
         let programs: Vec<&str> = calls.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(programs, ["sh", "systemctl", "sing-box", "systemctl", "sh"]);
+        assert_eq!(
+            programs,
+            ["sh", "systemctl", "sing-box", "systemctl", "sh", "sh"]
+        );
         assert_eq!(calls[0].1, ["-c", PACKAGE.install_check.unwrap()]);
         assert_eq!(calls[1].1, ["enable", "sing-box"]);
         assert_eq!(calls[2].1[..2], ["check", "-c"]);
         assert!(calls[2].1[2].ends_with("config.json.tmp"));
         assert_eq!(calls[3].1, ["restart", "sing-box"]);
+        // Once sing-box runs the new config, its port opens.
+        assert_eq!(
+            calls[5].1,
+            ["-c", firewall::OPEN_PORTS_SCRIPT, "sh", "443/tcp"]
+        );
         assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    fn ports(config: Value, tag: Option<&str>) -> Vec<String> {
+        public_ports(&config, tag)
+            .into_iter()
+            .map(|(range, proto)| format!("{range}/{proto}"))
+            .collect()
+    }
+
+    #[test]
+    fn public_ports_follow_type_listen_and_network() {
+        let config = json!({
+            "inbounds": [
+                { "type": "vless", "tag": "reality", "listen": "::", "listen_port": 443 },
+                { "type": "hysteria2", "tag": "hy2", "listen": "::", "listen_port": 443 },
+                { "type": "tuic", "tag": "tuic", "listen": "0.0.0.0", "listen_port": 8443 },
+                { "type": "hysteria", "tag": "hy", "listen": "::", "listen_port": 9443 },
+                { "type": "naive", "tag": "naive", "listen": "::", "listen_port": 7443,
+                  "network": "udp" },
+                { "type": "naive-quic", "tag": "nq", "listen": "::", "listen_port": 6443 },
+                { "type": "shadowsocks", "tag": "ss", "listen": "::", "listen_port": 8388 },
+                { "type": "shadowsocks", "tag": "ss-tcp", "listen": "::", "listen_port": 8389,
+                  "network": "tcp" },
+                { "type": "trojan", "tag": "local", "listen": "127.0.0.1", "listen_port": 8080 },
+                { "type": "vmess", "tag": "v6-local", "listen": "::1", "listen_port": 8081 },
+                { "type": "socks", "tag": "named-local", "listen": "localhost", "listen_port": 1081 },
+                { "type": "tun", "tag": "tun", "interface_name": "sb0" },
+                { "type": "redirect", "tag": "redirect", "listen": "::" }
+            ],
+            "endpoints": [
+                { "type": "wireguard", "tag": "wg", "listen_port": 51820 }
+            ]
+        });
+        assert_eq!(
+            ports(config.clone(), None),
+            [
+                "443/tcp",
+                "8388/tcp",
+                "8389/tcp",
+                "443/udp",
+                "6443/udp",
+                "7443/udp",
+                "8388/udp",
+                "8443/udp",
+                "9443/udp",
+                "51820/udp"
+            ]
+        );
+        assert_eq!(ports(config.clone(), Some("ss")), ["8388/tcp", "8388/udp"]);
+        assert!(ports(config, Some("local")).is_empty());
+    }
+
+    /// The sing-box B of a connector across servers opens its inbound's port, after the
+    /// restart; one on loopback (same server) opens nothing.
+    #[tokio::test]
+    async fn connector_inbound_opens_its_port_on_b() {
+        for (listen, expected) in [("0.0.0.0", Some("1080/tcp")), ("127.0.0.1", None)] {
+            let runner = FakeRunner::new(vec![]);
+            let handle = runner.clone();
+            let (_d, path) = temp_config(&installed_config());
+            let connector = Connector::new(
+                "a-b",
+                Socks5::new(listen, 1080),
+                Socks5::new("10.0.0.2", 1080),
+            );
+            backend(runner, &path)
+                .apply_connector(&connector, ConnectorSide::Inbound)
+                .await
+                .unwrap();
+            let calls = handle.calls();
+            let opened = calls
+                .iter()
+                .position(|(p, a)| p == "sh" && a[1] == firewall::OPEN_PORTS_SCRIPT);
+            assert_eq!(opened.map(|i| calls[i].1[3].as_str()), expected, "{listen}");
+            if let Some(opened) = opened {
+                let restart = calls
+                    .iter()
+                    .position(|(p, a)| p == "systemctl" && a[0] == "restart")
+                    .unwrap();
+                assert!(restart < opened);
+            }
+        }
     }
 
     #[tokio::test]
@@ -876,6 +1045,136 @@ mod tests {
                 alpn: vec!["h3".into()]
             }
         );
+    }
+
+    fn naive_inbound(tag: &str, network: Option<&str>) -> Value {
+        let mut inbound = json!({
+            "type": "naive",
+            "tag": tag,
+            "listen": "::",
+            "listen_port": 443,
+            "users": [],
+            "quic_congestion_control": "bbr",
+            "tls": {
+                "enabled": true,
+                "server_name": "vpn.example.com",
+                "alpn": ["h2", "h3"],
+                "certificate_path": "/c.pem",
+                "key_path": "/k.pem"
+            }
+        });
+        if let Some(network) = network {
+            inbound["network"] = json!(network);
+        }
+        inbound
+    }
+
+    /// Naive users are `username`/`password` entries; removing one finds it by `username`.
+    #[tokio::test]
+    async fn naive_users_come_and_go() {
+        let config = server_config(vec![
+            naive_inbound("naive", None),
+            naive_inbound("naive-quic", Some("udp")),
+        ]);
+        let (_d, path) = temp_config(&config.to_string());
+        let b = backend(FakeRunner::new(vec![]), &path);
+        let cfg = b.add_user("dave", &Default::default()).await.unwrap();
+        let user = &read_json(&path)["inbounds"][0]["users"][0];
+        assert_eq!(user["username"], "dave");
+        assert!(user.get("name").is_none());
+        let password = user["password"].as_str().unwrap();
+        assert_eq!(
+            cfg.credentials,
+            Credentials::Naive {
+                username: "dave".into(),
+                password: password.into(),
+                quic: false,
+                congestion_control: None,
+            }
+        );
+        assert_eq!(
+            cfg.security,
+            ClientSecurity::Tls {
+                server_name: "vpn.example.com".into(),
+                fingerprint: None,
+                alpn: Vec::new(),
+            }
+        );
+        assert_eq!(
+            cfg.share_string(),
+            format!("naive+https://dave:{password}@vpn.example.com:443#dave")
+        );
+
+        let options = SingBoxClientOptions {
+            inbound_tag: Some("naive-quic".into()),
+            ..Default::default()
+        };
+        let quic = b.add_user("dave", &options).await.unwrap();
+        assert!(quic.share_string().starts_with("naive+quic://dave:"));
+        let out = &quic.client_json()["outbounds"][0];
+        assert_eq!(out["quic"], true);
+        assert_eq!(out["quic_congestion_control"], "bbr");
+        assert_eq!(
+            out["tls"],
+            json!({ "enabled": true, "server_name": "vpn.example.com" })
+        );
+
+        b.remove_user("dave").await.unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("dave"));
+    }
+
+    #[tokio::test]
+    async fn naive_needs_tls_without_reality() {
+        let mut reality = reality_inbound();
+        reality["type"] = json!("naive");
+        let (_d, path) = temp_config(&server_config(vec![reality]).to_string());
+        let err = backend(FakeRunner::new(vec![]), &path)
+            .add_user("a", &Default::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("needs tls"), "{err}");
+    }
+
+    /// A naive inbound (HTTP/2 and QUIC) as `add_user` leaves it passes `sing-box check`, with
+    /// a certificate sing-box makes: `cargo test -p vpn-core -- --ignored` with `sing-box` in PATH.
+    #[tokio::test]
+    #[ignore = "needs a sing-box binary in PATH"]
+    async fn naive_inbound_passes_sing_box_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("sing-box")
+            .args(["generate", "tls-keypair", "vpn.example.com"])
+            .output()
+            .unwrap();
+        let pem = String::from_utf8(out.stdout).unwrap();
+        let block = |label: &str| {
+            let begin = format!("-----BEGIN {label}-----");
+            let end = format!("-----END {label}-----");
+            let start = pem.find(&begin).unwrap();
+            let stop = pem.find(&end).unwrap() + end.len();
+            format!("{}\n", &pem[start..stop])
+        };
+        let (cert, key) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+        std::fs::write(&cert, block("CERTIFICATE")).unwrap();
+        std::fs::write(&key, block("PRIVATE KEY")).unwrap();
+        let mut inbounds = vec![
+            naive_inbound("naive", None),
+            naive_inbound("naive-quic", Some("udp")),
+        ];
+        for inbound in &mut inbounds {
+            inbound["tls"]["certificate_path"] = json!(cert);
+            inbound["tls"]["key_path"] = json!(key);
+        }
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, server_config(inbounds).to_string()).unwrap();
+        let b = backend(FakeRunner::new(vec![]), &path);
+        for tag in ["naive", "naive-quic"] {
+            let options = SingBoxClientOptions {
+                inbound_tag: Some(tag.into()),
+                ..Default::default()
+            };
+            b.add_user("dave", &options).await.unwrap();
+        }
+        sing_box_check(&path);
     }
 
     #[tokio::test]
@@ -1323,6 +1622,14 @@ mod tests {
             for (i, cfg) in clients.iter().enumerate() {
                 let client = dir.path().join(format!("client-{i}.json"));
                 std::fs::write(&client, cfg.client_json().to_string()).unwrap();
+                // sing-box-extended has no naive outbound: naive clients are checked with a
+                // cronet build (stock sing-box's release) given as SING_BOX_CRONET, if any.
+                if cfg.credentials.needs_naive_outbound() {
+                    if let Ok(cronet) = std::env::var("SING_BOX_CRONET") {
+                        assert_command_ok(&cronet, &["check", "-c"], &client);
+                    }
+                    continue;
+                }
                 sing_box_check(&client);
             }
         }

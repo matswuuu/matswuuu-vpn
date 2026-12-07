@@ -5,6 +5,7 @@ import { useState } from "react";
 import { api, type NodeItem, type ProtocolItem, type RoutingExitForm, type RoutingForm } from "../api";
 import { q, useApp } from "../context";
 import { useForm, useSubmit } from "../hooks";
+import { useT } from "../i18n";
 import {
   Actions,
   Button,
@@ -49,6 +50,7 @@ export function RoutingEditor({
   protocol: ProtocolItem;
   onClose: () => void;
 }) {
+  const t = useT();
   const { view, confirmRun } = useApp();
   const session = view.session;
   const existing = session?.routings.find((r) => r.node === node.id && r.protocol === protocol.id) ?? null;
@@ -78,7 +80,7 @@ export function RoutingEditor({
       .filter((c) => c.a.node === node.id && c.a.protocol === protocol.id)
       .map((c) => ({
         key: `connector:${c.id}`,
-        label: `connector ${c.name} → ${place(c.b)}`,
+        label: t("nodes.routing.connectorExit", { name: c.name, place: place(c.b) }),
         country: nodeOf(c.b.node)?.country ?? null,
         exit: { kind: "connector" as const, node: "", protocol: "", connector: c.id, country: "" },
       })),
@@ -91,8 +93,8 @@ export function RoutingEditor({
   const picked = candidates.filter((c) => chosen.has(c.key));
   const countries = [...new Set(picked.flatMap((c) => (c.country ? [c.country] : [])))].sort();
   const defaults: Choice[] = [
-    { value: "auto", label: "The fastest exit" },
-    ...countries.map((cc) => ({ value: `country:${cc}`, label: `The fastest exit in ${cc}` })),
+    { value: "auto", label: t("nodes.routing.fastest") },
+    ...countries.map((cc) => ({ value: `country:${cc}`, label: t("nodes.routing.fastestIn", { country: cc }) })),
     ...picked.map((c) => ({
       value: c.exit.kind === "node" ? `node:${c.exit.node}` : `connector:${c.exit.connector}`,
       label: c.label,
@@ -101,73 +103,66 @@ export function RoutingEditor({
   if (!defaults.some((d) => d.value === form.default)) defaults.push({ value: form.default, label: form.default });
 
   const save = () =>
-    void submit(`Setting up split routing on ${node.name}…`, () => api.setRouting(node.id, protocol.id, form), onClose);
+    void submit(t("nodes.routing.saving", { name: node.name }), () => api.setRouting(node.id, protocol.id, form), onClose);
 
   const remove = () =>
     confirmRun(
       {
-        title: "Remove split routing",
-        text: `Take the split routing off ${q(`${node.name} · ${protocol.label}`)}? Its sing-box goes back to its own config (everything leaves directly, or through a connector), and the exit users are removed from their nodes.`,
-        ok: "Remove",
+        title: t("nodes.routing.removeTitle"),
+        text: t("nodes.routing.removeText", { name: q(`${node.name} · ${protocol.label}`) }),
+        ok: t("common.remove"),
       },
-      `Removing split routing from ${node.name}…`,
+      t("nodes.routing.removing", { name: node.name }),
       () => api.removeRouting(node.id, protocol.id, false),
       { onDone: onClose },
     );
 
   return (
     <Dialog
-      title={`Split routing · ${node.name}`}
+      title={t("nodes.routing.title", { name: node.name })}
       icon="hub"
       fullScreenWhenCompact
-      confirmText="Apply"
+      confirmText={t("nodes.routing.apply")}
       onConfirm={save}
       onDismiss={onClose}
     >
-      <Hint>
-        Private addresses and Russian sites (Russian TLDs, geosite-category-ru and geoip-ru) leave {node.name} directly.
-        The rest goes to the exit in the destination's country (its TLD and geoip), else to the default. Each exit node
-        gets a user that this sing-box connects as; several exits in one country share the load by speed.
-      </Hint>
-      {existing?.error && <FormError>Applying it again failed: {existing.error}</FormError>}
+      <Hint>{t("nodes.routing.hint", { name: node.name })}</Hint>
+      {existing?.error && <FormError>{t("nodes.routing.failed", { error: existing.error })}</FormError>}
       {existing?.warnings.map((w) => <Hint key={w}>{w}</Hint>)}
-      <SectionTitle>Exits</SectionTitle>
+      <SectionTitle>{t("nodes.routing.exits")}</SectionTitle>
       {candidates.length === 0 && (
-        <Hint>No xray or sing-box protocol on another node yet: install one there first.</Hint>
+        <Hint>{t("nodes.routing.noExits")}</Hint>
       )}
       {candidates.map((c) => (
         <Checkbox
           key={c.key}
-          label={`${c.label} · ${c.country ?? "country unknown"}`}
+          label={t("nodes.routing.exitLabel", { label: c.label, country: c.country ?? t("nodes.routing.countryUnknown") })}
           checked={chosen.has(c.key)}
           onChange={() => toggle(c)}
         />
       ))}
       {picked.some((c) => !c.country) && (
-        <Hint>
-          An exit without a country only serves as the default. Set or detect it in the node's editor (it is asked from
-          the node itself when the routing is applied).
-        </Hint>
+        <Hint>{t("nodes.routing.noCountry")}</Hint>
       )}
       <Select
-        label="Default exit"
+        label={t("nodes.routing.default")}
         value={form.default}
         options={defaults}
         onChange={(v) => set("default", v)}
-        hint="Where traffic goes that no country or service rule sends elsewhere"
+        hint={t("nodes.routing.defaultHint")}
       />
       <TextArea
-        label="Service rules"
+        label={t("nodes.routing.services")}
         value={form.services}
         onChange={(v) => set("services", v)}
         rows={3}
         mono
         placeholder="openai, anthropic = US, NL"
-        hint="One per line: sing-geosite lists = countries in order of preference; the first with an exit gets them"
+        hint={t("nodes.routing.servicesHint")}
       />
       <div>
         <Button icon={more ? "expandLess" : "expandMore"} onClick={() => setMore(!more)}>
-          {more ? "Fewer options" : "DNS options"}
+          {more ? t("nodes.routing.fewer") : t("nodes.routing.dnsOptions")}
         </Button>
       </div>
       {more && (
@@ -175,23 +170,23 @@ export function RoutingEditor({
           <Divider />
           <div className="row split">
             <TextField
-              label="Russian domains resolver"
+              label={t("nodes.routing.dnsDirect")}
               value={form.dnsDirect}
               onChange={(v) => set("dnsDirect", v)}
               placeholder="local"
-              hint="local, or an IP address"
+              hint={t("nodes.routing.dnsDirectHint")}
             />
             <TextField
-              label="DoH server for the rest"
+              label={t("nodes.routing.dnsRemote")}
               value={form.dnsRemote}
               onChange={(v) => set("dnsRemote", v)}
               placeholder="1.1.1.1"
-              hint="An IP address, reached through the default exit"
+              hint={t("nodes.routing.dnsRemoteHint")}
             />
           </div>
           <SwitchItem
-            text="Resolve domains on the entry"
-            supporting="So geoip rules match sites by where they are; off, domains go to the exits as they are"
+            text={t("nodes.routing.resolve")}
+            supporting={t("nodes.routing.resolveHint")}
             checked={form.resolve}
             onChange={(v) => set("resolve", v)}
           />
@@ -201,7 +196,7 @@ export function RoutingEditor({
       {existing && (
         <Actions start>
           <Button icon="delete" destructive onClick={remove}>
-            Remove split routing
+            {t("nodes.routing.remove")}
           </Button>
         </Actions>
       )}

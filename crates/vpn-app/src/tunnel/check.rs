@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+use vpn_i18n::tr;
 
 use super::config::LocalSocks;
 
@@ -61,7 +62,7 @@ async fn traffic_to(probe: &Probe, targets: &[Target], timeout: Duration) -> Res
         return Ok(());
     }
     let deadline = Instant::now() + timeout;
-    let mut last = "nothing answered".to_string();
+    let mut last = tr!("nothing answered");
     loop {
         match tokio::time::timeout_at(deadline, any(probe, targets)).await {
             Ok(Ok(())) => return Ok(()),
@@ -75,7 +76,7 @@ async fn traffic_to(probe: &Probe, targets: &[Target], timeout: Duration) -> Res
         }
         tokio::time::sleep_until(retry).await;
     }
-    Err(format!(
+    Err(tr!(
         "connected, but no traffic went through in {} s ({last})",
         timeout.as_secs()
     ))
@@ -86,7 +87,9 @@ async fn any(probe: &Probe, targets: &[Target]) -> Result<(), String> {
     let mut set = JoinSet::new();
     for &target in targets {
         let probe = probe.clone();
-        set.spawn(async move { request(&probe, target).await });
+        set.spawn(vpn_i18n::scoped(
+            async move { request(&probe, target).await },
+        ));
     }
     let mut first = None;
     while let Some(result) = set.join_next().await {
@@ -100,7 +103,7 @@ async fn any(probe: &Probe, targets: &[Target]) -> Result<(), String> {
             }
         }
     }
-    Err(first.unwrap_or_else(|| "nothing to check against".into()))
+    Err(first.unwrap_or_else(|| tr!("nothing to check against")))
 }
 
 /// One HTTP request; any HTTP answer means traffic went through.
@@ -123,14 +126,14 @@ async fn request(probe: &Probe, t: Target) -> Result<(), String> {
     };
     match answered.await {
         Ok(_) if &head == b"HTTP/" => Ok(()),
-        Ok(_) => Err(format!("{}: not an HTTP answer", t.host)),
+        Ok(_) => Err(tr!("{}: not an HTTP answer", t.host)),
         Err(e) => Err(format!("{}: {e}", t.host)),
     }
 }
 
 /// A connection to `host:port` through the SOCKS5 inbound, with its login (RFC 1928, 1929).
 async fn socks_connect(s: &LocalSocks, host: &str, port: u16) -> Result<TcpStream, String> {
-    let io = |e: std::io::Error| format!("the core's SOCKS inbound: {e}");
+    let io = |e: std::io::Error| tr!("the core's SOCKS inbound: {e}");
     let mut t = TcpStream::connect(("127.0.0.1", s.port))
         .await
         .map_err(io)?;
@@ -139,7 +142,7 @@ async fn socks_connect(s: &LocalSocks, host: &str, port: u16) -> Result<TcpStrea
     let mut reply = [0u8; 2];
     t.read_exact(&mut reply).await.map_err(io)?;
     if reply != [5, 2] {
-        return Err("the core's SOCKS inbound wants no password".into());
+        return Err(tr!("the core's SOCKS inbound wants no password"));
     }
     let mut auth = vec![1, len(&s.user)?];
     auth.extend(s.user.as_bytes());
@@ -148,7 +151,7 @@ async fn socks_connect(s: &LocalSocks, host: &str, port: u16) -> Result<TcpStrea
     t.write_all(&auth).await.map_err(io)?;
     t.read_exact(&mut reply).await.map_err(io)?;
     if reply[1] != 0 {
-        return Err("the core's SOCKS inbound refused the login".into());
+        return Err(tr!("the core's SOCKS inbound refused the login"));
     }
     // CONNECT to a domain name.
     let mut req = vec![5, 1, 0, 3, len(host)?];
@@ -158,7 +161,7 @@ async fn socks_connect(s: &LocalSocks, host: &str, port: u16) -> Result<TcpStrea
     let mut head = [0u8; 4];
     t.read_exact(&mut head).await.map_err(io)?;
     if head[1] != 0 {
-        return Err(format!(
+        return Err(tr!(
             "{host}: the core couldn't connect (SOCKS reply {})",
             head[1]
         ));
@@ -172,7 +175,7 @@ async fn socks_connect(s: &LocalSocks, host: &str, port: u16) -> Result<TcpStrea
             t.read_exact(&mut n).await.map_err(io)?;
             usize::from(n[0]) + 2
         }
-        _ => return Err("the core's SOCKS inbound answered garbage".into()),
+        _ => return Err(tr!("the core's SOCKS inbound answered garbage")),
     };
     let mut skip = vec![0u8; rest];
     t.read_exact(&mut skip).await.map_err(io)?;
@@ -180,7 +183,7 @@ async fn socks_connect(s: &LocalSocks, host: &str, port: u16) -> Result<TcpStrea
 }
 
 fn len(s: &str) -> Result<u8, String> {
-    u8::try_from(s.len()).map_err(|_| format!("{s:?} is too long for SOCKS"))
+    u8::try_from(s.len()).map_err(|_| tr!("{s:?} is too long for SOCKS"))
 }
 
 #[cfg(test)]

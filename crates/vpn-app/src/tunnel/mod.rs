@@ -29,6 +29,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
 use vpn_api::AddUserResponse;
+use vpn_i18n::tr;
 
 #[cfg(desktop)]
 use desktop as platform;
@@ -125,22 +126,27 @@ impl Tunnel {
     /// Connect through `target`, after closing any connection there is. Returns the new
     /// status, or why connecting failed.
     pub async fn connect(&self, app: &AppHandle, target: Target) -> Result<TunnelStatus, String> {
+        if let AddUserResponse::SingBox(c) = &target.config {
+            if let Some(why) = config::singbox_unsupported(c) {
+                return Err(why);
+            }
+        }
         let mut running = self.running.lock().await;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let step = |step: &str| TunnelStatus::Connecting {
+        let step = |step: String| TunnelStatus::Connecting {
             user: target.user.clone(),
             label: target.label.clone(),
-            step: step.into(),
+            step,
         };
         if let Some(old) = running.take() {
-            self.set(app, step("Disconnecting…"));
+            self.set(app, step(tr!("Disconnecting…")));
             old.stop().await;
         }
-        self.set(app, step("Looking up the server…"));
+        self.set(app, step(tr!("Looking up the server…")));
         let mut config = target.config.clone();
         let result = match resolve_server(&mut config).await {
             Ok(server) => {
-                let progress = |s: &str| self.set(app, step(s));
+                let progress = |s: &str| self.set(app, step(s.into()));
                 let on_end = ended(app.clone(), generation);
                 platform::start(app, config, server, &progress, on_end).await
             }
@@ -149,7 +155,7 @@ impl Tunnel {
         // Up is not connected yet: only once traffic goes through.
         let result = match result {
             Ok((handle, detail)) => {
-                self.set(app, step("Checking that traffic goes through…"));
+                self.set(app, step(tr!("Checking that traffic goes through…")));
                 match check::traffic(&handle.probe()).await {
                     Ok(()) => Ok((handle, detail)),
                     Err(e) => {
@@ -191,7 +197,7 @@ impl Tunnel {
                     TunnelStatus::Connecting {
                         user,
                         label,
-                        step: "Disconnecting…".into(),
+                        step: tr!("Disconnecting…"),
                     },
                 );
             }
@@ -207,7 +213,7 @@ impl Tunnel {
 /// VPN away): clean up, and show why.
 fn ended(app: AppHandle, generation: u64) -> OnEnd {
     Box::new(move |error| {
-        tauri::async_runtime::spawn(async move {
+        tauri::async_runtime::spawn(vpn_i18n::scoped(async move {
             let tunnel = app.state::<Tunnel>();
             let mut running = tunnel.running.lock().await;
             if tunnel.generation.load(Ordering::SeqCst) != generation {
@@ -216,9 +222,9 @@ fn ended(app: AppHandle, generation: u64) -> OnEnd {
             if let Some(handle) = running.take() {
                 handle.stop().await;
             }
-            let error = Some(error.unwrap_or_else(|| "the VPN connection was closed".into()));
+            let error = Some(error.unwrap_or_else(|| tr!("the VPN connection was closed")));
             tunnel.set(&app, TunnelStatus::Off { error });
-        });
+        }));
     })
 }
 
@@ -234,7 +240,7 @@ async fn resolve_server(config: &mut AddUserResponse) -> Result<Vec<IpAddr>, Str
     let name = host.to_string();
     let ips: Vec<IpAddr> = tokio::net::lookup_host((name.as_str(), port))
         .await
-        .map_err(|e| format!("could not look up the server {name}: {e}"))?
+        .map_err(|e| tr!("could not look up the server {name}: {e}"))?
         .map(|a| a.ip())
         .collect();
     let ip = ips
@@ -242,7 +248,7 @@ async fn resolve_server(config: &mut AddUserResponse) -> Result<Vec<IpAddr>, Str
         .find(|ip| ip.is_ipv4())
         .or_else(|| ips.first())
         .copied()
-        .ok_or_else(|| format!("the server {name} has no address"))?;
+        .ok_or_else(|| tr!("the server {name} has no address"))?;
     *address = ip.to_string();
     keep_host(config, &name);
     Ok(vec![ip])
@@ -284,7 +290,7 @@ impl Watch {
         let (stop, stopped) = oneshot::channel();
         Self {
             stop,
-            task: tauri::async_runtime::spawn(watch(stopped)),
+            task: tauri::async_runtime::spawn(vpn_i18n::scoped(watch(stopped))),
         }
     }
 
@@ -333,11 +339,11 @@ impl Tail {
     /// That core `name` quit with `status`, and what it printed last.
     pub fn quit(&self, name: &str, status: std::process::ExitStatus) -> String {
         let tail = if self.is_empty() {
-            "it printed nothing".into()
+            tr!("it printed nothing")
         } else {
             self.text()
         };
-        format!("{name} quit ({status}):\n{tail}")
+        tr!("{name} quit ({status}):\n{tail}")
     }
 }
 
@@ -380,7 +386,7 @@ pub async fn wait_for_port(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Err(format!("{name} didn't open its local port {port} in 10 s"))
+    Err(tr!("{name} didn't open its local port {port} in 10 s"))
 }
 
 /// A free TCP port on loopback, for a core's local SOCKS inbound.
@@ -388,7 +394,7 @@ pub fn free_port() -> Result<u16, String> {
     std::net::TcpListener::bind(("127.0.0.1", 0))
         .and_then(|l| l.local_addr())
         .map(|a| a.port())
-        .map_err(|e| format!("no free local port: {e}"))
+        .map_err(|e| tr!("no free local port: {e}"))
 }
 
 #[cfg(test)]

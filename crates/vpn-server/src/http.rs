@@ -21,8 +21,8 @@ use vpn_api::{AddUserRequest, ConnectorSettings, ConnectorSide, InstallRequest, 
 use crate::api::{
     codes, valid_user_name, Account, AccountSpec, CheckResult, ConnectorResult, ConnectorSpec,
     ErrorBody, HostKey, InstallSpec, InstalledConnector, Me, NewAccount, NewKey, NewProtocolUser,
-    Node, NodeKind, NodeProtocol, NodeSpec, ProtocolConfig, ProtocolUninstalled, ProtocolUser,
-    RemoveByName, ServerInfo, API_PREFIX, SUBSCRIPTION_PREFIX, USER_NAME_CHARS,
+    Node, NodeKind, NodeProtocol, NodeSpec, ProtocolConfig, ProtocolInstalled, ProtocolUninstalled,
+    ProtocolUser, RemoveByName, ServerInfo, API_PREFIX, SUBSCRIPTION_PREFIX,
 };
 use crate::cloud::{self, Providers, RealProviders, Timings};
 use crate::nodes::{self, Connector, NodeConn, NodeError};
@@ -50,19 +50,41 @@ impl ApiErr {
         }
     }
 
-    fn unauthorized(message: &str) -> Self {
+    fn unauthorized(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, codes::UNAUTHORIZED, message)
     }
 
-    fn forbidden(message: &str) -> Self {
+    fn forbidden(message: impl Into<String>) -> Self {
         Self::new(StatusCode::FORBIDDEN, codes::FORBIDDEN, message)
     }
 
     pub(crate) fn not_found(what: &str) -> Self {
+        // Kept in English for matching by older clients (vpn-app checks it on old servers).
+        if what == "endpoint" {
+            return Self::new(
+                StatusCode::NOT_FOUND,
+                codes::NOT_FOUND,
+                "endpoint not found",
+            );
+        }
+        let what = match what {
+            "account" => vpn_i18n::tr!("account"),
+            "connector" => vpn_i18n::tr!("connector"),
+            "DNS provider" => vpn_i18n::tr!("DNS provider"),
+            "DNS record" => vpn_i18n::tr!("DNS record"),
+            "node" => vpn_i18n::tr!("node"),
+            "protocol" => vpn_i18n::tr!("protocol"),
+            "provider" => vpn_i18n::tr!("provider"),
+            "routing" => vpn_i18n::tr!("routing"),
+            "server" => vpn_i18n::tr!("server"),
+            "subscription" => vpn_i18n::tr!("subscription"),
+            "user" => vpn_i18n::tr!("user"),
+            other => other.to_string(),
+        };
         Self::new(
             StatusCode::NOT_FOUND,
             codes::NOT_FOUND,
-            format!("{what} not found"),
+            vpn_i18n::tr!("{what} not found"),
         )
     }
 
@@ -101,7 +123,11 @@ impl ApiErr {
             ),
             _ => (StatusCode::BAD_GATEWAY, codes::NODE_FAILED, None, None),
         };
-        let mut err = Self::new(status, code, format!("node {:?}: {e}", node.name));
+        let mut err = Self::new(
+            status,
+            code,
+            vpn_i18n::tr!("node {:?}: {e}", node.name, e = e),
+        );
         err.body.node = Some(node.id.clone());
         err.body.endpoint = endpoint;
         err.body.fingerprint = fingerprint;
@@ -126,7 +152,9 @@ impl ApiErr {
         Self::new(
             StatusCode::BAD_GATEWAY,
             codes::NODE_FAILED,
-            "the node could not be reached or refused the change; ask an admin of this server",
+            vpn_i18n::tr!(
+                "the node could not be reached or refused the change; ask an admin of this server"
+            ),
         )
     }
 }
@@ -164,8 +192,14 @@ fn check_name(what: &str, name: &str) -> ApiResult<()> {
     if valid_user_name(name) {
         Ok(())
     } else {
-        Err(ApiErr::bad_request(format!(
-            "{what} names use {USER_NAME_CHARS}"
+        let what = match what {
+            "account" => vpn_i18n::tr!("account"),
+            "user" => vpn_i18n::tr!("user"),
+            other => other.to_string(),
+        };
+        Err(ApiErr::bad_request(vpn_i18n::tr!(
+            "{what} names use {USER_NAME_CHARS}",
+            USER_NAME_CHARS = vpn_i18n::tr!("letters, digits, '.', '_', '@' and '-'")
         )))
     }
 }
@@ -407,9 +441,9 @@ impl Server {
                 Err(remaining) => users = remaining,
             }
         }
-        Err(ApiErr::conflict(
+        Err(ApiErr::conflict(vpn_i18n::tr!(
             "the account keeps getting new subscriptions; try again",
-        ))
+        )))
     }
 }
 
@@ -421,7 +455,9 @@ impl Caller {
         if self.0.admin {
             Ok(())
         } else {
-            Err(ApiErr::forbidden("this needs an admin account"))
+            Err(ApiErr::forbidden(vpn_i18n::tr!(
+                "this needs an admin account"
+            )))
         }
     }
 
@@ -430,7 +466,9 @@ impl Caller {
         if self.0.admin || self.0.id == account {
             Ok(())
         } else {
-            Err(ApiErr::forbidden("admins only, or your own account"))
+            Err(ApiErr::forbidden(vpn_i18n::tr!(
+                "admins only, or your own account"
+            )))
         }
     }
 }
@@ -446,13 +484,15 @@ impl FromRequestParts<Shared> for Caller {
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim)
             .filter(|k| !k.is_empty())
-            .ok_or_else(|| ApiErr::unauthorized("missing API key (Authorization: Bearer ...)"))?
+            .ok_or_else(|| {
+                ApiErr::unauthorized(vpn_i18n::tr!("missing API key (Authorization: Bearer ...)"))
+            })?
             .to_string();
         server
             .read(|s| s.account_by_key(&key).cloned())
             .await?
             .map(Caller)
-            .ok_or_else(|| ApiErr::unauthorized("unknown API key"))
+            .ok_or_else(|| ApiErr::unauthorized(vpn_i18n::tr!("unknown API key")))
     }
 }
 
@@ -485,6 +525,7 @@ pub fn router(server: Shared) -> Router {
         )
         .route("/connectors", get(list_connectors).post(install_connector))
         .route("/connectors/{id}", delete(forget_connector))
+        .route("/map/positions", put(set_map_positions))
         .merge(crate::routing::routes())
         .merge(cloud::routes::routes())
         .merge(cloud::dns::routes::routes())
@@ -504,12 +545,30 @@ pub fn router(server: Shared) -> Router {
     Router::new()
         .nest(API_PREFIX, api)
         .merge(subscription_routes())
+        .layer(axum::middleware::from_fn(in_callers_language))
         .with_state(server)
+}
+
+/// Answers a request in the language its `Accept-Language` asks for (the app sends its own);
+/// English without one.
+async fn in_callers_language(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let locale = request
+        .headers()
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .map(vpn_i18n::Locale::from_accept_language)
+        .unwrap_or_default();
+    vpn_i18n::scope(locale, next.run(request)).await
 }
 
 /// Only the subscription endpoint, for the plain-HTTP listener.
 pub fn subscription_router(server: Shared) -> Router {
-    subscription_routes().with_state(server)
+    subscription_routes()
+        .layer(axum::middleware::from_fn(in_callers_language))
+        .with_state(server)
 }
 
 fn subscription_routes() -> Router<Shared> {
@@ -579,7 +638,7 @@ async fn list_nodes(AxState(s): AxState<Shared>, Caller(c): Caller) -> ApiResult
 /// Check `spec`; `stored` is the auth kept when the spec has none.
 pub(crate) fn check_node_spec(spec: &NodeSpec, stored: Option<&vpn_api::SshAuth>) -> ApiResult<()> {
     if spec.name.trim().is_empty() {
-        return Err(ApiErr::bad_request("node name is required"));
+        return Err(ApiErr::bad_request(vpn_i18n::tr!("node name is required")));
     }
     if let Some(Some(country)) = &spec.country {
         if !country.trim().is_empty() {
@@ -592,22 +651,24 @@ pub(crate) fn check_node_spec(spec: &NodeSpec, stored: Option<&vpn_api::SshAuth>
     }
     let host = spec.host.trim();
     if host.is_empty() || host.chars().any(char::is_whitespace) || host.starts_with('-') {
-        return Err(ApiErr::bad_request(
+        return Err(ApiErr::bad_request(vpn_i18n::tr!(
             "host must be an IP address or domain name",
-        ));
+        )));
     }
     let user = spec.user.trim();
     if user.is_empty() || user.chars().any(char::is_whitespace) || user.contains('@') {
-        return Err(ApiErr::bad_request("user must be a plain user name"));
+        return Err(ApiErr::bad_request(vpn_i18n::tr!(
+            "user must be a plain user name"
+        )));
     }
     if spec.port == 0 {
-        return Err(ApiErr::bad_request("port must be 1-65535"));
+        return Err(ApiErr::bad_request(vpn_i18n::tr!("port must be 1-65535")));
     }
     match spec.auth.as_ref().or(stored) {
         Some(auth) if !auth.is_empty() => Ok(()),
-        _ => Err(ApiErr::bad_request(
+        _ => Err(ApiErr::bad_request(vpn_i18n::tr!(
             "SSH credentials are required: a private key or a password",
-        )),
+        ))),
     }
 }
 
@@ -664,6 +725,7 @@ async fn create_node(
         dns_data: serde_json::Value::Null,
         country: None,
         detected_country: None,
+        position: None,
     };
     apply_node_spec(&mut node, spec);
     let ip = match &dns {
@@ -698,7 +760,7 @@ async fn update_node(
 ) -> ApiResult<Json<Node>> {
     caller.admin()?;
     if spec.dns.is_some() {
-        return Err(ApiErr::bad_request(format!(
+        return Err(ApiErr::bad_request(vpn_i18n::tr!(
             "a node's DNS record changes with PUT /nodes/{id}/dns"
         )));
     }
@@ -779,7 +841,9 @@ async fn set_host_key(
     let fingerprint = trimmed(body.fingerprint);
     if let Some(fp) = &fingerprint {
         if !fp.starts_with("SHA256:") || fp.chars().any(char::is_whitespace) {
-            return Err(ApiErr::bad_request("fingerprint must look like SHA256:..."));
+            return Err(ApiErr::bad_request(vpn_i18n::tr!(
+                "fingerprint must look like SHA256:..."
+            )));
         }
     }
     let view = s
@@ -799,20 +863,24 @@ async fn install(
     caller: Caller,
     Path(id): Path<String>,
     Json(spec): Json<InstallSpec>,
-) -> ApiResult<Json<NodeProtocol>> {
+) -> ApiResult<Json<ProtocolInstalled>> {
     caller.admin()?;
     let protocol = spec.install.protocol();
     let instance = trimmed(spec.instance);
     let config_path = trimmed(spec.config_path);
     if let Some(instance) = &instance {
         if protocol != Protocol::Xray {
-            return Err(ApiErr::bad_request("instances only apply to xray"));
+            return Err(ApiErr::bad_request(vpn_i18n::tr!(
+                "instances only apply to xray"
+            )));
         }
         vpn_api::validate_xray_instance(instance)
             .map_err(|e| ApiErr::bad_request(e.to_string()))?;
     }
     if config_path.as_deref().is_some_and(|p| !p.starts_with('/')) {
-        return Err(ApiErr::bad_request("config path must be absolute"));
+        return Err(ApiErr::bad_request(vpn_i18n::tr!(
+            "config path must be absolute"
+        )));
     }
     // awg-quick@<interface> only reads /etc/amnezia/amneziawg/<interface>.conf.
     if protocol == Protocol::AmneziaWg {
@@ -823,9 +891,9 @@ async fn install(
                 .and_then(|p| p.strip_suffix(".conf"))
                 .filter(|i| vpn_api::Bound::validate(&vpn_api::LinuxInterface::new(*i)).is_ok());
             if interface.is_none() {
-                return Err(ApiErr::bad_request(format!(
+                return Err(ApiErr::bad_request(vpn_i18n::tr!(
                     "amneziawg config path must be {}/<interface>.conf",
-                    vpn_api::amneziawg::CONFIG_DIR
+                    vpn_api::amneziawg::CONFIG_DIR,
                 )));
             }
         }
@@ -852,13 +920,14 @@ async fn install(
             .map(|(routing, plan)| (config, routing, plan)),
         _ => None,
     };
-    s.on_node(&node, async |conn| match &routed {
-        Some((settings, _, plan)) => {
-            nodes::install_routed(conn, &node, &entry, settings, plan).await
-        }
-        None => nodes::install(conn, &node, &entry, &spec.install).await,
-    })
-    .await?;
+    let notes = s
+        .on_node(&node, async |conn| match &routed {
+            Some((settings, _, plan)) => {
+                nodes::install_routed(conn, &node, &entry, settings, plan).await
+            }
+            None => nodes::install(conn, &node, &entry, &spec.install).await,
+        })
+        .await?;
     let saved = entry.clone();
     let routed_install = routed.is_some();
     let (is_entry, is_exit) = s
@@ -893,7 +962,10 @@ async fn install(
         // Its connector exits went with the old config.
         crate::routing::reconcile_soon(&s, None);
     }
-    Ok(Json(entry))
+    Ok(Json(ProtocolInstalled {
+        protocol: entry,
+        notes,
+    }))
 }
 
 /// Forget a protocol and its users. Nothing changes on the node.
@@ -1024,6 +1096,23 @@ async fn forget_connector(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Put the nodes on the network map where `positions` says, the others back to automatic.
+async fn set_map_positions(
+    AxState(s): AxState<Shared>,
+    caller: Caller,
+    Json(positions): Json<crate::api::MapPositions>,
+) -> ApiResult<StatusCode> {
+    caller.admin()?;
+    s.mutate(|st| {
+        for node in &mut st.nodes {
+            node.position = positions.get(&node.id).copied();
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Chain two protocols: B gets the inbound, then A the outbound (or one protocol gets both).
 /// Every node is connected before anything changes.
 async fn install_connector(
@@ -1075,16 +1164,26 @@ async fn install_connector(
                 .find(|(id, _)| *id == node.id)
                 .expect("connected")
                 .1;
-            if let Err(e) = nodes::apply_connector(conn, node, protocol, &connector, *side).await {
-                result = Err(ApiErr::node(node, e));
-                break;
-            }
-            done.push(format!(
+            let notes = match nodes::apply_connector(conn, node, protocol, &connector, *side).await
+            {
+                Ok(notes) => notes,
+                Err(e) => {
+                    result = Err(ApiErr::node(node, e));
+                    break;
+                }
+            };
+            let step = vpn_i18n::tr!(
                 "{} on {} ({})",
                 side_text(*side),
                 node.name,
                 protocol.label()
-            ));
+            );
+            let step = if notes.is_empty() {
+                step
+            } else {
+                vpn_i18n::tr!("{step}: {}", notes.join("; "))
+            };
+            done.push(step);
         }
     }
     for (_, conn) in conns {
@@ -1113,11 +1212,11 @@ async fn install_connector(
 }
 
 /// How a connector step reports `side`.
-fn side_text(side: ConnectorSide) -> &'static str {
+fn side_text(side: ConnectorSide) -> String {
     match side {
-        ConnectorSide::Inbound => "inbound",
-        ConnectorSide::Outbound => "outbound",
-        ConnectorSide::Both => "both sides",
+        ConnectorSide::Inbound => vpn_i18n::tr!("inbound"),
+        ConnectorSide::Outbound => vpn_i18n::tr!("outbound"),
+        ConnectorSide::Both => vpn_i18n::tr!("both sides"),
     }
 }
 
@@ -1168,7 +1267,9 @@ async fn add_user(
             let owner = match account {
                 Some(id) if c.admin => Some(st.account(&id).cloned().or_404("account")?),
                 Some(id) if id != c.id => {
-                    return Err(ApiErr::forbidden("you can only add your own subscriptions"))
+                    return Err(ApiErr::forbidden(vpn_i18n::tr!(
+                        "you can only add your own subscriptions"
+                    )))
                 }
                 _ if c.admin => None,
                 _ => Some(c.clone()),
@@ -1179,12 +1280,13 @@ async fn add_user(
     if let Some(owner) = &owner {
         if !owner.can_use(&node.id) {
             return Err(if c.admin {
-                ApiErr::bad_request(format!(
+                ApiErr::bad_request(vpn_i18n::tr!(
                     "account {:?} has no access to node {:?}",
-                    owner.name, node.name
+                    owner.name,
+                    node.name,
                 ))
             } else {
-                ApiErr::forbidden("you have no access to this node")
+                ApiErr::forbidden(vpn_i18n::tr!("you have no access to this node"))
             });
         }
     }
@@ -1193,10 +1295,10 @@ async fn add_user(
         reset_options(&mut request);
     }
     if request.protocol() != protocol.protocol {
-        return Err(ApiErr::bad_request(format!(
+        return Err(ApiErr::bad_request(vpn_i18n::tr!(
             "the request is for {} but the protocol is {}",
             request.protocol(),
-            protocol.label()
+            protocol.label(),
         )));
     }
     let name = request.user_mut();
@@ -1215,9 +1317,9 @@ async fn add_user(
         .await?;
     if let Some(existing_owner) = taken_by {
         if !c.admin && existing_owner != owner_id {
-            return Err(ApiErr::conflict(format!(
+            return Err(ApiErr::conflict(vpn_i18n::tr!(
                 "{name:?} on {} is someone else's user",
-                protocol.label()
+                protocol.label(),
             )));
         }
     }
@@ -1279,16 +1381,16 @@ fn record_new_user(st: &mut State, user: ProtocolUser) -> ApiResult<()> {
         .and_then(|n| n.protocol(&user.protocol))
         .is_none()
     {
-        return Err(ApiErr::conflict(
+        return Err(ApiErr::conflict(vpn_i18n::tr!(
             "the node or protocol was removed meanwhile",
-        ));
+        )));
     }
     // The owner may have been deleted or lost access while the node was busy.
     if let Some(owner) = &user.account {
         if !st.account(owner).is_some_and(|a| a.can_use(&user.node)) {
-            return Err(ApiErr::conflict(
+            return Err(ApiErr::conflict(vpn_i18n::tr!(
                 "the account was deleted or lost access to the node meanwhile",
-            ));
+            )));
         }
     }
     st.record_user(user);
@@ -1336,13 +1438,15 @@ fn check_account_spec(st: &State, id: Option<&str>, spec: &AccountSpec) -> ApiRe
         .account_by_name(spec.name.trim())
         .is_some_and(|a| Some(a.id.as_str()) != id)
     {
-        return Err(ApiErr::conflict(format!(
+        return Err(ApiErr::conflict(vpn_i18n::tr!(
             "an account called {:?} exists",
-            spec.name.trim()
+            spec.name.trim(),
         )));
     }
     if let Some(missing) = spec.nodes.iter().find(|n| st.node(n).is_none()) {
-        return Err(ApiErr::bad_request(format!("no node with id {missing:?}")));
+        return Err(ApiErr::bad_request(vpn_i18n::tr!(
+            "no node with id {missing:?}"
+        )));
     }
     Ok(())
 }
@@ -1354,8 +1458,8 @@ fn keep_an_admin(st: &State, account: &AccountRecord, spec: Option<&AccountSpec>
         return Ok(());
     }
     Err(ApiErr::conflict(match spec {
-        Some(_) => "the last admin must stay an admin",
-        None => "the last admin can't be deleted",
+        Some(_) => vpn_i18n::tr!("the last admin must stay an admin"),
+        None => vpn_i18n::tr!("the last admin can't be deleted"),
     }))
 }
 

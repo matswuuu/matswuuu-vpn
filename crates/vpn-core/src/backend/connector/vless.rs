@@ -1,4 +1,5 @@
 use std::any::Any;
+use vpn_i18n::tr;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -42,15 +43,15 @@ impl Bound for VlessReality {
     }
 
     fn validate(&self) -> Result<(), BackendError> {
-        let err = |msg: String| Err(BackendError::Config(format!("vless connector: {msg}")));
+        let err = |msg: String| Err(BackendError::Config(tr!("vless connector: {msg}")));
         validate_host(&self.address)?;
         validate_host(&self.server_name)?;
         validate_short_id(&self.short_id)?;
         if self.port == 0 {
-            return err("port must be non-zero".into());
+            return err(tr!("port must be non-zero"));
         }
         if Uuid::parse_str(&self.uuid).is_err() {
-            return err(format!("invalid uuid {:?}", self.uuid));
+            return err(tr!("invalid uuid {:?}", self.uuid));
         }
         let path_ok = self.path.starts_with('/')
             && self.path.len() <= 128
@@ -59,15 +60,15 @@ impl Bound for VlessReality {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~'));
         if !path_ok {
-            return err(format!("invalid xhttp path {:?}", self.path));
+            return err(tr!("invalid xhttp path {:?}", self.path));
         }
         match self.target.rsplit_once(':') {
             Some((host, port)) if validate_host(host).is_ok() && port.parse::<u16>().is_ok() => {}
-            _ => return err(format!("target {:?} must be host:port", self.target)),
+            _ => return err(tr!("target {:?} must be host:port", self.target)),
         }
         let fp = &self.fingerprint;
         if !is_fingerprint(fp) {
-            return err(format!("invalid fingerprint {fp:?}"));
+            return err(tr!("invalid fingerprint {fp:?}"));
         }
         self.public_key().map(|_| ())
     }
@@ -115,16 +116,16 @@ impl Bound for VlessKcp {
     }
 
     fn validate(&self) -> Result<(), BackendError> {
-        let err = |msg: String| Err(BackendError::Config(format!("vless-kcp connector: {msg}")));
+        let err = |msg: String| Err(BackendError::Config(tr!("vless-kcp connector: {msg}")));
         validate_host(&self.address)?;
         if self.port == 0 {
-            return err("port must be non-zero".into());
+            return err(tr!("port must be non-zero"));
         }
         if Uuid::parse_str(&self.uuid).is_err() {
-            return err(format!("invalid uuid {:?}", self.uuid));
+            return err(tr!("invalid uuid {:?}", self.uuid));
         }
         if self.password.len() < 16 || self.password.chars().any(char::is_control) {
-            return err("password must be at least 16 printable characters".into());
+            return err(tr!("password must be at least 16 printable characters"));
         }
         self.encryption().map(|_| ())
     }

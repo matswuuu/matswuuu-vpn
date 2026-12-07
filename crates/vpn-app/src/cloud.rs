@@ -24,6 +24,8 @@ use vpn_server::cloud::{
     CreateRequest, KeyPair, Phase,
 };
 
+use vpn_i18n::tr;
+
 use crate::ops::{OpError, OpResult};
 use crate::progress::Progress;
 
@@ -39,7 +41,7 @@ fn opt(s: &str) -> Option<String> {
 pub fn parse_rules(text: &str) -> Result<Vec<FirewallRule>, String> {
     let mut rules = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        let at = |e: String| format!("firewall line {}: {e}", i + 1);
+        let at = |e: String| tr!("firewall line {}: {e}", i + 1);
         let (rule, description) = match line.split_once('#') {
             Some((r, d)) => (r, opt(d)),
             None => (line, None),
@@ -47,23 +49,23 @@ pub fn parse_rules(text: &str) -> Result<Vec<FirewallRule>, String> {
         let mut words = rule.split_whitespace();
         let Some(protocol) = words.next() else {
             if description.is_some() {
-                return Err(at("a comment needs a rule before it".into()));
+                return Err(at(tr!("a comment needs a rule before it")));
             }
             continue;
         };
         let protocol = match protocol.to_ascii_lowercase().as_str() {
             "tcp" => FirewallProtocol::Tcp,
             "udp" => FirewallProtocol::Udp,
-            other => return Err(at(format!("{other:?} is not tcp or udp"))),
+            other => return Err(at(tr!("{other:?} is not tcp or udp"))),
         };
         let ports = words
             .next()
-            .ok_or_else(|| at("a port follows the protocol, like tcp 443".into()))?;
+            .ok_or_else(|| at(tr!("a port follows the protocol, like tcp 443")))?;
         let port = |p: &str| {
             p.parse::<u16>()
                 .ok()
                 .filter(|p| *p != 0)
-                .ok_or_else(|| at(format!("{p:?} is not a port 1-65535")))
+                .ok_or_else(|| at(tr!("{p:?} is not a port 1-65535")))
         };
         let (port, to_port) = match ports.split_once('-') {
             Some((from, to)) => (port(from)?, Some(port(to)?)),
@@ -76,7 +78,7 @@ pub fn parse_rules(text: &str) -> Result<Vec<FirewallRule>, String> {
                 .filter(|w| !w.is_empty())
                 .map(str::to_string)
                 .collect(),
-            Some(w) => return Err(at(format!("unexpected {w:?}: sources go after \"from\""))),
+            Some(w) => return Err(at(tr!("unexpected {w:?}: sources go after \"from\""))),
         };
         let rule = FirewallRule {
             protocol,
@@ -89,7 +91,7 @@ pub fn parse_rules(text: &str) -> Result<Vec<FirewallRule>, String> {
         rules.push(rule);
     }
     if rules.len() > MAX_FIREWALL_RULES {
-        return Err(format!("at most {MAX_FIREWALL_RULES} firewall rules"));
+        return Err(tr!("at most {MAX_FIREWALL_RULES} firewall rules"));
     }
     Ok(rules)
 }
@@ -136,7 +138,9 @@ fn check_server_name(name: &str) -> Result<(), String> {
     if ok {
         Ok(())
     } else {
-        Err("server names are 1-63 letters, digits, '.', '_' and '-'".into())
+        Err(tr!(
+            "server names are 1-63 letters, digits, '.', '_' and '-'"
+        ))
     }
 }
 
@@ -146,9 +150,9 @@ fn ssh_port(text: &str) -> Result<Option<u16>, String> {
     match opt(text) {
         None => Ok(None),
         Some(p) => match p.parse::<u16>() {
-            Ok(0 | 22) => Err("pick an SSH port other than 22".into()),
+            Ok(0 | 22) => Err(tr!("pick an SSH port other than 22")),
             Ok(p) => Ok(Some(p)),
-            Err(_) => Err("SSH port must be 1-65535".into()),
+            Err(_) => Err(tr!("SSH port must be 1-65535")),
         },
     }
 }
@@ -180,7 +184,7 @@ impl ProviderForm {
         let boot_volume_gb = opt(&self.boot_volume_gb)
             .map(|g| {
                 g.parse::<u32>()
-                    .map_err(|_| "boot volume is a size in GB".to_string())
+                    .map_err(|_| tr!("boot volume is a size in GB"))
             })
             .transpose()?;
         Ok(OracleConfig {
@@ -205,7 +209,7 @@ impl ProviderForm {
         let config = self.oracle(shapes)?;
         if config.private_key.is_empty() {
             if is_new {
-                return Err("paste the API key's private key (PEM)".into());
+                return Err(tr!("paste the API key's private key (PEM)"));
             }
             let mut check = config.clone();
             check.private_key = TEST_KEY.into();
@@ -219,7 +223,7 @@ impl ProviderForm {
     pub fn spec(&self, is_new: bool, shapes: OracleShapes) -> Result<ProviderSpec, String> {
         let name = opt(&self.name).unwrap_or_else(|| "oci".into());
         check_server_name(&name)
-            .map_err(|_| "account names are 1-63 letters, digits, '.', '_' and '-'".to_string())?;
+            .map_err(|_| tr!("account names are 1-63 letters, digits, '.', '_' and '-'"))?;
         Ok(ProviderSpec {
             name,
             config: self.config(is_new, shapes)?,
@@ -249,7 +253,7 @@ pub struct CloudServerForm {
 impl CloudServerForm {
     pub fn spec(&self) -> Result<CloudServerSpec, String> {
         if self.provider.is_empty() {
-            return Err("choose a cloud account, or add one".into());
+            return Err(tr!("choose a cloud account, or add one"));
         }
         let name = self.name.trim().to_string();
         check_server_name(&name)?;
@@ -284,7 +288,7 @@ pub fn dns_record(name: &str, ip: &str, ttl: &str) -> Result<DnsRecordSpec, Stri
         .map(|ip| {
             ip.parse::<std::net::Ipv4Addr>()
                 .map(|a| a.to_string())
-                .map_err(|_| format!("{ip:?} is not an IPv4 address (like 203.0.113.10)"))
+                .map_err(|_| tr!("{ip:?} is not an IPv4 address (like 203.0.113.10)"))
         })
         .transpose()?;
     let ttl = opt(ttl)
@@ -293,7 +297,7 @@ pub fn dns_record(name: &str, ip: &str, ttl: &str) -> Result<DnsRecordSpec, Stri
                 .ok()
                 .filter(|t| DNS_TTL_RANGE.contains(t))
                 .ok_or_else(|| {
-                    format!(
+                    tr!(
                         "the TTL is {}-{} seconds",
                         DNS_TTL_RANGE.start(),
                         DNS_TTL_RANGE.end()
@@ -400,8 +404,8 @@ impl DnsProviderForm {
         if secret.is_empty() {
             if !keeps_secret {
                 return Err(match self.kind {
-                    DnsKind::Cloudflare => "paste the Cloudflare API token".into(),
-                    DnsKind::Namecheap => "paste the Namecheap API key".into(),
+                    DnsKind::Cloudflare => tr!("paste the Cloudflare API token"),
+                    DnsKind::Namecheap => tr!("paste the Namecheap API key"),
                 });
             }
             "kept".clone_into(secret);
@@ -569,9 +573,10 @@ pub async fn rent(rent: &Rent, progress: &Progress) -> OpResult<Rented> {
         authorized_keys: std::slice::from_ref(&key.public),
         rules: &rules,
     });
-    progress.step(format!(
+    progress.step(tr!(
         "Creating {} at Oracle Cloud ({})",
-        rent.name, rent.config.region
+        rent.name,
+        rent.config.region
     ));
     let data = provider
         .create(&CreateRequest {
@@ -582,7 +587,7 @@ pub async fn rent(rent: &Rent, progress: &Progress) -> OpResult<Rented> {
             rules: &rules,
         })
         .await
-        .map_err(|e| OpError::Failed(format!("Oracle Cloud: {e}")))?;
+        .map_err(|e| OpError::Failed(tr!("Oracle Cloud: {e}")))?;
     match wait_ready(&provider, &data, progress).await {
         Ok((public_ip, host_key)) => {
             server.public_ip = Some(public_ip.clone());
@@ -608,25 +613,25 @@ async fn wait_ready(
     data: &serde_json::Value,
     progress: &Progress,
 ) -> Result<(String, String), String> {
-    progress.step("Waiting for the server to start");
+    progress.step(tr!("Waiting for the server to start"));
     let deadline = Instant::now() + BOOT;
     let ip = loop {
         match provider.state(data).await {
             Ok(state) => match (state.phase, state.public_ip) {
                 (Phase::Running, Some(ip)) => break ip,
-                (Phase::Gone, _) => return Err("Oracle Cloud deleted the server".into()),
-                (Phase::Stopped, _) => return Err("the server was stopped at Oracle Cloud".into()),
+                (Phase::Gone, _) => return Err(tr!("Oracle Cloud deleted the server")),
+                (Phase::Stopped, _) => return Err(tr!("the server was stopped at Oracle Cloud")),
                 _ => {}
             },
             Err(e) if Instant::now() > deadline => return Err(e),
-            Err(e) => progress.note(format!("Still waiting ({e})")),
+            Err(e) => progress.note(tr!("Still waiting ({e})")),
         }
         if Instant::now() > deadline {
-            return Err("the server did not start within 15 minutes".into());
+            return Err(tr!("the server did not start within 15 minutes"));
         }
         tokio::time::sleep(POLL).await;
     };
-    progress.step(format!(
+    progress.step(tr!(
         "{ip} is running; waiting for its first-boot setup (SSH, firewall, fail2ban; a few minutes)"
     ));
     let deadline = Instant::now() + SETUP;
@@ -636,22 +641,22 @@ async fn wait_ready(
             Ok(Some(console)) => {
                 let report = ConsoleReport::parse(&console);
                 if let Some(reason) = report.failed {
-                    return Err(format!(
+                    return Err(tr!(
                         "the first-boot setup failed {reason}; see /var/log/vpn-server-bootstrap.log on the server"
                     ));
                 }
                 if report.done {
                     return match report.host_key {
                         Some(key) => Ok((ip, key)),
-                        None => Err("the server did not report its SSH host key".into()),
+                        None => Err(tr!("the server did not report its SSH host key")),
                     };
                 }
             }
-            Ok(None) => return Err("Oracle Cloud shows no console for the server".into()),
-            Err(e) => progress.note(format!("Still waiting ({e})")),
+            Ok(None) => return Err(tr!("Oracle Cloud shows no console for the server")),
+            Err(e) => progress.note(tr!("Still waiting ({e})")),
         }
         if Instant::now() > deadline {
-            return Err("the first-boot setup did not finish within 25 minutes".into());
+            return Err(tr!("the first-boot setup did not finish within 25 minutes"));
         }
     }
 }
@@ -665,7 +670,7 @@ pub async fn remove_after(
     progress: &Progress,
 ) -> OpError {
     progress.plan(1);
-    progress.step(format!("{error}; deleting the server again"));
+    progress.step(tr!("{error}; deleting the server again"));
     let deadline = Instant::now() + DELETE;
     let outcome = loop {
         match provider.delete(data).await {
@@ -675,13 +680,13 @@ pub async fn remove_after(
             Err(_) => {}
         }
         if Instant::now() > deadline {
-            break Err("it takes too long".into());
+            break Err(tr!("it takes too long"));
         }
         tokio::time::sleep(POLL).await;
     };
     OpError::Failed(match outcome {
-        Ok(()) => format!("{error}. The server was deleted at Oracle Cloud again."),
-        Err(e) => format!(
+        Ok(()) => tr!("{error}. The server was deleted at Oracle Cloud again."),
+        Err(e) => tr!(
             "{error}. Deleting the server again failed ({e}): delete the instance and network \
              security group tagged vpn-server={id} in the Oracle Cloud console."
         ),

@@ -57,7 +57,8 @@ pub trait Updater: Send + Sync + 'static {
 pub struct Runtime {
     latest: Option<String>,
     checked: Option<u64>,
-    error: Option<String>,
+    /// Kept as written; rendered in the reader's language when reported.
+    error: Option<vpn_i18n::Text>,
     updating: Option<String>,
     /// The new binary is in place: changes are refused until the restart.
     restarting: bool,
@@ -90,7 +91,7 @@ async fn current_status(s: &Server) -> ApiResult<UpdateStatus> {
             .is_some_and(|l| version_newer(l, OWN_VERSION)),
         latest: rt.latest.clone(),
         checked: rt.checked,
-        error: rt.error.clone(),
+        error: rt.error.as_ref().map(vpn_i18n::Text::render),
         updating: rt.updating.clone(),
         unsupported,
     })
@@ -109,7 +110,7 @@ async fn refresh(s: &Server) -> Result<String, String> {
             rt.checked = Some(now());
             rt.error = None;
         }
-        Err(e) => rt.error = Some(format!("checking for a new version: {e}")),
+        Err(e) => rt.error = Some(vpn_i18n::text!("checking for a new version: {e}")),
     }
     found
 }
@@ -133,7 +134,7 @@ async fn settings(
     // Turned on: don't wait up to an hour for the first look.
     if spec.auto {
         let s = s.clone();
-        tokio::spawn(async move { auto_step(&s).await });
+        tokio::spawn(vpn_i18n::scoped(async move { auto_step(&s).await }));
     }
     Ok(Json(current_status(&s).await?))
 }
@@ -157,7 +158,9 @@ async fn update(
     let requested = body.and_then(|Json(b)| b.tag).map(|t| t.trim().to_string());
     let tag = if let Some(tag) = requested {
         if !release::is_valid_tag(&tag) {
-            return Err(ApiErr::bad_request(format!("{tag:?} is not a release tag")));
+            return Err(ApiErr::bad_request(vpn_i18n::tr!(
+                "{tag:?} is not a release tag"
+            )));
         }
         tag
     } else {
@@ -165,11 +168,11 @@ async fn update(
             ApiErr::new(
                 StatusCode::BAD_GATEWAY,
                 codes::INTERNAL,
-                format!("checking for a new version: {e}"),
+                vpn_i18n::tr!("checking for a new version: {e}"),
             )
         })?;
         if !version_newer(&latest, OWN_VERSION) {
-            return Err(ApiErr::conflict(format!(
+            return Err(ApiErr::conflict(vpn_i18n::tr!(
                 "vpn-server {OWN_VERSION} is up to date: the newest release is {latest}"
             )));
         }
@@ -179,7 +182,7 @@ async fn update(
         ApiErr::new(
             StatusCode::BAD_GATEWAY,
             codes::INTERNAL,
-            format!("updating to {tag}: {e}"),
+            vpn_i18n::tr!("updating to {tag}: {e}"),
         )
     })?;
     Ok((
@@ -197,7 +200,9 @@ async fn install_and_restart(s: &Shared, tag: &str) -> Result<(), String> {
     {
         let mut rt = runtime(s);
         if let Some(other) = &rt.updating {
-            return Err(format!("vpn-server is being updated to {other} already"));
+            return Err(vpn_i18n::tr!(
+                "vpn-server is being updated to {other} already"
+            ));
         }
         rt.updating = Some(tag.to_string());
     }
@@ -205,15 +210,15 @@ async fn install_and_restart(s: &Shared, tag: &str) -> Result<(), String> {
     if let Err(e) = s.updater.install(tag).await {
         let mut rt = runtime(s);
         rt.updating = None;
-        rt.error = Some(format!("updating to {tag}: {e}"));
+        rt.error = Some(vpn_i18n::text!("updating to {tag}: {e}"));
         eprintln!("vpn-server: updating to {tag} failed: {e}");
         return Err(e);
     }
     let s = s.clone();
-    tokio::spawn(async move {
+    tokio::spawn(vpn_i18n::scoped(async move {
         tokio::time::sleep(RESTART_DELAY).await;
         restart(&s).await;
-    });
+    }));
     Ok(())
 }
 
@@ -232,7 +237,7 @@ async fn restart(s: &Shared) {
     rt.updating = None;
     if let Err(e) = result {
         eprintln!("vpn-server: {e}");
-        rt.error = Some(format!(
+        rt.error = Some(vpn_i18n::text!(
             "the new version is installed, but restarting into it failed: {e}; restart the \
              vpn-server service"
         ));
@@ -250,7 +255,9 @@ pub async fn refuse_changes_while_restarting(
         return ApiErr::new(
             StatusCode::SERVICE_UNAVAILABLE,
             codes::CONFLICT,
-            "vpn-server is restarting into a new version: try again in a few seconds",
+            vpn_i18n::tr!(
+                "vpn-server is restarting into a new version: try again in a few seconds"
+            ),
         )
         .into_response();
     }
@@ -276,13 +283,13 @@ async fn auto_step(s: &Shared) {
 
 /// Look for a new release a minute after starting and then every [`CHECK_INTERVAL`].
 pub fn spawn_checks(s: Shared) {
-    tokio::spawn(async move {
+    tokio::spawn(vpn_i18n::scoped(async move {
         tokio::time::sleep(FIRST_CHECK).await;
         loop {
             auto_step(&s).await;
             tokio::time::sleep(CHECK_INTERVAL).await;
         }
-    });
+    }));
 }
 
 // ---- the real thing -------------------------------------------------------------------------
@@ -292,7 +299,8 @@ pub struct GithubUpdater;
 
 /// The running binary, as it was started (once replaced, Linux says it was deleted).
 fn binary_path() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("finding the vpn-server binary: {e}"))?;
+    let exe =
+        std::env::current_exe().map_err(|e| vpn_i18n::tr!("finding the vpn-server binary: {e}"))?;
     let s = exe.to_string_lossy();
     Ok(s.strip_suffix(" (deleted)")
         .map_or_else(|| exe.clone(), PathBuf::from))
@@ -326,7 +334,7 @@ fn install_blocking(tag: &str, arch: &str) -> Result<(), String> {
             .args(["-c", script, "sh"])
             .args(args)
             .output()
-            .map_err(|e| format!("running sh: {e}"))?;
+            .map_err(|e| vpn_i18n::tr!("running sh: {e}"))?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
@@ -346,11 +354,14 @@ fn install_blocking(tag: &str, arch: &str) -> Result<(), String> {
         &[new.as_os_str(), url.as_ref(), sums.as_ref(), name.as_ref()],
     )
     .map_err(fail)?;
-    let printed = run(CHECK_SCRIPT, &[new.as_os_str()])
-        .map_err(|e| fail(format!("the downloaded vpn-server does not run here: {e}")))?;
+    let printed = run(CHECK_SCRIPT, &[new.as_os_str()]).map_err(|e| {
+        fail(vpn_i18n::tr!(
+            "the downloaded vpn-server does not run here: {e}"
+        ))
+    })?;
     let want = tag.trim_start_matches('v');
     if !printed.split_whitespace().any(|w| w == want) {
-        return Err(fail(format!(
+        return Err(fail(vpn_i18n::tr!(
             "the downloaded vpn-server says it is {:?}, not {want}",
             printed.trim()
         )));
@@ -359,7 +370,8 @@ fn install_blocking(tag: &str, arch: &str) -> Result<(), String> {
     let previous = with_suffix(&exe, ".previous");
     let _ = std::fs::remove_file(&previous);
     let _ = std::fs::hard_link(&exe, &previous);
-    std::fs::rename(&new, &exe).map_err(|e| fail(format!("replacing {}: {e}", exe.display())))?;
+    std::fs::rename(&new, &exe)
+        .map_err(|e| fail(vpn_i18n::tr!("replacing {}: {e}", exe.display(), e = e)))?;
     Ok(())
 }
 
@@ -367,10 +379,10 @@ fn install_blocking(tag: &str, arch: &str) -> Result<(), String> {
 impl Updater for GithubUpdater {
     fn unsupported(&self) -> Option<String> {
         if !cfg!(target_os = "linux") {
-            return Some("vpn-server updates itself on Linux only".into());
+            return Some(vpn_i18n::tr!("vpn-server updates itself on Linux only"));
         }
         if arch().is_none() {
-            return Some(format!(
+            return Some(vpn_i18n::tr!(
                 "there are no vpn-server builds for {} machines (only {}): update it by hand",
                 std::env::consts::ARCH,
                 release::ARCHES.join(", ")
@@ -380,7 +392,7 @@ impl Updater for GithubUpdater {
     }
 
     async fn latest(&self) -> Result<String, String> {
-        let arch = arch().ok_or("no build for this machine")?;
+        let arch = arch().ok_or_else(|| vpn_i18n::tr!("no build for this machine"))?;
         let response = crate::cloud::https::send(
             hyper::Method::GET,
             "api.github.com",
@@ -398,22 +410,25 @@ impl Updater for GithubUpdater {
                 .ok()
                 .and_then(|v| v["message"].as_str().map(str::to_string))
                 .unwrap_or_default();
-            return Err(format!("GitHub: HTTP {} {message}", response.status)
+            return Err(vpn_i18n::tr!("GitHub: HTTP {} {message}", response.status)
                 .trim_end()
                 .to_string());
         }
         let releases = release::parse_releases(&response.body)?;
         release::newest_stable(&releases, arch)
             .map(|r| r.tag.clone())
-            .ok_or_else(|| format!("no stable release has a vpn-server build for {arch} yet"))
+            .ok_or_else(|| vpn_i18n::tr!("no stable release has a vpn-server build for {arch} yet"))
     }
 
     async fn install(&self, tag: &str) -> Result<(), String> {
-        let arch = arch().ok_or("no build for this machine")?;
+        let arch = arch().ok_or_else(|| vpn_i18n::tr!("no build for this machine"))?;
         let tag = tag.to_string();
-        tokio::task::spawn_blocking(move || install_blocking(&tag, arch))
-            .await
-            .map_err(|e| format!("installing: {e}"))?
+        let lang = vpn_i18n::current();
+        tokio::task::spawn_blocking(move || {
+            vpn_i18n::with_locale(lang, || install_blocking(&tag, arch))
+        })
+        .await
+        .map_err(|e| vpn_i18n::tr!("installing: {e}"))?
     }
 
     fn restart(&self) -> Result<(), String> {
@@ -424,10 +439,10 @@ impl Updater for GithubUpdater {
             let err = std::process::Command::new(&exe)
                 .args(std::env::args_os().skip(1))
                 .exec();
-            Err(format!("starting {}: {err}", exe.display()))
+            Err(vpn_i18n::tr!("starting {}: {err}", exe.display()))
         }
         #[cfg(not(unix))]
-        Err(format!("restart {} by hand", exe.display()))
+        Err(vpn_i18n::tr!("restart {} by hand", exe.display()))
     }
 }
 

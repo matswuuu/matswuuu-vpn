@@ -4,6 +4,7 @@
 //! rule `connector-<id>-loop`), so applying the connector again replaces it.
 
 use serde_json::{json, Value};
+use vpn_i18n::tr;
 
 use crate::backend::connector::{
     default_outbound_tag, AwgTun, Bound, Connector, ConnectorSide, LinuxInterface, Socks5,
@@ -113,7 +114,7 @@ fn check_tun_name(inbounds: &[Value], bound: &dyn Bound) -> Result<(), BackendEr
                 .is_some_and(|s| has_str(s, "name", &tun.name))
     };
     match inbounds.iter().find(creates) {
-        Some(other) => Err(config_err(format!(
+        Some(other) => Err(config_err(tr!(
             "inbound {} already creates tun {:?}; give the connector another \"tun\"",
             other.get("tag").unwrap_or(&Value::Null),
             tun.name
@@ -202,7 +203,7 @@ pub(crate) fn apply(
     let rule_tag = loop_rule_tag(&connector.id);
     let root = config
         .as_object_mut()
-        .ok_or_else(|| config_err("xray config must be a JSON object"))?;
+        .ok_or_else(|| config_err(tr!("xray config must be a JSON object")))?;
 
     // Drop what an earlier apply of this connector added.
     array_mut(root, "inbounds")?.retain(|i| !has_str(i, "tag", &in_tag));

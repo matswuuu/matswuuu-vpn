@@ -6,12 +6,14 @@ mod settings;
 mod template;
 
 use std::path::{Path, PathBuf};
+use vpn_i18n::tr;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::backend::awg_route;
+use crate::backend::firewall::{self, PortRange, Proto};
 use crate::backend::inbound::{self, pick_short_id, resolve_flow};
 use crate::backend::service::{self, ConfigCheck, Package};
 use crate::backend::{
@@ -73,7 +75,7 @@ pub fn validate_instance(name: &str) -> Result<(), BackendError> {
     if ok {
         Ok(())
     } else {
-        Err(config_err(format!(
+        Err(config_err(tr!(
             "invalid xray instance name {name:?}: use letters, digits, '_' and '-' (not \"config\")"
         )))
     }
@@ -192,7 +194,7 @@ impl<R: CommandRunner> XrayBackend<R> {
             Security::Reality(reality) => {
                 let server_name = match &options.server_name {
                     Some(name) if !reality.server_names.contains(name) => {
-                        return Err(config_err(format!(
+                        return Err(config_err(tr!(
                             "server name {name:?} is not in the inbound's reality serverNames"
                         )))
                     }
@@ -201,12 +203,12 @@ impl<R: CommandRunner> XrayBackend<R> {
                         .server_names
                         .first()
                         .cloned()
-                        .ok_or_else(|| config_err("reality inbound has no serverNames"))?,
+                        .ok_or_else(|| config_err(tr!("reality inbound has no serverNames")))?,
                 };
                 let private_key = reality
                     .private_key
                     .as_deref()
-                    .ok_or_else(|| config_err("reality inbound has no privateKey"))?;
+                    .ok_or_else(|| config_err(tr!("reality inbound has no privateKey")))?;
                 ClientSecurity::Reality {
                     server_name,
                     fingerprint,
@@ -252,7 +254,7 @@ fn find_inbound(inbounds: &[Value], tag: Option<&str>) -> Result<usize, BackendE
         None => inbounds
             .iter()
             .position(takes_clients)
-            .ok_or_else(|| config_err("no vless/vmess/trojan inbound in config")),
+            .ok_or_else(|| config_err(tr!("no vless/vmess/trojan inbound in config"))),
     }
 }
 
@@ -265,6 +267,86 @@ fn carry_clients(config: &mut Value, previous: &Value) -> Result<(), BackendErro
         |new, old| takes_clients(new) && new.get("protocol") == old.get("protocol"),
         |inbound| settings::parse_inbound(inbound).is_ok_and(|i| i.supports_vision()),
     )
+}
+
+/// The networks in an xray `network` setting (`"tcp,udp"`, or a list), `default` if unset.
+fn networks(value: Option<&Value>, default: &str) -> Vec<String> {
+    let text = match value {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => default.to_string(),
+    };
+    text.split(',')
+        .map(|n| n.trim().to_ascii_lowercase())
+        .collect()
+}
+
+/// What `inbound` takes on its port: UDP for mKCP and QUIC transports and WireGuard, TCP
+/// otherwise, plus UDP for inbounds that relay it on their own port (dokodemo-door and
+/// shadowsocks with `udp` in their network, socks with `udp`).
+fn inbound_protos(inbound: &Value) -> Vec<Proto> {
+    let protocol = inbound
+        .get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let settings = inbound.get("settings");
+    let setting = |key: &str| settings.and_then(|s| s.get(key));
+    let transport = inbound
+        .pointer("/streamSettings/network")
+        .and_then(Value::as_str)
+        .unwrap_or("raw")
+        .to_ascii_lowercase();
+    if protocol == "wireguard" || matches!(transport.as_str(), "kcp" | "mkcp" | "quic") {
+        return vec![Proto::Udp];
+    }
+    match protocol {
+        "dokodemo-door" | "tunnel" | "shadowsocks" => {
+            let networks = networks(setting("network"), "tcp");
+            [(Proto::Tcp, "tcp"), (Proto::Udp, "udp")]
+                .into_iter()
+                .filter(|(_, n)| networks.iter().any(|x| x == n))
+                .map(|(p, _)| p)
+                .collect()
+        }
+        "socks" if setting("udp").and_then(Value::as_bool) == Some(true) => {
+            vec![Proto::Tcp, Proto::Udp]
+        }
+        _ => vec![Proto::Tcp],
+    }
+}
+
+/// The ports other machines reach the inbounds of `config` on (only the one tagged `tag`, if
+/// given), for the firewall. Inbounds without a port (tun) or listening only on loopback or a
+/// unix socket are left out.
+fn public_ports(config: &Value, tag: Option<&str>) -> Vec<(PortRange, Proto)> {
+    let inbounds = config.get("inbounds").and_then(Value::as_array);
+    let ports = inbounds
+        .into_iter()
+        .flatten()
+        .filter(|i| tag.is_none_or(|tag| i.get("tag").and_then(Value::as_str) == Some(tag)))
+        .filter(|i| firewall::listens_publicly(i.get("listen").and_then(Value::as_str)))
+        .flat_map(|inbound| {
+            let ranges = match inbound.get("port") {
+                Some(Value::Number(n)) => n
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .and_then(|n| PortRange::new(n, n))
+                    .into_iter()
+                    .collect(),
+                Some(Value::String(s)) => PortRange::parse_list(s),
+                _ => Vec::new(),
+            };
+            let protos = inbound_protos(inbound);
+            ranges
+                .into_iter()
+                .flat_map(move |r| protos.clone().into_iter().map(move |p| (r, p)))
+        })
+        .collect();
+    firewall::dedup(ports)
 }
 
 #[async_trait]
@@ -281,8 +363,9 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
     /// replaced. Values a placeholder had in the previous config (same inbound tag) are reused,
     /// and users of inbounds whose tag and protocol are unchanged are kept. A REALITY target
     /// left to [`AUTO_REALITY_TARGET`] is picked by probing sites from the server (see
-    /// [`discover`]).
-    async fn install(&self, settings: &XrayServerSettings) -> Result<(), BackendError> {
+    /// [`discover`]). Then the inbounds' ports are opened in the firewall (see
+    /// [`VpnBackend::install`]).
+    async fn install(&self, settings: &XrayServerSettings) -> Result<Vec<String>, BackendError> {
         settings.validate()?;
         PACKAGE.install(&self.runner).await?;
         let _guard = self.lock.lock().await;
@@ -295,7 +378,8 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
             carry_clients(&mut config, existing)?;
         }
         service::systemctl(&self.runner, "enable", &self.service).await?;
-        self.apply_config(&config).await
+        self.apply_config(&config).await?;
+        Ok(firewall::open_and_report(&self.runner, &public_ports(&config, None)).await)
     }
 
     async fn add_user(
@@ -316,7 +400,7 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
             &inbound.tag,
             inbound.supports_vision(),
             options.flow,
-            "vless over tcp with tls/reality",
+            &tr!("vless over tcp with tls/reality"),
         )?;
 
         let (secret, mut entry) = match inbound.protocol {
@@ -380,14 +464,20 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
         &self,
         connector: &Connector,
         side: ConnectorSide,
-    ) -> Result<(), BackendError> {
+    ) -> Result<Vec<String>, BackendError> {
         connector.validate()?;
         PACKAGE.ensure_installed(&self.runner).await?;
         let _guard = self.lock.lock().await;
         let mut root = self.read_config().await?;
         connector::apply(&mut root, connector, side)?;
         awg_route::install_b_hook(&self.runner, &self.service, connector, side).await?;
-        self.apply_config(&root).await
+        self.apply_config(&root).await?;
+        let ports = if side.has_inbound() {
+            public_ports(&root, Some(&connector.inbound_tag()))
+        } else {
+            Vec::new()
+        };
+        Ok(firewall::open_and_report(&self.runner, &ports).await)
     }
 }
 
@@ -481,13 +571,134 @@ mod tests {
 
         let calls = handle.calls();
         let programs: Vec<&str> = calls.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(programs, ["sh", "systemctl", "xray", "systemctl", "sh"]);
+        assert_eq!(
+            programs,
+            ["sh", "systemctl", "xray", "systemctl", "sh", "sh"]
+        );
         assert_eq!(calls[0].1, ["-c", "command -v xray"]);
         assert_eq!(calls[1].1, ["enable", "xray"]);
         assert_eq!(calls[2].1[..3], ["run", "-test", "-config"]);
         assert_eq!(calls[3].1, ["restart", "xray"]);
         assert_eq!(calls[4].1[2..], ["sh", "xray"]);
+        // Once xray runs the new config, its port opens.
+        assert_eq!(
+            calls[5].1,
+            ["-c", firewall::OPEN_PORTS_SCRIPT, "sh", "443/tcp"]
+        );
         assert!(!path.with_extension("tmp.json").exists());
+    }
+
+    #[tokio::test]
+    async fn install_reports_the_firewall() {
+        let ok = || CommandOutput::ok("");
+        let runner = FakeRunner::new(vec![ok(), ok(), ok(), ok(), ok(), CommandOutput::ok("ufw")]);
+        let (_d, path) = temp_config("{}");
+        let notes = backend(runner, &path)
+            .install(&reality_settings())
+            .await
+            .unwrap();
+        assert_eq!(notes, ["opened TCP 443 in the server's firewall (ufw)"]);
+
+        // A failure is a note too: the config stays installed.
+        let denied = CommandOutput::fail(1, "ufw allow 443/tcp failed");
+        let runner = FakeRunner::new(vec![ok(), ok(), ok(), ok(), ok(), denied]);
+        let (_d, path) = temp_config("{}");
+        let notes = backend(runner, &path)
+            .install(&reality_settings())
+            .await
+            .unwrap();
+        assert!(
+            notes[0].ends_with(": ufw allow 443/tcp failed"),
+            "{notes:?}"
+        );
+        assert_eq!(read_json(&path)["inbounds"][0]["port"], 443);
+    }
+
+    fn ports(config: Value, tag: Option<&str>) -> Vec<String> {
+        public_ports(&config, tag)
+            .into_iter()
+            .map(|(range, proto)| format!("{range}/{proto}"))
+            .collect()
+    }
+
+    #[test]
+    fn public_ports_follow_port_listen_and_transport() {
+        let config = json!({ "inbounds": [
+            { "tag": "reality", "port": 443, "protocol": "vless" },
+            { "tag": "local", "listen": "127.0.0.1", "port": 8080, "protocol": "trojan" },
+            { "tag": "v6-local", "listen": "::1", "port": 8081, "protocol": "vless" },
+            { "tag": "named-local", "listen": "localhost", "port": 8082, "protocol": "vless" },
+            { "tag": "socket", "listen": "/run/xray.sock", "protocol": "vless" },
+            { "tag": "kcp", "listen": "0.0.0.0", "port": "2000-2010", "protocol": "vless",
+              "streamSettings": { "network": "kcp" } },
+            { "tag": "list", "port": "80,8443", "protocol": "vmess",
+              "streamSettings": { "network": "ws" } },
+            { "tag": "dns", "port": 53, "protocol": "dokodemo-door",
+              "settings": { "network": "tcp,udp" } },
+            { "tag": "udp-only", "port": 5353, "protocol": "dokodemo-door",
+              "settings": { "network": "udp" } },
+            { "tag": "ss", "port": 8388, "protocol": "shadowsocks",
+              "settings": { "network": ["tcp", "udp"] } },
+            { "tag": "socks", "port": 1080, "protocol": "socks", "settings": { "udp": true } },
+            { "tag": "wg", "port": 51820, "protocol": "wireguard" },
+            { "tag": "tun", "protocol": "tun", "settings": { "name": "xray0" } },
+            { "tag": "again", "port": 443, "protocol": "trojan" }
+        ]});
+        assert_eq!(
+            ports(config.clone(), None),
+            [
+                "53/tcp",
+                "80/tcp",
+                "443/tcp",
+                "1080/tcp",
+                "8388/tcp",
+                "8443/tcp",
+                "53/udp",
+                "1080/udp",
+                "2000-2010/udp",
+                "5353/udp",
+                "8388/udp",
+                "51820/udp"
+            ]
+        );
+        assert_eq!(ports(config.clone(), Some("kcp")), ["2000-2010/udp"]);
+        assert!(ports(config, Some("local")).is_empty());
+    }
+
+    /// B of a connector across servers listens on every address: its port opens. Same-server
+    /// inbounds (on loopback) and A's outbound open nothing.
+    #[tokio::test]
+    async fn connector_inbound_opens_its_port_on_b() {
+        let apply = |listen: &str, side| {
+            let connector = Connector::new(
+                "a-b",
+                crate::backend::Socks5::new(listen, 1080),
+                crate::backend::Socks5::new("10.0.0.2", 1080),
+            );
+            async move {
+                let runner = FakeRunner::new(vec![]);
+                let handle = runner.clone();
+                let (_d, path) = temp_config(&installed_config());
+                backend(runner, &path)
+                    .apply_connector(&connector, side)
+                    .await
+                    .unwrap();
+                let calls = handle.calls();
+                let firewall = calls
+                    .iter()
+                    .position(|(p, a)| p == "sh" && a[1] == firewall::OPEN_PORTS_SCRIPT);
+                let restart = calls
+                    .iter()
+                    .position(|(p, a)| p == "systemctl" && a[0] == "restart");
+                firewall.map(|f| (calls[f].1[3..].to_vec(), f > restart.unwrap()))
+            }
+        };
+        assert_eq!(
+            apply("0.0.0.0", ConnectorSide::Inbound).await,
+            Some((vec!["1080/tcp".to_string(), "1080/udp".to_string()], true))
+        );
+        assert_eq!(apply("127.0.0.1", ConnectorSide::Inbound).await, None);
+        assert_eq!(apply("0.0.0.0", ConnectorSide::Outbound).await, None);
     }
 
     #[tokio::test]
@@ -513,14 +724,14 @@ mod tests {
         let programs: Vec<String> = handle.calls().into_iter().map(|(p, _)| p).collect();
         assert_eq!(
             programs,
-            ["sh", "sh", "systemctl", "xray", "systemctl", "sh"]
+            ["sh", "sh", "systemctl", "xray", "systemctl", "sh", "sh"]
         );
 
         // Reinstalling keeps the site (and client links) without probing again.
         b.install(&settings).await.unwrap();
         let again = &read_json(&path)["inbounds"][0]["streamSettings"]["realitySettings"];
         assert_eq!(again["target"], "www.apple.com:443");
-        assert_eq!(handle.calls().len(), 6 + 5);
+        assert_eq!(handle.calls().len(), 7 + 6);
     }
 
     #[tokio::test]

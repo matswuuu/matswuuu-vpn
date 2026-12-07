@@ -22,6 +22,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::PrivateKeyDer;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use vpn_i18n::tr;
 
 use super::https::{self, query};
 use super::{CloudProvider, CreateRequest, InstanceState, Phase};
@@ -70,8 +71,8 @@ impl OracleShape {
 
     pub fn describe(&self) -> String {
         match (self.ocpus, self.memory_gb, self.shape.as_str()) {
-            (Some(c), Some(m), _) => format!("{} ({c} OCPU, {m} GB)", self.shape),
-            (_, _, "VM.Standard.E2.1.Micro") => format!("{} (1 OCPU, 1 GB)", self.shape),
+            (Some(c), Some(m), _) => tr!("{} ({c} OCPU, {m} GB)", self.shape),
+            (_, _, "VM.Standard.E2.1.Micro") => tr!("{} (1 OCPU, 1 GB)", self.shape),
             _ => self.shape.clone(),
         }
     }
@@ -88,39 +89,39 @@ pub fn validate(c: &OracleConfig) -> Result<(), String> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err("region looks like eu-frankfurt-1".into());
+        return Err(tr!("region looks like eu-frankfurt-1"));
     }
     if !is_ocid(&c.tenancy, "tenancy") {
-        return Err("tenancy must be a tenancy OCID (ocid1.tenancy...)".into());
+        return Err(tr!("tenancy must be a tenancy OCID (ocid1.tenancy...)"));
     }
     if !is_ocid(&c.user, "user") {
-        return Err("user must be a user OCID (ocid1.user...)".into());
+        return Err(tr!("user must be a user OCID (ocid1.user...)"));
     }
     let fp_ok = c.fingerprint.split(':').count() == 16
         && c.fingerprint
             .split(':')
             .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()));
     if !fp_ok {
-        return Err("fingerprint looks like 12:34:56:...:ef (16 hex pairs)".into());
+        return Err(tr!("fingerprint looks like 12:34:56:...:ef (16 hex pairs)"));
     }
     if let Some(comp) = &c.compartment {
         if !is_ocid(comp, "compartment") && !is_ocid(comp, "tenancy") {
-            return Err("compartment must be a compartment OCID".into());
+            return Err(tr!("compartment must be a compartment OCID"));
         }
     }
     if c.subnet.as_deref().is_some_and(|s| !is_ocid(s, "subnet")) {
-        return Err("subnet must be a subnet OCID".into());
+        return Err(tr!("subnet must be a subnet OCID"));
     }
     if c.image.as_deref().is_some_and(|s| !is_ocid(s, "image")) {
-        return Err("image must be an image OCID".into());
+        return Err(tr!("image must be an image OCID"));
     }
     for size in ServerSize::ALL {
         let s = shape(c, size);
         if s.shape.trim().is_empty() || s.shape.contains(char::is_whitespace) {
-            return Err(format!("the {} shape has no name", size.name()));
+            return Err(tr!("the {} shape has no name", size.name()));
         }
         if s.is_flex() && (s.ocpus.is_none() || s.memory_gb.is_none()) {
-            return Err(format!(
+            return Err(tr!(
                 "{} is flexible: give the {} size ocpus and memory_gb",
                 s.shape,
                 size.name()
@@ -128,21 +129,21 @@ pub fn validate(c: &OracleConfig) -> Result<(), String> {
         }
     }
     if c.boot_volume_gb.is_some_and(|g| g < 47) {
-        return Err("boot volumes are at least 47 GB".into());
+        return Err(tr!("boot volumes are at least 47 GB"));
     }
     signing_key(&c.private_key).map(|_| ())
 }
 
 fn signing_key(pem: &str) -> Result<RsaKeyPair, String> {
     let der = PrivateKeyDer::from_pem_slice(pem.trim().as_bytes()).map_err(|e| {
-        format!("private_key is not a PEM private key: {e} (encrypted keys aren't supported)")
+        tr!("private_key is not a PEM private key: {e} (encrypted keys aren't supported)")
     })?;
     let key = match &der {
         PrivateKeyDer::Pkcs8(k) => RsaKeyPair::from_pkcs8(k.secret_pkcs8_der()),
         PrivateKeyDer::Pkcs1(k) => RsaKeyPair::from_der(k.secret_pkcs1_der()),
-        _ => return Err("private_key must be an RSA key".into()),
+        _ => return Err(tr!("private_key must be an RSA key")),
     };
-    key.map_err(|e| format!("private_key is not a usable RSA key: {e}"))
+    key.map_err(|e| tr!("private_key is not a usable RSA key: {e}"))
 }
 
 /// `t` as an HTTP date (`Wed, 02 Dec 2026 10:00:00 GMT`).
@@ -188,11 +189,12 @@ impl std::fmt::Display for OciError {
         if self.status == 0 {
             return f.write_str(&self.message);
         }
-        write!(
-            f,
+        f.write_str(&tr!(
             "Oracle Cloud: {} {}: {}",
-            self.status, self.code, self.message
-        )
+            self.status,
+            self.code,
+            self.message
+        ))
     }
 }
 
@@ -283,7 +285,7 @@ impl Oracle {
         let mut sig = vec![0u8; self.key.public().modulus_len()];
         self.key
             .sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), data, &mut sig)
-            .map_err(|_| OciError::local("signing the request failed"))?;
+            .map_err(|_| OciError::local(tr!("signing the request failed")))?;
         Ok(STANDARD.encode(sig))
     }
 
@@ -356,7 +358,7 @@ impl Oracle {
             return Ok(Value::Null);
         }
         serde_json::from_slice(&response.body)
-            .map_err(|e| OciError::local(format!("Oracle Cloud sent something odd: {e}")))
+            .map_err(|e| OciError::local(tr!("Oracle Cloud sent something odd: {e}")))
     }
 
     async fn get(&self, path: &str) -> OciResult<Value> {
@@ -408,12 +410,12 @@ impl Oracle {
                 Some("AVAILABLE") => return Ok(r),
                 Some("PROVISIONING" | "UPDATING") | None => {}
                 Some(other) => {
-                    return Err(OciError::local(format!("{path} is {other}")));
+                    return Err(OciError::local(tr!("{path} is {other}")));
                 }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        Err(OciError::local(format!("{path} did not become available")))
+        Err(OciError::local(tr!("{path} did not become available")))
     }
 
     /// The first live resource of a list query, if any.
@@ -567,7 +569,7 @@ impl Oracle {
             .map(id_of)
             .transpose()?
             .ok_or_else(|| {
-                OciError::local(format!(
+                OciError::local(tr!(
                     "no Canonical Ubuntu {version} image for {shape} in {}",
                     self.config.region
                 ))
@@ -595,7 +597,9 @@ impl Oracle {
                 .collect()
         });
         if names.is_empty() {
-            return Err(OciError::local("the region has no availability domains"));
+            return Err(OciError::local(tr!(
+                "the region has no availability domains"
+            )));
         }
         Ok(names)
     }
@@ -617,7 +621,7 @@ impl Oracle {
                 .raw(Method::GET, &self.core_host(), &path, None)
                 .await?;
             let items: Vec<Value> = serde_json::from_slice(&response.body)
-                .map_err(|e| OciError::local(format!("reading the NSG's rules: {e}")))?;
+                .map_err(|e| OciError::local(tr!("reading the NSG's rules: {e}")))?;
             rules.extend(items);
             match response.header("opc-next-page") {
                 Some(next) => page = Some(next),
@@ -697,7 +701,7 @@ impl Oracle {
                 Err(e) => errors.push(format!("{ad}: {e}")),
             }
         }
-        Err(OciError::local(format!(
+        Err(OciError::local(tr!(
             "no availability domain could launch {}: {}",
             shape.shape,
             errors.join("; ")
@@ -770,11 +774,13 @@ impl Oracle {
                         return Ok(serde_json::from_slice::<String>(&data.body)
                             .unwrap_or_else(|_| data.text()));
                     }
-                    Some("FAILED") => return Err(OciError::local("capturing the console failed")),
+                    Some("FAILED") => {
+                        return Err(OciError::local(tr!("capturing the console failed")))
+                    }
                     _ => tokio::time::sleep(Duration::from_secs(2)).await,
                 }
             }
-            Err(OciError::local("capturing the console took too long"))
+            Err(OciError::local(tr!("capturing the console took too long")))
         }
         .await;
         if let Err(e) = self
@@ -817,7 +823,8 @@ impl Data {
     fn of(v: &Value) -> Result<Self, String> {
         let s = |k: &str| v[k].as_str().map(str::to_string);
         Ok(Self {
-            compartment: s("compartment").ok_or("the server has no Oracle Cloud compartment")?,
+            compartment: s("compartment")
+                .ok_or_else(|| tr!("the server has no Oracle Cloud compartment"))?,
             instance: s("instance"),
             nsg: s("nsg"),
         })
@@ -862,13 +869,17 @@ impl CloudProvider for Oracle {
 
     async fn console(&self, data: &Value) -> Result<Option<String>, String> {
         let data = Data::of(data)?;
-        let instance = data.instance.ok_or("the server has no instance")?;
+        let instance = data
+            .instance
+            .ok_or_else(|| tr!("the server has no instance"))?;
         self.console_inner(&instance).await.map(Some).map_err(text)
     }
 
     async fn set_rules(&self, data: &Value, rules: &[FirewallRule]) -> Result<(), String> {
         let data = Data::of(data)?;
-        let nsg = data.nsg.ok_or("the server has no network security group")?;
+        let nsg = data
+            .nsg
+            .ok_or_else(|| tr!("the server has no network security group"))?;
         self.sync_nsg(&nsg, &nsg_rules(rules)).await.map_err(text)
     }
 
@@ -916,7 +927,7 @@ fn str_field(v: &Value, key: &str) -> OciResult<String> {
     v[key]
         .as_str()
         .map(str::to_string)
-        .ok_or_else(|| OciError::local(format!("Oracle Cloud sent no {key}")))
+        .ok_or_else(|| OciError::local(tr!("Oracle Cloud sent no {key}")))
 }
 
 /// ICMP "fragmentation needed": path MTU discovery breaks without it.

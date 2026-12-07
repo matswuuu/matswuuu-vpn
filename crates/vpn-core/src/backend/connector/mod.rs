@@ -16,6 +16,7 @@ use std::any::Any;
 use std::fmt;
 
 use serde_json::Value;
+use vpn_i18n::tr;
 
 use super::is_name;
 use crate::error::{config_err, BackendError};
@@ -51,7 +52,7 @@ pub struct Connector {
 
 /// The error for a bound `backend` can't play as `direction` (`inbound` or `outbound`).
 pub(crate) fn unsupported(backend: &str, bound: &dyn Bound, direction: &str) -> BackendError {
-    BackendError::Unsupported(format!(
+    BackendError::Unsupported(tr!(
         "{backend} has no {} {direction} connector",
         bound.kind()
     ))
@@ -66,11 +67,13 @@ pub(crate) fn default_outbound_tag(outbounds: &[Value]) -> Result<String, Backen
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| {
-                config_err("the first outbound needs a tag to route the connector's inbound to it")
+                config_err(tr!(
+                    "the first outbound needs a tag to route the connector's inbound to it"
+                ))
             }),
-        None => Err(config_err(
-            "connector with both sides needs another outbound for its inbound traffic",
-        )),
+        None => Err(config_err(tr!(
+            "connector with both sides needs another outbound for its inbound traffic"
+        ))),
     }
 }
 
@@ -99,7 +102,7 @@ impl Connector {
 
     pub fn validate(&self) -> Result<(), BackendError> {
         if !is_name(&self.id, 48, &['.', '_', '-']) {
-            return Err(config_err(format!("invalid connector id: {:?}", self.id)));
+            return Err(config_err(tr!("invalid connector id: {:?}", self.id)));
         }
         self.inbound.validate()?;
         self.outbound.validate()

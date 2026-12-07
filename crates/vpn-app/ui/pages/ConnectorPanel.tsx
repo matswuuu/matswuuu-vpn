@@ -3,6 +3,7 @@ import { api, type ConnectorForm, type ConnectorKind, type NodeItem, type Protoc
 import { q, useApp } from "../context";
 import { NodeProtocolSelect, pick, protocolChoices, startFrom, TemplateEditor, type TemplateChoice } from "../forms";
 import { useForm } from "../hooks";
+import { useT } from "../i18n";
 import { Actions, Button, Card, Hint, SectionTitle, Select } from "../m3/components";
 
 export const CONNECTOR_KINDS: ConnectorKind[] = ["socks5", "interface", "vless", "vless-kcp", "amneziawg"];
@@ -44,6 +45,7 @@ export function ConnectorPanel({
   state: ReturnType<typeof useConnectorState>;
   disabled: boolean;
 }) {
+  const t = useT();
   const { init, confirmRun, attempt } = useApp();
   const templates = init.templates.connectors.filter((t) => t.kind === s.kind);
   // An amneziawg connector stays on A's node: AmneziaWG there, sing-box or xray there too.
@@ -68,31 +70,39 @@ export function ConnectorPanel({
     if (!(await attempt(() => api.checkConnector(form))).ok) return;
     const label = (n: NodeItem, id: string) => n.protocols.find((p) => p.id === id)?.label ?? "?";
     const text = awg
-      ? `Send the AmneziaWG clients of ${label(a, form.a.protocol)} on ${q(a.name)} into ${label(a, form.b.protocol)}, whose routing then applies to them? ${label(a, form.b.protocol)} gets a tun and is restarted, then the AmneziaWG side gets the policy routing.`
+      ? t("nodes.connector.confirmAwg", { a: label(a, form.a.protocol), node: q(a.name), b: label(a, form.b.protocol) })
       : a.id === b.id && form.a.protocol === form.b.protocol
-        ? `Install a ${s.kind} connector within ${label(a, form.a.protocol)} on ${q(a.name)}? It is restarted.`
-        : `Install a ${s.kind} connector: ${q(b.name)} (${label(b, form.b.protocol)}) gets the inbound, then ${q(a.name)} (${label(a, form.a.protocol)}) gets the outbound. Both backends are restarted.`;
-    confirmRun({ title: "Install connector", text, ok: "Install" }, "Installing the connector…", () =>
-      api.installConnector(form),
+        ? t("nodes.connector.confirmSame", { kind: s.kind, a: label(a, form.a.protocol), node: q(a.name) })
+        : t("nodes.connector.confirm", {
+            kind: s.kind,
+            nodeB: q(b.name),
+            b: label(b, form.b.protocol),
+            nodeA: q(a.name),
+            a: label(a, form.a.protocol),
+          });
+    confirmRun(
+      { title: t("nodes.connector.installTitle"), text, ok: t("nodes.connector.install") },
+      t("nodes.connector.installing"),
+      () => api.installConnector(form),
     );
   };
 
-  const nothing = "Nothing is installed on this node yet: install a protocol on it first.";
+  const nothing = t("nodes.connector.nothing");
   const missing = awg
     ? sourcesA.length === 0
-      ? "An amneziawg connector starts at AmneziaWG: install it on this node first."
+      ? t("nodes.connector.noAwg")
       : targetsB.length === 0
-        ? "An amneziawg connector ends at sing-box or xray on the same node: install one here first."
+        ? t("nodes.connector.noTarget")
         : undefined
     : undefined;
   return (
     <div className="stack">
-      <Select label="Connector type" value={s.kind} options={CONNECTOR_KINDS} onChange={selectKind} />
-      <TemplateEditor templates={templates} value={s} onChange={set} label="Connector settings (JSON)" rows={11} />
+      <Select label={t("nodes.connector.type")} value={s.kind} options={CONNECTOR_KINDS} onChange={selectKind} />
+      <TemplateEditor templates={templates} value={s} onChange={set} label={t("nodes.connector.settings")} rows={11} />
       <Card kind="filled">
-        <SectionTitle>{`Node A: ${a.name}`}</SectionTitle>
+        <SectionTitle>{t("nodes.connector.nodeA", { name: a.name })}</SectionTitle>
         <Select
-          label={awg ? "AmneziaWG" : "Backend"}
+          label={awg ? "AmneziaWG" : t("nodes.connector.backend")}
           hint={a.protocols.length === 0 ? nothing : undefined}
           value={protocolA}
           options={awg ? sourcesA.map((p) => ({ value: p.id, label: p.label })) : protocolChoices(a)}
@@ -102,9 +112,9 @@ export function ConnectorPanel({
       <Card kind="filled">
         {awg ? (
           <>
-            <SectionTitle>{`Node B: ${a.name} (the same node)`}</SectionTitle>
+            <SectionTitle>{t("nodes.connector.nodeBSame", { name: a.name })}</SectionTitle>
             <Select
-              label="sing-box or xray"
+              label={t("nodes.connector.singboxOrXray")}
               value={protocolB?.id ?? ""}
               options={targetsB.map((p) => ({ value: p.id, label: p.label }))}
               onChange={(v) => set({ protocolB: v })}
@@ -112,14 +122,14 @@ export function ConnectorPanel({
           </>
         ) : (
           <>
-            <SectionTitle>Node B</SectionTitle>
+            <SectionTitle>{t("nodes.connector.nodeB")}</SectionTitle>
             <NodeProtocolSelect
               nodes={nodes}
               node={b}
               protocol={protocolB}
               selectNode={(v) => set({ nodeB: v, protocolB: "" })}
               selectProtocol={(v) => set({ protocolB: v })}
-              protocolLabel="Backend"
+              protocolLabel={t("nodes.connector.backend")}
               empty={nothing}
             />
           </>
@@ -133,7 +143,7 @@ export function ConnectorPanel({
           disabled={disabled || a.protocols.length === 0 || !b || b.protocols.length === 0 || !!missing}
           onClick={installNow}
         >
-          Install connector
+          {t("nodes.connector.installTitle")}
         </Button>
       </Actions>
     </div>

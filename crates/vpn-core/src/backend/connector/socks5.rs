@@ -1,6 +1,7 @@
 use std::any::Any;
 
 use serde::{Deserialize, Serialize};
+use vpn_i18n::tr;
 
 use super::Bound;
 use crate::backend::{default_true, validate_host};
@@ -52,15 +53,15 @@ impl Bound for Socks5 {
     fn validate(&self) -> Result<(), BackendError> {
         validate_host(&self.address)?;
         if self.port == 0 {
-            return Err(BackendError::Config("socks5 port must be non-zero".into()));
+            return Err(BackendError::Config(tr!("socks5 port must be non-zero")));
         }
         if let Some(auth) = &self.auth {
             // RFC 1929 limits both to 255 bytes.
             let fits = |s: &str| !s.is_empty() && s.len() <= 255;
             if !fits(&auth.user) || !fits(&auth.pass) {
-                return Err(BackendError::Config(
-                    "socks5 user and password must be 1-255 bytes".into(),
-                ));
+                return Err(BackendError::Config(tr!(
+                    "socks5 user and password must be 1-255 bytes"
+                )));
             }
         }
         Ok(())

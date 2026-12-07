@@ -172,8 +172,10 @@ export interface CloudServerItem {
   name: string;
   provider: string;
   providerKind: string;
-  /** `Starting`, `Setting up`, `Ready`, `Failed`, `Deleting`. */
+  /** `Starting`, `Setting up`, `Ready`, `Failed`, `Deleting`, in the app's language. */
   status: string;
+  /** How far setting it up is: 0 starting, 1 setting up, 2 ready; null when failed or deleting. */
+  stage: number | null;
   failed: boolean;
   deleting: boolean;
   /** Still changing by itself: worth reloading. */
@@ -213,6 +215,14 @@ export interface NodeItem {
   countryOverride: string | null;
   /** The country the node reported. */
   detectedCountry: string | null;
+  /** Where its card is on the network map, kept on the vpn-server; admins only. */
+  position: MapPosition | null;
+}
+
+/** A node card's top left corner on the network map, in map units. */
+export interface MapPosition {
+  x: number;
+  y: number;
 }
 
 export interface ProtocolItem {
@@ -598,6 +608,8 @@ export interface AccountForm {
 
 export const api = {
   init: () => invoke<InitData>("init"),
+  /** The language messages from the Rust side (and the server) are worded in; the view in it. */
+  setLocale: (locale: string) => invoke<AppView>("set_locale", { locale }),
 
   login: (url: string, key: string) => invoke<Done<null>>("login", { url, key }),
   openRemote: (id: string) => invoke<Done<null>>("open_remote", { id }),
@@ -657,6 +669,12 @@ export const api = {
   installConnector: (form: ConnectorForm) => invoke<Done<null>>("install_connector", { form }),
   /** Forget a connector on the vpn-server; the nodes keep what it added. */
   forgetConnector: (id: string) => invoke<Done<null>>("forget_connector", { id }),
+  /**
+   * Keep the nodes' places on the network map on the vpn-server (left out: placed
+   * automatically). `null` if the server is too old to keep them.
+   */
+  saveMapPositions: (positions: Record<string, MapPosition>) =>
+    invoke<AppView | null>("save_map_positions", { positions }),
   checkRouting: (form: RoutingForm) => invoke<null>("check_routing", { form }),
   /** Set and apply the split routing of a sing-box entry. */
   setRouting: (node: string, protocol: string, form: RoutingForm) =>

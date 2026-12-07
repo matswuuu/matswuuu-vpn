@@ -17,7 +17,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void
   ) {
     guard let config = options?["config"] as? String else {
-      completionHandler(Failure(message: "Connect from the matswuuu-vpn app."))
+      completionHandler(
+        Failure(message: NSLocalizedString("Connect from the matswuuu-vpn app.", comment: ""))
+      )
       return
     }
     let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")

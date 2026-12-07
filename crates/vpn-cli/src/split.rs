@@ -12,8 +12,8 @@ use vpn_api::routing::{
 };
 use vpn_api::singbox::{SingBoxClientOptions, SingBoxServerSettings};
 use vpn_api::{
-    AddUserRequest, ManagerConfig, Protocol, SingBoxConfig, SshTarget, Target, VpnManager,
-    XrayClientOptions, XrayConfig,
+    AddUserRequest, ManagerConfig, Protocol, RemoveUserRequest, SingBoxConfig, SshTarget, Target,
+    VpnManager, XrayClientOptions, XrayConfig,
 };
 
 use crate::CliResult;
@@ -274,8 +274,18 @@ async fn exit(
             },
         };
         let config = manager.add_user(&request).await?;
-        eprintln!("exit {tag}: added user {user} on {destination}");
-        exit_outbound(&config, &tag)?
+        match exit_outbound(&config, &tag) {
+            Ok(outbound) => {
+                eprintln!("exit {tag}: added user {user} on {destination}");
+                outbound
+            }
+            // Only keep a user the entry can connect as (e.g. not one of a naive inbound).
+            Err(e) => {
+                let remove = RemoveUserRequest { protocol, user };
+                let _ = manager.remove_user(&remove).await;
+                return Err(format!("exit {tag}: {e}").into());
+            }
+        }
     };
     let country = if let Some(code) = &spec.country {
         code.clone()
@@ -330,9 +340,14 @@ pub async fn install_split(config: ManagerConfig, args: &InstallSplitArgs) -> Cl
     let plan = plan(args, exits);
     // Check before touching the entry: a typo in --default must not cost a restart.
     plan.validate()?;
-    match &settings {
-        Some(settings) => entry.install_routed(settings, &plan).await?,
-        None => entry.apply_routing(&plan).await?,
+    let notes = if let Some(settings) = &settings {
+        entry.install_routed(settings, &plan).await?
+    } else {
+        entry.apply_routing(&plan).await?;
+        Vec::new()
+    };
+    for note in notes {
+        eprintln!("{note}");
     }
     for e in &plan.exits {
         eprintln!(

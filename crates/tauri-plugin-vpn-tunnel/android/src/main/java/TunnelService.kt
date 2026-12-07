@@ -31,6 +31,7 @@ class TunnelService : VpnService() {
     private const val EXTRA_PREFIX6 = "prefix6"
     private const val EXTRA_DNS = "dns"
     private const val EXTRA_ROUTES = "routes"
+    private const val EXTRA_LOCALE = "locale"
 
     /** Called once with the TUN's fd, or why there is none. */
     @Volatile
@@ -52,6 +53,7 @@ class TunnelService : VpnService() {
         .putExtra(EXTRA_PREFIX6, args.prefix6)
         .putExtra(EXTRA_DNS, args.dns)
         .putExtra(EXTRA_ROUTES, args.routes)
+        .putExtra(EXTRA_LOCALE, args.locale)
 
     /** The [StartArgs] [startIntent] put in [intent], with StartArgs' defaults for missing ones. */
     private fun startArgs(intent: Intent) = StartArgs().apply {
@@ -63,6 +65,7 @@ class TunnelService : VpnService() {
       prefix6 = intent.getIntExtra(EXTRA_PREFIX6, prefix6)
       dns = intent.getStringExtra(EXTRA_DNS) ?: dns
       routes = intent.getStringArrayExtra(EXTRA_ROUTES) ?: routes
+      locale = intent.getStringExtra(EXTRA_LOCALE) ?: locale
     }
 
     /** `ip/prefix` (or a bare `ip`, a host route) as address and prefix length. */
@@ -89,7 +92,7 @@ class TunnelService : VpnService() {
     }
     // Started for a tunnel: a foreground service from here on, as Android requires.
     val args = intent?.let { startArgs(it) } ?: StartArgs()
-    goForeground(args.session)
+    goForeground(args.session, args.locale)
     val callback = onEstablished
     onEstablished = null
     if (intent?.action != ACTION_START || callback == null) {
@@ -119,12 +122,14 @@ class TunnelService : VpnService() {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         builder.setMetered(false)
       }
-      val tun = builder.establish() ?: throw IllegalStateException("the VPN is not allowed")
+      val tun =
+        builder.establish()
+          ?: throw IllegalStateException(localizedFor(args.locale).getString(R.string.vpn_not_allowed))
       running = true
       callback(tun.detachFd(), null)
     } catch (e: Exception) {
       shutDown()
-      callback(null, "could not set up the VPN: ${e.message}")
+      callback(null, localizedFor(args.locale).getString(R.string.vpn_setup_failed, e.message))
     }
     return START_NOT_STICKY
   }
@@ -146,17 +151,18 @@ class TunnelService : VpnService() {
     stopSelf()
   }
 
-  private fun goForeground(session: String) {
+  private fun goForeground(session: String, localeTag: String) {
+    val s = localizedFor(localeTag)
     val manager = getSystemService(NotificationManager::class.java)
     manager.createNotificationChannel(
-      NotificationChannel(CHANNEL, "VPN connection", NotificationManager.IMPORTANCE_LOW)
+      NotificationChannel(CHANNEL, s.getString(R.string.vpn_channel), NotificationManager.IMPORTANCE_LOW)
     )
     val open = packageManager.getLaunchIntentForPackage(packageName)?.let {
       PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE)
     }
     val notification = Notification.Builder(this, CHANNEL)
       .setSmallIcon(applicationInfo.icon)
-      .setContentTitle("Connected")
+      .setContentTitle(s.getString(R.string.vpn_connected))
       .setContentText(session)
       .setContentIntent(open)
       .setOngoing(true)

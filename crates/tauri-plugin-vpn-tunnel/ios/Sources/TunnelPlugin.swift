@@ -33,8 +33,12 @@ class TunnelPlugin: Plugin {
   private let appName = "matswuuu-vpn"
   private let extensionBundle = (Bundle.main.bundleIdentifier ?? "dev.matswuuu.vpn") + ".PacketTunnel"
 
+  private func tr(_ key: String) -> String {
+    return NSLocalizedString(key, tableName: nil, bundle: Bundle(for: TunnelPlugin.self), value: "", comment: "")
+  }
+
   private func loadFailed(_ error: Error?) -> String {
-    return "could not load the VPN configuration: \(error?.localizedDescription ?? "?")"
+    return String(format: tr("could not load the VPN configuration: %@"), error?.localizedDescription ?? "?")
   }
 
   /// The app's saved VPN configuration, or a new one.
@@ -60,7 +64,7 @@ class TunnelPlugin: Plugin {
   @objc public func start(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(StartArgs.self)
     guard let config = args.config else {
-      invoke.reject("no config to run")
+      invoke.reject(tr("no config to run"))
       return
     }
     manager { manager, error in
@@ -76,7 +80,8 @@ class TunnelPlugin: Plugin {
       manager.isEnabled = true
       manager.saveToPreferences { error in
         if let error = error {
-          invoke.reject("could not save the VPN configuration: \(error.localizedDescription)")
+          invoke.reject(
+            String(format: tr("could not save the VPN configuration: %@"), error.localizedDescription))
           return
         }
         // Saving invalidates the connection object until reloaded.
@@ -92,7 +97,7 @@ class TunnelPlugin: Plugin {
             ])
             invoke.resolve(Started(fd: nil))
           } catch {
-            invoke.reject("could not start the VPN: \(error.localizedDescription)")
+            invoke.reject(String(format: tr("could not start the VPN: %@"), error.localizedDescription))
           }
         }
       }

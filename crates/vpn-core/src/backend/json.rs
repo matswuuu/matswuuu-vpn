@@ -1,6 +1,7 @@
 //! Small accessors for the JSON configs of xray and sing-box.
 
 use serde_json::{json, Map, Value};
+use vpn_i18n::tr;
 
 use crate::error::{config_err, BackendError};
 
@@ -36,7 +37,7 @@ pub(crate) fn array_mut<'a>(
     obj.entry(key)
         .or_insert_with(|| json!([]))
         .as_array_mut()
-        .ok_or_else(|| config_err(format!("config {key} must be an array")))
+        .ok_or_else(|| config_err(tr!("config {key} must be an array")))
 }
 
 /// The object at `obj[key]`, created if missing.
@@ -47,7 +48,7 @@ pub(crate) fn object_mut<'a>(
     obj.entry(key)
         .or_insert_with(|| json!({}))
         .as_object_mut()
-        .ok_or_else(|| config_err(format!("config {key} must be an object")))
+        .ok_or_else(|| config_err(tr!("config {key} must be an object")))
 }
 
 #[cfg(test)]

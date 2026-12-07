@@ -73,6 +73,7 @@ const nodes: NodeItem[] = [
     country: "DE",
     countryOverride: null,
     detectedCountry: "DE",
+    position: null,
   },
   {
     id: "n2",
@@ -100,6 +101,7 @@ const nodes: NodeItem[] = [
     country: "NL",
     countryOverride: "NL",
     detectedCountry: null,
+    position: null,
   },
   {
     id: "n3",
@@ -118,6 +120,7 @@ const nodes: NodeItem[] = [
     country: "RU",
     countryOverride: null,
     detectedCountry: "RU",
+    position: null,
   },
 ];
 
@@ -149,6 +152,12 @@ const sizes = [
   { size: "high" as const, label: "High: VM.Standard.E4.Flex (2 OCPU, 16 GB)" },
 ];
 
+/** A cloud server status's setup stage, as `CloudServerItem.stage`. */
+function stageOf(status: string): number | null {
+  const stage = ["Starting", "Setting up", "Ready"].indexOf(status);
+  return stage < 0 ? null : stage;
+}
+
 function cloudServer(id: string, name: string, node: string | null, status: string): CloudServerItem {
   return {
     id,
@@ -156,6 +165,7 @@ function cloudServer(id: string, name: string, node: string | null, status: stri
     provider: "p1",
     providerKind: "Oracle Cloud",
     status,
+    stage: stageOf(status),
     failed: status === "Failed",
     deleting: status === "Deleting",
     busy: status === "Starting" || status === "Setting up" || status === "Deleting",
@@ -417,6 +427,8 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
   if (failAll && !readOnly.has(cmd) && !cmd.startsWith("plugin:")) throw failed(`${cmd}: mock failure (?fail=1)`);
 
   switch (cmd) {
+    case "set_locale":
+      return view();
     case "init":
       return {
         templates: {
@@ -533,9 +545,9 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       if (++refreshes >= 2)
         for (const s of cloud.servers.filter((s) => s.busy && !s.deleting)) {
           const record = s.dns && { ...s.dns, ip: "198.51.100.9", subtitle: `→ 198.51.100.9 · TTL ${s.dns.ttl}` };
-          const n = { id: id(), name: s.name, subtitle: "vpnadmin@198.51.100.9:40022 · key · sudo", summary: "nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: s.id, dns: record, country: "DE", countryOverride: null, detectedCountry: "DE" };
+          const n = { id: id(), name: s.name, subtitle: "vpnadmin@198.51.100.9:40022 · key · sudo", summary: "nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: s.id, dns: record, country: "DE", countryOverride: null, detectedCountry: "DE", position: null };
           nodes.push(n);
-          Object.assign(s, { status: "Ready", busy: false, node: n.id, subtitle: "oci · minimal · vpnadmin@198.51.100.9:40022", dns: null });
+          Object.assign(s, { status: "Ready", stage: 2, busy: false, node: n.id, subtitle: "oci · minimal · vpnadmin@198.51.100.9:40022", dns: null });
         }
       cloud.servers = cloud.servers.filter((s) => !s.deleting);
       return view();
@@ -561,7 +573,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       const s = cloud.servers.find((s) => s.id === a.id)!;
       if (s.node) nodes.splice(nodes.findIndex((n) => n.id === s.node), 1);
       if (a.forget) cloud.servers = cloud.servers.filter((x) => x.id !== a.id);
-      else Object.assign(s, { status: "Deleting", deleting: true, busy: true, node: null });
+      else Object.assign(s, { status: "Deleting", stage: null, deleting: true, busy: true, node: null });
       return done(null);
     }
     case "set_firewall": {
@@ -575,7 +587,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       let n = nodes.find((n) => n.id === a.id);
       if (!n) {
         await progress(`Connecting to "${f.name}" and adding it as a node`, "Reloading from the server");
-        nodes.push((n = { id: id(), name: "", subtitle: "", summary: "Nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: null, dns: null, country: null, countryOverride: null, detectedCountry: null }));
+        nodes.push((n = { id: id(), name: "", subtitle: "", summary: "Nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: null, dns: null, country: null, countryOverride: null, detectedCountry: null, position: null }));
         if (f.dns) n.dns = dnsItem(String(f.dnsName).toLowerCase(), f.dnsIp || (f.local ? null : f.host) || "198.51.100.20");
       }
       n.name = f.name;
@@ -666,6 +678,9 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       addConnector(a.form.kind, a.form.settings, a.form.a, a.form.b);
       await progress("Configuring both ends of the connector", "Reloading from the server");
       return done(null, "Connected");
+    case "save_map_positions":
+      for (const n of nodes) n.position = a.positions[n.id] ?? null;
+      return view();
     case "forget_connector":
       connectors.splice(connectors.findIndex((c) => c.id === a.id), 1);
       return done(null, "Forgotten");

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use vpn_i18n::tr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -243,7 +244,7 @@ pub(crate) fn parse_inbound(v: &Value) -> Result<InboundSettings, BackendError> 
     let tag = str_at(v, "/tag").unwrap_or_default().to_string();
     let protocol_name = str_at(v, "/protocol").unwrap_or_default();
     let protocol = InboundProtocol::parse(protocol_name).ok_or_else(|| {
-        config_err(format!(
+        config_err(tr!(
             "inbound {tag:?}: unsupported protocol {protocol_name:?}"
         ))
     })?;
@@ -251,7 +252,7 @@ pub(crate) fn parse_inbound(v: &Value) -> Result<InboundSettings, BackendError> 
         .get("port")
         .and_then(Value::as_u64)
         .and_then(|p| u16::try_from(p).ok())
-        .ok_or_else(|| config_err(format!("inbound {tag:?}: port must be a single number")))?;
+        .ok_or_else(|| config_err(tr!("inbound {tag:?}: port must be a single number")))?;
 
     let empty = Value::Object(Map::new());
     let stream = v.get("streamSettings").unwrap_or(&empty);
@@ -293,7 +294,7 @@ pub(crate) fn parse_inbound(v: &Value) -> Result<InboundSettings, BackendError> 
             Transport::XHttp { path, host, mode }
         }
         other => {
-            return Err(config_err(format!(
+            return Err(config_err(tr!(
                 "inbound {tag:?}: unsupported network {other:?}"
             )))
         }
@@ -330,7 +331,7 @@ pub(crate) fn parse_inbound(v: &Value) -> Result<InboundSettings, BackendError> 
             })
         }
         other => {
-            return Err(config_err(format!(
+            return Err(config_err(tr!(
                 "inbound {tag:?}: unsupported security {other:?}"
             )))
         }

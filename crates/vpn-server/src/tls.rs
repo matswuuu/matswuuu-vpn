@@ -19,7 +19,7 @@ pub fn generate_self_signed(hosts: &[String], cert: &Path, key: &Path) -> Result
     names.push("localhost".into());
     names.dedup();
     let generated = rcgen::generate_simple_self_signed(names)
-        .map_err(|e| format!("generating a certificate: {e}"))?;
+        .map_err(|e| vpn_i18n::tr!("generating a certificate: {e}"))?;
     write_private(key, generated.signing_key.serialize_pem().as_bytes())?;
     write_private(cert, generated.cert.pem().as_bytes())
 }
@@ -27,7 +27,7 @@ pub fn generate_self_signed(hosts: &[String], cert: &Path, key: &Path) -> Result
 /// Fingerprint of the first certificate in a PEM file, as clients show and pin it.
 pub fn fingerprint_of(cert: &Path) -> Result<String, String> {
     let der = CertificateDer::from_pem_file(cert)
-        .map_err(|e| format!("reading {}: {e}", cert.display()))?;
+        .map_err(|e| vpn_i18n::tr!("reading {}: {e}", cert.display(), e = e))?;
     Ok(secrets::fingerprint(&der))
 }
 

@@ -1,4 +1,5 @@
 use std::any::Any;
+use vpn_i18n::tr;
 
 use serde::{Deserialize, Serialize};
 
@@ -34,15 +35,10 @@ impl Bound for LinuxInterface {
     fn validate(&self) -> Result<(), BackendError> {
         // IFNAMSIZ is 16 including the NUL.
         if !is_name(&self.name, 15, &['.', '_', '-']) {
-            return Err(config_err(format!(
-                "invalid interface name: {:?}",
-                self.name
-            )));
+            return Err(config_err(tr!("invalid interface name: {:?}", self.name)));
         }
         if self.mtu.is_some_and(|mtu| mtu < MIN_MTU) {
-            return Err(config_err(format!(
-                "interface mtu must be at least {MIN_MTU}"
-            )));
+            return Err(config_err(tr!("interface mtu must be at least {MIN_MTU}")));
         }
         Ok(())
     }

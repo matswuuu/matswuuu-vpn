@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use vpn_i18n::tr;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -207,7 +208,7 @@ impl SshRunner {
     pub fn new(target: SshTarget) -> Result<Self, BackendError> {
         let dest = &target.destination;
         if dest.is_empty() || dest.starts_with('-') || dest.chars().any(char::is_whitespace) {
-            return Err(BackendError::Config(format!(
+            return Err(BackendError::Config(tr!(
                 "invalid ssh destination: {dest:?}"
             )));
         }
@@ -314,7 +315,7 @@ fn script_args(script: &str, paths: &[&Path]) -> Vec<String> {
 }
 
 fn check(out: CommandOutput, what: &str) -> Result<CommandOutput, BackendError> {
-    out.check(format!("ssh: {what}"))
+    out.check(tr!("ssh: {what}"))
 }
 
 #[async_trait]
@@ -398,7 +399,7 @@ impl<S: RemoteShell> CommandRunner for RemoteRunner<S> {
         if out.status == MISSING_EXIT {
             return Ok(None);
         }
-        Ok(Some(check(out, "read file")?.stdout.into_bytes()))
+        Ok(Some(check(out, &tr!("read file"))?.stdout.into_bytes()))
     }
 
     async fn write_file(
@@ -421,17 +422,17 @@ fi"#;
         let out = self
             .run_with_stdin("sh", &script_args(script, &[path, perms_from]), data)
             .await?;
-        check(out, "write file").map(drop)
+        check(out, &tr!("write file")).map(drop)
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> Result<(), BackendError> {
         let out = self.sh(r#"exec mv -f -- "$1" "$2""#, &[from, to]).await?;
-        check(out, "rename").map(drop)
+        check(out, &tr!("rename")).map(drop)
     }
 
     async fn remove_file(&self, path: &Path) -> Result<(), BackendError> {
         let out = self.sh(r#"exec rm -f -- "$1""#, &[path]).await?;
-        check(out, "remove file").map(drop)
+        check(out, &tr!("remove file")).map(drop)
     }
 
     async fn canonicalize(&self, path: &Path) -> PathBuf {

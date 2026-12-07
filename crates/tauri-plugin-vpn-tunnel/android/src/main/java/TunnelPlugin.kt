@@ -1,6 +1,7 @@
 package dev.matswuuu.vpn.tunnel
 
 import android.app.Activity
+import android.content.Context
 import android.net.VpnService
 import androidx.activity.result.ActivityResult
 import app.tauri.annotation.ActivityCallback
@@ -24,6 +25,8 @@ class StartArgs {
   var dns: String = "1.1.1.1"
   /** `ip/prefix` each; empty for all IPv4 and IPv6 traffic. */
   var routes: Array<String> = arrayOf()
+  /** BCP 47 tag of the app's language; empty = the device's. */
+  var locale: String = ""
 }
 
 /**
@@ -32,15 +35,21 @@ class StartArgs {
  * core), [stop] takes it down.
  */
 @TauriPlugin
-class TunnelPlugin(private val activity: Activity) : Plugin(activity) {
+class TunnelPlugin(activity: Activity) : Plugin(activity) {
+  /**
+   * Not the activity: the plugin outlives the one it was made with when the app is closed
+   * while connected and opened again (the process stays, the activity doesn't).
+   */
+  private val context: Context = activity.applicationContext
+
   private fun prepared(granted: Boolean) = JSObject().apply {
     put("granted", granted)
-    put("nativeLibraryDir", activity.applicationInfo.nativeLibraryDir)
+    put("nativeLibraryDir", context.applicationInfo.nativeLibraryDir)
   }
 
   @Command
   fun prepare(invoke: Invoke) {
-    val intent = VpnService.prepare(activity)
+    val intent = VpnService.prepare(context)
     if (intent == null) {
       invoke.resolve(prepared(true))
     } else {
@@ -60,20 +69,20 @@ class TunnelPlugin(private val activity: Activity) : Plugin(activity) {
       if (fd != null) {
         invoke.resolve(JSObject().apply { put("fd", fd) })
       } else {
-        invoke.reject(error ?: "could not set up the VPN")
+        invoke.reject(error ?: context.localizedFor(args.locale).getString(R.string.vpn_setup_failed_plain))
       }
     }
     try {
-      activity.startForegroundService(TunnelService.startIntent(activity, args))
+      context.startForegroundService(TunnelService.startIntent(context, args))
     } catch (e: Exception) {
       TunnelService.onEstablished = null
-      invoke.reject("could not start the VPN service: ${e.message}")
+      invoke.reject(context.localizedFor(args.locale).getString(R.string.vpn_start_failed, e.message))
     }
   }
 
   @Command
   fun stop(invoke: Invoke) {
-    TunnelService.stop(activity)
+    TunnelService.stop(context)
     invoke.resolve()
   }
 

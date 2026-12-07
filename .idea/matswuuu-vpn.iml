@@ -12,6 +12,9 @@
       <sourceFolder url="file://$MODULE_DIR$/crates/tauri-plugin-vpn-tunnel/src" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/vpn-app/examples" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/crates/vpn-server/examples" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/vpn-i18n-macros/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/vpn-i18n/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/crates/vpn-i18n/tests" isTestSource="true" />
       <excludeFolder url="file://$MODULE_DIR$/target" />
     </content>
     <orderEntry type="inheritedJdk" />

@@ -7,6 +7,7 @@
 //! most one are ranked by their fastest TLS handshake.
 
 use std::collections::BTreeMap;
+use vpn_i18n::tr;
 
 use serde_json::Value;
 
@@ -115,7 +116,7 @@ pub(super) async fn fill_auto_targets<R: CommandRunner + ?Sized>(
         }
     }
     if mentions_auto(config) {
-        return Err(config_err(format!(
+        return Err(config_err(tr!(
             "{AUTO_REALITY_TARGET} and {AUTO_REALITY_SERVER_NAME} only work as \
              streamSettings.realitySettings.target and serverNames[] of an inbound"
         )));
@@ -134,12 +135,12 @@ pub async fn discover<R: CommandRunner + ?Sized>(runner: &R) -> Result<String, B
     let out = runner
         .run("sh", &args)
         .await?
-        .check("REALITY target discovery")?;
+        .check(tr!("REALITY target discovery"))?;
     best_site(&out.stdout).ok_or_else(|| {
-        config_err(
+        config_err(tr!(
             "no candidate site completed TLS 1.3 + HTTP/2 reliably from this server; set \
-             realitySettings.target and serverNames yourself",
-        )
+             realitySettings.target and serverNames yourself"
+        ))
     })
 }
 
@@ -186,7 +187,7 @@ pub async fn unreachable<R: CommandRunner + ?Sized>(
     let out = runner
         .run("sh", &args)
         .await?
-        .check("REALITY server name check")?;
+        .check(tr!("REALITY server name check"))?;
     let reached: Vec<&str> = out.stdout.lines().map(str::trim).collect();
     Ok(sites
         .iter()
@@ -243,7 +244,7 @@ fn previous_site(reality: &Value) -> Option<(String, String)> {
 fn fill(reality: &mut Value, target: &str, name: &str) -> Result<(), BackendError> {
     let map = reality
         .as_object_mut()
-        .ok_or_else(|| config_err("realitySettings must be an object"))?;
+        .ok_or_else(|| config_err(tr!("realitySettings must be an object")))?;
     let mut auto_target = false;
     for key in ["target", "dest"] {
         if let Some(v) = map.get_mut(key) {
@@ -276,7 +277,7 @@ fn fill(reality: &mut Value, target: &str, name: &str) -> Result<(), BackendErro
         None => false,
     };
     if auto_target != auto_name {
-        return Err(config_err(format!(
+        return Err(config_err(tr!(
             "use {AUTO_REALITY_TARGET} (realitySettings.target) together with \
              {AUTO_REALITY_SERVER_NAME} (realitySettings.serverNames): the server name must be \
              served by the target"

@@ -42,13 +42,13 @@ fn now() -> u64 {
 
 fn moved(migration: &Migration) -> ApiErr {
     let message = match migration.state {
-        MigrationState::Migrating => {
+        MigrationState::Migrating => vpn_i18n::tr!(
             "this server is being moved to another machine and changes nothing meanwhile"
-        }
-        MigrationState::Moved => {
+        ),
+        MigrationState::Moved => vpn_i18n::tr!(
             "this server has moved to another machine and changes nothing anymore: log in to \
              the new one with the same key"
-        }
+        ),
     };
     ApiErr::new(StatusCode::CONFLICT, codes::MOVED, message)
 }
@@ -88,7 +88,7 @@ async fn export(AxState(s): AxState<Shared>, caller: Caller) -> ApiResult<Json<M
             )
         });
         if let Some(v) = busy {
-            return Err(ApiErr::conflict(format!(
+            return Err(ApiErr::conflict(vpn_i18n::tr!(
                 "cloud server {:?} is still being set up or deleted: move the server once it is \
                  done",
                 v.server.name
@@ -114,7 +114,7 @@ async fn export(AxState(s): AxState<Shared>, caller: Caller) -> ApiResult<Json<M
             serde_json::to_value(st)
         })
         .await?
-        .map_err(|e| ApiErr::internal(format!("exporting the state: {e}")))?;
+        .map_err(|e| ApiErr::internal(vpn_i18n::tr!("exporting the state: {e}")))?;
     Ok(Json(MigrationBundle {
         format: MIGRATION_FORMAT,
         version: env!("CARGO_PKG_VERSION").into(),
@@ -148,7 +148,7 @@ fn place_old_machine(st: &mut State, mode: Option<&OldLocalNode>) -> ApiResult<V
         return Ok(Vec::new());
     };
     let Some(mode) = mode else {
-        return Err(ApiErr::bad_request(format!(
+        return Err(ApiErr::bad_request(vpn_i18n::tr!(
             "the old server manages its own machine as node {first:?}: say whether the new \
              server reaches it over SSH (local_node: {{\"mode\": \"ssh\", ...}}) or forgets it \
              (local_node: {{\"mode\": \"forget\"}})"
@@ -169,7 +169,9 @@ fn place_old_machine(st: &mut State, mode: Option<&OldLocalNode>) -> ApiResult<V
                 if host_key.as_deref().is_some_and(|fp| {
                     !fp.starts_with("SHA256:") || fp.contains(char::is_whitespace)
                 }) {
-                    return Err(ApiErr::bad_request("host_key must look like SHA256:..."));
+                    return Err(ApiErr::bad_request(vpn_i18n::tr!(
+                        "host_key must look like SHA256:..."
+                    )));
                 }
                 let node = st.node_mut(&id).expect("listed above");
                 let spec = NodeSpec {
@@ -185,7 +187,7 @@ fn place_old_machine(st: &mut State, mode: Option<&OldLocalNode>) -> ApiResult<V
                     country: None,
                 };
                 check_node_spec(&spec, None).map_err(|e| {
-                    ApiErr::bad_request(format!("the old machine: {}", e.body.message))
+                    ApiErr::bad_request(vpn_i18n::tr!("the old machine: {}", e.body.message))
                 })?;
                 node.kind = NodeKind::Ssh;
                 node.host = spec.host;
@@ -194,7 +196,7 @@ fn place_old_machine(st: &mut State, mode: Option<&OldLocalNode>) -> ApiResult<V
                 node.auth = spec.auth;
                 node.sudo = spec.sudo;
                 node.host_key = host_key;
-                notes.push(format!(
+                notes.push(vpn_i18n::tr!(
                     "node {name:?}, the old server's machine, is reached over SSH at {}@{} now",
                     node.user,
                     vpn_api::endpoint(&node.host, node.port)
@@ -208,7 +210,7 @@ fn place_old_machine(st: &mut State, mode: Option<&OldLocalNode>) -> ApiResult<V
                     node.dns_data = serde_json::Value::Null;
                 }
                 st.remove_node(&id);
-                notes.push(format!(
+                notes.push(vpn_i18n::tr!(
                     "node {name:?}, the old server's machine, was forgotten with its {users} \
                      VPN user(s); nothing changed on it"
                 ));
@@ -227,25 +229,30 @@ async fn import(
     caller.admin()?;
     let bundle = spec.bundle;
     if bundle.format != MIGRATION_FORMAT {
-        return Err(ApiErr::bad_request(format!(
+        return Err(ApiErr::bad_request(vpn_i18n::tr!(
             "the export has format {}, this vpn-server reads {MIGRATION_FORMAT}: install the \
              same vpn-server version as the old server's ({}) here",
-            bundle.format, bundle.version
+            bundle.format,
+            bundle.version
         )));
     }
     let ours = env!("CARGO_PKG_VERSION");
     if version_newer(&bundle.version, ours) {
-        return Err(ApiErr::bad_request(format!(
+        return Err(ApiErr::bad_request(vpn_i18n::tr!(
             "the export comes from vpn-server {}, newer than this one ({ours}): install {} or \
              newer here first",
-            bundle.version, bundle.version
+            bundle.version,
+            bundle.version
         )));
     }
-    let mut imported: State = serde_json::from_value(bundle.state)
-        .map_err(|e| ApiErr::bad_request(format!("the export is not a vpn-server's state: {e}")))?;
+    let mut imported: State = serde_json::from_value(bundle.state).map_err(|e| {
+        ApiErr::bad_request(vpn_i18n::tr!("the export is not a vpn-server's state: {e}"))
+    })?;
     imported.migration = None;
     if imported.admins() == 0 {
-        return Err(ApiErr::bad_request("the export has no admin account"));
+        return Err(ApiErr::bad_request(vpn_i18n::tr!(
+            "the export has no admin account"
+        )));
     }
     let notes = place_old_machine(&mut imported, spec.local_node.as_ref())?;
     let summary = MigrationImported {
@@ -260,10 +267,10 @@ async fn import(
             return Err(moved(m));
         }
         if !spec.replace && !is_fresh(st) {
-            return Err(ApiErr::conflict(
+            return Err(ApiErr::conflict(vpn_i18n::tr!(
                 "this vpn-server has nodes, users, accounts or providers of its own, which the \
                  import would replace: import with replace to do that",
-            ));
+            )));
         }
         *st = imported;
         Ok(())
@@ -289,14 +296,16 @@ async fn complete(
         || url.len() > 2048
         || url.chars().any(|c| c.is_whitespace() || c.is_control())
     {
-        return Err(ApiErr::bad_request(
+        return Err(ApiErr::bad_request(vpn_i18n::tr!(
             "moved_to must be the new server's URL, like https://203.0.113.20:8443",
-        ));
+        )));
     }
     let migration = s
         .mutate(|st| {
             let m = st.migration.as_mut().ok_or_else(|| {
-                ApiErr::conflict("the server was not exported: POST /migration/export first")
+                ApiErr::conflict(vpn_i18n::tr!(
+                    "the server was not exported: POST /migration/export first"
+                ))
             })?;
             m.state = MigrationState::Moved;
             m.moved_to = Some(url);
@@ -330,10 +339,10 @@ async fn uninstall(
         .read(|st| st.migration.as_ref().map(|m| m.state) == Some(MigrationState::Moved))
         .await?;
     if !moved {
-        return Err(ApiErr::conflict(
+        return Err(ApiErr::conflict(vpn_i18n::tr!(
             "only a server that moved away can be uninstalled: export, import and complete the \
              move first",
-        ));
+        )));
     }
     let mut report = Vec::new();
     let mut leftovers = Vec::new();
@@ -359,7 +368,7 @@ async fn uninstall(
                     out.lines()
                         .map(str::trim)
                         .filter(|l| !l.is_empty())
-                        .map(|l| format!("{}: {l}", protocol.label())),
+                        .map(|l| vpn_i18n::tr!("{}: {l}", protocol.label())),
                 );
                 // Forgotten one by one, so trying again carries on where this stopped.
                 let left = s
@@ -380,10 +389,15 @@ async fn uninstall(
     }
     let removal = s.self_removal.clone();
     let data_dir = s.data_dir();
-    let removing = tokio::task::spawn_blocking(move || removal.schedule(&data_dir))
-        .await
-        .map_err(|e| ApiErr::internal(format!("removing the server: {e}")))?
-        .map_err(ApiErr::conflict)?;
+    let removing = {
+        let lang = vpn_i18n::current();
+        tokio::task::spawn_blocking(move || {
+            vpn_i18n::with_locale(lang, || removal.schedule(&data_dir))
+        })
+    }
+    .await
+    .map_err(|e| ApiErr::internal(vpn_i18n::tr!("removing the server: {e}")))?
+    .map_err(ApiErr::conflict)?;
     Ok((
         StatusCode::ACCEPTED,
         Json(MigrationUninstalled {
@@ -434,13 +448,13 @@ fn service_unit(cgroup: &str) -> Option<String> {
 fn deletable_data_dir(dir: &Path) -> Result<PathBuf, String> {
     let dir = dir
         .canonicalize()
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
+        .map_err(|e| vpn_i18n::tr!("{}: {e}", dir.display(), e = e))?;
     let system = [
         "/", "/root", "/home", "/etc", "/var", "/var/lib", "/usr", "/opt", "/srv",
     ];
     let is_data = dir.join("state.json").is_file() || dir.join("config.json").is_file();
     if system.iter().any(|s| dir == Path::new(s)) || !is_data {
-        return Err(format!(
+        return Err(vpn_i18n::tr!(
             "{} doesn't look like a data directory of its own: remove vpn-server by hand",
             dir.display()
         ));
@@ -453,8 +467,9 @@ impl SelfRemoval for SystemdSelfRemoval {
         use std::process::Command;
         let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         let unit = service_unit(&cgroup).ok_or_else(|| {
-            "vpn-server doesn't run as a systemd service here: stop it and remove it by hand"
-                .to_string()
+            vpn_i18n::tr!(
+                "vpn-server doesn't run as a systemd service here: stop it and remove it by hand"
+            )
         })?;
         let data_dir = deletable_data_dir(data_dir)?;
         // Only unit files and binaries put there by hand or by the app: not a package's.
@@ -489,17 +504,20 @@ impl SelfRemoval for SystemdSelfRemoval {
             ])
             .arg(&data_dir)
             .output()
-            .map_err(|e| format!("running systemd-run: {e}"))?;
+            .map_err(|e| vpn_i18n::tr!("running systemd-run: {e}"))?;
         if !out.status.success() {
-            return Err(format!(
+            return Err(vpn_i18n::tr!(
                 "systemd-run failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                String::from_utf8_lossy(&out.stderr).trim().to_string()
             ));
         }
-        let mut removing = vec![format!("the {unit} service (stopped and disabled)")];
+        let mut removing = vec![vpn_i18n::tr!("the {unit} service (stopped and disabled)")];
         removing.extend(unit_file);
         removing.extend(binary);
-        removing.push(format!("{} (state, keys, certificate)", data_dir.display()));
+        removing.push(vpn_i18n::tr!(
+            "{} (state, keys, certificate)",
+            data_dir.display()
+        ));
         Ok(removing)
     }
 }

@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use vpn_api::amneziawg::{AmneziaWgClientConfig, PERSISTENT_KEEPALIVE};
 use vpn_api::singbox::{self, Credentials, SingBoxClientConfig};
 use vpn_api::{ClientSecurity, InboundProtocol, Transport, XrayClientConfig};
+use vpn_i18n::tr;
 
 /// The TUN's own addresses (the same as sing-box's apps use) and its MTU.
 pub const TUN_ADDRESS4: &str = "172.19.0.1";
@@ -155,7 +156,7 @@ pub fn xray_from_singbox(c: &SingBoxClientConfig) -> Result<XrayClientConfig, St
         Credentials::Vmess { uuid } => (InboundProtocol::Vmess, uuid.clone(), None),
         Credentials::Trojan { password } => (InboundProtocol::Trojan, password.clone(), None),
         other => {
-            return Err(format!(
+            return Err(tr!(
                 "{} users can't connect on this device yet; import the share link into a \
                  client app instead",
                 other.kind()
@@ -246,7 +247,7 @@ pub fn awg_tun(c: &AmneziaWgClientConfig) -> Result<AwgTun, String> {
     };
     for address in c.tunnel_address.split(',').map(str::trim) {
         let (ip, prefix) = cidr(address)
-            .ok_or_else(|| format!("the tunnel address {address:?} is not an IP address"))?;
+            .ok_or_else(|| tr!("the tunnel address {address:?} is not an IP address"))?;
         let slot = if ip.is_ipv4() {
             &mut tun.address4
         } else {
@@ -255,11 +256,11 @@ pub fn awg_tun(c: &AmneziaWgClientConfig) -> Result<AwgTun, String> {
         slot.get_or_insert((ip.to_string(), prefix));
     }
     if tun.address4.is_none() && tun.address6.is_none() {
-        return Err("the config has no tunnel address".into());
+        return Err(tr!("the config has no tunnel address"));
     }
     for route in &c.allowed_ips {
         let (ip, prefix) =
-            cidr(route).ok_or_else(|| format!("AllowedIPs {route:?} is not an IP range"))?;
+            cidr(route).ok_or_else(|| tr!("AllowedIPs {route:?} is not an IP range"))?;
         tun.routes.push(format!("{ip}/{prefix}"));
     }
     if tun.dns.is_empty() {
@@ -336,7 +337,7 @@ fn key_hex(key: &str, what: &str) -> Result<String, String> {
         .decode(key.trim())
         .ok()
         .filter(|b| b.len() == 32)
-        .ok_or_else(|| format!("{what} is not a WireGuard key (32 bytes of base64)"))?;
+        .ok_or_else(|| tr!("{what} is not a WireGuard key (32 bytes of base64)"))?;
     Ok(bytes.iter().fold(String::with_capacity(64), |mut hex, b| {
         use std::fmt::Write;
         let _ = write!(hex, "{b:02x}");
@@ -352,7 +353,7 @@ pub fn awg_uapi(c: &AmneziaWgClientConfig) -> Result<String, String> {
     let mut put = |key: &str, value: &str| -> Result<(), String> {
         // A line break would add a line of its own.
         if value.is_empty() || value.chars().any(char::is_control) {
-            return Err(format!("the config has a bad value for {key}: {value:?}"));
+            return Err(tr!("the config has a bad value for {key}: {value:?}"));
         }
         out.push_str(key);
         out.push('=');
@@ -364,7 +365,7 @@ pub fn awg_uapi(c: &AmneziaWgClientConfig) -> Result<String, String> {
     put("replace_peers", "true")?;
     for (key, value) in &c.obfuscation {
         let (uapi, kind) = awg_param(key).ok_or_else(|| {
-            format!("the AmneziaWG parameter {key} can't be used for connecting from this app yet")
+            tr!("the AmneziaWG parameter {key} can't be used for connecting from this app yet")
         })?;
         let value = value.trim();
         let value = match kind {
@@ -373,7 +374,7 @@ pub fn awg_uapi(c: &AmneziaWgClientConfig) -> Result<String, String> {
             AwgValue::Bool => match value.to_ascii_lowercase().as_str() {
                 "1" | "true" => "true".into(),
                 "0" | "false" => "false".into(),
-                _ => return Err(format!("{key} is {value:?}, not true or false")),
+                _ => return Err(tr!("{key} is {value:?}, not true or false")),
             },
         };
         put(uapi, &value)?;
@@ -385,7 +386,7 @@ pub fn awg_uapi(c: &AmneziaWgClientConfig) -> Result<String, String> {
     let host = vpn_api::bare_host(&c.address);
     let ip: IpAddr = host
         .parse()
-        .map_err(|_| format!("the server address {host} is not resolved to an IP"))?;
+        .map_err(|_| tr!("the server address {host} is not resolved to an IP"))?;
     put(
         "endpoint",
         &std::net::SocketAddr::new(ip, c.port).to_string(),
@@ -397,13 +398,24 @@ pub fn awg_uapi(c: &AmneziaWgClientConfig) -> Result<String, String> {
     put("replace_allowed_ips", "true")?;
     for route in &c.allowed_ips {
         let (ip, prefix) =
-            cidr(route).ok_or_else(|| format!("AllowedIPs {route:?} is not an IP range"))?;
+            cidr(route).ok_or_else(|| tr!("AllowedIPs {route:?} is not an IP range"))?;
         put("allowed_ip", &format!("{ip}/{prefix}"))?;
     }
     Ok(out)
 }
 
 // ---- sing-box -------------------------------------------------------------------------------
+
+/// Why `c` can't connect from this app on any platform: naive needs a sing-box built with
+/// cronet, and the bundled sing-box-extended isn't (iOS only has xray).
+pub fn singbox_unsupported(c: &SingBoxClientConfig) -> Option<String> {
+    c.credentials.needs_naive_outbound().then(|| {
+        tr!(
+            "naive users can't connect from this app (its sing-box has no naive client); import \
+             the share link into a client app with NaiveProxy support instead"
+        )
+    })
+}
 
 /// The user's sing-box outbound, tagged `proxy`.
 pub fn singbox_outbound(c: &SingBoxClientConfig) -> Value {
@@ -740,6 +752,21 @@ allowed_ip=::/0
         }))
         .unwrap_err();
         assert!(err.contains("hysteria2"), "{err}");
+    }
+
+    #[test]
+    fn naive_users_are_refused_before_connecting() {
+        let naive = singbox_user(Credentials::Naive {
+            username: "bob".into(),
+            password: "pw".into(),
+            quic: false,
+            congestion_control: None,
+        });
+        assert!(singbox_unsupported(&naive).is_some_and(|e| e.contains("naive")));
+        let trojan = singbox_user(Credentials::Trojan {
+            password: "pw".into(),
+        });
+        assert!(singbox_unsupported(&trojan).is_none());
     }
 
     #[test]

@@ -8,6 +8,7 @@ edition.workspace = true
 russh = ["vpn-core/russh"]
 
 [dependencies]
+vpn-i18n.workspace = true
 vpn-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

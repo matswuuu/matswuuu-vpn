@@ -47,20 +47,20 @@ impl SshMachine {
     pub fn validate(&self) -> Result<(), String> {
         let host = self.host.trim();
         if host.is_empty() || host.chars().any(char::is_whitespace) || host.starts_with('-') {
-            return Err("host must be an IP address or domain name".into());
+            return Err(vpn_i18n::tr!("host must be an IP address or domain name"));
         }
         let user = self.user.trim();
         if user.is_empty() || user.chars().any(char::is_whitespace) || user.contains('@') {
-            return Err("user must be a plain user name".into());
+            return Err(vpn_i18n::tr!("user must be a plain user name"));
         }
         if self.port == 0 {
-            return Err("port must be 1-65535".into());
+            return Err(vpn_i18n::tr!("port must be 1-65535"));
         }
         match &self.auth {
-            a @ Auth::Key { .. } if a.is_empty() => {
-                Err("paste the private key (OpenSSH or PEM format)".into())
-            }
-            a @ Auth::Password { .. } if a.is_empty() => Err("password is required".into()),
+            a @ Auth::Key { .. } if a.is_empty() => Err(vpn_i18n::tr!(
+                "paste the private key (OpenSSH or PEM format)"
+            )),
+            a @ Auth::Password { .. } if a.is_empty() => Err(vpn_i18n::tr!("password is required")),
             _ => Ok(()),
         }
     }
@@ -118,7 +118,7 @@ impl Store {
 
     /// Write atomically, readable by the owner only: the file holds API keys.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let err = |e: std::io::Error| format!("saving {}: {e}", path.display());
+        let err = |e: std::io::Error| vpn_i18n::tr!("saving {}: {e}", path.display());
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(err)?;
         }

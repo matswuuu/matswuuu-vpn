@@ -5,6 +5,7 @@
 //! recognised as the rule whose `inbound` is exactly the connector's inbound.
 
 use serde_json::{json, Value};
+use vpn_i18n::tr;
 
 use crate::backend::connector::{
     default_outbound_tag, AwgTun, Bound, Connector, ConnectorSide, LinuxInterface, Socks5,
@@ -64,7 +65,7 @@ fn check_tun_name(inbounds: &[Value], bound: &dyn Bound) -> Result<(), BackendEr
         .iter()
         .find(|i| has_str(i, "type", "tun") && has_str(i, "interface_name", &tun.name))
     {
-        Some(other) => Err(config_err(format!(
+        Some(other) => Err(config_err(tr!(
             "inbound {} already creates tun {:?}; give the connector another \"tun\"",
             other.get("tag").unwrap_or(&Value::Null),
             tun.name
@@ -121,7 +122,7 @@ pub(crate) fn apply(
     let (in_tag, out_tag) = (connector.inbound_tag(), connector.outbound_tag());
     let root = config
         .as_object_mut()
-        .ok_or_else(|| config_err("sing-box config must be a JSON object"))?;
+        .ok_or_else(|| config_err(tr!("sing-box config must be a JSON object")))?;
 
     // Drop what an earlier apply of this connector added.
     array_mut(root, "inbounds")?.retain(|i| !has_str(i, "tag", &in_tag));
@@ -152,7 +153,7 @@ pub(crate) fn apply(
         {
             Some(fin) if super::routing::is_generated_tag(fin) => Some(fin.to_string()),
             Some(fin) => {
-                return Err(config_err(format!(
+                return Err(config_err(tr!(
                     "route.final is {fin:?}, so the connector outbound would not be the \
                      default; remove route.final (the first outbound is then the default)"
                 )))

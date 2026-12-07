@@ -5,10 +5,12 @@ import { useApp, useSession } from "../context";
 import { CopyArea } from "../dialogs/ResultDialog";
 import { NodeProtocolSelect, useNodeProtocol } from "../forms";
 import { Actions, Button, Card, EmptyState, Page, SectionTitle, useLayout } from "../m3/components";
+import { useT } from "../i18n";
 import { UserList } from "./UserList";
 import { TunnelCard } from "./TunnelCard";
 
 export function SubscriptionsPage({ hidden }: { hidden: boolean }) {
+  const t = useT();
   const session = useSession();
   const { run, busy, show, showFrom } = useApp();
   const newKey = useNewKey();
@@ -18,48 +20,48 @@ export function SubscriptionsPage({ hidden }: { hidden: boolean }) {
   const nodes = session?.nodes ?? [];
   const picked = useNodeProtocol(nodes);
   const { node, protocol } = picked;
-  if (!session) return <Page title="Subscriptions" hidden={hidden} />;
+  if (!session) return <Page title={t("accounts.subs.title")} hidden={hidden} />;
 
   const me = { id: session.accountId, name: session.accountName };
   const mine = session.users.filter((u) => u.account === session.accountId);
 
   const subscribe = async () => {
     if (!node || !protocol) return;
-    const r = await run(`Subscribing to ${node.name} · ${protocol.label}…`, () =>
+    const r = await run(t("accounts.subs.busy", { node: node.name, protocol: protocol.label }), () =>
       api.subscribe(node.id, protocol.id),
     );
     if (r.ok) show(r.value);
   };
 
   return (
-    <Page title="Subscriptions" hidden={hidden}>
+    <Page title={t("accounts.subs.title")} hidden={hidden}>
       <TunnelCard />
       <Card kind="filled">
-        <SectionTitle>Your subscription URL</SectionTitle>
-        <CopyArea label="URL" text={session.subscriptionUrl} rows={2} />
+        <SectionTitle>{t("accounts.subs.yourUrl")}</SectionTitle>
+        <CopyArea label={t("accounts.subs.url")} text={session.subscriptionUrl} rows={2} />
         <Actions start>
           <Button variant="tonal" icon="qrCode" onClick={() => showFrom(() => api.subscription(me.id))}>
-            QR code
+            {t("accounts.subs.qrCode")}
           </Button>
           <Button variant="outlined" icon="sync" disabled={busy} onClick={() => newSubscriptionUrl(me)}>
-            {narrow ? "URL" : "New URL"}
+            {narrow ? t("accounts.subs.newUrlShort") : t("accounts.subs.newUrl")}
           </Button>
           <Button variant="outlined" icon="key" disabled={busy} onClick={() => newKey(me, true)}>
-            {narrow ? "Key" : "New API key"}
+            {narrow ? t("accounts.subs.newKeyShort") : t("accounts.subs.newKey")}
           </Button>
         </Actions>
       </Card>
 
       <Card roomy>
-        <SectionTitle>Subscribe</SectionTitle>
+        <SectionTitle>{t("accounts.subs.subscribe")}</SectionTitle>
         {nodes.length === 0 ? (
-          <EmptyState icon="dns">You have no access to any node yet. Ask an admin of this server.</EmptyState>
+          <EmptyState icon="dns">{t("accounts.subs.noAccess")}</EmptyState>
         ) : (
           <>
-            <NodeProtocolSelect nodes={nodes} {...picked} empty="Nothing is installed on this node yet." />
+            <NodeProtocolSelect nodes={nodes} {...picked} empty={t("accounts.subs.nothingInstalled")} />
             <Actions>
               <Button variant="filled" icon="add" disabled={busy || !protocol} onClick={subscribe}>
-                Subscribe
+                {t("accounts.subs.subscribe")}
               </Button>
             </Actions>
           </>
@@ -67,8 +69,8 @@ export function SubscriptionsPage({ hidden }: { hidden: boolean }) {
       </Card>
 
       <Card>
-        <SectionTitle>Your subscriptions</SectionTitle>
-        <UserList users={mine} empty="None yet." icon="rss" />
+        <SectionTitle>{t("accounts.subs.yours")}</SectionTitle>
+        <UserList users={mine} empty={t("accounts.subs.none")} icon="rss" />
       </Card>
     </Page>
   );

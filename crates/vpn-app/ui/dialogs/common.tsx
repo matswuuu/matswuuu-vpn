@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ProgressEvent, TrustError } from "../api";
 import type { Ask } from "../context";
+import { useT, type Translate } from "../i18n";
 import { Dialog, Hint, Icon, LinearProgress, Spinner } from "../m3/components";
 
 export interface Confirm extends Ask {
@@ -45,7 +46,7 @@ export function applyProgress(busy: Busy, e: ProgressEvent): Busy {
 }
 
 /** `m:ss`, or `h:mm:ss`. */
-function clock(ms: number): string {
+export function clock(ms: number): string {
   const s = Math.floor(ms / 1000);
   const two = (n: number) => String(n).padStart(2, "0");
   const h = Math.floor(s / 3600);
@@ -53,13 +54,15 @@ function clock(ms: number): string {
   return h > 0 ? `${h}:${two(m)}:${two(s % 60)}` : `${m}:${two(s % 60)}`;
 }
 
-/** Time since `started`, ticking every second. */
-function useElapsed(started: number): number {
+/** Time since `started` (ms), ticking every second while `ticking`. */
+export function useElapsed(started: number, ticking = true): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
+    if (!ticking) return;
+    setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [ticking]);
   return Math.max(0, now - started);
 }
 
@@ -72,6 +75,7 @@ const CLOCK_AFTER = 3000;
  * spinner beside what they do.
  */
 export function BusyDialog({ busy }: { busy: Busy }) {
+  const t = useT();
   const elapsed = useElapsed(busy.started);
   const time = elapsed >= CLOCK_AFTER ? clock(elapsed) : null;
   const { title, steps, total } = busy;
@@ -109,9 +113,9 @@ export function BusyDialog({ busy }: { busy: Busy }) {
         aria-label={title}
       >
         <h2 className="title-large busy-text">{title}</h2>
-        <LinearProgress value={value} label={`Step ${current} of ${total}`} />
+        <LinearProgress value={value} label={t("busy.step", { current, total })} />
         <div className="label-medium busy-meta">
-          <span>{`Step ${current} of ${total}`}</span>
+          <span>{t("busy.step", { current, total })}</span>
           {time && <span>{time}</span>}
         </div>
         <ol ref={list} className="busy-steps" aria-live="polite">
@@ -147,14 +151,15 @@ export function ConfirmDialog({
   );
 }
 
-function trustText(e: TrustError): string {
+function trustText(t: Translate, e: TrustError): string {
+  const params = { endpoint: e.endpoint };
   switch (e.trust) {
     case "cert":
-      return `First connection to ${e.endpoint}, which has a self-signed certificate. Check that its fingerprint matches before trusting it (on the server: vpn-server fingerprint).`;
+      return t("trust.cert", params);
     case "node":
-      return `The vpn-server connects to the node ${e.endpoint} for the first time. Check that the node's host key fingerprint matches before trusting it (on the node: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub).`;
+      return t("trust.node", params);
     case "ssh":
-      return `First connection to ${e.endpoint}, to set up vpn-server there. Check that the machine's host key fingerprint matches before trusting it (on the machine: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub).`;
+      return t("trust.ssh", params);
   }
 }
 
@@ -167,15 +172,16 @@ export function TrustDialog({
   onTrust: () => void;
   onReject: () => void;
 }) {
+  const t = useT();
   return (
     <Dialog
-      title={error.trust === "cert" ? "Trust this vpn-server?" : "Trust this server?"}
+      title={t(error.trust === "cert" ? "trust.titleVpnServer" : "trust.titleServer")}
       icon="key"
-      confirmText="Trust and continue"
+      confirmText={t("trust.ok")}
       onConfirm={onTrust}
       onDismiss={onReject}
     >
-      <Hint>{trustText(error)}</Hint>
+      <Hint>{trustText(t, error)}</Hint>
       <div className="code-box mono selectable">{error.fingerprint}</div>
     </Dialog>
   );

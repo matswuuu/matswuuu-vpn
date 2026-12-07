@@ -1,6 +1,7 @@
 import { api, type DnsKind, type DnsProviderForm } from "../api";
 import { useApp } from "../context";
 import { useForm, useSubmit } from "../hooks";
+import { useT } from "../i18n";
 import { Dialog, FormError, Hint, SegmentedButton, SwitchItem, TextField } from "../m3/components";
 
 const KINDS: { value: DnsKind; label: string }[] = [
@@ -26,6 +27,7 @@ const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
  * one: saving another kind replaces it, which only works while it has no records.
  */
 export function DnsProviderEditor({ onClose }: { onClose: (saved?: boolean) => void }) {
+  const t = useT();
   const { view } = useApp();
   const stored = view.session?.dns?.provider ?? null;
   // Namecheap only takes calls from whitelisted addresses: most likely the vpn-server's own.
@@ -43,26 +45,23 @@ export function DnsProviderEditor({ onClose }: { onClose: (saved?: boolean) => v
   // Records were made at the stored account: only it can delete them.
   const locked = stored !== null && stored.records > 0;
   const keeps = stored !== null && stored.form.kind === form.kind;
-  const save = () => void submit("Saving the DNS provider…", () => api.saveDnsProvider(form), () => onClose(true));
-  const keepHint = keeps ? "Leave empty to keep the stored one" : undefined;
+  const save = () => void submit(t("accounts.dns.busy"), () => api.saveDnsProvider(form), () => onClose(true));
+  const keepHint = keeps ? t("accounts.dns.keepHint") : undefined;
 
   return (
     <Dialog
-      title={stored ? `Edit ${stored.label}` : "Add DNS provider"}
+      title={stored ? t("accounts.dns.editTitle", { name: stored.label }) : t("accounts.dns.addTitle")}
       fullScreenWhenCompact
-      confirmText="Save"
+      confirmText={t("common.save")}
       onConfirm={save}
       onDismiss={() => onClose()}
     >
-      <Hint>
-        The vpn-server registers DNS names of nodes here: an A record per node, pointing at its address. It has one
-        provider; the key stays on the vpn-server and the app never shows it again.
-      </Hint>
+      <Hint>{t("accounts.dns.hint")}</Hint>
       {locked ? (
-        <Hint>{`${stored.records} node(s) or server(s) have records at ${stored.label}: remove those to switch providers.`}</Hint>
+        <Hint>{t("accounts.dns.locked", { count: stored.records, provider: stored.label })}</Hint>
       ) : (
         <SegmentedButton
-          label="DNS provider"
+          label={t("accounts.dns.provider")}
           options={KINDS.map((k) => k.label)}
           selected={KINDS.findIndex((k) => k.value === form.kind)}
           onSelect={(i) => set("kind", KINDS[i]?.value ?? "cloudflare")}
@@ -70,12 +69,9 @@ export function DnsProviderEditor({ onClose }: { onClose: (saved?: boolean) => v
       )}
       {form.kind === "cloudflare" ? (
         <>
-          <Hint>
-            Create an API token under My Profile → API Tokens with Zone → DNS → Edit (and Zone → Zone → Read, unless
-            you give the zone id) for the zones the names are in.
-          </Hint>
+          <Hint>{t("accounts.dns.cloudflareHint")}</Hint>
           <TextField
-            label="API token"
+            label={t("accounts.dns.apiToken")}
             type="password"
             required={!keeps}
             value={form.apiToken}
@@ -83,30 +79,27 @@ export function DnsProviderEditor({ onClose }: { onClose: (saved?: boolean) => v
             hint={keepHint}
           />
           <TextField
-            label="Zone id"
+            label={t("accounts.dns.zoneId")}
             value={form.zoneId}
             onChange={(v) => set("zoneId", v)}
-            placeholder="optional"
-            hint="Puts every record in this zone (its Overview shows the id); by default the zone is found by the name"
+            placeholder={t("accounts.dns.optional")}
+            hint={t("accounts.dns.zoneIdHint")}
           />
         </>
       ) : (
         <>
-          <Hint>
-            Turn on Profile → Tools → Namecheap API Access and whitelist the vpn-server's public IPv4 address there.
-            The domains must use Namecheap's own DNS.
-          </Hint>
+          <Hint>{t("accounts.dns.namecheapHint")}</Hint>
           <div className="row split">
-            <TextField label="API user" required value={form.apiUser} onChange={(v) => set("apiUser", v)} />
+            <TextField label={t("accounts.dns.apiUser")} required value={form.apiUser} onChange={(v) => set("apiUser", v)} />
             <TextField
-              label="Account"
+              label={t("accounts.dns.account")}
               value={form.username}
               onChange={(v) => set("username", v)}
-              placeholder="the API user"
+              placeholder={t("accounts.dns.accountPlaceholder")}
             />
           </div>
           <TextField
-            label="API key"
+            label={t("accounts.dns.apiKey")}
             type="password"
             required={!keeps}
             value={form.apiKey}
@@ -114,17 +107,17 @@ export function DnsProviderEditor({ onClose }: { onClose: (saved?: boolean) => v
             hint={keepHint}
           />
           <TextField
-            label="Whitelisted address"
+            label={t("accounts.dns.clientIp")}
             required
             inputMode="numeric"
             value={form.clientIp}
             onChange={(v) => set("clientIp", v)}
             placeholder="203.0.113.10"
-            hint="The vpn-server's public IPv4 address, as whitelisted"
+            hint={t("accounts.dns.clientIpHint")}
           />
           <SwitchItem
-            text="Sandbox"
-            supporting="Use api.sandbox.namecheap.com, for a sandbox account"
+            text={t("accounts.dns.sandbox")}
+            supporting={t("accounts.dns.sandboxHint")}
             checked={form.sandbox}
             onChange={(v) => set("sandbox", v)}
           />

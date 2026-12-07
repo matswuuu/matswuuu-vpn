@@ -5400,7 +5400,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-vpn-tunnel"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -6055,7 +6055,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vpn-api"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -6063,11 +6063,12 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "vpn-core",
+ "vpn-i18n",
 ]
 
 [[package]]
 name = "vpn-app"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "base64 0.23.1",
  "http-body-util",
@@ -6090,6 +6091,7 @@ dependencies = [
  "tun2proxy",
  "uuid",
  "vpn-api",
+ "vpn-i18n",
  "vpn-server",
  "webpki-roots",
  "windows-sys 0.61.2",
@@ -6097,7 +6099,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-cli"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "clap",
  "qrcode",
@@ -6109,7 +6111,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-core"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -6121,12 +6123,27 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "uuid",
+ "vpn-i18n",
  "x25519-dalek",
 ]
 
 [[package]]
+name = "vpn-i18n"
+version = "0.0.8"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "vpn-i18n-macros",
+]
+
+[[package]]
+name = "vpn-i18n-macros"
+version = "0.0.8"
+
+[[package]]
 name = "vpn-server"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -6152,6 +6169,7 @@ dependencies = [
  "uuid",
  "vpn-api",
  "vpn-core",
+ "vpn-i18n",
  "webpki-roots",
 ]
 

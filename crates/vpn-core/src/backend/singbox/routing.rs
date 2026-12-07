@@ -34,6 +34,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use vpn_i18n::tr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -247,14 +248,14 @@ impl RoutingPlan {
             let name = exit.tag.strip_prefix(EXIT_PREFIX).unwrap_or_default();
             let reserved = name == "auto" || name.starts_with("country-");
             if !is_name(name, 64, &['.', '_', '-']) || reserved {
-                return Err(config_err(format!(
+                return Err(config_err(tr!(
                     "invalid exit tag {:?}: expected exit-<name>, with letters, digits, '.', \
                      '_' and '-' (not exit-auto or exit-country-*)",
                     exit.tag
                 )));
             }
             if !tags.insert(exit.tag.as_str()) {
-                return Err(config_err(format!("duplicate exit {:?}", exit.tag)));
+                return Err(config_err(tr!("duplicate exit {:?}", exit.tag)));
             }
             if let Some(code) = &exit.country {
                 country::normalize(code)?;
@@ -262,7 +263,7 @@ impl RoutingPlan {
             match &exit.outbound {
                 ExitOutbound::Outbound(o) => {
                     if o.get("type").and_then(Value::as_str).is_none() {
-                        return Err(config_err(format!(
+                        return Err(config_err(tr!(
                             "outbound of exit {:?} needs a type",
                             exit.tag
                         )));
@@ -270,7 +271,7 @@ impl RoutingPlan {
                 }
                 ExitOutbound::Existing(tag) => {
                     if is_generated_tag(tag) || tag.is_empty() {
-                        return Err(config_err(format!(
+                        return Err(config_err(tr!(
                             "exit {:?} can't go through {tag:?}",
                             exit.tag
                         )));
@@ -282,22 +283,22 @@ impl RoutingPlan {
             DefaultExit::Auto => {}
             DefaultExit::Exit(tag) if tags.contains(tag.as_str()) => {}
             DefaultExit::Exit(tag) => {
-                return Err(config_err(format!("default exit {tag:?} is not an exit")))
+                return Err(config_err(tr!("default exit {tag:?} is not an exit")))
             }
             DefaultExit::Country(code) => {
                 let code = country::normalize(code)?;
                 if !self.countries().contains_key(&code) {
-                    return Err(config_err(format!("no exit is in {code}, the default")));
+                    return Err(config_err(tr!("no exit is in {code}, the default")));
                 }
             }
         }
         for service in &self.services {
             if service.geosite.is_empty() {
-                return Err(config_err("a service rule needs geosite lists"));
+                return Err(config_err(tr!("a service rule needs geosite lists")));
             }
             for name in &service.geosite {
                 if !is_name(name, 64, &['.', '_', '-', '!', '@']) {
-                    return Err(config_err(format!("invalid geosite name {name:?}")));
+                    return Err(config_err(tr!("invalid geosite name {name:?}")));
                 }
             }
             for code in &service.countries {
@@ -305,13 +306,13 @@ impl RoutingPlan {
             }
         }
         if self.dns.direct != "local" && self.dns.direct.parse::<IpAddr>().is_err() {
-            return Err(config_err(format!(
+            return Err(config_err(tr!(
                 "dns.direct must be \"local\" or an IP address, not {:?}",
                 self.dns.direct
             )));
         }
         if self.dns.remote.parse::<IpAddr>().is_err() {
-            return Err(config_err(format!(
+            return Err(config_err(tr!(
                 "dns.remote must be an IP address, not {:?}",
                 self.dns.remote
             )));
@@ -396,7 +397,7 @@ pub fn apply(config: &mut Value, plan: &RoutingPlan) -> Result<(), BackendError>
     let mut work = config.clone();
     let root = work
         .as_object_mut()
-        .ok_or_else(|| config_err("sing-box config must be a JSON object"))?;
+        .ok_or_else(|| config_err(tr!("sing-box config must be a JSON object")))?;
     merge(root, plan)?;
     *config = work;
     Ok(())
@@ -425,7 +426,7 @@ fn merge(root: &mut Map<String, Value>, plan: &RoutingPlan) -> Result<(), Backen
             }
             ExitOutbound::Existing(tag) => {
                 if !outbounds.iter().any(|o| has_str(o, "tag", tag)) {
-                    return Err(config_err(format!(
+                    return Err(config_err(tr!(
                         "exit {:?} goes through outbound {tag:?}, which the config doesn't \
                          have; install that connector first",
                         exit.tag

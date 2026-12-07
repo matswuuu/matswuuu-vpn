@@ -17,6 +17,7 @@ use axum::extract::{Path, State as AxState};
 use axum::http::StatusCode;
 use axum::routing::{get, put};
 use axum::{Json, Router};
+use vpn_i18n::tr;
 
 use super::{validate_config, DnsProvider};
 use crate::api::{
@@ -80,7 +81,7 @@ async fn set_provider(
                 if old.kind() == config.kind() {
                     config.keep_secrets(old);
                 } else if st.dns_records() > 0 || !st.dns_cleanup.is_empty() {
-                    return Err(ApiErr::conflict(format!(
+                    return Err(ApiErr::conflict(tr!(
                         "records were made at {}: remove them from their nodes and servers before \
                          switching to {}",
                         old.label(),
@@ -101,14 +102,14 @@ async fn delete_provider(AxState(s): AxState<Shared>, caller: Caller) -> ApiResu
     s.mutate(|st| {
         st.dns_provider.as_ref().or_404("DNS provider")?;
         if st.dns_records() > 0 {
-            return Err(ApiErr::conflict(
-                "nodes or servers still have DNS records there: remove those first",
-            ));
+            return Err(ApiErr::conflict(tr!(
+                "nodes or servers still have DNS records there: remove those first"
+            )));
         }
         if !st.dns_cleanup.is_empty() {
-            return Err(ApiErr::conflict(
-                "DNS records there are still being deleted; try again in a moment",
-            ));
+            return Err(ApiErr::conflict(tr!(
+                "DNS records there are still being deleted; try again in a moment"
+            )));
         }
         st.dns_provider = None;
         Ok(())
@@ -127,7 +128,9 @@ async fn dns(s: &Shared) -> ApiResult<Arc<dyn DnsProvider>> {
 }
 
 fn no_provider() -> ApiErr {
-    ApiErr::conflict("this server has no DNS provider: add one first (PUT /dns/provider)")
+    ApiErr::conflict(tr!(
+        "this server has no DNS provider: add one first (PUT /dns/provider)"
+    ))
 }
 
 // ---- checking records -----------------------------------------------------------------------
@@ -141,16 +144,16 @@ pub(crate) async fn check_spec(
     let name = normalize_dns_name(&spec.name).map_err(ApiErr::bad_request)?;
     let ttl = spec.ttl.unwrap_or(DEFAULT_DNS_TTL);
     if !DNS_TTL_RANGE.contains(&ttl) {
-        return Err(ApiErr::bad_request(format!(
+        return Err(ApiErr::bad_request(tr!(
             "DNS TTLs are {}-{} seconds",
             DNS_TTL_RANGE.start(),
             DNS_TTL_RANGE.end()
         )));
     }
     if matches!(owner, DnsOwner::CloudServer(_)) && spec.ip.is_some() {
-        return Err(ApiErr::bad_request(
-            "a cloud server's record points at the server's own address: leave out ip",
-        ));
+        return Err(ApiErr::bad_request(tr!(
+            "a cloud server's record points at the server's own address: leave out ip"
+        )));
     }
     let (provider, user) = s
         .read(|st| (st.dns_provider.is_some(), st.dns_name_user(&name, owner)))
@@ -159,7 +162,7 @@ pub(crate) async fn check_spec(
         return Err(no_provider());
     }
     if let Some(user) = user {
-        return Err(ApiErr::conflict(format!(
+        return Err(ApiErr::conflict(tr!(
             "{name} is the DNS record of {user} already"
         )));
     }
@@ -179,7 +182,7 @@ async fn node_address(node: &NodeRecord, ip: Option<&str>, name: &str) -> ApiRes
         return ip
             .parse::<Ipv4Addr>()
             .map(|a| a.to_string())
-            .map_err(|_| ApiErr::bad_request(format!("{ip:?} is not an IPv4 address")));
+            .map_err(|_| ApiErr::bad_request(tr!("{ip:?} is not an IPv4 address")));
     }
     let host = (node.kind == NodeKind::Ssh).then_some(node.host.as_str());
     let candidates: Vec<&str> = [state::trimmed(node.public_host.as_deref()), host]
@@ -208,7 +211,7 @@ async fn node_address(node: &NodeRecord, ip: Option<&str>, name: &str) -> ApiRes
             return Ok(ip.to_string());
         }
     }
-    Err(ApiErr::bad_request(format!(
+    Err(ApiErr::bad_request(tr!(
         "node {:?} has no IPv4 address to point {name} at: give the record's address",
         node.name
     )))
@@ -292,7 +295,7 @@ async fn set_node_record(
         .await?
         .set_a(&record.name, &ip, record.ttl)
         .await
-        .map_err(|e| provider_failed(format!("making the DNS record: {e}")))?;
+        .map_err(|e| provider_failed(tr!("making the DNS record: {e}")))?;
     record.ip = Some(ip);
     let (view, cleanup) = s
         .mutate(|st| {
@@ -348,14 +351,14 @@ async fn delete_now(s: &Shared, record: &DnsRecord, data: &serde_json::Value) ->
         .await?
         .delete_a(&record.name, ip, data)
         .await
-        .map_err(|e| provider_failed(format!("deleting the DNS record: {e}")))
+        .map_err(|e| provider_failed(tr!("deleting the DNS record: {e}")))
 }
 
 // ---- cloud server records -------------------------------------------------------------------
 
 fn is_a_node_now(server: &CloudServer) -> ApiResult<()> {
     match &server.node {
-        Some(node) => Err(ApiErr::conflict(format!(
+        Some(node) => Err(ApiErr::conflict(tr!(
             "the server is a node now, which has its DNS record: use /nodes/{node}/dns"
         ))),
         None => Ok(()),
@@ -379,7 +382,7 @@ async fn set_server_record(
         .await?
         .or_404("server")?;
     if v.server.status == CloudServerStatus::Deleting {
-        return Err(ApiErr::conflict("the server is being deleted"));
+        return Err(ApiErr::conflict(tr!("the server is being deleted")));
     }
     is_a_node_now(&v.server)?;
     let mut data = serde_json::Value::Null;
@@ -388,7 +391,7 @@ async fn set_server_record(
             .await?
             .set_a(&record.name, &ip, record.ttl)
             .await
-            .map_err(|e| provider_failed(format!("making the DNS record: {e}")))?;
+            .map_err(|e| provider_failed(tr!("making the DNS record: {e}")))?;
         record.ip = Some(ip);
     }
     let (server, cleanup) = s
@@ -482,11 +485,11 @@ pub(crate) async fn ensure_record(s: &Shared, id: &str) {
 pub(crate) fn spawn_cleanup(s: &Shared, ids: Vec<String>) {
     for id in ids {
         let s = s.clone();
-        tokio::spawn(async move {
+        tokio::spawn(vpn_i18n::scoped(async move {
             if let Err(e) = cleanup(&s, &id).await {
                 eprintln!("vpn-server: deleting DNS record {id} failed: {e}; trying again when the server restarts");
             }
-        });
+        }));
     }
 }
 

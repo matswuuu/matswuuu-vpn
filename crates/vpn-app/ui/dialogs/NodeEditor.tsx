@@ -3,6 +3,7 @@ import { api, type CloudServerForm, type NodeForm, type NodeItem } from "../api"
 import { useApp } from "../context";
 import { FirewallField, SshFields, SshSourcesField, sizeChoices } from "../forms";
 import { useForm, useSubmit, type FieldSetter } from "../hooks";
+import { useT, type MessageKey } from "../i18n";
 import {
   Actions,
   Button,
@@ -45,27 +46,28 @@ function initial(node: NodeItem | null): NodeForm {
  */
 function CountryField({ node, value, onChange }: { node: NodeItem | null; value: string; onChange: (v: string) => void }) {
   const { run, view } = useApp();
+  const t = useT();
   // As of the latest snapshot: detecting updates it.
   const detected = view.session?.nodes.find((n) => n.id === node?.id)?.detectedCountry ?? null;
   const detect = () => {
-    if (node) void run(`Asking ${node.name} where it is…`, () => api.detectCountry(node.id));
+    if (node) void run(t("forms.country.detecting", { name: node.name }), () => api.detectCountry(node.id));
   };
   return (
     <div className="row split">
       <TextField
-        label="Country"
+        label={t("forms.country.label")}
         value={value}
         onChange={(v) => onChange(v.toUpperCase())}
-        placeholder={detected ?? "detected"}
+        placeholder={detected ?? t("forms.country.placeholder")}
         hint={
           detected
-            ? `ISO code like DE; empty uses the detected ${detected}`
-            : "ISO code like DE; empty uses the one the node reports"
+            ? t("forms.country.hintDetected", { country: detected })
+            : t("forms.country.hint")
         }
       />
       {node && (
         <Button variant="text" icon="sync" onClick={detect}>
-          Detect
+          {t("forms.country.detect")}
         </Button>
       )}
     </div>
@@ -85,9 +87,9 @@ const CLOUD_DEFAULTS: CloudServerForm = {
 };
 
 type Mode = "existing" | "cloud";
-const MODES: { value: Mode; label: string }[] = [
-  { value: "existing", label: "Existing machine" },
-  { value: "cloud", label: "New cloud server" },
+const MODES: { value: Mode; label: MessageKey }[] = [
+  { value: "existing", label: "forms.mode.existing" },
+  { value: "cloud", label: "forms.mode.cloud" },
 ];
 
 /**
@@ -108,18 +110,17 @@ function DnsFields({
   ip?: { value: string; set: (ip: string) => void; required: boolean };
 }) {
   const { view, editDnsProvider } = useApp();
+  const t = useT();
   const dns = view.session?.dns;
   if (!dns) return null;
   if (!dns.provider) {
     return (
       <>
         <Divider />
-        <Hint>
-          To register a DNS name for the node, add a DNS provider (Cloudflare or Namecheap) to the vpn-server first.
-        </Hint>
+        <Hint>{t("forms.dns.needProvider")}</Hint>
         <Actions start>
           <Button variant="text" icon="add" onClick={() => editDnsProvider(() => setOn(true))}>
-            Add DNS provider
+            {t("forms.dns.addProvider")}
           </Button>
         </Actions>
       </>
@@ -129,33 +130,33 @@ function DnsFields({
     <>
       <Divider />
       <SwitchItem
-        text="Register a DNS name"
-        supporting={`An A record at ${dns.provider.label} pointing at the node; client links then use the name`}
+        text={t("forms.dns.register")}
+        supporting={t("forms.dns.registerSupporting", { provider: dns.provider.label })}
         checked={on}
         onChange={setOn}
       />
       {on && (
         <>
           <TextField
-            label="DNS name"
+            label={t("forms.dns.name")}
             required
             value={name}
             onChange={setName}
             placeholder="vpn.example.com"
-            hint="The full name, in a domain the provider has"
+            hint={t("forms.dns.nameHint")}
           />
           {ip && (
             <TextField
-              label="Record address"
+              label={t("forms.dns.ip")}
               required={ip.required}
               inputMode="numeric"
               value={ip.value}
               onChange={ip.set}
-              placeholder={ip.required ? "203.0.113.10" : "the node's address"}
+              placeholder={ip.required ? "203.0.113.10" : t("forms.dns.ipPlaceholder")}
               hint={
                 ip.required
-                  ? "The vpn-server machine's public IPv4 address"
-                  : "IPv4; leave empty for the node's address"
+                  ? t("forms.dns.ipHintRequired")
+                  : t("forms.dns.ipHint")
               }
             />
           )}
@@ -168,40 +169,35 @@ function DnsFields({
 /** A new server rented through the vpn-server, which adds it as a node once it is set up. */
 function CloudServerFields({ form, set }: { form: CloudServerForm; set: FieldSetter<CloudServerForm> }) {
   const { view, editProvider } = useApp();
+  const t = useT();
   const providers = view.session?.cloud?.providers ?? [];
   const provider = providers.find((p) => p.id === form.provider) ?? providers[0];
   const [more, setMore] = useState(false);
   const addAccount = (
     <Button variant={providers.length === 0 ? "tonal" : "text"} icon="add" onClick={() => editProvider(null, (id) => set("provider", id))}>
-      Add account
+      {t("forms.cloud.addAccount")}
     </Button>
   );
   if (!provider) {
     return (
       <>
-        <Hint>
-          The vpn-server rents the server from your Oracle Cloud account, protects it on its first boot (SSH with
-          keys only on a random port, a firewall, fail2ban) and adds it as a node. Add the account first.
-        </Hint>
+        <Hint>{t("forms.cloud.needAccount")}</Hint>
         <Actions start>{addAccount}</Actions>
       </>
     );
   }
   return (
     <>
-      <Hint>
-        The vpn-server rents the server, protects it on its first boot (SSH with keys only on a random port, a
-        firewall, fail2ban) and adds it as a node. That takes a few minutes; it shows on the Network page meanwhile.
-      </Hint>
+      <Hint>{t("forms.cloud.about")}</Hint>
       <Select
-        label="Cloud account"
+        label={t("forms.cloud.account")}
         value={provider.id}
         options={providers.map((p) => ({ value: p.id, label: `${p.name} · ${p.subtitle}` }))}
         onChange={(v) => set("provider", v)}
       />
       <Actions start>{addAccount}</Actions>
-      <TextField label="Name" required value={form.name} onChange={(v) => set("name", v)} placeholder="edge-1" autoFocus />
-      <Select label="Size" value={form.size} options={sizeChoices(provider.sizes)} onChange={(v) => set("size", v)} />
+      <TextField label={t("forms.cloud.name")} required value={form.name} onChange={(v) => set("name", v)} placeholder="edge-1" autoFocus />
+      <Select label={t("forms.cloud.size")} value={form.size} options={sizeChoices(provider.sizes)} onChange={(v) => set("size", v)} />
       <FirewallField value={form.firewall} onChange={(v) => set("firewall", v)} />
       <DnsFields
         on={form.dns}
@@ -211,19 +207,19 @@ function CloudServerFields({ form, set }: { form: CloudServerForm; set: FieldSet
       />
       <div>
         <Button icon={more ? "expandLess" : "expandMore"} onClick={() => setMore(!more)}>
-          {more ? "Fewer options" : "More options"}
+          {more ? t("forms.fewerOptions") : t("forms.moreOptions")}
         </Button>
       </div>
       {more && (
         <>
           <div className="row split">
-            <TextField label="Admin user" value={form.user} onChange={(v) => set("user", v)} placeholder="vpnadmin" />
+            <TextField label={t("forms.cloud.adminUser")} value={form.user} onChange={(v) => set("user", v)} placeholder="vpnadmin" />
             <TextField
-              label="SSH port"
+              label={t("forms.cloud.sshPort")}
               inputMode="numeric"
               value={form.sshPort}
               onChange={(v) => set("sshPort", v)}
-              placeholder="random"
+              placeholder={t("forms.cloud.sshPortPlaceholder")}
             />
           </div>
           <SshSourcesField value={form.sshSources} onChange={(v) => set("sshSources", v)} />
@@ -236,6 +232,7 @@ function CloudServerFields({ form, set }: { form: CloudServerForm; set: FieldSet
 /** Editor of a vpn-server node; `node: null` adds one, or rents a new cloud server for it. */
 export function NodeEditor({ node, onClose }: { node: NodeItem | null; onClose: () => void }) {
   const { run, view, show } = useApp();
+  const t = useT();
   const [form, set] = useForm(() => initial(node));
   const [cloud, setCloud] = useForm(CLOUD_DEFAULTS);
   const { error, submit } = useSubmit();
@@ -251,32 +248,32 @@ export function NodeEditor({ node, onClose }: { node: NodeItem | null; onClose: 
     if (renting) {
       const provider = providers.find((p) => p.id === cloud.provider) ?? providers[0];
       const submitted = { ...cloud, provider: provider?.id ?? "" };
-      void submit(`Creating ${cloud.name.trim()}…`, () => api.createCloudServer(submitted), (key) => {
+      void submit(t("forms.node.creating", { name: cloud.name.trim() }), () => api.createCloudServer(submitted), (key) => {
         onClose();
         show(key);
       });
     } else {
-      void submit(`Saving node ${form.name.trim()}…`, () => api.saveNode(node?.id ?? null, form), onClose);
+      void submit(t("forms.node.saving", { name: form.name.trim() }), () => api.saveNode(node?.id ?? null, form), onClose);
     }
   };
 
   const forget = () => {
-    if (node) void run("Forgetting the host key…", () => api.forgetHostKey(node.id));
+    if (node) void run(t("forms.node.forgetting"), () => api.forgetHostKey(node.id));
   };
 
   return (
     <Dialog
-      title={isNew ? "Add node" : "Edit node"}
+      title={isNew ? t("forms.node.addTitle") : t("forms.node.editTitle")}
       fullScreenWhenCompact
-      confirmText={renting ? "Create server" : "Save"}
+      confirmText={renting ? t("forms.node.createServer") : t("common.save")}
       confirmDisabled={renting && providers.length === 0}
       onConfirm={save}
       onDismiss={onClose}
     >
       {canRent && (
         <SegmentedButton
-          label="Where the node is"
-          options={MODES.map((m) => m.label)}
+          label={t("forms.mode.label")}
+          options={MODES.map((m) => t(m.label))}
           selected={MODES.findIndex((m) => m.value === mode)}
           onSelect={(i) => setMode(MODES[i]?.value ?? "existing")}
         />
@@ -285,17 +282,17 @@ export function NodeEditor({ node, onClose }: { node: NodeItem | null; onClose: 
         <CloudServerFields form={cloud} set={setCloud} />
       ) : (
         <>
-          <TextField label="Name" value={form.name} onChange={(v) => set("name", v)} placeholder="my-vps" autoFocus={isNew} />
+          <TextField label={t("forms.node.name")} value={form.name} onChange={(v) => set("name", v)} placeholder="my-vps" autoFocus={isNew} />
           <SwitchItem
-            text="The vpn-server machine itself"
+            text={t("forms.node.local")}
             checked={form.local}
             onChange={(v) => set("local", v)}
           />
           <TextField
-            label="Public address"
+            label={t("forms.node.publicAddress")}
             value={form.publicHost}
             onChange={(v) => set("publicHost", v)}
-            placeholder={form.local ? "vpn.example.com" : "optional"}
+            placeholder={form.local ? "vpn.example.com" : t("forms.node.publicAddressPlaceholder")}
           />
           <CountryField node={node} value={form.country} onChange={(v) => set("country", v)} />
           {!form.local && (
@@ -304,11 +301,11 @@ export function NodeEditor({ node, onClose }: { node: NodeItem | null; onClose: 
               <SshFields form={form} set={set} port={form.port} setPort={(v) => set("port", v)} />
               {hostKey && (
                 <Card kind="filled">
-                  <span className="label-large field-label">Trusted host key</span>
+                  <span className="label-large field-label">{t("forms.node.hostKey")}</span>
                   <span className="mono selectable">{hostKey}</span>
                   <Actions start>
                     <Button variant="outlined" icon="delete" onClick={forget}>
-                      Forget host key
+                      {t("forms.node.forgetHostKey")}
                     </Button>
                   </Actions>
                 </Card>

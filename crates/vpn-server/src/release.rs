@@ -77,8 +77,8 @@ struct GhAsset {
 /// The releases with a vpn-server build, in the order of the answer of the GitHub API's
 /// `GET /repos/{REPO}/releases` (newest first). Drafts and odd tags are left out.
 pub fn parse_releases(json: &[u8]) -> Result<Vec<Release>, String> {
-    let releases: Vec<GhRelease> =
-        serde_json::from_slice(json).map_err(|e| format!("unexpected answer from GitHub: {e}"))?;
+    let releases: Vec<GhRelease> = serde_json::from_slice(json)
+        .map_err(|e| vpn_i18n::tr!("unexpected answer from GitHub: {e}"))?;
     Ok(releases
         .into_iter()
         .filter(|r| !r.draft && is_valid_tag(&r.tag_name))

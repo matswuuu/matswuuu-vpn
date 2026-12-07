@@ -8,6 +8,7 @@
 
 use std::any::Any;
 use std::net::Ipv4Addr;
+use vpn_i18n::tr;
 
 use super::Bound;
 use crate::backend::{is_name, MIN_MTU};
@@ -49,7 +50,7 @@ pub struct AwgPolicyRoute {
 /// the NUL), letters, digits, `.`, `_` and `-`.
 pub(crate) fn validate_interface_name(name: &str) -> Result<(), BackendError> {
     if !is_name(name, 15, &['.', '_', '-']) || name == "." || name == ".." {
-        return Err(config_err(format!(
+        return Err(config_err(tr!(
             "invalid tun interface name {name:?}: at most 15 letters, digits, '.', '_' and '-'"
         )));
     }
@@ -72,19 +73,19 @@ impl Bound for AwgTun {
     fn validate(&self) -> Result<(), BackendError> {
         validate_interface_name(&self.name)?;
         let Some((ip, _)) = parse_ipv4_cidr(&self.address) else {
-            return Err(config_err(format!(
+            return Err(config_err(tr!(
                 "invalid tun address {:?}: expected an IPv4 address with a prefix, e.g. 172.19.0.1/30",
                 self.address
             )));
         };
         if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
-            return Err(config_err(format!(
+            return Err(config_err(tr!(
                 "tun address {:?} can't be an interface address",
                 self.address
             )));
         }
         if self.mtu < MIN_MTU {
-            return Err(config_err(format!("tun mtu must be at least {MIN_MTU}")));
+            return Err(config_err(tr!("tun mtu must be at least {MIN_MTU}")));
         }
         Ok(())
     }
@@ -103,13 +104,13 @@ impl Bound for AwgPolicyRoute {
         validate_interface_name(&self.tun)?;
         // 253, 254 and 255 are the kernel's `default`, `main` and `local` tables.
         if self.table == 0 || (253..=255).contains(&self.table) || self.table > i32::MAX as u32 {
-            return Err(config_err(format!(
+            return Err(config_err(tr!(
                 "invalid routing table {}: expected 1-2147483647, not 253-255 (default, main, local)",
                 self.table
             )));
         }
         if !(1..=MAX_RULE_PRIORITY).contains(&self.priority) {
-            return Err(config_err(format!(
+            return Err(config_err(tr!(
                 "invalid ip rule priority {}: expected 1-{MAX_RULE_PRIORITY}, before the rule \
                  that looks up main",
                 self.priority

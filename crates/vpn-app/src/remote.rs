@@ -25,12 +25,14 @@ use sha2::{Digest, Sha256};
 use vpn_server::api::{
     codes, Account, AccountSpec, CheckResult, CloudServer, CloudServerImport, CloudServerSpec,
     ConnectorResult, ConnectorSpec, DnsConfig, DnsProvider, DnsRecordSpec, ErrorBody, Firewall,
-    FirewallSpec, HostKey, InstallSpec, InstalledConnector, Me, Migration, MigrationBundle,
-    MigrationComplete, MigrationImport, MigrationImported, MigrationUninstall,
-    MigrationUninstalled, NewAccount, NewCloudServer, NewKey, NewProtocolUser, Node, NodeProtocol,
-    NodeSpec, ProtocolConfig, ProtocolUninstalled, ProtocolUser, Provider, ProviderSpec, Routing,
-    RoutingSpec, UpdateRequest, UpdateSettings, UpdateStarted, UpdateStatus, API_PREFIX,
+    FirewallSpec, HostKey, InstallSpec, InstalledConnector, MapPositions, Me, Migration,
+    MigrationBundle, MigrationComplete, MigrationImport, MigrationImported, MigrationUninstall,
+    MigrationUninstalled, NewAccount, NewCloudServer, NewKey, NewProtocolUser, Node, NodeSpec,
+    ProtocolConfig, ProtocolInstalled, ProtocolUninstalled, ProtocolUser, Provider, ProviderSpec,
+    Routing, RoutingSpec, UpdateRequest, UpdateSettings, UpdateStarted, UpdateStatus, API_PREFIX,
 };
+
+use vpn_i18n::tr;
 
 use crate::ops::OpError;
 
@@ -55,7 +57,7 @@ impl ServerUrl {
         let (https, rest) = match url.split_once("://") {
             Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (true, rest),
             Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (false, rest),
-            Some((scheme, _)) => return Err(format!("unsupported URL scheme {scheme:?}")),
+            Some((scheme, _)) => return Err(tr!("unsupported URL scheme {scheme:?}")),
             None => (true, url),
         };
         let (authority, path) = match rest.find('/') {
@@ -66,11 +68,11 @@ impl ServerUrl {
         let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
             let (host, after) = v6
                 .split_once(']')
-                .ok_or_else(|| "unclosed [ in the URL".to_string())?;
+                .ok_or_else(|| tr!("unclosed [ in the URL"))?;
             let port = match after.strip_prefix(':') {
                 Some(p) => Some(p),
                 None if after.is_empty() => None,
-                None => return Err("unexpected text after ] in the URL".into()),
+                None => return Err(tr!("unexpected text after ] in the URL")),
             };
             (host.to_string(), port)
         } else {
@@ -80,11 +82,11 @@ impl ServerUrl {
             }
         };
         let port = match port {
-            Some(p) => crate::parse_port(p).ok_or_else(|| format!("invalid port {p:?}"))?,
+            Some(p) => crate::parse_port(p).ok_or_else(|| tr!("invalid port {p:?}"))?,
             None => default_port,
         };
         if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c == '@') {
-            return Err("the URL needs a host, e.g. https://203.0.113.10:8443".into());
+            return Err(tr!("the URL needs a host, e.g. https://203.0.113.10:8443"));
         }
         Ok(Self {
             https,
@@ -126,9 +128,12 @@ pub enum RemoteError {
         fingerprint: String,
     },
     #[error(
-        "{endpoint}: CERTIFICATE CHANGED (trusted {expected}, server sent {actual}). \
-         This can mean someone is intercepting the connection. If the server got a new \
-         certificate, remove the connection on the Workspace page and log in again."
+        "{}",
+        tr!(
+            "{endpoint}: CERTIFICATE CHANGED (trusted {expected}, server sent {actual}). \
+             This can mean someone is intercepting the connection. If the server got a new \
+             certificate, remove the connection on the Workspace page and log in again."
+        )
     )]
     CertChanged {
         endpoint: String,
@@ -137,6 +142,10 @@ pub enum RemoteError {
     },
     #[error("{}", api_message(*status, body))]
     Api { status: u16, body: ErrorBody },
+    /// Connecting to `endpoint` took too long: a firewall drops the connections, or the
+    /// server is down.
+    #[error("{}", tr!("{endpoint}: connection timed out"))]
+    TimedOut { endpoint: String },
     #[error("{0}")]
     Other(String),
 }
@@ -144,7 +153,7 @@ pub enum RemoteError {
 /// What an API error response says; a 401 means the key was rejected.
 fn api_message(status: u16, body: &ErrorBody) -> String {
     if status == 401 {
-        format!("the server rejected the key: {}", body.message)
+        tr!("the server rejected the key: {}", body.message)
     } else {
         body.message.clone()
     }
@@ -296,13 +305,12 @@ impl Client {
         let url = ServerUrl::parse(url)?;
         let key = key.trim().to_string();
         if key.is_empty() || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err("paste the API key (vpns_...)".into());
+            return Err(tr!("paste the API key (vpns_...)"));
         }
         if !url.https && !is_loopback(&url.host) {
-            return Err(
+            return Err(tr!(
                 "use https://: over plain http the API key would cross the network unencrypted"
-                    .into(),
-            );
+            ));
         }
         let pin = known_certs.get(&url.endpoint()).cloned();
         Ok(Self { url, key, pin })
@@ -326,7 +334,7 @@ impl Client {
         };
         let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
             .build()
-            .map_err(|e| other("TLS setup", e))?;
+            .map_err(|e| other(&tr!("TLS setup"), e))?;
         let verifier = Verifier {
             webpki,
             provider: provider.clone(),
@@ -335,7 +343,7 @@ impl Client {
         };
         Ok(rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|e| other("TLS setup", e))?
+            .map_err(|e| other(&tr!("TLS setup"), e))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth())
@@ -353,7 +361,9 @@ impl Client {
             tokio::net::TcpStream::connect((host.as_str(), self.url.port)),
         )
         .await
-        .map_err(|_| RemoteError::Other(format!("{endpoint}: connection timed out")))?
+        .map_err(|_| RemoteError::TimedOut {
+            endpoint: endpoint.clone(),
+        })?
         .map_err(|e| other(&endpoint, e))?;
         if !self.url.https {
             return send(TokioIo::new(tcp), request, &endpoint).await;
@@ -391,7 +401,7 @@ impl Client {
     ) -> Result<T, RemoteError> {
         let uri = format!("{}{API_PREFIX}{path}", self.url.prefix);
         let body = match body {
-            Some(b) => serde_json::to_vec(b).map_err(|e| other("encoding the request", e))?,
+            Some(b) => serde_json::to_vec(b).map_err(|e| other(&tr!("encoding the request"), e))?,
             None => Vec::new(),
         };
         let request = Request::builder()
@@ -400,12 +410,14 @@ impl Client {
             .header(hyper::header::HOST, self.url.endpoint())
             .header(hyper::header::AUTHORIZATION, format!("Bearer {}", self.key))
             .header(hyper::header::ACCEPT, "application/json")
+            // The server words its answers (errors, statuses) in the app's language.
+            .header(hyper::header::ACCEPT_LANGUAGE, vpn_i18n::current().tag())
             .header(hyper::header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(body)))
-            .map_err(|e| other("building the request", e))?;
+            .map_err(|e| other(&tr!("building the request"), e))?;
         let (status, bytes) = tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(request))
             .await
-            .map_err(|_| RemoteError::Other("the server did not answer in time".into()))??;
+            .map_err(|_| RemoteError::Other(tr!("the server did not answer in time")))??;
         if !status.is_success() {
             let body = serde_json::from_slice::<ErrorBody>(&bytes).unwrap_or_else(|_| ErrorBody {
                 error: String::new(),
@@ -420,7 +432,7 @@ impl Client {
             });
         }
         let bytes: &[u8] = if bytes.is_empty() { b"null" } else { &bytes };
-        serde_json::from_slice(bytes).map_err(|e| other("reading the server's answer", e))
+        serde_json::from_slice(bytes).map_err(|e| other(&tr!("reading the server's answer"), e))
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, RemoteError> {
@@ -628,6 +640,20 @@ impl Client {
         self.delete(&format!("/connectors/{id}")).await
     }
 
+    /// Put the nodes on the network map; `None` if the server can't keep their places.
+    pub async fn set_map_positions(
+        &self,
+        positions: &MapPositions,
+    ) -> Result<Option<()>, RemoteError> {
+        match self.put("/map/positions", positions).await {
+            Ok(()) => Ok(Some(())),
+            Err(RemoteError::Api {
+                status: 404 | 405, ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The providers and cloud servers; `None` if the server has no `/cloud` endpoints.
     async fn cloud(&self) -> Result<Option<Cloud>, RemoteError> {
         let both = tokio::try_join!(
@@ -721,7 +747,7 @@ impl Client {
         &self,
         node: &str,
         spec: &InstallSpec,
-    ) -> Result<NodeProtocol, RemoteError> {
+    ) -> Result<ProtocolInstalled, RemoteError> {
         self.post(&format!("/nodes/{node}/protocols"), spec).await
     }
 
@@ -747,7 +773,7 @@ impl Client {
     ) -> Result<ProtocolConfig, RemoteError> {
         self.get(&format!("/nodes/{node}/protocols/{protocol}/config"))
             .await
-            .map_err(|e| missing_endpoint(e, "show protocol configs"))
+            .map_err(|e| missing_endpoint(e, &tr!("show protocol configs")))
     }
 
     /// Forget a protocol and its users on the server; nothing changes on the node.
@@ -800,7 +826,7 @@ impl Client {
     pub async fn export_migration(&self) -> Result<MigrationBundle, RemoteError> {
         self.post("/migration/export", &())
             .await
-            .map_err(|e| too_old(e, "the open vpn-server", UPDATE_HINT))
+            .map_err(|e| too_old(e, &tr!("the open vpn-server"), &update_hint()))
     }
 
     /// Take over what another server exported.
@@ -811,8 +837,8 @@ impl Client {
         self.post("/migration/import", spec).await.map_err(|e| {
             too_old(
                 e,
-                "the vpn-server on the new machine",
-                "install a newer version there",
+                &tr!("the vpn-server on the new machine"),
+                &tr!("install a newer version there"),
             )
         })
     }
@@ -838,33 +864,36 @@ impl Client {
     ) -> Result<MigrationUninstalled, RemoteError> {
         self.post("/migration/uninstall", &MigrationUninstall { protocols })
             .await
-            .map_err(|e| too_old(e, "the old vpn-server", UPDATE_HINT))
+            .map_err(|e| too_old(e, &tr!("the old vpn-server"), &update_hint()))
     }
 }
 
 /// How to update the open server, for messages saying it is too old.
-const UPDATE_HINT: &str =
-    "update it first (Workspace page: Update vpn-server, or Update over SSH for old servers)";
+fn update_hint() -> String {
+    tr!("update it first (Workspace page: Update vpn-server, or Update over SSH for old servers)")
+}
 
 /// A 404 from a `/migration` endpoint: `server` is too old to have it; `fix` says what to do.
 fn too_old(e: RemoteError, server: &str, fix: &str) -> RemoteError {
     match e {
         RemoteError::Api { status: 404, body } if body.error == codes::NOT_FOUND => {
-            RemoteError::Other(format!("{server} is too old to move servers: {fix}"))
+            RemoteError::Other(tr!("{server} is too old to move servers: {fix}"))
         }
         other => other,
     }
 }
 
 /// The server's 404 for a path it has no route for (not for a missing node or protocol): it
-/// is older than the endpoint, so it is too old to do `what`.
+/// is older than the endpoint, so it is too old to do `what`. Such a server predates
+/// translated messages, so its message is always the English one.
 fn missing_endpoint(e: RemoteError, what: &str) -> RemoteError {
     match e {
         RemoteError::Api { status: 404, body }
             if body.error == codes::NOT_FOUND && body.message == "endpoint not found" =>
         {
-            RemoteError::Other(format!(
-                "the open vpn-server is too old to {what}: {UPDATE_HINT}"
+            RemoteError::Other(tr!(
+                "the open vpn-server is too old to {what}: {}",
+                update_hint()
             ))
         }
         other => other,

@@ -1,0 +1,4 @@
+"no config to run" = "нет конфигурации для запуска";
+"could not load the VPN configuration: %@" = "не удалось загрузить VPN-конфигурацию: %@";
+"could not save the VPN configuration: %@" = "не удалось сохранить VPN-конфигурацию: %@";
+"could not start the VPN: %@" = "не удалось запустить VPN: %@";

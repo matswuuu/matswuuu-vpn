@@ -9,6 +9,8 @@ import {
   type UIEventHandler,
 } from "react";
 import { Icons, type IconName } from "./icons";
+import { BackLevel, useBack } from "../back";
+import { useT } from "../i18n";
 
 const cx = (...classes: (string | false | null | undefined)[]) =>
   classes.filter(Boolean).join(" ");
@@ -396,6 +398,7 @@ export function TextField({
   onEnter?: () => void;
   onBlur?: () => void;
 }) {
+  const t = useT();
   const id = useId();
   const [shown, setShown] = useState(false);
   const password = type === "password";
@@ -441,7 +444,7 @@ export function TextField({
           <span className="trailing-action">
             <IconButton
               icon={shown ? "visibilityOff" : "visibility"}
-              label={`${shown ? "Hide" : "Show"} ${label ?? "password"}`}
+              label={t(shown ? "common.hide" : "common.show", { label: label ?? t("common.password") })}
               disabled={disabled}
               onClick={() => setShown(!shown)}
             />
@@ -725,13 +728,14 @@ export function Page({
   fill?: boolean;
   children?: ReactNode;
 }) {
+  const t = useT();
   const [scrolled, setScrolled] = useState(false);
   const onScroll: UIEventHandler<HTMLDivElement> = (e) =>
     setScrolled(e.currentTarget.scrollTop > 0);
   return (
     <main className={cx("page", fab != null && "has-fab")} hidden={hidden} aria-label={title}>
       <header className={cx("top-app-bar", scrolled && "scrolled")}>
-        {onBack && <IconButton icon="arrowBack" label="Back" disabled={backDisabled} onClick={onBack} />}
+        {onBack && <IconButton icon="arrowBack" label={t("common.back")} disabled={backDisabled} onClick={onBack} />}
         <h1 className="title-large">{title}</h1>
       </header>
       {fill ? (
@@ -749,8 +753,9 @@ export function Page({
 // ---- feedback -------------------------------------------------------------------------------
 
 export function Spinner({ small }: { small?: boolean }) {
+  const t = useT();
   return (
-    <svg className={cx("spinner", small && "small")} viewBox="0 0 48 48" role="progressbar" aria-label="Working">
+    <svg className={cx("spinner", small && "small")} viewBox="0 0 48 48" role="progressbar" aria-label={t("common.working")}>
       <circle cx="24" cy="24" r="20" />
     </svg>
   );
@@ -788,6 +793,7 @@ export function Snackbar({
   bottom: string;
   onDismiss: () => void;
 }) {
+  const t = useT();
   return (
     <div className="snackbar body-medium" role={error ? "alert" : "status"} style={{ bottom }}>
       {error && (
@@ -796,7 +802,7 @@ export function Snackbar({
         </span>
       )}
       <span className="text selectable">{text}</span>
-      <IconButton icon="close" label="Dismiss" onClick={onDismiss} />
+      <IconButton icon="close" label={t("common.dismiss")} onClick={onDismiss} />
     </div>
   );
 }
@@ -811,7 +817,7 @@ export function Dialog({
   title,
   icon,
   confirmText,
-  dismissText = "Cancel",
+  dismissText: dismissProp,
   confirmDisabled,
   fullScreenWhenCompact,
   onConfirm,
@@ -828,8 +834,11 @@ export function Dialog({
   onDismiss?: () => void;
   children: ReactNode;
 }) {
+  const t = useT();
+  const dismissText = dismissProp ?? t("common.cancel");
   const titleId = useId();
   const hasActions = !!confirmText || !!dismissText;
+  useBack(BackLevel.dialog, () => onDismiss?.());
   useEffect(() => {
     if (!onDismiss || !dismissText) return;
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onDismiss();
@@ -841,7 +850,7 @@ export function Dialog({
       <div className="dialog" role="dialog" aria-modal="true" aria-labelledby={titleId}>
         {fullScreenWhenCompact && (
           <div className="dialog-fs-header">
-            <IconButton icon="close" label="Close" onClick={onDismiss} />
+            <IconButton icon="close" label={t("common.close")} onClick={onDismiss} />
             <span className="title-large">{title}</span>
             {confirmText && (
               <Button disabled={confirmDisabled} onClick={onConfirm}>
