@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Removes sing-box: stops and disables the `sing-box` unit, deletes the config and the unit's
 # drop-ins for amneziawg connectors. When no
-# `sing-box@` unit is running or enabled either, also removes the sing-box package (which the
-# official installer put in) with /etc/sing-box and /var/lib/sing-box. Prints what it did, one
-# line per step.
+# `sing-box@` unit is running or enabled either, also removes sing-box (the binary and units
+# install.sh put in, or a sing-box package from before) with /etc/sing-box and
+# /var/lib/sing-box. Prints what it did, one line per step.
 #
 # $1: the config file.
 set -eo pipefail
@@ -44,9 +44,11 @@ elif command -v apk >/dev/null 2>&1 && apk info -e sing-box >/dev/null 2>&1; the
 elif command -v pacman >/dev/null 2>&1 && pacman -Q sing-box >/dev/null 2>&1; then
   pacman -Rns --noconfirm sing-box >/dev/null
 else
-  # Not from a package: a binary put in by hand.
+  # Not from a package: sing-box-extended from install.sh, or a binary put in by hand.
   rm -f /usr/local/bin/sing-box /usr/bin/sing-box
 fi
+# install.sh's units.
+rm -f /etc/systemd/system/sing-box.service /etc/systemd/system/sing-box@.service
 rm -rf /etc/sing-box /var/lib/sing-box
 systemctl daemon-reload >/dev/null 2>&1 || true
 echo "removed sing-box: nothing else on this machine used it"

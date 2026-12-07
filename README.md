@@ -48,7 +48,7 @@ nix run .                      # CLI (matswuuu-vpn)
 nix run .#gui                  # desktop app (matswuuu-vpn-app)
 nix profile install .          # both, plus a .desktop entry
 nix build .#matswuuu-vpn        # CLI only; .#matswuuu-vpn-app for the GUI, .#vpn-server for the server
-nix develop                    # shell with cargo, rust-analyzer, cargo-tauri, Node.js and WebKitGTK
+nix develop                    # shell with cargo, rust-analyzer, cargo-tauri, Node.js, Go and WebKitGTK
 ```
 
 On NixOS, add the flake as an input and use `inputs.matswuuu-vpn.packages.${system}.default`
@@ -520,12 +520,22 @@ matswuuu-vpn --ssh root@203.0.113.10 sing-box add-user bob --inbound ss-2022 --o
 | `--config PATH` | `MATSWUUU_VPN_SINGBOX_CONFIG` | `/etc/sing-box/config.json` |
 | `--host HOST`   | `MATSWUUU_VPN_HOST`           | host part of `--ssh`        |
 
-`install` installs curl if needed, then sing-box with the official
-installer (`https://sing-box.app/install.sh`, which installs the distro
-package and its `sing-box` systemd unit). It writes the config, checks it with
-`sing-box check`, and enables and restarts `sing-box`. The packaged unit loads
-every `.json` file in `/etc/sing-box`, so keep other `.json` files out of that
-directory.
+The sing-box this project installs and connects with is
+[sing-box-extended](https://github.com/shtorm-7/sing-box-extended), a sing-box fork
+with more protocols and transports, at a pinned release (1.14.6-extended-2.7.4, based
+on sing-box 1.14.6).
+
+`install` installs curl if needed, then downloads sing-box-extended's release
+build for the server's architecture (amd64, arm64, armv7 or 386), checks it against
+a pinned SHA-256 sum and installs it as `/usr/bin/sing-box`, with the `sing-box`
+and `sing-box@` systemd units the official sing-box packages ship. A sing-box
+package already on the server (from `sing-box.app/install.sh` or the distro) is
+replaced; `/etc/sing-box` is kept, and units that were running or enabled are
+again. That also happens when you run `install` again on a server set up by an
+earlier version; the other commands work with either. `install` then writes the
+config, checks it with `sing-box check`, and enables and restarts `sing-box`. The
+unit loads every `.json` file in `/etc/sing-box`, so keep other `.json` files out of
+that directory.
 
 `add-user` takes the same flags as xray's, except `--level`. Users are the
 `users` entries of an inbound and are identified by `name`. Per inbound type:
@@ -580,8 +590,8 @@ Examples in `configs/sing-box/` (no certificates or domain needed):
 | `socks5-to-vless-reality.json` | no inbounds (add one with a connector), everything out to an xray VLESS + REALITY vision server; fill the outbound from that server's `xray add-user --output json` |
 
 `sing-box uninstall` stops and disables `sing-box`, deletes the config and, unless a
-`sing-box@` unit still runs or is enabled, removes the sing-box package with
-`/etc/sing-box` and `/var/lib/sing-box`.
+`sing-box@` unit still runs or is enabled, removes sing-box (the binary and units, or a
+sing-box package from before) with `/etc/sing-box` and `/var/lib/sing-box`.
 
 ### Split tunneling (Russian sites direct, the rest through server B)
 
@@ -1453,7 +1463,7 @@ the open server: logging out keeps it. A card at the top of the pages shows it a
 |----------|------------|----------------|-----------------|
 | Linux, macOS | bundled xray behind a sing-box TUN | bundled sing-box TUN | `awg-quick`, if installed (amneziawg-tools; on macOS also amneziawg-go) |
 | Windows | as above (sing-box brings Wintun) | as above | the AmneziaWG app for Windows (`amneziawg.exe /installtunnelservice`), if installed |
-| Android | bundled xray, in the system VPN (VpnService) | bundled sing-box, likewise | not yet: import the config into AmneziaVPN |
+| Android | bundled xray, in the system VPN (VpnService) | bundled sing-box, likewise | bundled amneziawg-go (AmneziaWG up to 3.1), likewise |
 | iOS | xray (LibXray) in a Packet Tunnel extension | VLESS, VMess and Trojan users, converted to xray | not yet |
 
 How it works:
@@ -1470,13 +1480,17 @@ How it works:
 - **Android**: the app asks once to be allowed to set up a VPN. The core runs as a child
   process with a password-protected SOCKS port on loopback, the VpnService's TUN takes all
   traffic except the app's own, and [tun2proxy](https://crates.io/crates/tun2proxy) turns its
-  packets into connections through that port (DNS over TCP). A notification shows while it's
-  on.
+  packets into connections through that port (DNS over TCP). AmneziaWG users get a TUN with
+  their own tunnel address, MTU, DNS servers and `AllowedIPs`, and amneziawg-go (a small
+  program in `crates/tauri-plugin-vpn-tunnel/amneziawg`) runs on it as a child process,
+  configured over its stdin; they count as connected once the server answers the handshake.
+  A notification shows while it's on.
 - **iOS**: the Packet Tunnel extension gets the xray config from the app and runs xray on the
   tunnel itself.
 
-The cores are pinned (xray 26.11.9, sing-box 1.14.6, LibXray 26.11.9) and checked against
-SHA-256 sums by `scripts/fetch-cores.sh`, which downloads them from their GitHub releases:
+The cores are pinned (xray 26.11.9, [sing-box-extended](https://github.com/shtorm-7/sing-box-extended)
+1.14.6-extended-2.7.4, LibXray 26.11.9) and checked against SHA-256 sums by
+`scripts/fetch-cores.sh`, which downloads them from their GitHub releases:
 
 ```sh
 scripts/fetch-cores.sh                       # desktop cores for this machine, into crates/vpn-app/binaries
@@ -1488,9 +1502,13 @@ scripts/fetch-cores.sh --ios                 # LibXray.xcframework (scripts/ios-
 Release builds refuse to build without the desktop cores (`MATSWUUU_VPN_NO_CORES=1` builds
 without them; connecting then says they're missing). Debug builds get empty placeholders and
 fall back to the `xray` and `sing-box` in `PATH`. The Nix package bundles nixpkgs' xray and
-sing-box. On Android the cores are packaged as `libxray.so` / `libsingbox.so` (Android only
-runs executables from the native library directory), which makes the APK about 45 MB bigger
-per ABI; they are packaged for arm64-v8a and x86_64.
+sing-box-extended's release build. On Android the cores are packaged as `libxray.so` / `libsingbox.so` (Android only
+runs executables from the native library directory), which makes the APK about 55 MB bigger
+per ABI (sing-box-extended alone is about 34 MB compressed); they are packaged for arm64-v8a and x86_64. `fetch-cores.sh --android` also builds
+`libamneziawg.so` from source (amneziawg-go v3.1, pinned in that program's `go.sum`) with Go
+1.25+ and the NDK's clang (`NDK_HOME`); without Go it warns and leaves it out, so AmneziaWG
+users can't connect from that build (`REQUIRE_AMNEZIAWG=1` makes that an error, as in the
+release workflow).
 
 Some combinations can't connect: xray users whose inbound sing-box can't reach are fine (xray
 does the connecting), but on iOS sing-box users with Shadowsocks, Hysteria2 or TUIC can't, as

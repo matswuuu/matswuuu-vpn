@@ -44,6 +44,7 @@ const HEADER: &str =
 const PACKAGE: Package = Package {
     name: NAME,
     check: "command -v awg >/dev/null && command -v awg-quick >/dev/null",
+    install_check: None,
     install_script: include_str!("../../../resources/amneziawg/install.sh"),
     // Stops the interface and deletes its config and its amneziawg connectors (routing, route
     // scripts, drop-ins); AmneziaWG goes once no interface is left.

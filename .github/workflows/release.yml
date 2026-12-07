@@ -225,6 +225,11 @@ jobs:
           cache-dependency-path: crates/vpn-app/package-lock.json
       - run: npm ci
         working-directory: crates/vpn-app
+      # Builds libamneziawg.so (scripts/fetch-cores.sh --android).
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: crates/tauri-plugin-vpn-tunnel/amneziawg/go.mod
+          cache-dependency-path: crates/tauri-plugin-vpn-tunnel/amneziawg/go.sum
       - name: Release keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -248,6 +253,8 @@ jobs:
       - name: Build APK
         run: |
           export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          # A release without AmneziaWG would only fail when someone connects.
+          export REQUIRE_AMNEZIAWG=1
           # Retried: Gradle's downloads fail now and then with HTTP 429. The Rust build is
           # cached by then, so a retry is quick.
           for attempt in 1 2 3; do

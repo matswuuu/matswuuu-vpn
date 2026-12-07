@@ -36,7 +36,11 @@ const NAME: &str = Protocol::SingBox.name();
 const PACKAGE: Package = Package {
     name: NAME,
     check: "command -v sing-box",
-    // Installs curl if a fresh server lacks it, then runs the official sing-box installer.
+    // `install` replaces a stock sing-box (`sing-box version`: `sing-box version 1.14.6`) with
+    // sing-box-extended (`... 1.14.6-extended-2.7.4`); the other commands work with either.
+    install_check: Some("sing-box version 2>/dev/null | grep -q -- -extended-"),
+    // Installs sing-box-extended at a pinned version from its GitHub release, with the official
+    // packages' systemd units, in place of a sing-box package if there is one.
     install_script: include_str!("../../../resources/sing-box/install.sh"),
     // Stops sing-box and deletes its config and its amneziawg connector drop-ins; the package
     // goes once no `sing-box@` unit is used.
@@ -586,7 +590,7 @@ mod tests {
         let calls = handle.calls();
         let programs: Vec<&str> = calls.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(programs, ["sh", "systemctl", "sing-box", "systemctl", "sh"]);
-        assert_eq!(calls[0].1, ["-c", "command -v sing-box"]);
+        assert_eq!(calls[0].1, ["-c", PACKAGE.install_check.unwrap()]);
         assert_eq!(calls[1].1, ["enable", "sing-box"]);
         assert_eq!(calls[2].1[..2], ["check", "-c"]);
         assert!(calls[2].1[2].ends_with("config.json.tmp"));
@@ -605,8 +609,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(handle.calls()[1].0, "bash");
-        assert!(handle.calls()[1].1[1].contains("sing-box.app/install.sh"));
+        assert!(handle.calls()[1].1[1]
+            .contains("github.com/shtorm-7/sing-box-extended/releases/download/"));
         assert!(path.exists());
+    }
+
+    #[test]
+    fn install_check_tells_extended_from_stock() {
+        let check = PACKAGE.install_check.unwrap();
+        let run = |version: &str| {
+            let script = check.replace("sing-box version", &format!("echo '{version}'"));
+            std::process::Command::new("sh")
+                .args(["-c", &script])
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(run("sing-box version 1.14.6-extended-2.7.4"));
+        assert!(!run("sing-box version 1.14.6"));
+        assert!(!run(""));
+    }
+
+    #[test]
+    fn install_script_is_valid_bash() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/sing-box/install.sh");
+        crate::test_support::assert_command_ok("bash", &["-n"], &path);
     }
 
     #[tokio::test]

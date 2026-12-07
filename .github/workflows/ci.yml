@@ -65,3 +65,21 @@ jobs:
       - run: npm ci
       # Type-checks and builds the React UI.
       - run: npm run build
+
+  amneziawg-android:
+    name: AmneziaWG for Android (Go)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: crates/tauri-plugin-vpn-tunnel/amneziawg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: crates/tauri-plugin-vpn-tunnel/amneziawg/go.mod
+          cache-dependency-path: crates/tauri-plugin-vpn-tunnel/amneziawg/go.sum
+      - run: test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+      - run: go vet ./...
+      # The release links it with the NDK (scripts/fetch-cores.sh --android); arm64 links
+      # without, which is enough to catch build errors.
+      - run: GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o /dev/null .

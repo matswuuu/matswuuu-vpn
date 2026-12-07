@@ -18,10 +18,15 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub enum Probe {
     /// Like everything else on the device: through the TUN.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     Direct,
     /// Through the core's local SOCKS inbound (Android, where the VPN leaves out this app).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     Socks(LocalSocks),
+    /// Not at all, but starting the connection already saw the server answer (AmneziaWG on
+    /// Android, which leaves out this app: the handshake with the server).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Checked,
 }
 
 /// An HTTP endpoint that answers anyone.
@@ -52,6 +57,9 @@ pub async fn traffic(probe: &Probe) -> Result<(), String> {
 }
 
 async fn traffic_to(probe: &Probe, targets: &[Target], timeout: Duration) -> Result<(), String> {
+    if matches!(probe, Probe::Checked) {
+        return Ok(());
+    }
     let deadline = Instant::now() + timeout;
     let mut last = "nothing answered".to_string();
     loop {
@@ -102,6 +110,7 @@ async fn request(probe: &Probe, t: Target) -> Result<(), String> {
             .await
             .map_err(|e| format!("{}: {e}", t.host))?,
         Probe::Socks(socks) => socks_connect(socks, t.host, t.port).await?,
+        Probe::Checked => return Ok(()),
     };
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",

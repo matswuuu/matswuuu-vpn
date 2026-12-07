@@ -28,7 +28,7 @@
             (lib.fileset.maybeMissing ./crates/vpn-app/dist)
             # Mobile projects and build outputs: not part of desktop builds.
             (lib.fileset.maybeMissing ./crates/vpn-app/gen)
-            # Cores fetched by scripts/fetch-cores.sh; the app package uses nixpkgs' instead.
+            # Cores fetched by scripts/fetch-cores.sh; the app package gets its own.
             (lib.fileset.maybeMissing ./crates/vpn-app/binaries)
             (lib.fileset.maybeMissing ./crates/tauri-plugin-vpn-tunnel/android/src/main/jniLibs)
             (lib.fileset.maybeMissing ./crates/tauri-plugin-vpn-tunnel/ios/Frameworks)
@@ -40,6 +40,47 @@
         pkgs:
         let
           inherit (pkgs) lib;
+
+          # sing-box-extended (https://github.com/shtorm-7/sing-box-extended), the sing-box
+          # fork the app connects with: its static release build, at the version
+          # scripts/fetch-cores.sh pins.
+          sing-box-extended =
+            let
+              version = "1.14.6-extended-2.7.4";
+              asset =
+                {
+                  x86_64-linux = {
+                    arch = "amd64";
+                    hash = "sha256-jLTlIwKaU8r4d6AdWWW7caKBjTknuw1Zz7T2uCeWOFc=";
+                  };
+                  aarch64-linux = {
+                    arch = "arm64";
+                    hash = "sha256-ztpIj2xmhVS0StC+7vIkJdiENunboL6mNPyZUVP9y64=";
+                  };
+                }
+                .${pkgs.stdenv.hostPlatform.system};
+            in
+            pkgs.stdenvNoCC.mkDerivation {
+              pname = "sing-box-extended";
+              inherit version;
+              src = pkgs.fetchurl {
+                url = "https://github.com/shtorm-7/sing-box-extended/releases/download/v${version}/sing-box-${version}-linux-${asset.arch}.tar.gz";
+                inherit (asset) hash;
+              };
+              installPhase = ''
+                install -Dm755 sing-box $out/bin/sing-box
+              '';
+              meta = {
+                description = "sing-box with extended features";
+                homepage = "https://github.com/shtorm-7/sing-box-extended";
+                license = lib.licenses.gpl3Plus;
+                mainProgram = "sing-box";
+                platforms = [
+                  "x86_64-linux"
+                  "aarch64-linux"
+                ];
+              };
+            };
 
           matswuuu-vpn = pkgs.rustPlatform.buildRustPackage {
             pname = "matswuuu-vpn";
@@ -120,12 +161,13 @@
             };
 
             # "Connect" runs xray and sing-box, bundled next to the app's binary (Tauri
-            # sidecars named matswuuu-vpn-<core>-<target>); here, nixpkgs' builds of them.
+            # sidecars named matswuuu-vpn-<core>-<target>); here, nixpkgs' xray and
+            # sing-box-extended's release build.
             preBuild = ''
               mkdir -p crates/vpn-app/binaries
               target=${pkgs.stdenv.hostPlatform.rust.rustcTarget}
               cp ${lib.getExe pkgs.xray} crates/vpn-app/binaries/matswuuu-vpn-xray-$target
-              cp ${lib.getExe pkgs.sing-box} crates/vpn-app/binaries/matswuuu-vpn-sing-box-$target
+              cp ${lib.getExe sing-box-extended} crates/vpn-app/binaries/matswuuu-vpn-sing-box-$target
               chmod 755 crates/vpn-app/binaries/*
             '';
 
@@ -149,7 +191,7 @@
           };
         in
         {
-          inherit matswuuu-vpn matswuuu-vpn-app vpn-server;
+          inherit matswuuu-vpn matswuuu-vpn-app vpn-server sing-box-extended;
           default = pkgs.symlinkJoin {
             name = "matswuuu-vpn-${version}";
             paths = [
@@ -181,9 +223,12 @@
             clippy
             rustfmt
             rust-analyzer
-            # `cargo tauri dev` / `cargo tauri build`: the CLI from npm doesn't run on NixOS.
+            # `cargo tauri dev` / `cargo tauri build`: the CLI from npm doesn't run on NixOS
+            # (Android builds still need it: scripts/build-apk.sh points it at liblzma).
             cargo-tauri
             nodejs
+            # AmneziaWG for the Android app (scripts/fetch-cores.sh --android).
+            go
           ];
           # GTK's settings schemas, which the web view's GTK window looks up.
           shellHook = ''

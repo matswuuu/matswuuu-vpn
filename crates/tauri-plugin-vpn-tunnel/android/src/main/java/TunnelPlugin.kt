@@ -20,7 +20,10 @@ class StartArgs {
   var prefix4: Int = 30
   var address6: String = "fdfe:dcba:9876::1"
   var prefix6: Int = 126
+  /** Comma-separated. */
   var dns: String = "1.1.1.1"
+  /** `ip/prefix` each; empty for all IPv4 and IPv6 traffic. */
+  var routes: Array<String> = arrayOf()
 }
 
 /**

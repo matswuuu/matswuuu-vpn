@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # Fetches the cores the app connects with ("Connect"): xray and sing-box, at pinned versions,
-# checked against pinned SHA-256 sums, from their official GitHub releases.
+# checked against pinned SHA-256 sums, from their GitHub releases (sing-box from
+# sing-box-extended, https://github.com/shtorm-7/sing-box-extended, a fork with more protocols
+# and transports).
 #
 #   desktop    crates/vpn-app/binaries/matswuuu-vpn-{xray,sing-box}-<target>[.exe]
 #              (Tauri sidecars, installed next to the app's binary)
 #   --android  crates/tauri-plugin-vpn-tunnel/android/src/main/jniLibs/<abi>/lib{xray,singbox}.so
-#              (executables packaged as native libraries, the only place Android runs them from)
+#              (executables packaged as native libraries, the only place Android runs them from),
+#              and libamneziawg.so, built here from crates/tauri-plugin-vpn-tunnel/amneziawg
+#              (amneziawg-go, pinned by its go.sum) with Go 1.25+ and the NDK's clang. Without
+#              Go it is left out (AmneziaWG users then can't connect), unless REQUIRE_AMNEZIAWG=1.
 #   --ios      crates/tauri-plugin-vpn-tunnel/ios/Frameworks/LibXray.xcframework
 #              (xray as a library, for the Packet Tunnel extension)
 #
@@ -15,7 +20,7 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 XRAY_VERSION=26.11.9
-SINGBOX_VERSION=1.14.6
+SINGBOX_VERSION=1.14.6-extended-2.7.4
 LIBXRAY_VERSION=26.11.9
 
 # SHA-256 of every release asset used (GitHub's asset digests). A function, not an
@@ -30,14 +35,14 @@ pinned_sha256() {
     Xray-windows-arm64-v8a.zip) echo 9fdd48ff890e54ffdc37f92df9037c940fe4d4f914755b70cc644b97e9678a83 ;;
     Xray-android-arm64-v8a.zip) echo edcefc25b9b3195b11e18624c8269a969d6aabc39c6298a9a5ab29de15d46f3b ;;
     Xray-android-amd64.zip) echo 48c266cdb9660dade968814e2f91d84e6aff534b7c3762ca3e385fb8aa475bd8 ;;
-    sing-box-1.14.6-linux-amd64.tar.gz) echo 273e16c1c7881bee94d71e2e38f5bbb5e14971995fd8dd4e145394bf6d23311b ;;
-    sing-box-1.14.6-linux-arm64.tar.gz) echo 7c38264607307de3d2d715f231833b329d84720da4cfd820400ff7ec7ca0d5ea ;;
-    sing-box-1.14.6-darwin-amd64.tar.gz) echo 7613bc6d825c402a56fcce8ea00ac3abd31aacfaf85980c071a990e26f6d9c79 ;;
-    sing-box-1.14.6-darwin-arm64.tar.gz) echo 86846438c4e4f1ae15dacf3567fe8cedbc33381162d0a474d921755683aa8174 ;;
-    sing-box-1.14.6-windows-amd64.zip) echo c298c9c295d320ac838aa284a36121cd6f1450feb6768b56fa4ed59f0d24517b ;;
-    sing-box-1.14.6-windows-arm64.zip) echo 1c74feb669e3f1e8d75589739ab4a7f33d8035f48b16ad980ac91078d871a840 ;;
-    sing-box-1.14.6-android-arm64.tar.gz) echo 9546a19b387173321b86a165099bed3f8d0f77302c1339e4dfd01e3fed9387f6 ;;
-    sing-box-1.14.6-android-amd64.tar.gz) echo 249f9804583c82e26775e020b561363b7fdcb42c2cca11534a80b05743bebb86 ;;
+    sing-box-1.14.6-extended-2.7.4-linux-amd64.tar.gz) echo 8cb4e523029a53caf877a01d5965bb71a2818d3927bb0d59cfb4f6b827963857 ;;
+    sing-box-1.14.6-extended-2.7.4-linux-arm64.tar.gz) echo ceda488f6c668554b44ad0beeef22425d88436e9dba0bea634fc995153fdcbae ;;
+    sing-box-1.14.6-extended-2.7.4-darwin-amd64.tar.gz) echo 2d924ba71c65a93568707cadd747157a5e1e4474dcdf7e5257dafcfad06d85df ;;
+    sing-box-1.14.6-extended-2.7.4-darwin-arm64.tar.gz) echo 7a76026369818a580828567dec55ba6131c39e3dec203abe7630d8a1b9e562f8 ;;
+    sing-box-1.14.6-extended-2.7.4-windows-amd64.zip) echo 1b9d0420913d4606fdf941e1402f5fcf3d677cff5b7beca5be514788ba6eb8ca ;;
+    sing-box-1.14.6-extended-2.7.4-windows-arm64.zip) echo ba61755e087f6d4f82aac26f7535fbf028a5935996aa0e0732310b03dc32005a ;;
+    sing-box-1.14.6-extended-2.7.4-android-arm64.tar.gz) echo 6d7b11000bc3ce64d79c5400c82b04547cb1ea7d1702dd27ca3d078a0c9a7162 ;;
+    sing-box-1.14.6-extended-2.7.4-android-amd64.tar.gz) echo c079f9166f7afdb0ad27f8144fe4252b5d8288483249757560ead40e4e8e30a2 ;;
     libxray-apple-cgo.zip) echo 7c58346709f1856782a48d8f9926fb815c8ad1bbaf9e5d9dec4ee0cd1f41ed6f ;;
   esac
 }
@@ -52,7 +57,8 @@ Options:
   --target TARGET   desktop cores for a Rust target: x86_64/aarch64-unknown-linux-gnu,
                     x86_64/aarch64-apple-darwin, universal-apple-darwin (needs lipo),
                     x86_64/aarch64-pc-windows-msvc (repeatable)
-  --android         the Android cores (arm64-v8a, x86_64)
+  --android         the Android cores (arm64-v8a, x86_64); AmneziaWG is built with Go and
+                    the NDK (NDK_HOME, default: newest under \$ANDROID_HOME/ndk)
   --ios             LibXray.xcframework for the iOS Packet Tunnel extension
   -h, --help        show this help
 EOF
@@ -129,7 +135,7 @@ unzip_all() {
 xray_asset() { fetch "$1" "https://github.com/XTLS/Xray-core/releases/download/v$XRAY_VERSION/$1"; }
 singbox_asset() {
   fetch "sing-box-$SINGBOX_VERSION-$1" \
-    "https://github.com/SagerNet/sing-box/releases/download/v$SINGBOX_VERSION/sing-box-$SINGBOX_VERSION-$1"
+    "https://github.com/shtorm-7/sing-box-extended/releases/download/v$SINGBOX_VERSION/sing-box-$SINGBOX_VERSION-$1"
 }
 
 # install_from ARCHIVE MEMBER DEST: one file out of a .zip or .tar.gz, executable.
@@ -185,6 +191,43 @@ for target in ${targets[@]+"${targets[@]}"}; do
   desktop "$target"
 done
 
+# amneziawg_android JNI: libamneziawg.so for each ABI, a PIE executable linked against
+# Android's libc by the NDK's clang (Go can't link android/amd64 by itself).
+amneziawg_android() {
+  local jni="$1" src="$root/crates/tauri-plugin-vpn-tunnel/amneziawg"
+  if ! command -v go >/dev/null; then
+    [[ -z "${REQUIRE_AMNEZIAWG:-}" ]] || die "building AmneziaWG for Android needs Go 1.25+"
+    echo "warning: no Go 1.25+: libamneziawg.so left out, AmneziaWG users won't connect" >&2
+    rm -f "$jni"/*/libamneziawg.so
+    return
+  fi
+  local ndk="${NDK_HOME:-${ANDROID_NDK_HOME:-}}"
+  if [[ -z "$ndk" ]]; then
+    local newest
+    newest="$(ls -1 "$(android_sdk)/ndk" 2>/dev/null | sort -V | tail -1)"
+    [[ -n "$newest" ]] || die "building AmneziaWG for Android needs the NDK (set NDK_HOME)"
+    ndk="$(android_sdk)/ndk/$newest"
+  fi
+  local host
+  case "$(uname -s)" in
+    Linux) host=linux-x86_64 ;;
+    Darwin) host=darwin-x86_64 ;; # also on Apple silicon
+    *) die "building AmneziaWG for Android is only set up on Linux and macOS" ;;
+  esac
+  local bin="$ndk/toolchains/llvm/prebuilt/$host/bin" abi goarch clang
+  # The app's minSdk: 26.
+  for abi in arm64-v8a:arm64:aarch64 x86_64:amd64:x86_64; do
+    IFS=: read -r abi goarch clang <<<"$abi"
+    clang="$bin/$clang-linux-android26-clang"
+    [[ -x "$clang" ]] || die "no $clang (NDK at $ndk)"
+    mkdir -p "$jni/$abi"
+    (cd "$src" && CGO_ENABLED=1 GOOS=android GOARCH="$goarch" CC="$clang" \
+      go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$jni/$abi/libamneziawg.so" .) \
+      || die "building AmneziaWG for $abi failed"
+    echo "  $jni/$abi/libamneziawg.so" >&2
+  done
+}
+
 if ((android)); then
   jni="$root/crates/tauri-plugin-vpn-tunnel/android/src/main/jniLibs"
   echo "Android cores:" >&2
@@ -192,6 +235,7 @@ if ((android)); then
   singbox_core android-arm64 "$jni/arm64-v8a/libsingbox.so"
   xray_core Xray-android-amd64.zip "$jni/x86_64/libxray.so"
   singbox_core android-amd64 "$jni/x86_64/libsingbox.so"
+  amneziawg_android "$jni"
 fi
 
 if ((ios)); then

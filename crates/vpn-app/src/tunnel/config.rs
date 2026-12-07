@@ -4,7 +4,8 @@
 //! - desktop: sing-box owns the TUN (auto routes, DNS hijack) and sends everything to the
 //!   proxy: to the server for sing-box users, to a local xray SOCKS inbound for xray users;
 //! - Android: the core only serves a password-protected SOCKS inbound on loopback, and
-//!   tun2proxy feeds it the packets of the VpnService's TUN;
+//!   tun2proxy feeds it the packets of the VpnService's TUN; AmneziaWG users get amneziawg-go
+//!   on the TUN itself, configured through its UAPI settings ([`awg_uapi`]);
 //! - iOS: xray, inside the Network Extension, reads the tunnel's fd itself.
 //!
 //! Neither config needs geo files: private ranges are listed out.
@@ -13,6 +14,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use vpn_api::amneziawg::{AmneziaWgClientConfig, PERSISTENT_KEEPALIVE};
 use vpn_api::singbox::{self, Credentials, SingBoxClientConfig};
 use vpn_api::{ClientSecurity, InboundProtocol, Transport, XrayClientConfig};
 
@@ -211,6 +213,191 @@ pub fn xray_from_singbox(c: &SingBoxClientConfig) -> Result<XrayClientConfig, St
     })
 }
 
+// ---- AmneziaWG ------------------------------------------------------------------------------
+
+/// MTU of an AmneziaWG TUN whose config sets none (wg-quick's for a 1500 network).
+pub const AWG_DEFAULT_MTU: u16 = 1420;
+
+/// The TUN Android sets up for an AmneziaWG user: the user's own tunnel addresses (the server
+/// only takes packets from them), MTU, DNS servers and routes (its `AllowedIPs`).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AwgTun {
+    pub address4: Option<(String, u8)>,
+    pub address6: Option<(String, u8)>,
+    pub mtu: u16,
+    pub dns: Vec<String>,
+    pub routes: Vec<String>,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn awg_tun(c: &AmneziaWgClientConfig) -> Result<AwgTun, String> {
+    let mut tun = AwgTun {
+        address4: None,
+        address6: None,
+        mtu: c.mtu.unwrap_or(AWG_DEFAULT_MTU),
+        dns: c.dns.clone(),
+        routes: Vec::new(),
+    };
+    for address in c.tunnel_address.split(',').map(str::trim) {
+        let (ip, prefix) = cidr(address)
+            .ok_or_else(|| format!("the tunnel address {address:?} is not an IP address"))?;
+        let slot = if ip.is_ipv4() {
+            &mut tun.address4
+        } else {
+            &mut tun.address6
+        };
+        slot.get_or_insert((ip.to_string(), prefix));
+    }
+    if tun.address4.is_none() && tun.address6.is_none() {
+        return Err("the config has no tunnel address".into());
+    }
+    for route in &c.allowed_ips {
+        let (ip, prefix) =
+            cidr(route).ok_or_else(|| format!("AllowedIPs {route:?} is not an IP range"))?;
+        tun.routes.push(format!("{ip}/{prefix}"));
+    }
+    if tun.dns.is_empty() {
+        tun.dns.push(TUN_DNS.into());
+    }
+    Ok(tun)
+}
+
+/// `ip/prefix`, or a bare `ip` (a host route).
+fn cidr(s: &str) -> Option<(IpAddr, u8)> {
+    let s = s.trim();
+    let (ip, prefix) = s.split_once('/').map_or((s, None), |(a, p)| (a, Some(p)));
+    let ip: IpAddr = ip.parse().ok()?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let prefix = match prefix {
+        Some(p) => p.parse::<u8>().ok().filter(|p| *p <= max)?,
+        None => max,
+    };
+    Some((ip, prefix))
+}
+
+/// How a `.conf` obfuscation parameter is written for amneziawg-go's UAPI.
+#[derive(Clone, Copy)]
+enum AwgValue {
+    /// As it is: numbers, ranges, `I1`-`I5` packet specs.
+    Plain,
+    /// A base64 key, as hex.
+    Key,
+    /// `1`/`0`/`true`/`false`, as `true`/`false`.
+    Bool,
+}
+
+/// The UAPI key (and value kind) of an obfuscation parameter of the `.conf`, case-insensitively
+/// (awg reads them so).
+fn awg_param(key: &str) -> Option<(&'static str, AwgValue)> {
+    use AwgValue::{Bool, Key, Plain};
+    const PARAMS: &[(&str, &str, AwgValue)] = &[
+        ("Jc", "jc", Plain),
+        ("Jmin", "jmin", Plain),
+        ("Jmax", "jmax", Plain),
+        ("S1", "s1", Plain),
+        ("S2", "s2", Plain),
+        ("S3", "s3", Plain),
+        ("S4", "s4", Plain),
+        ("H1", "h1", Plain),
+        ("H2", "h2", Plain),
+        ("H3", "h3", Plain),
+        ("H4", "h4", Plain),
+        ("I1", "i1", Plain),
+        ("I2", "i2", Plain),
+        ("I3", "i3", Plain),
+        ("I4", "i4", Plain),
+        ("I5", "i5", Plain),
+        ("HeaderProtectionKey", "header_protection_key", Key),
+        ("ContentPaddingAddition", "content_padding_addition", Plain),
+        ("RekeyAfterTime", "rekey_after_time", Plain),
+        ("RekeyTimeout", "rekey_timeout", Plain),
+        ("RejectAfterTime", "reject_after_time", Plain),
+        ("KeepaliveTimeout", "keepalive_timeout", Plain),
+        ("MaxHandshakeAttempts", "max_handshake_attempts", Plain),
+        ("RandomTrailers", "random_trailers", Bool),
+        ("DisableCookies", "disable_cookies", Bool),
+    ];
+    PARAMS
+        .iter()
+        .find(|(conf, _, _)| conf.eq_ignore_ascii_case(key))
+        .map(|&(_, uapi, kind)| (uapi, kind))
+}
+
+/// A WireGuard key (base64 of 32 bytes) as the hex the UAPI takes.
+fn key_hex(key: &str, what: &str) -> Result<String, String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(key.trim())
+        .ok()
+        .filter(|b| b.len() == 32)
+        .ok_or_else(|| format!("{what} is not a WireGuard key (32 bytes of base64)"))?;
+    Ok(bytes.iter().fold(String::with_capacity(64), |mut hex, b| {
+        use std::fmt::Write;
+        let _ = write!(hex, "{b:02x}");
+        hex
+    }))
+}
+
+/// The settings amneziawg-go's device takes (the UAPI `set` format, without `set=1` and the
+/// closing blank line) for connecting through `c`, whose server address is already an IP.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn awg_uapi(c: &AmneziaWgClientConfig) -> Result<String, String> {
+    let mut out = String::new();
+    let mut put = |key: &str, value: &str| -> Result<(), String> {
+        // A line break would add a line of its own.
+        if value.is_empty() || value.chars().any(char::is_control) {
+            return Err(format!("the config has a bad value for {key}: {value:?}"));
+        }
+        out.push_str(key);
+        out.push('=');
+        out.push_str(value);
+        out.push('\n');
+        Ok(())
+    };
+    put("private_key", &key_hex(&c.private_key, "PrivateKey")?)?;
+    put("replace_peers", "true")?;
+    for (key, value) in &c.obfuscation {
+        let (uapi, kind) = awg_param(key).ok_or_else(|| {
+            format!("the AmneziaWG parameter {key} can't be used for connecting from this app yet")
+        })?;
+        let value = value.trim();
+        let value = match kind {
+            AwgValue::Plain => value.to_string(),
+            AwgValue::Key => key_hex(value, key)?,
+            AwgValue::Bool => match value.to_ascii_lowercase().as_str() {
+                "1" | "true" => "true".into(),
+                "0" | "false" => "false".into(),
+                _ => return Err(format!("{key} is {value:?}, not true or false")),
+            },
+        };
+        put(uapi, &value)?;
+    }
+    put("public_key", &key_hex(&c.server_public_key, "PublicKey")?)?;
+    if !c.preshared_key.trim().is_empty() {
+        put("preshared_key", &key_hex(&c.preshared_key, "PresharedKey")?)?;
+    }
+    let host = vpn_api::bare_host(&c.address);
+    let ip: IpAddr = host
+        .parse()
+        .map_err(|_| format!("the server address {host} is not resolved to an IP"))?;
+    put(
+        "endpoint",
+        &std::net::SocketAddr::new(ip, c.port).to_string(),
+    )?;
+    put(
+        "persistent_keepalive_interval",
+        &PERSISTENT_KEEPALIVE.to_string(),
+    )?;
+    put("replace_allowed_ips", "true")?;
+    for route in &c.allowed_ips {
+        let (ip, prefix) =
+            cidr(route).ok_or_else(|| format!("AllowedIPs {route:?} is not an IP range"))?;
+        put("allowed_ip", &format!("{ip}/{prefix}"))?;
+    }
+    Ok(out)
+}
+
 // ---- sing-box -------------------------------------------------------------------------------
 
 /// The user's sing-box outbound, tagged `proxy`.
@@ -348,6 +535,135 @@ pub(crate) mod tests {
             port: 8443,
             remark: "bob".into(),
         }
+    }
+
+    /// 32 bytes of `b`, as base64 and as hex.
+    fn key(b: u8) -> (String, String) {
+        use base64::Engine;
+        (
+            base64::engine::general_purpose::STANDARD.encode([b; 32]),
+            format!("{b:02x}").repeat(32),
+        )
+    }
+
+    pub fn awg_user() -> AmneziaWgClientConfig {
+        AmneziaWgClientConfig {
+            name: "carol".into(),
+            private_key: key(1).0,
+            tunnel_address: "10.8.0.2/32".into(),
+            dns: vec!["1.1.1.1".into(), "1.0.0.1".into()],
+            mtu: Some(1380),
+            obfuscation: [
+                ("Jc", "4"),
+                ("Jmin", "40"),
+                ("Jmax", "70"),
+                ("S1", "24"),
+                ("H1", "120000000-139999999"),
+                ("I1", "<b 0xc0ffee>"),
+                ("HeaderProtectionKey", &key(4).0),
+                ("RandomTrailers", "1"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into(),
+            server_public_key: key(2).0,
+            preshared_key: key(3).0,
+            allowed_ips: vec!["0.0.0.0/0".into(), "::/0".into()],
+            address: "203.0.113.30".into(),
+            port: 51820,
+        }
+    }
+
+    #[test]
+    fn awg_uapi_has_the_device_then_the_peer() {
+        let uapi = awg_uapi(&awg_user()).unwrap();
+        let expected = format!(
+            "private_key={}
+replace_peers=true
+h1=120000000-139999999
+header_protection_key={}
+i1=<b 0xc0ffee>
+jc=4
+jmax=70
+jmin=40
+random_trailers=true
+s1=24
+public_key={}
+preshared_key={}
+endpoint=203.0.113.30:51820
+persistent_keepalive_interval=25
+replace_allowed_ips=true
+allowed_ip=0.0.0.0/0
+allowed_ip=::/0
+",
+            key(1).1,
+            key(4).1,
+            key(2).1,
+            key(3).1,
+        );
+        assert_eq!(uapi, expected);
+
+        let mut v6 = awg_user();
+        v6.address = "[2001:db8::30]".into();
+        v6.preshared_key = String::new();
+        let uapi = awg_uapi(&v6).unwrap();
+        assert!(uapi.contains("endpoint=[2001:db8::30]:51820\n"), "{uapi}");
+        assert!(!uapi.contains("preshared_key"));
+    }
+
+    #[test]
+    fn awg_uapi_refuses_what_it_cant_write() {
+        let with = |f: fn(&mut AmneziaWgClientConfig)| {
+            let mut c = awg_user();
+            f(&mut c);
+            awg_uapi(&c).unwrap_err()
+        };
+        assert!(with(|c| c.private_key = "short".into()).contains("PrivateKey"));
+        assert!(with(|c| c.address = "vpn.example.com".into()).contains("not resolved"));
+        let unknown = with(|c| {
+            c.obfuscation.insert("Future".into(), "1".into());
+        });
+        assert!(unknown.contains("Future"), "{unknown}");
+        let injected = with(|c| {
+            c.obfuscation
+                .insert("I2".into(), "<b 0x00>\nendpoint=1.2.3.4:1".into());
+        });
+        assert!(injected.contains("bad value"), "{injected}");
+        assert!(with(|c| {
+            c.obfuscation.insert("DisableCookies".into(), "yes".into());
+        })
+        .contains("DisableCookies"));
+        // Case doesn't matter, as for awg.
+        let mut c = awg_user();
+        c.obfuscation = [("jc".to_string(), "3".to_string())].into();
+        assert!(awg_uapi(&c).unwrap().contains("\njc=3\n"));
+    }
+
+    #[test]
+    fn awg_tun_takes_the_users_addresses() {
+        let tun = awg_tun(&awg_user()).unwrap();
+        assert_eq!(
+            tun,
+            AwgTun {
+                address4: Some(("10.8.0.2".into(), 32)),
+                address6: None,
+                mtu: 1380,
+                dns: vec!["1.1.1.1".into(), "1.0.0.1".into()],
+                routes: vec!["0.0.0.0/0".into(), "::/0".into()],
+            }
+        );
+        let mut c = awg_user();
+        c.tunnel_address = "10.8.0.2, fd00::2/128".into();
+        c.mtu = None;
+        c.dns.clear();
+        c.allowed_ips = vec!["10.0.0.0/8".into(), "192.0.2.1".into()];
+        let tun = awg_tun(&c).unwrap();
+        assert_eq!(tun.address4, Some(("10.8.0.2".into(), 32)));
+        assert_eq!(tun.address6, Some(("fd00::2".into(), 128)));
+        assert_eq!(tun.mtu, AWG_DEFAULT_MTU);
+        assert_eq!(tun.dns, [TUN_DNS]);
+        assert_eq!(tun.routes, ["10.0.0.0/8", "192.0.2.1/32"]);
+        c.tunnel_address = "10.8.0.2/33".into();
+        assert!(awg_tun(&c).is_err());
     }
 
     fn socks() -> LocalSocks {

@@ -3,7 +3,9 @@
 //! - Android: the core (xray or sing-box, packaged as `lib*.so` executables so Android lets
 //!   them run) serves a password-protected SOCKS inbound on loopback; the VpnService's TUN
 //!   carries everything but this app's own traffic, and tun2proxy turns its packets into
-//!   SOCKS connections (DNS over TCP, through the proxy).
+//!   SOCKS connections (DNS over TCP, through the proxy). AmneziaWG users get a TUN with their
+//!   own tunnel addresses, and amneziawg-go (`libamneziawg.so`, built from
+//!   `crates/tauri-plugin-vpn-tunnel/amneziawg`) reads and writes it itself.
 //! - iOS: the Packet Tunnel extension runs xray on the tunnel itself; this side only starts,
 //!   watches and stops it.
 
@@ -26,14 +28,11 @@ fn start_args(session: &str) -> StartArgs {
         address6: TUN_ADDRESS6.into(),
         prefix6: TUN_PREFIX6,
         dns: TUN_DNS.into(),
+        routes: Vec::new(),
         config: None,
         server: None,
     }
 }
-
-const AMNEZIAWG_NOTE: &str =
-    "AmneziaWG users can't connect from this app on phones yet: import their config into the \
-     AmneziaVPN or AmneziaWG app.";
 
 // ---- Android --------------------------------------------------------------------------------
 
@@ -43,42 +42,53 @@ pub use android::*;
 #[cfg(target_os = "android")]
 mod android {
     use super::*;
+    use std::os::fd::{FromRawFd, OwnedFd};
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
     use std::sync::{Arc, Mutex};
     use tauri::Manager;
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::process::{Child, Command};
+    use tokio::sync::oneshot;
     use tun2proxy::{ArgDns, Args, CancellationToken, ProxyParameters};
+    use vpn_api::amneziawg::AmneziaWgClientConfig;
     use vpn_api::Protocol;
 
+    use crate::tunnel::check::Probe;
     use crate::tunnel::config::LocalSocks;
     use crate::tunnel::{terminate, wait_for_port, Tail};
+
+    /// How long the AmneziaWG server has to answer the handshake.
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
     pub fn support() -> TunnelSupport {
         TunnelSupport {
             xray: true,
             sing_box: true,
-            amneziawg: false,
-            note: Some(AMNEZIAWG_NOTE.into()),
+            amneziawg: true,
+            note: None,
         }
     }
 
     pub struct Running {
         app: AppHandle,
-        cancel: CancellationToken,
+        /// Stops tun2proxy (xray, sing-box).
+        cancel: Option<CancellationToken>,
         watch: Watch,
-        socks: LocalSocks,
+        probe: Probe,
     }
 
     impl Running {
-        /// The VPN leaves out this app's own traffic: through the core's SOCKS inbound.
-        pub fn probe(&self) -> crate::tunnel::check::Probe {
-            crate::tunnel::check::Probe::Socks(self.socks.clone())
+        /// The VPN leaves out this app's own traffic: through the core's SOCKS inbound, or
+        /// (AmneziaWG) already checked by the handshake.
+        pub fn probe(&self) -> Probe {
+            self.probe.clone()
         }
 
         pub async fn stop(self) {
-            self.cancel.cancel();
+            if let Some(cancel) = &self.cancel {
+                cancel.cancel();
+            }
             self.watch.stop(Duration::from_secs(10)).await;
             let _ = self.app.vpn_tunnel().stop().await;
         }
@@ -123,7 +133,9 @@ mod android {
                 "libsingbox.so",
                 config::singbox_socks(c, &socks),
             ),
-            AddUserResponse::AmneziaWg(_) => return Err(AMNEZIAWG_NOTE.into()),
+            AddUserResponse::AmneziaWg(c) => {
+                return start_awg(app, c, &label(&config), &libs, progress, on_end).await
+            }
         };
         let program = core(&libs, file, name)?;
         let dir = app
@@ -151,13 +163,7 @@ mod android {
             .map_err(|e| format!("could not start {name}: {e}"))?;
         let tail = Arc::new(Mutex::new(Tail::new(15)));
         if let Some(stderr) = child.stderr.take() {
-            let tail = tail.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    crate::lock(&tail).push(config::strip_ansi(&line));
-                }
-            });
+            collect(stderr, tail.clone());
         }
         wait_for_port(name, socks.port, || quit(&mut child, name, &tail)).await?;
 
@@ -211,18 +217,211 @@ mod android {
         Ok((
             Running {
                 app: app.clone(),
-                cancel,
+                cancel: Some(cancel),
                 watch,
-                socks,
+                probe: Probe::Socks(socks),
             },
             format!("{name} + Android VPN"),
         ))
+    }
+
+    /// AmneziaWG: a TUN with the user's own addresses, routes and DNS, and amneziawg-go on it.
+    /// Connected once the server answered the handshake.
+    async fn start_awg(
+        app: &AppHandle,
+        c: &AmneziaWgClientConfig,
+        session: &str,
+        libs: &Path,
+        progress: &(dyn Fn(&str) + Sync),
+        on_end: OnEnd,
+    ) -> Result<(Running, String), String> {
+        const NAME: &str = "AmneziaWG";
+        let program = core(libs, "libamneziawg.so", NAME)?;
+        let settings = config::awg_uapi(c)?;
+        let tun = config::awg_tun(c)?;
+        let (address4, prefix4) = tun.address4.unwrap_or_default();
+        let (address6, prefix6) = tun.address6.unwrap_or_default();
+        let args = StartArgs {
+            mtu: tun.mtu,
+            address4,
+            prefix4,
+            address6,
+            prefix6,
+            dns: tun.dns.join(","),
+            routes: tun.routes,
+            ..start_args(session)
+        };
+
+        progress("Setting up the VPN…");
+        let tunnel = app.vpn_tunnel();
+        let fd = tunnel
+            .start(&args)
+            .await?
+            .fd
+            .ok_or("the VPN service gave no tunnel")?;
+        // SAFETY: the plugin detached the fd for us; nothing else owns it.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        progress("Starting AmneziaWG…");
+        let started = spawn_awg(&program, fd, &settings).await;
+        let (mut child, stdin, handshake, tail) = match started {
+            Ok(started) => started,
+            Err(e) => {
+                let _ = tunnel.stop().await;
+                return Err(e);
+            }
+        };
+        progress("Waiting for the server to answer…");
+        let answered = tokio::select! {
+            shook = handshake => match shook {
+                Ok(()) => Ok(()),
+                // stdout closed: it quit.
+                Err(_) => Err(wait_quit(&mut child, NAME, &tail).await),
+            },
+            () = tokio::time::sleep(HANDSHAKE_TIMEOUT) => Err(format!(
+                "the server didn't answer the AmneziaWG handshake in {} s (is it reachable, and \
+                 are the keys and obfuscation parameters still the server's?)",
+                HANDSHAKE_TIMEOUT.as_secs()
+            )),
+        };
+        if let Err(e) = answered {
+            terminate(&mut child, Duration::from_secs(3)).await;
+            let _ = tunnel.stop().await;
+            return Err(e);
+        }
+
+        let watcher = app.clone();
+        let watch = Watch::spawn(|mut stopped| async move {
+            // Kept open: amneziawg-go quits when it closes.
+            let _stdin = stdin;
+            let mut ticks = 0u32;
+            let ended = loop {
+                tokio::select! {
+                    _ = &mut stopped => break None,
+                    () = tokio::time::sleep(Duration::from_millis(500)) => {
+                        if let Some(why) = quit(&mut child, NAME, &tail) {
+                            break Some(why);
+                        }
+                        // The VPN taken away (another VPN, or turned off in the settings)
+                        // leaves amneziawg-go on a dead TUN, unaware.
+                        ticks += 1;
+                        if ticks.is_multiple_of(4) {
+                            if let Ok(s) = watcher.vpn_tunnel().status().await {
+                                if s.state == "disconnected" {
+                                    break Some("the VPN was turned off".into());
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            // SIGTERM: it closes the device, and with it the TUN.
+            terminate(&mut child, Duration::from_secs(3)).await;
+            if let Some(why) = ended {
+                on_end(Some(why));
+            }
+        });
+        Ok((
+            Running {
+                app: app.clone(),
+                cancel: None,
+                watch,
+                probe: Probe::Checked,
+            },
+            "AmneziaWG + Android VPN".into(),
+        ))
+    }
+
+    type AwgChild = (
+        Child,
+        tokio::process::ChildStdin,
+        oneshot::Receiver<()>,
+        Arc<Mutex<Tail>>,
+    );
+
+    /// Start amneziawg-go on the TUN `fd` (passed down to it, and closed here) with
+    /// `settings`. Its stdin stays open; the receiver resolves at its first handshake.
+    async fn spawn_awg(program: &Path, fd: OwnedFd, settings: &str) -> Result<AwgChild, String> {
+        use std::os::fd::AsRawFd;
+        let raw = fd.as_raw_fd();
+        let mut cmd = Command::new(program);
+        cmd.arg(raw.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        // SAFETY: only fcntl, which is async-signal-safe, between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                // The child keeps the TUN across exec.
+                if libc::fcntl(raw, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let spawned = cmd.spawn();
+        // The child has its own copy now (or none, if it didn't start).
+        drop(fd);
+        let mut child = spawned.map_err(|e| format!("could not start AmneziaWG: {e}"))?;
+        let tail = Arc::new(Mutex::new(Tail::new(15)));
+        if let Some(stderr) = child.stderr.take() {
+            collect(stderr, tail.clone());
+        }
+        let (shook, handshake) = oneshot::channel();
+        if let Some(stdout) = child.stdout.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                let mut shook = Some(shook);
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.trim() == "handshake" {
+                        if let Some(shook) = shook.take() {
+                            let _ = shook.send(());
+                        }
+                    }
+                }
+            });
+        }
+        let mut stdin = child.stdin.take().ok_or("no stdin for AmneziaWG")?;
+        // The settings, then the blank line that ends them.
+        let written = async {
+            stdin.write_all(settings.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+            stdin.flush().await
+        };
+        if let Err(e) = written.await {
+            let why = wait_quit(&mut child, "AmneziaWG", &tail).await;
+            return Err(format!("could not configure AmneziaWG ({e}): {why}"));
+        }
+        Ok((child, stdin, handshake, tail))
+    }
+
+    /// Keep the last lines `pipe` prints in `tail`.
+    fn collect(pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static, tail: Arc<Mutex<Tail>>) {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(pipe).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                crate::lock(&tail).push(config::strip_ansi(&line));
+            }
+        });
     }
 
     /// Why the core quit, with what it printed last, if it has.
     fn quit(child: &mut Child, name: &str, tail: &Mutex<Tail>) -> Option<String> {
         let status = child.try_wait().ok().flatten()?;
         Some(crate::lock(tail).quit(name, status))
+    }
+
+    /// Why the core quit, once it has (up to 3 s, then it is killed).
+    async fn wait_quit(child: &mut Child, name: &str, tail: &Mutex<Tail>) -> String {
+        if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+            // Give the readers a moment for the last lines.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            crate::lock(tail).quit(name, status)
+        } else {
+            let _ = child.kill().await;
+            format!("{name} stopped answering")
+        }
     }
 }
 
@@ -234,6 +433,10 @@ pub use ios::*;
 #[cfg(target_os = "ios")]
 mod ios {
     use super::*;
+
+    const AMNEZIAWG_NOTE: &str =
+        "AmneziaWG users can't connect from this app on iPhone and iPad yet: import their \
+         config into the AmneziaVPN or AmneziaWG app.";
 
     pub fn support() -> TunnelSupport {
         TunnelSupport {

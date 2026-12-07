@@ -57,6 +57,31 @@ export NDK_HOME
 # node_modules is always needed: the frontend build and the Gradle Rust task
 # (gen/android/buildSrc/.../BuildTask.kt runs `npm run -- tauri`) use it.
 [[ -d "$app/node_modules" ]] || (cd "$app" && npm ci)
+# That npm CLI is a native module built for generic Linux and needs liblzma.so.5, which NixOS
+# doesn't have where node's dlopen looks (nix-ld only covers executables, not node's dlopen).
+# Expose just that library, from nix-ld's libraries or nixpkgs' xz, through LD_LIBRARY_PATH,
+# which Gradle passes on to `npm run -- tauri`.
+npm_tauri_works() { (cd "$app" && npx --no-install tauri --version >/dev/null 2>&1); }
+if ! npm_tauri_works; then
+  lzma=
+  IFS=: read -ra nix_ld_dirs <<<"${NIX_LD_LIBRARY_PATH:-}"
+  for dir in "${nix_ld_dirs[@]}"; do
+    [[ -e "$dir/liblzma.so.5" ]] && { lzma="$dir/liblzma.so.5"; break; }
+  done
+  if [[ -z "$lzma" ]] && command -v nix >/dev/null; then
+    xz="$(nix --extra-experimental-features 'nix-command flakes' build --no-link \
+      --print-out-paths nixpkgs#xz.out 2>/dev/null || true)"
+    [[ -n "$xz" && -e "$xz/lib/liblzma.so.5" ]] && lzma="$xz/lib/liblzma.so.5"
+  fi
+  if [[ -n "$lzma" ]]; then
+    libs="$root/target/tauri-cli-libs"
+    mkdir -p "$libs"
+    ln -sfn "$lzma" "$libs/liblzma.so.5"
+    export LD_LIBRARY_PATH="$libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
+  npm_tauri_works || die "the Tauri CLI from npm doesn't run (Gradle needs it), see:
+  (cd $app && npx --no-install tauri --version)"
+fi
 # The Tauri CLI: `cargo tauri` (e.g. from `nix develop`), else the one from npm.
 if cargo tauri --version >/dev/null 2>&1; then
   tauri=(cargo tauri)

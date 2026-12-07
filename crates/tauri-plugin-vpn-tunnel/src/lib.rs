@@ -33,11 +33,16 @@ pub struct StartArgs {
     /// Shown by the system as the VPN's name.
     pub session: String,
     pub mtu: u16,
+    /// The TUN's IPv4 address; Android: empty for none.
     pub address4: String,
     pub prefix4: u8,
+    /// The TUN's IPv6 address; Android: empty for none.
     pub address6: String,
     pub prefix6: u8,
+    /// DNS servers, comma-separated.
     pub dns: String,
+    /// Android: what goes into the TUN, as `ip/prefix`; empty for everything (IPv4 and IPv6).
+    pub routes: Vec<String>,
     /// iOS: the xray config the extension runs.
     pub config: Option<String>,
     /// iOS: the server, shown in the VPN settings.

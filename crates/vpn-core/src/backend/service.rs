@@ -15,6 +15,10 @@ pub(crate) struct Package {
     pub name: &'static str,
     /// `sh` script that succeeds when the package is installed.
     pub check: &'static str,
+    /// `sh` script that succeeds when the installed package is the one `install_script` puts
+    /// in, if that is more than [`Self::check`]: otherwise `install` runs the installer, which
+    /// replaces it.
+    pub install_check: Option<&'static str>,
     /// `bash` script installing the package.
     pub install_script: &'static str,
     /// `bash` script removing one instance, and the package once nothing else uses it. It
@@ -42,9 +46,11 @@ impl Package {
         }
     }
 
-    /// Run the installer unless the package is already there.
+    /// Run the installer unless the package is already there (as [`Self::install_check`]
+    /// wants it, when set).
     pub async fn install<R: CommandRunner + ?Sized>(&self, runner: &R) -> Result<(), BackendError> {
-        if self.is_installed(runner).await? {
+        let check = ["-c", self.install_check.unwrap_or(self.check)].map(str::to_string);
+        if runner.run("sh", &check).await?.success() {
             return Ok(());
         }
         let args = ["-c", self.install_script].map(str::to_string);

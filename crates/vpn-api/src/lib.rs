@@ -42,6 +42,7 @@ pub mod amneziawg {
         interface_config_path, AmneziaWgClientConfig, AmneziaWgClientOptions,
         AmneziaWgServerSettings, AwgVersion, ParamValue, CONFIG_DIR, DEFAULT_ADDRESS,
         DEFAULT_ALLOWED_IPS, DEFAULT_CONFIG_PATH, DEFAULT_INTERFACE, DEFAULT_LISTEN_PORT,
+        PERSISTENT_KEEPALIVE,
     };
 }
 pub use amneziawg::DEFAULT_CONFIG_PATH as DEFAULT_AMNEZIAWG_CONFIG_PATH;

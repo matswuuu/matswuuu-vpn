@@ -40,6 +40,7 @@ const NAME: &str = Protocol::Xray.name();
 const PACKAGE: Package = Package {
     name: NAME,
     check: "command -v xray",
+    install_check: None,
     // Installs curl if a fresh server lacks it, then runs the official XTLS installer.
     install_script: include_str!("../../../resources/xray/install.sh"),
     // Stops this instance and deletes its config and its amneziawg connector drop-ins; xray
