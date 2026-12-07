@@ -747,6 +747,7 @@ impl Client {
     ) -> Result<ProtocolConfig, RemoteError> {
         self.get(&format!("/nodes/{node}/protocols/{protocol}/config"))
             .await
+            .map_err(|e| missing_endpoint(e, "show protocol configs"))
     }
 
     /// Forget a protocol and its users on the server; nothing changes on the node.
@@ -855,6 +856,21 @@ fn too_old(e: RemoteError, server: &str, fix: &str) -> RemoteError {
     }
 }
 
+/// The server's 404 for a path it has no route for (not for a missing node or protocol): it
+/// is older than the endpoint, so it is too old to do `what`.
+fn missing_endpoint(e: RemoteError, what: &str) -> RemoteError {
+    match e {
+        RemoteError::Api { status: 404, body }
+            if body.error == codes::NOT_FOUND && body.message == "endpoint not found" =>
+        {
+            RemoteError::Other(format!(
+                "the open vpn-server is too old to {what}: {UPDATE_HINT}"
+            ))
+        }
+        other => other,
+    }
+}
+
 pub(crate) async fn send<I>(
     io: I,
     request: Request<Full<Bytes>>,
@@ -887,6 +903,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_endpoint_only_rewrites_unrouted_paths() {
+        let api = |message: &str| RemoteError::Api {
+            status: 404,
+            body: ErrorBody {
+                error: codes::NOT_FOUND.into(),
+                message: message.into(),
+                node: None,
+                endpoint: None,
+                fingerprint: None,
+            },
+        };
+        let old = missing_endpoint(api("endpoint not found"), "show protocol configs");
+        assert!(
+            old.to_string().contains("too old to show protocol configs"),
+            "{old}"
+        );
+        let gone = missing_endpoint(api("protocol not found"), "show protocol configs");
+        assert_eq!(gone.to_string(), api("protocol not found").to_string());
+    }
 
     #[test]
     fn parses_urls() {

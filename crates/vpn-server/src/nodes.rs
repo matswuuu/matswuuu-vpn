@@ -194,6 +194,15 @@ pub async fn detect_country(conn: &NodeConn) -> Result<String, NodeError> {
     Ok(vpn_api::routing::detect_country(conn.runner.as_ref()).await?)
 }
 
+/// Of the TLS server names `sites`, those the node can't complete a handshake with (see
+/// `vpn_api::reality_discovery::unreachable`).
+pub async fn unreachable_sites(
+    conn: &NodeConn,
+    sites: &[String],
+) -> Result<Vec<String>, NodeError> {
+    Ok(vpn_api::reality_discovery::unreachable(conn.runner.as_ref(), sites).await?)
+}
+
 /// Merge split routing `plan` into the sing-box `protocol` of `node`.
 pub async fn apply_routing(
     conn: &NodeConn,

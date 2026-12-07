@@ -17,6 +17,11 @@ use crate::runner::CommandRunner;
 
 /// Sites probed, all large, long-lived and serving TLS 1.3 + HTTP/2 on their own (not a
 /// shared CDN front such as Cloudflare's, whose IP ranges are blocked or watched).
+///
+/// The probe runs on the server, but the name must also get through the clients' networks:
+/// a site blocked by SNI where the clients are (`www.speedtest.net` in Russia, for one) works
+/// from the server and stalls every client handshake. Sites blocked in the usual client
+/// countries stay off this list; [`unreachable`] checks a name from the client side.
 pub const CANDIDATES: &[&str] = &[
     "www.microsoft.com",
     "www.apple.com",
@@ -41,7 +46,6 @@ pub const CANDIDATES: &[&str] = &[
     "www.bing.com",
     "www.wikipedia.org",
     "github.com",
-    "www.speedtest.net",
 ];
 
 /// Probes per candidate; a candidate must pass every one but one.
@@ -137,6 +141,58 @@ pub async fn discover<R: CommandRunner + ?Sized>(runner: &R) -> Result<String, B
              realitySettings.target and serverNames yourself",
         )
     })
+}
+
+/// Attempts per site in [`unreachable`]; one completed handshake is enough.
+const REACH_ATTEMPTS: usize = 2;
+
+/// Opens `https://<site>/` for each site argument, `$1` times, every attempt in parallel.
+/// Prints `<site>` per attempt whose TLS handshake completed, whatever the HTTP answer.
+const REACH_SCRIPT: &str = r#"command -v curl >/dev/null 2>&1 || { echo "curl is not installed" >&2; exit 127; }
+attempts=$1; shift
+for site in "$@"; do
+  i=0
+  while [ "$i" -lt "$attempts" ]; do
+    i=$((i + 1))
+    (
+      t=$(curl -s -o /dev/null --max-time 5 -w '%{time_appconnect}' "https://$site/" 2>/dev/null)
+      case "$t" in ''|0|0.0*) ;; *) echo "$site" ;; esac
+    ) &
+  done
+done
+wait
+"#;
+
+/// Of the server names `sites`, those whose TLS handshake never completes from the machine
+/// `runner` runs commands on, in the order given. Run on a client-side node (a split routing
+/// entry) to find REALITY server names blocked by SNI there: the entry then can't connect to
+/// an exit that uses one, though the exit itself serves it fine.
+pub async fn unreachable<R: CommandRunner + ?Sized>(
+    runner: &R,
+    sites: &[String],
+) -> Result<Vec<String>, BackendError> {
+    if sites.is_empty() {
+        return Ok(Vec::new());
+    }
+    for site in sites {
+        crate::backend::validate_host(site)?;
+    }
+    let args: Vec<String> = ["-c", REACH_SCRIPT, "sh"]
+        .into_iter()
+        .map(str::to_string)
+        .chain([REACH_ATTEMPTS.to_string()])
+        .chain(sites.iter().cloned())
+        .collect();
+    let out = runner
+        .run("sh", &args)
+        .await?
+        .check("REALITY server name check")?;
+    let reached: Vec<&str> = out.stdout.lines().map(str::trim).collect();
+    Ok(sites
+        .iter()
+        .filter(|s| !reached.contains(&s.as_str()))
+        .cloned()
+        .collect())
 }
 
 /// The site with the fastest handshake among those that passed enough probes.
@@ -364,15 +420,53 @@ garbage
     }
 
     #[test]
-    fn probe_script_is_valid_sh() {
-        let out = std::process::Command::new("sh")
-            .args(["-n", "-c", PROBE_SCRIPT])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+    fn candidates_leave_out_sites_blocked_where_clients_are() {
+        assert!(!CANDIDATES.contains(&"www.speedtest.net"));
+    }
+
+    #[tokio::test]
+    async fn unreachable_lists_names_without_a_handshake() {
+        let sites: Vec<String> = ["www.microsoft.com", "www.speedtest.net", "dl.google.com"]
+            .map(String::from)
+            .into();
+        // microsoft completed once of two, google twice, speedtest never; noise is ignored.
+        let runner = FakeRunner::new(vec![CommandOutput::ok(
+            "dl.google.com\nwww.microsoft.com\ndl.google.com\nevil.example\n",
+        )]);
+        let handle = runner.clone();
+        assert_eq!(
+            unreachable(&runner, &sites).await.unwrap(),
+            vec!["www.speedtest.net".to_string()]
         );
+        let calls = handle.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1[3], REACH_ATTEMPTS.to_string());
+        assert_eq!(calls[0].1[4..], sites[..]);
+    }
+
+    #[tokio::test]
+    async fn unreachable_checks_names_and_skips_empty() {
+        let runner = FakeRunner::new(vec![]);
+        let handle = runner.clone();
+        assert!(unreachable(&runner, &[]).await.unwrap().is_empty());
+        assert!(unreachable(&runner, &["a.com; reboot".into()])
+            .await
+            .is_err());
+        assert!(handle.calls().is_empty());
+    }
+
+    #[test]
+    fn probe_scripts_are_valid_sh() {
+        for script in [PROBE_SCRIPT, REACH_SCRIPT] {
+            let out = std::process::Command::new("sh")
+                .args(["-n", "-c", script])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

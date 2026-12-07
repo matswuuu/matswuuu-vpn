@@ -27,7 +27,7 @@ pub fn exit_outbound(config: &AddUserResponse, tag: &str) -> Result<Value, ApiEr
                 "an AmneziaWG user can't be a sing-box exit; use an xray or sing-box protocol"
                     .into(),
             )
-            .into())
+            .into());
         }
     })
 }
@@ -74,6 +74,27 @@ pub fn reusable_outbound(existing: &[Value], tag: &str, server: &str) -> Option<
         .cloned()
 }
 
+/// The REALITY server name of each exit outbound in `plan` that has one, as `(tag, name)`.
+/// Unlike a TLS exit's own host, such a name belongs to a public site the entry can open
+/// directly, so a name that doesn't get through from the entry (blocked by SNI there) means
+/// the entry can't reach the exit; see [`crate::reality_discovery::unreachable`].
+pub fn reality_server_names(plan: &RoutingPlan) -> Vec<(String, String)> {
+    plan.exits
+        .iter()
+        .filter_map(|exit| {
+            let ExitOutbound::Outbound(outbound) = &exit.outbound else {
+                return None;
+            };
+            let tls = outbound.get("tls")?;
+            if tls.pointer("/reality/enabled").and_then(Value::as_bool) != Some(true) {
+                return None;
+            }
+            let name = tls.get("server_name").and_then(Value::as_str)?;
+            Some((exit.tag.clone(), name.to_string()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -96,5 +117,45 @@ mod tests {
         assert!(reusable_outbound(&existing, "exit-b", "b.example.com").is_some());
         assert!(reusable_outbound(&existing, "exit-b", "c.example.com").is_none());
         assert!(reusable_outbound(&existing, "exit-c", "b.example.com").is_none());
+    }
+
+    #[test]
+    fn reality_server_names_of_exits() {
+        let exit = |tag: &str, outbound: ExitOutbound| RoutingExit {
+            tag: tag.into(),
+            country: Some("DE".into()),
+            outbound,
+        };
+        let plan = RoutingPlan {
+            exits: vec![
+                exit(
+                    "exit-reality",
+                    ExitOutbound::Outbound(json!({ "tls": {
+                        "enabled": true,
+                        "server_name": "www.speedtest.net",
+                        "reality": { "enabled": true, "public_key": "k" }
+                    }})),
+                ),
+                exit(
+                    "exit-tls",
+                    ExitOutbound::Outbound(
+                        json!({ "tls": { "enabled": true, "server_name": "vpn.example.com" } }),
+                    ),
+                ),
+                exit(
+                    "exit-plain",
+                    ExitOutbound::Outbound(json!({ "type": "shadowsocks" })),
+                ),
+                exit(
+                    "exit-conn",
+                    ExitOutbound::Existing("connector-x-out".into()),
+                ),
+            ],
+            ..RoutingPlan::default()
+        };
+        assert_eq!(
+            reality_server_names(&plan),
+            vec![("exit-reality".to_string(), "www.speedtest.net".to_string())]
+        );
     }
 }

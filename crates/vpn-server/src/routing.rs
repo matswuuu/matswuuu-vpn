@@ -18,8 +18,8 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use vpn_api::routing::{
-    exit_outbound, exit_tag, exit_user_name, final_tag, normalize_country, slug, DefaultExit,
-    ExitOutbound, RoutingExit as PlanExit, RoutingPlan,
+    exit_outbound, exit_tag, exit_user_name, final_tag, normalize_country, reality_server_names,
+    slug, DefaultExit, ExitOutbound, RoutingExit as PlanExit, RoutingPlan,
 };
 use vpn_api::singbox::SingBoxClientOptions;
 use vpn_api::{AddUserRequest, Protocol, XrayClientOptions};
@@ -219,7 +219,7 @@ fn exit_user_request(
         Protocol::AmneziaWg => {
             return Err(ApiErr::bad_request(
                 "an AmneziaWG protocol can't be an exit",
-            ))
+            ));
         }
     })
 }
@@ -543,14 +543,15 @@ pub(crate) async fn apply(
         .await??;
     let unchanged =
         previous.as_ref().and_then(|p| p.applied.as_deref()) == Some(plan_hash(&plan).as_str());
+    let entry = s.node_record(id).await?;
     if force || !unchanged {
-        let entry = s.node_record(id).await?;
         let protocol = protocol_of(&entry, pid)?;
         s.on_node(&entry, async |conn| {
             nodes::apply_routing(conn, &entry, &protocol, &plan).await
         })
         .await?;
     }
+    check_reality_names(s, &entry, &plan, &mut warnings).await;
     // Users of exits that are no longer exits served only this routing.
     let kept: BTreeSet<&str> = users.iter().flatten().map(String::as_str).collect();
     let dropped = s
@@ -580,6 +581,50 @@ pub(crate) async fn apply(
         }
     }
     Ok(routing)
+}
+
+/// Warn about exits whose REALITY server name the entry can't open. The exit's site was
+/// probed from the exit (see `vpn_api::reality_discovery`), but the entry is what sends the
+/// name; one blocked by SNI where the entry is stalls every connection to that exit, with
+/// sing-box only reporting a timeout. Run on every application, so the warning stays.
+async fn check_reality_names(
+    s: &Shared,
+    entry: &crate::state::NodeRecord,
+    plan: &RoutingPlan,
+    warnings: &mut Vec<String>,
+) {
+    let names = reality_server_names(plan);
+    let sites = sorted_unique(names.iter().map(|(_, name)| name.clone()).collect());
+    if sites.is_empty() {
+        return;
+    }
+    let result = s
+        .on_node(entry, async |conn| {
+            nodes::unreachable_sites(conn, &sites).await
+        })
+        .await;
+    match result {
+        Ok(blocked) => warnings.extend(reality_warnings(&entry.name, &names, &blocked)),
+        Err(e) => warnings.push(format!(
+            "could not check from {:?} that the exits' REALITY server names get through: {}",
+            entry.name, e.body.message
+        )),
+    }
+}
+
+/// The warning for each exit in `names` (`(tag, server name)`) whose name is in `blocked`.
+fn reality_warnings(entry: &str, names: &[(String, String)], blocked: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|(_, name)| blocked.contains(name))
+        .map(|(tag, name)| {
+            format!(
+                "{tag}: {entry:?} can't complete a TLS handshake with {name}, the exit's REALITY \
+                 server name; if it is blocked there, every connection to this exit times out. \
+                 Reinstall the exit with another REALITY target"
+            )
+        })
+        .collect()
 }
 
 /// The plan to reinstall entry `pid` of node `id` with, from its stored routing and without
@@ -683,5 +728,20 @@ mod tests {
         assert_eq!(unique_tag(&mut taken, "country-de"), "exit-country-de-node");
         assert_ne!(unique_tag(&mut taken, "x"), AUTO_TAG);
         assert!(!unique_tag(&mut taken, "y").starts_with(COUNTRY_PREFIX));
+    }
+
+    #[test]
+    fn warns_per_exit_with_a_blocked_reality_name() {
+        let names = [
+            ("exit-de-2".to_string(), "www.speedtest.net".to_string()),
+            ("exit-nl".to_string(), "www.microsoft.com".to_string()),
+            ("exit-de-3".to_string(), "www.speedtest.net".to_string()),
+        ];
+        let warnings = reality_warnings("ru-1", &names, &["www.speedtest.net".into()]);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].starts_with("exit-de-2: \"ru-1\" can't complete"));
+        assert!(warnings[0].contains("www.speedtest.net"));
+        assert!(warnings[1].starts_with("exit-de-3:"));
+        assert!(reality_warnings("ru-1", &names, &[]).is_empty());
     }
 }
