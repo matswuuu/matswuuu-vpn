@@ -616,8 +616,7 @@ pub async fn provision_site<R: CommandRunner + ?Sized>(
     let (cert, key) = s
         .certificate
         .as_ref()
-        .map(|c| (c.certificate_path.clone(), c.key_path.clone()))
-        .unwrap_or_default();
+        .map_or_default(|c| (c.certificate_path.clone(), c.key_path.clone()));
     let args = vec![
         "-c".to_string(),
         SITE_SCRIPT.to_string(),
