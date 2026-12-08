@@ -6,7 +6,7 @@ import { useForm } from "../hooks";
 import { useT } from "../i18n";
 import { Actions, Button, Card, Hint, SectionTitle, Select } from "../m3/components";
 
-export const CONNECTOR_KINDS: ConnectorKind[] = ["socks5", "interface", "vless", "vless-kcp", "amneziawg"];
+export const CONNECTOR_KINDS: ConnectorKind[] = ["socks5", "interface", "vless", "vless-kcp", "amneziawg", "warp"];
 
 /** The protocols that can be A of an amneziawg connector: AmneziaWG interfaces. */
 export const awgSources = (node: NodeItem | undefined): ProtocolItem[] => (node?.protocols ?? []).filter((p) => p.amneziawg);
@@ -50,8 +50,14 @@ export function ConnectorPanel({
   const templates = init.templates.connectors.filter((t) => t.kind === s.kind);
   // An amneziawg connector stays on A's node: AmneziaWG there, sing-box or xray there too.
   const awg = s.kind === "amneziawg";
-  const sourcesA = awg ? awgSources(a) : a.protocols;
-  const b = awg ? a : pick(nodes, s.nodeB);
+  // WARP is an outbound of A only, on xray or sing-box; B is not used.
+  const warp = s.kind === "warp";
+  const sourcesA = awg
+    ? awgSources(a)
+    : warp
+      ? a.protocols.filter((p) => p.xray || p.singbox)
+      : a.protocols;
+  const b = awg || warp ? a : pick(nodes, s.nodeB);
   const targetsB = awg ? awgTargets(a) : (b?.protocols ?? []);
   const protocolA = pick(sourcesA, s.protocolA)?.id ?? "";
   const protocolB = pick(targetsB, s.protocolB);

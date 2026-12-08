@@ -12,7 +12,7 @@ use qrcode::QrCode;
 use vpn_api::amneziawg::{interface_config_path, AmneziaWgClientOptions, DEFAULT_INTERFACE};
 use vpn_api::singbox::SingBoxClientOptions;
 use vpn_api::{
-    connector_steps, lint, AddUserRequest, AddUserResponse, AmneziaWgConfig, Connector,
+    connector_steps_for, lint, AddUserRequest, AddUserResponse, AmneziaWgConfig, Connector,
     ConnectorSettings, ConnectorSide, ConnectorType, Flow, InstallRequest, Link, LintFinding,
     LintOptions, ManagerConfig, Protocol, RemoveUserRequest, SingBoxConfig, SshTarget, Target,
     VpnManager, XrayClientOptions, XrayConfig, DEFAULT_SINGBOX_CONFIG_PATH,
@@ -111,8 +111,9 @@ struct ConnectorInstallArgs {
     #[arg(long, value_name = "SERVER")]
     server_a: String,
     /// Server that receives it: `local` or an SSH destination; may be the same as A.
+    /// Not needed for `--type warp`, which only changes A.
     #[arg(long, value_name = "SERVER")]
-    server_b: String,
+    server_b: Option<String>,
     /// What sends traffic on; `amneziawg` only with `--type amneziawg`, which needs it.
     #[arg(long, value_enum, default_value_t = ProtocolArg::Xray)]
     protocol_a: ProtocolArg,
@@ -147,6 +148,9 @@ enum ConnectorTypeArg {
     /// AmneziaWG clients (A, `--protocol-a amneziawg`) into a tun of sing-box or xray (B) on
     /// the same server, whose routing then applies to them.
     Amneziawg,
+    /// A Cloudflare WARP output of A (existing WARP interface or WireGuard credentials),
+    /// fail-closed: nothing falls back to a direct connection.
+    Warp,
 }
 
 impl From<ConnectorTypeArg> for ConnectorType {
@@ -157,6 +161,7 @@ impl From<ConnectorTypeArg> for ConnectorType {
             ConnectorTypeArg::Vless => Self::Vless,
             ConnectorTypeArg::VlessKcp => Self::VlessKcp,
             ConnectorTypeArg::Amneziawg => Self::Amneziawg,
+            ConnectorTypeArg::Warp => Self::Warp,
         }
     }
 }
@@ -215,8 +220,14 @@ fn connector_plan(args: &ConnectorInstallArgs) -> CliResult<ConnectorPlan> {
     let settings = ConnectorSettings::from_json(args.kind.into(), &bytes)
         .map_err(|e| format!("{}: {e}", path.display()))?;
 
+    let kind = ConnectorType::from(args.kind);
     let a = server_target(&args.server_a, args.sudo);
-    let b = server_target(&args.server_b, args.sudo);
+    // A WARP connector only changes A: B is not needed and not touched.
+    let b = match &args.server_b {
+        Some(server) => server_target(server, args.sudo),
+        None if kind == ConnectorType::Warp => a.clone(),
+        None => return Err("--server-b is required for this connector type".into()),
+    };
     let (protocol_a, protocol_b): (Protocol, Protocol) =
         (args.protocol_a.into(), args.protocol_b.into());
     for (protocol, instance, flag) in [
@@ -227,7 +238,6 @@ fn connector_plan(args: &ConnectorInstallArgs) -> CliResult<ConnectorPlan> {
             return Err(format!("{flag} only applies to xray").into());
         }
     }
-    let kind = ConnectorType::from(args.kind);
     if kind == ConnectorType::Amneziawg && protocol_a != Protocol::AmneziaWg {
         return Err("--type amneziawg needs --protocol-a amneziawg".into());
     }
@@ -242,7 +252,8 @@ fn connector_plan(args: &ConnectorInstallArgs) -> CliResult<ConnectorPlan> {
     });
     let connector = settings.build(&link)?;
     let same_instance = a == b && protocol_a == protocol_b && args.instance_a == args.instance_b;
-    let steps = connector_steps(
+    let steps = connector_steps_for(
+        kind,
         (a, protocol_a, &args.instance_a, interface_a),
         (b, protocol_b, &args.instance_b, None),
         same_instance,
@@ -936,7 +947,8 @@ mod tests {
                 assert!(msg.contains("randomized"), "{backend} {fp}: {msg}");
             }
             for fp in [
-                "golang", "none", "off", "disabled", "unsafe", "native", "raw", "", "unknown",
+                "go ", "Go\t", "golang", "none", "off", "disable", "disabled", "unsafe", "native",
+                "tls", "tls-go", "raw", "", "unknown", "Chrome",
             ] {
                 assert!(
                     Cli::try_parse_from([
@@ -951,6 +963,26 @@ mod tests {
                     "{backend} {fp:?}"
                 );
             }
+            for fp in ["null", "raw"] {
+                assert!(Cli::try_parse_from([
+                    "matswuuu-vpn",
+                    backend,
+                    "add-user",
+                    "alice",
+                    &format!("--fingerprint={fp}"),
+                ])
+                .is_err());
+            }
+            assert!(Cli::try_parse_from([
+                "matswuuu-vpn",
+                backend,
+                "add-user",
+                "alice",
+                "--fingerprint",
+                "chrome",
+                "--allow-go",
+            ])
+            .is_err());
             for fp in [
                 "chrome",
                 "firefox",
@@ -1832,18 +1864,54 @@ mod tests {
             "local",
         ]);
         assert!(connector_plan(&args).is_err());
-        assert!(Cli::try_parse_from([
-            "matswuuu-vpn",
+        // --server-b is optional at parse time (WARP doesn't need it), but other types do.
+        let args = connector_args(&[
             "connector",
             "install",
             "--type",
             "socks5",
             "--settings",
-            "s.json",
+            &settings,
             "--server-a",
             "local",
-        ])
-        .is_err());
+        ]);
+        assert!(connector_plan(&args).is_err());
+    }
+
+    #[test]
+    fn warp_connector_changes_a_only() {
+        let settings = example("warp.json");
+        let args = connector_args(&[
+            "connector",
+            "install",
+            "--type",
+            "warp",
+            "--settings",
+            &settings,
+            "--server-a",
+            "local",
+        ]);
+        let plan = connector_plan(&args).unwrap();
+        assert_eq!(
+            plan.steps.iter().map(|s| s.side).collect::<Vec<_>>(),
+            vec![ConnectorSide::Outbound]
+        );
+        assert_eq!(plan.steps[0].target, Target::Local);
+
+        // WARP on AmneziaWG is refused.
+        let args = connector_args(&[
+            "connector",
+            "install",
+            "--type",
+            "warp",
+            "--settings",
+            &settings,
+            "--server-a",
+            "local",
+            "--protocol-a",
+            "amneziawg",
+        ]);
+        assert!(connector_plan(&args).is_err());
     }
 
     #[test]

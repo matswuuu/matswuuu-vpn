@@ -8,7 +8,7 @@ use vpn_core::backend::template::{
 };
 use vpn_core::backend::{
     AwgPolicyRoute, AwgTun, Connector, ConnectorSide, LinuxInterface, Protocol, Socks5, Socks5Auth,
-    VlessKcp, VlessReality,
+    VlessKcp, VlessReality, Warp, WarpInbound, WarpMode, WarpWireGuard,
 };
 use vpn_i18n::tr;
 
@@ -24,6 +24,8 @@ pub enum ConnectorType {
     VlessKcp,
     /// AmneziaWG clients into a sing-box or xray tun on the same server.
     Amneziawg,
+    /// A Cloudflare WARP output (existing interface or WireGuard endpoint), fail-closed.
+    Warp,
 }
 
 impl ConnectorType {
@@ -35,6 +37,8 @@ impl ConnectorType {
             ("vless-kcp-", Self::VlessKcp),
             ("vless-", Self::Vless),
             ("amneziawg-", Self::Amneziawg),
+            // `warp.json` and `warp-<name>.json`.
+            ("warp", Self::Warp),
         ]
         .into_iter()
         .find(|(prefix, _)| file_name.starts_with(prefix))
@@ -46,6 +50,15 @@ impl ConnectorType {
     /// same server, and AmneziaWG is an end of no other type.
     pub fn check_ends(self, a: Protocol, b: Protocol, same_server: bool) -> Result<(), ApiError> {
         let err = |msg: String| Err(ApiError::Backend(BackendError::Config(msg)));
+        if self == Self::Warp {
+            // WARP is an output of one xray or sing-box instance; B is never touched.
+            if a == Protocol::AmneziaWg {
+                return err(tr!(
+                    "a warp connector runs on xray or sing-box (A), not AmneziaWG"
+                ));
+            }
+            return Ok(());
+        }
         if self == Self::Amneziawg {
             if a != Protocol::AmneziaWg {
                 return err(tr!(
@@ -82,6 +95,7 @@ impl ConnectorType {
             Self::Vless => "vless",
             Self::VlessKcp => "vless-kcp",
             Self::Amneziawg => "amneziawg",
+            Self::Warp => "warp",
         }
     }
 }
@@ -114,6 +128,21 @@ pub fn connector_steps<T>(a: T, b: T, same_instance: bool) -> Vec<(T, ConnectorS
         vec![(a, ConnectorSide::Both)]
     } else {
         vec![(b, ConnectorSide::Inbound), (a, ConnectorSide::Outbound)]
+    }
+}
+
+/// [`connector_steps`] for `kind`: a WARP connector is an outbound of A only, so B is not
+/// touched (it may be left out by the caller).
+pub fn connector_steps_for<T>(
+    kind: ConnectorType,
+    a: T,
+    b: T,
+    same_instance: bool,
+) -> Vec<(T, ConnectorSide)> {
+    if kind == ConnectorType::Warp {
+        vec![(a, ConnectorSide::Outbound)]
+    } else {
+        connector_steps(a, b, same_instance)
     }
 }
 
@@ -275,6 +304,28 @@ impl AmneziaWgConnectorSettings {
     }
 }
 
+/// A Cloudflare WARP output of one instance: an interface WARP already runs, or WireGuard
+/// credentials (from `wgcf`/`warp-cli`; this never registers with Cloudflare). Routing is
+/// fail-closed: traffic that can't leave through WARP is blocked, never sent out directly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarpConnectorSettings {
+    pub id: String,
+    pub mode: WarpMode,
+    /// Existing WARP interface, for `mode: existing-interface`.
+    #[serde(default)]
+    pub interface: Option<String>,
+    /// Outbound tag to prefer/fall back to for the fallback modes.
+    #[serde(default)]
+    pub gateway: Option<String>,
+    /// WireGuard credentials for every mode but `existing-interface`.
+    #[serde(default)]
+    pub wireguard: Option<WarpWireGuard>,
+    /// Only `false` is accepted.
+    #[serde(default)]
+    pub fail_open: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ConnectorSettings {
@@ -284,6 +335,7 @@ pub enum ConnectorSettings {
     #[serde(rename = "vless-kcp")]
     VlessKcp(VlessKcpConnectorSettings),
     Amneziawg(AmneziaWgConnectorSettings),
+    Warp(WarpConnectorSettings),
 }
 
 /// B's listen address and A's connect address for `link`, unless set explicitly.
@@ -326,6 +378,7 @@ impl ConnectorSettings {
             ConnectorType::Amneziawg => {
                 Self::Amneziawg(serde_json::from_slice(bytes).map_err(err)?)
             }
+            ConnectorType::Warp => Self::Warp(serde_json::from_slice(bytes).map_err(err)?),
         })
     }
 
@@ -337,6 +390,7 @@ impl ConnectorSettings {
             Self::Vless(s) => &s.id,
             Self::VlessKcp(s) => &s.id,
             Self::Amneziawg(s) => &s.id,
+            Self::Warp(s) => &s.id,
         }
     }
 
@@ -347,6 +401,7 @@ impl ConnectorSettings {
             Self::Interface(_) | Self::Amneziawg(_) => None,
             Self::Vless(s) => Some(s.port),
             Self::VlessKcp(s) => Some(s.port),
+            Self::Warp(_) => None,
         }
     }
 
@@ -357,6 +412,7 @@ impl ConnectorSettings {
             Self::Vless(_) => ConnectorType::Vless,
             Self::VlessKcp(_) => ConnectorType::VlessKcp,
             Self::Amneziawg(_) => ConnectorType::Amneziawg,
+            Self::Warp(_) => ConnectorType::Warp,
         }
     }
 
@@ -448,6 +504,17 @@ impl ConnectorSettings {
                     },
                 )
             }
+            Self::Warp(s) => Connector::new(
+                s.id.clone(),
+                WarpInbound,
+                Warp {
+                    mode: s.mode,
+                    interface: s.interface.clone(),
+                    gateway: s.gateway.clone(),
+                    wireguard: s.wireguard.clone(),
+                    fail_open: s.fail_open,
+                },
+            ),
         };
         connector.validate()?;
         Ok(connector)
@@ -750,5 +817,97 @@ mod tests {
     fn build_validates() {
         let settings = socks_settings(json!({ "id": "a b", "port": 1080 }));
         assert!(settings.build(&Link::SameServer).is_err());
+    }
+
+    fn warp_settings(v: serde_json::Value) -> Result<ConnectorSettings, ApiError> {
+        ConnectorSettings::from_json(ConnectorType::Warp, v.to_string().as_bytes())
+    }
+
+    fn warp(v: serde_json::Value) -> crate::Warp {
+        let c = warp_settings(v).unwrap().build(&Link::SameServer).unwrap();
+        assert!(c
+            .inbound
+            .as_any()
+            .downcast_ref::<crate::WarpInbound>()
+            .is_some());
+        c.outbound
+            .as_any()
+            .downcast_ref::<crate::Warp>()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn warp_existing_interface_is_outbound_only() {
+        let settings = warp_settings(json!({
+            "id": "warp", "mode": "existing-interface", "interface": "CloudflareWARP"
+        }))
+        .unwrap();
+        assert_eq!(settings.kind(), ConnectorType::Warp);
+        assert_eq!(settings.id(), "warp");
+        assert_eq!(settings.port(), None);
+        let c = settings.build(&Link::SameServer).unwrap();
+        assert_eq!(c.outbound.kind(), "warp");
+        let w = c.outbound.as_any().downcast_ref::<crate::Warp>().unwrap();
+        assert_eq!(w.mode, crate::WarpMode::ExistingInterface);
+        assert_eq!(w.interface.as_deref(), Some("CloudflareWARP"));
+        assert!(w.wireguard.is_none());
+        assert!(!w.fail_open);
+
+        // `connector install` applies A's outbound only, not B's inbound.
+        let steps = connector_steps_for(ConnectorType::Warp, "a", "b", false);
+        assert_eq!(steps, vec![("a", ConnectorSide::Outbound)]);
+        assert_eq!(
+            connector_steps_for(ConnectorType::Socks5, "a", "b", false),
+            connector_steps("a", "b", false)
+        );
+    }
+
+    #[test]
+    fn warp_native_wireguard_settings() {
+        let w = warp(json!({
+            "id": "warp",
+            "mode": "warp-only",
+            "wireguard": {
+                "private_key": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+                "address": ["172.16.0.2/32"],
+                "peer_public_key": "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=",
+                "endpoint": "engage.cloudflareclient.com:2408",
+                "reserved": [0, 0, 0]
+            }
+        }));
+        let wg = w.wireguard.unwrap();
+        assert_eq!(wg.allowed_ips(), vec!["0.0.0.0/0"]);
+        assert!(!wg.has_ipv6());
+
+        for bad in [
+            json!({ "id": "warp", "mode": "warp-only" }),
+            json!({ "id": "warp", "mode": "warp-only", "wireguard": { "private_key": "x", "address": ["172.16.0.2/32"], "peer_public_key": "x", "endpoint": "h:1" } }),
+            json!({ "id": "warp", "mode": "warp-only", "wireguard": { "private_key": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=", "address": ["172.16.0.2/32"], "peer_public_key": "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=", "endpoint": "h:1", "reserved": [1, 2] } }),
+            json!({ "id": "warp", "mode": "warp-only", "wireguard": { "private_key": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=", "address": ["172.16.0.2/32"], "peer_public_key": "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=", "endpoint": "h:1" }, "fail_open": true }),
+            json!({ "id": "warp", "mode": "warp-only", "interface": "warp0", "wireguard": { "private_key": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=", "address": ["172.16.0.2/32"], "peer_public_key": "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=", "endpoint": "h:1" } }),
+        ] {
+            let err = warp_settings(bad.clone())
+                .unwrap()
+                .build(&Link::SameServer)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn warp_ends() {
+        for (a, b, ok) in [
+            (crate::Protocol::Xray, crate::Protocol::Xray, true),
+            (crate::Protocol::SingBox, crate::Protocol::Xray, true),
+            (crate::Protocol::AmneziaWg, crate::Protocol::Xray, false),
+        ] {
+            assert_eq!(
+                ConnectorType::Warp.check_ends(a, b, true).is_ok(),
+                ok,
+                "{a} {b}"
+            );
+        }
     }
 }

@@ -3,16 +3,22 @@
 //! Everything added for connector `id` is tagged `connector-<id>-in` / `-out` (and the routing
 //! rule `connector-<id>-loop`), so applying the connector again replaces it.
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use vpn_i18n::tr;
 
 use crate::backend::connector::{
     default_outbound_tag, AwgTun, Bound, Connector, ConnectorSide, LinuxInterface, Socks5,
-    VlessKcp, VlessReality,
+    VlessKcp, VlessReality, Warp, WarpMode,
 };
 use crate::backend::json::{array_mut, has_str, object_mut};
+use crate::backend::singbox::routing::RU_DOMAIN_SUFFIXES;
 use crate::error::{config_err, BackendError};
 use crate::ssh::bare_host;
+
+/// Probe URL the WARP balancer's observatory uses. The probe itself leaves through the
+/// observed outbound, not through the routing, so it can't loop.
+const WARP_PROBE_URL: &str = "https://cp.cloudflare.com/generate_204";
+const WARP_PROBE_INTERVAL: &str = "10s";
 
 fn unsupported(bound: &dyn Bound, direction: &str) -> BackendError {
     crate::backend::connector::unsupported(super::NAME, bound, direction)
@@ -145,6 +151,9 @@ fn outbound(bound: &dyn Bound, tag: &str) -> Result<Value, BackendError> {
             "streamSettings": { "sockopt": { "interface": iface.name } },
         }));
     }
+    if let Some(warp) = bound.as_any().downcast_ref::<Warp>() {
+        return warp_outbound(warp, tag);
+    }
     if let Some(vless) = bound.as_any().downcast_ref::<VlessReality>() {
         return Ok(json!({
             "tag": tag,
@@ -187,6 +196,327 @@ fn outbound(bound: &dyn Bound, tag: &str) -> Result<Value, BackendError> {
     Err(unsupported(bound, "outbound"))
 }
 
+/// The WARP outbound: an existing WARP interface, or a WireGuard endpoint. Verified shapes
+/// against the pinned Xray-core's WireGuard outbound docs (`secretKey`, `address`, `peers[]`
+/// with `endpoint`, `publicKey`, `preSharedKey`, `allowedIPs`, and `reserved`, `mtu`,
+/// `noKernelTun` at settings level).
+fn warp_outbound(warp: &Warp, tag: &str) -> Result<Value, BackendError> {
+    if warp.mode == WarpMode::ExistingInterface {
+        let interface = warp.interface.as_deref().unwrap_or_default();
+        return Ok(json!({
+            "tag": tag,
+            "protocol": "freedom",
+            "streamSettings": { "sockopt": { "interface": interface } },
+        }));
+    }
+    let wg = warp
+        .wireguard
+        .as_ref()
+        .ok_or_else(|| config_err(tr!("WARP connector has no WireGuard credentials")))?;
+    let mut peer = json!({
+        "endpoint": wg.endpoint,
+        "publicKey": wg.peer_public_key,
+        "allowedIPs": wg.allowed_ips(),
+    });
+    if let Some(psk) = &wg.preshared_key {
+        peer["preSharedKey"] = json!(psk);
+    }
+    let mut settings = json!({
+        "secretKey": wg.private_key,
+        "address": wg.addresses(),
+        "peers": [peer],
+        // Userspace WireGuard: no kernel tun, so the xray service needs no extra privilege.
+        "noKernelTun": true,
+        "mtu": wg.mtu.unwrap_or(1280),
+    });
+    if let Some(reserved) = &wg.reserved {
+        settings["reserved"] = json!(reserved);
+    }
+    Ok(json!({ "tag": tag, "protocol": "wireguard", "settings": settings }))
+}
+
+/// A tag not used yet, `base` or `base-1`, `base-2`, ...
+fn free_tag(outbounds: &[Value], base: &str) -> String {
+    let taken = |tag: &str| outbounds.iter().any(|o| has_str(o, "tag", tag));
+    if !taken(base) {
+        return base.to_string();
+    }
+    (1..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|tag| !taken(tag))
+        .expect("an unused tag")
+}
+
+fn outbound_tag(outbounds: &[Value], tag: &str) -> bool {
+    outbounds.iter().any(|o| has_str(o, "tag", tag))
+}
+
+/// The tag of a `blackhole` outbound, adding one if the config has none.
+fn ensure_block(root: &mut Map<String, Value>, id: &str) -> Result<String, BackendError> {
+    let outbounds = array_mut(root, "outbounds")?;
+    if let Some(tag) = outbounds
+        .iter()
+        .find(|o| has_str(o, "protocol", "blackhole"))
+        .and_then(|o| o.get("tag"))
+        .and_then(Value::as_str)
+    {
+        return Ok(tag.to_string());
+    }
+    let tag = free_tag(outbounds, &format!("connector-{id}-block"));
+    outbounds.push(json!({ "tag": tag, "protocol": "blackhole" }));
+    Ok(tag)
+}
+
+/// The tag of a plain `freedom` outbound (not bound to an interface), adding one if needed.
+fn ensure_direct(root: &mut Map<String, Value>, id: &str) -> Result<String, BackendError> {
+    let outbounds = array_mut(root, "outbounds")?;
+    let plain = outbounds.iter().find(|o| {
+        has_str(o, "protocol", "freedom")
+            && o.get("streamSettings")
+                .and_then(|s| s.get("sockopt"))
+                .and_then(|s| s.get("interface"))
+                .is_none()
+    });
+    if let Some(tag) = plain.and_then(|o| o.get("tag")).and_then(Value::as_str) {
+        return Ok(tag.to_string());
+    }
+    let tag = free_tag(outbounds, &format!("connector-{id}-direct"));
+    outbounds.push(json!({ "tag": tag, "protocol": "freedom" }));
+    Ok(tag)
+}
+
+/// A rule that matches every connection, so it acts as the default route: xray's
+/// `network: tcp,udp` catch-all.
+fn is_catch_all(rule: &Value) -> bool {
+    let Some(obj) = rule.as_object() else {
+        return false;
+    };
+    // `network: tcp,udp` is a catch-all too (the docs name it as the way to set a default).
+    let network = obj.get("network").and_then(Value::as_str);
+    let network_catch_all = network.is_some_and(|n| {
+        let parts: Vec<_> = n.split(',').map(str::trim).collect();
+        parts.contains(&"tcp") && parts.contains(&"udp")
+    });
+    if network.is_some() && !network_catch_all {
+        return false;
+    }
+    let has_other_matcher = obj.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "type" | "network" | "outboundTag" | "balancerTag" | "ruleTag"
+        )
+    });
+    !has_other_matcher && (obj.contains_key("outboundTag") || obj.contains_key("balancerTag"))
+}
+
+/// Add `rules` before the config's first catch-all (after it, they would never match), or at
+/// the end when it has none.
+fn insert_rules(root: &mut Map<String, Value>, rules: Vec<Value>) -> Result<(), BackendError> {
+    let all = array_mut(object_mut(root, "routing")?, "rules")?;
+    let at = all.iter().position(is_catch_all).unwrap_or(all.len());
+    for (i, rule) in rules.into_iter().enumerate() {
+        all.insert(at + i, rule);
+    }
+    Ok(())
+}
+
+fn add_balancer(
+    root: &mut Map<String, Value>,
+    tag: &str,
+    selector: &[String],
+    fallback: &str,
+) -> Result<(), BackendError> {
+    let balancers = array_mut(object_mut(root, "routing")?, "balancers")?;
+    balancers.retain(|b| !has_str(b, "tag", tag));
+    balancers.push(json!({
+        "tag": tag,
+        "selector": selector,
+        "strategy": { "type": "leastPing" },
+        "fallbackTag": fallback,
+    }));
+    Ok(())
+}
+
+/// Add the WARP outbound tags to the observatory (creating one if needed), so a balancer
+/// excludes the ones that fail their probe and uses `fallbackTag` when all do.
+fn add_observatory(
+    root: &mut Map<String, Value>,
+    id: &str,
+    subjects: &[String],
+) -> Result<(), BackendError> {
+    let prefix = format!("connector-{id}-");
+    let ours = |s: &str| s.starts_with(&prefix);
+    let observatory = object_mut(root, "observatory")?;
+    observatory
+        .entry("probeUrl")
+        .or_insert_with(|| json!(WARP_PROBE_URL));
+    observatory
+        .entry("probeInterval")
+        .or_insert_with(|| json!(WARP_PROBE_INTERVAL));
+    let selector = array_mut(observatory, "subjectSelector")?;
+    selector.retain(|s| s.as_str().is_none_or(|s| !ours(s)));
+    for subject in subjects {
+        if !selector.iter().any(|s| s == subject) {
+            selector.push(json!(subject));
+        }
+    }
+    Ok(())
+}
+
+/// Remove what an earlier WARP apply of this connector generated.
+fn cleanup_warp(root: &mut Map<String, Value>, id: &str) {
+    let prefix = format!("connector-{id}-");
+    let rule = |r: &Value| {
+        r.get("ruleTag")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.starts_with(&prefix))
+    };
+    if let Some(rules) = root
+        .get_mut("routing")
+        .and_then(|r| r.get_mut("rules"))
+        .and_then(Value::as_array_mut)
+    {
+        rules.retain(|r| !rule(r));
+    }
+    if let Some(balancers) = root
+        .get_mut("routing")
+        .and_then(|r| r.get_mut("balancers"))
+        .and_then(Value::as_array_mut)
+    {
+        balancers.retain(|b| !has_str(b, "tag", &format!("{prefix}balance")));
+    }
+    let mut remove_observatory = false;
+    if let Some(observatory) = root.get_mut("observatory") {
+        let ours = |s: &Value| s.as_str().is_some_and(|s| s.starts_with(&prefix));
+        let probe_ours = has_str(observatory, "probeUrl", WARP_PROBE_URL)
+            && has_str(observatory, "probeInterval", WARP_PROBE_INTERVAL);
+        if let Some(selector) = observatory
+            .get_mut("subjectSelector")
+            .and_then(Value::as_array_mut)
+        {
+            selector.retain(|s| !ours(s));
+            remove_observatory = selector.is_empty() && probe_ours;
+        }
+    }
+    if remove_observatory {
+        root.remove("observatory");
+    }
+    if let Some(outbounds) = root.get_mut("outbounds").and_then(Value::as_array_mut) {
+        outbounds.retain(|o| {
+            !(has_str(o, "tag", &format!("{prefix}block"))
+                || has_str(o, "tag", &format!("{prefix}direct")))
+        });
+    }
+}
+
+/// Route WARP traffic fail-closed: a balancer over the live WARP (and gateway) outbounds
+/// whose `fallbackTag` is a `blackhole`-backed `block`, never `freedom`/`direct`.
+fn apply_warp(
+    root: &mut Map<String, Value>,
+    warp: &Warp,
+    id: &str,
+    out_tag: &str,
+    previous_default: Option<&str>,
+) -> Result<(), BackendError> {
+    let block = ensure_block(root, id)?;
+    let balancer = format!("connector-{id}-balance");
+    let catch_all = json!({
+        "type": "field",
+        "network": "tcp,udp",
+        "balancerTag": balancer,
+        "ruleTag": format!("connector-{id}-warp"),
+    });
+
+    // The WARP endpoint itself must stay reachable outside WARP, or resolving and
+    // dialing it would loop through the tunnel it establishes. Only a native
+    // WireGuard endpoint has one; an existing interface is already up.
+    let mut rules = Vec::new();
+    let mut direct = None;
+    if let Some(wg) = warp.wireguard.as_ref() {
+        let tag = ensure_direct(root, id)?;
+        let (host, _) = wg.endpoint_parts();
+        let mut rule = match host.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(ip)) => json!({ "type": "field", "ip": [format!("{ip}/32")] }),
+            Ok(std::net::IpAddr::V6(ip)) => json!({ "type": "field", "ip": [format!("{ip}/128")] }),
+            Err(_) => json!({ "type": "field", "domain": [format!("full:{host}")] }),
+        };
+        rule["outboundTag"] = json!(tag);
+        rule["ruleTag"] = json!(format!("connector-{id}-warp-endpoint"));
+        rules.push(rule);
+        direct = Some(tag);
+    }
+
+    match warp.mode {
+        WarpMode::WarpOnly | WarpMode::ExistingInterface => {
+            add_balancer(root, &balancer, &[out_tag.to_string()], &block)?;
+            add_observatory(root, id, &[out_tag.to_string()])?;
+            rules.push(catch_all);
+        }
+        WarpMode::GatewayFallback | WarpMode::WarpFallback => {
+            let gateway = warp
+                .gateway
+                .as_deref()
+                .or(previous_default)
+                .ok_or_else(|| {
+                    config_err(tr!(
+                        "WARP fallback connector needs a gateway outbound: set \"gateway\""
+                    ))
+                })?
+                .to_string();
+            if !outbound_tag(array_mut(root, "outbounds")?, &gateway) {
+                return Err(config_err(tr!(
+                    "WARP gateway outbound {gateway:?} is not in the config"
+                )));
+            }
+            let selector = if warp.mode == WarpMode::GatewayFallback {
+                vec![gateway, out_tag.to_string()]
+            } else {
+                vec![out_tag.to_string(), gateway]
+            };
+            add_balancer(root, &balancer, &selector, &block)?;
+            add_observatory(root, id, &selector)?;
+            rules.push(catch_all);
+        }
+        WarpMode::RussianDirectRestWarp => {
+            let direct = match direct {
+                Some(tag) => tag,
+                None => ensure_direct(root, id)?,
+            };
+            {
+                let routing = object_mut(root, "routing")?;
+                if !matches!(
+                    routing.get("domainStrategy").and_then(Value::as_str),
+                    Some("IPOnDemand" | "IPIfNonMatch")
+                ) {
+                    routing.insert("domainStrategy".into(), json!("IPOnDemand"));
+                }
+            }
+            let domains: Vec<String> = RU_DOMAIN_SUFFIXES
+                .iter()
+                .map(|suffix| format!("domain:{suffix}"))
+                .chain(["geosite:category-ru".to_string()])
+                .collect();
+            add_balancer(root, &balancer, &[out_tag.to_string()], &block)?;
+            add_observatory(root, id, &[out_tag.to_string()])?;
+            rules.push(json!({
+                "type": "field",
+                "domain": domains,
+                "outboundTag": direct,
+                "ruleTag": format!("connector-{id}-ru-domain"),
+            }));
+            rules.push(json!({
+                "type": "field",
+                "ip": ["geoip:ru"],
+                "outboundTag": direct,
+                "ruleTag": format!("connector-{id}-ru-ip"),
+            }));
+            rules.push(catch_all);
+        }
+    }
+    insert_rules(root, rules)?;
+    Ok(())
+}
+
 /// Edit `config` so this instance plays `side` of `connector`.
 ///
 /// - Inbound: adds the inbound; its traffic follows the config's routing like any other.
@@ -207,6 +537,10 @@ pub(crate) fn apply(
         .ok_or_else(|| config_err(tr!("xray config must be a JSON object")))?;
 
     // Drop what an earlier apply of this connector added.
+    let warp = connector.outbound.as_any().downcast_ref::<Warp>();
+    if warp.is_some() {
+        cleanup_warp(root, &connector.id);
+    }
     array_mut(root, "inbounds")?.retain(|i| !has_str(i, "tag", &in_tag));
     array_mut(root, "outbounds")?.retain(|o| !has_str(o, "tag", &out_tag));
     if let Some(rules) = root
@@ -226,6 +560,11 @@ pub(crate) fn apply(
     if side.has_outbound() {
         let outbound = outbound(connector.outbound.as_ref(), &out_tag)?;
         let outbounds = array_mut(root, "outbounds")?;
+        let previous_default = outbounds
+            .first()
+            .and_then(|o| o.get("tag"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let target = (side == ConnectorSide::Both)
             .then(|| default_outbound_tag(outbounds))
             .transpose()?;
@@ -236,6 +575,15 @@ pub(crate) fn apply(
                 0,
                 json!({ "ruleTag": rule_tag, "inboundTag": [in_tag], "outboundTag": target }),
             );
+        }
+        if let Some(warp) = warp {
+            apply_warp(
+                root,
+                warp,
+                &connector.id,
+                &out_tag,
+                previous_default.as_deref(),
+            )?;
         }
     }
     Ok(())
@@ -476,6 +824,299 @@ mod tests {
             .push(json!({ "tag": "t", "protocol": "tun", "settings": { "name": "awg-sb" } }));
         let err = apply(&mut taken, &connector, ConnectorSide::Inbound).unwrap_err();
         assert!(err.to_string().contains("awg-sb"), "{err}");
+    }
+
+    fn warp_connector(warp: crate::backend::connector::Warp) -> Connector {
+        Connector::new("warp", crate::backend::connector::WarpInbound, warp)
+    }
+
+    fn warp_existing() -> crate::backend::connector::Warp {
+        crate::backend::connector::Warp {
+            mode: WarpMode::ExistingInterface,
+            interface: Some("CloudflareWARP".into()),
+            gateway: None,
+            wireguard: None,
+            fail_open: false,
+        }
+    }
+
+    #[test]
+    fn warp_existing_interface_is_outbound_only_and_fail_closed() {
+        let connector = warp_connector(warp_existing());
+        let mut config = base();
+        apply(&mut config, &connector, ConnectorSide::Outbound).unwrap();
+
+        assert_eq!(
+            config["outbounds"][0],
+            json!({
+                "tag": "connector-warp-out",
+                "protocol": "freedom",
+                "streamSettings": { "sockopt": { "interface": "CloudflareWARP" } }
+            })
+        );
+        let block = config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["protocol"] == "blackhole")
+            .unwrap()["tag"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            config["routing"]["balancers"][0]["fallbackTag"],
+            json!(block)
+        );
+        assert_eq!(
+            config["routing"]["balancers"][0]["selector"],
+            json!(["connector-warp-out"])
+        );
+        assert_eq!(
+            config["observatory"]["subjectSelector"],
+            json!(["connector-warp-out"])
+        );
+        let rule = config["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["ruleTag"] == "connector-warp-warp")
+            .unwrap();
+        assert_eq!(rule["balancerTag"], "connector-warp-balance");
+        // The fallback is the blackhole, not the direct/freedom outbound.
+        let fallback = rule["outboundTag"].as_str();
+        assert_eq!(fallback, None);
+
+        // Applying again replaces, and the inbound side is unsupported.
+        let once = config.clone();
+        apply(&mut config, &connector, ConnectorSide::Outbound).unwrap();
+        assert_eq!(config, once);
+        let err = apply(&mut config, &connector, ConnectorSide::Both).unwrap_err();
+        assert!(matches!(err, BackendError::Unsupported(_)), "{err}");
+    }
+
+    #[test]
+    fn warp_native_wireguard_shape() {
+        use crate::backend::connector::sample_warp;
+        let connector = warp_connector(sample_warp());
+        let mut config = base();
+        apply(&mut config, &connector, ConnectorSide::Outbound).unwrap();
+        let out = &config["outbounds"][0];
+        assert_eq!(out["protocol"], "wireguard");
+        let settings = &out["settings"];
+        assert_eq!(settings["noKernelTun"], true);
+        assert_eq!(settings["mtu"], 1280);
+        assert_eq!(settings["reserved"], json!([0, 0, 0]));
+        assert_eq!(settings["address"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            settings["peers"][0]["endpoint"],
+            "engage.cloudflareclient.com:2408"
+        );
+        assert_eq!(
+            settings["peers"][0]["allowedIPs"],
+            json!(["0.0.0.0/0", "::/0"])
+        );
+        assert!(settings["peers"][0].get("preSharedKey").is_none());
+        assert!(settings["secretKey"].as_str().unwrap().len() > 10);
+    }
+
+    #[test]
+    fn warp_ipv4_only_does_not_route_ipv6() {
+        use crate::backend::connector::{sample_warp, WarpWireGuard};
+        let mut warp = sample_warp();
+        warp.wireguard = Some(WarpWireGuard {
+            address: vec!["172.16.0.2/32".into()],
+            ..warp.wireguard.unwrap()
+        });
+        let mut config = base();
+        apply(&mut config, &warp_connector(warp), ConnectorSide::Outbound).unwrap();
+        assert_eq!(
+            config["outbounds"][0]["settings"]["peers"][0]["allowedIPs"],
+            json!(["0.0.0.0/0"])
+        );
+    }
+
+    #[test]
+    fn warp_gateway_fallback_uses_previous_default_and_blocks() {
+        use crate::backend::connector::sample_warp;
+        let mut warp = sample_warp();
+        warp.mode = WarpMode::GatewayFallback;
+        let mut config = base();
+        apply(&mut config, &warp_connector(warp), ConnectorSide::Outbound).unwrap();
+        let balancer = &config["routing"]["balancers"][0];
+        assert_eq!(
+            balancer["selector"],
+            json!(["direct", "connector-warp-out"])
+        );
+        assert_eq!(balancer["strategy"]["type"], "leastPing");
+        let block = config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["protocol"] == "blackhole")
+            .unwrap()["tag"]
+            .clone();
+        assert_eq!(balancer["fallbackTag"], block);
+        assert_eq!(
+            config["observatory"]["subjectSelector"],
+            json!(["direct", "connector-warp-out"])
+        );
+    }
+
+    #[test]
+    fn warp_russian_direct_rules_come_before_the_warp_catch_all() {
+        use crate::backend::connector::sample_warp;
+        let mut warp = sample_warp();
+        warp.mode = WarpMode::RussianDirectRestWarp;
+        let mut config = base();
+        config["routing"] = json!({
+            "rules": [{ "type": "field", "network": "tcp,udp", "outboundTag": "direct" }],
+        });
+        apply(&mut config, &warp_connector(warp), ConnectorSide::Outbound).unwrap();
+        assert_eq!(config["routing"]["domainStrategy"], "IPOnDemand");
+        let rules = config["routing"]["rules"].as_array().unwrap();
+        let tags: Vec<_> = rules
+            .iter()
+            .map(|r| r["ruleTag"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            tags,
+            [
+                "connector-warp-warp-endpoint",
+                "connector-warp-ru-domain",
+                "connector-warp-ru-ip",
+                "connector-warp-warp",
+                ""
+            ]
+        );
+        assert_eq!(
+            rules[0]["domain"],
+            json!(["full:engage.cloudflareclient.com"])
+        );
+        assert_eq!(rules[1]["outboundTag"], "direct");
+        assert_eq!(rules[2]["outboundTag"], "direct");
+        assert_eq!(rules[3]["balancerTag"], "connector-warp-balance");
+        assert!(rules[1]["domain"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("domain:ru")));
+
+        let once = config.clone();
+        let mut warp = sample_warp();
+        warp.mode = WarpMode::RussianDirectRestWarp;
+        apply(&mut config, &warp_connector(warp), ConnectorSide::Outbound).unwrap();
+        assert_eq!(config, once);
+    }
+
+    #[test]
+    fn warp_fail_open_is_rejected_before_any_change() {
+        use crate::backend::connector::sample_warp;
+        let warp = crate::backend::connector::Warp {
+            fail_open: true,
+            ..sample_warp()
+        };
+        let mut config = base();
+        let before = config.clone();
+        let err = apply(&mut config, &warp_connector(warp), ConnectorSide::Outbound).unwrap_err();
+        assert!(err.to_string().contains("fail_open"), "{err}");
+        assert_eq!(config, before);
+    }
+
+    #[test]
+    #[ignore = "needs an xray binary in PATH"]
+    fn warp_modes_pass_xray_test() {
+        use crate::backend::connector::sample_warp;
+        use crate::test_support::{assert_command_ok, temp_config};
+        for mode in [
+            WarpMode::WarpOnly,
+            WarpMode::GatewayFallback,
+            WarpMode::WarpFallback,
+            WarpMode::RussianDirectRestWarp,
+        ] {
+            let mut warp = sample_warp();
+            warp.mode = mode;
+            let mut config = json!({
+                "log": { "loglevel": "warning" },
+                "inbounds": [{
+                    "tag": "socks", "listen": "127.0.0.1", "port": 10808,
+                    "protocol": "socks", "settings": { "auth": "noauth", "udp": true }
+                }],
+                "outbounds": [{ "tag": "direct", "protocol": "freedom" }],
+            });
+            apply(&mut config, &warp_connector(warp), ConnectorSide::Outbound).unwrap();
+            let (_d, path) = temp_config(&config.to_string());
+            assert_command_ok("xray", &["run", "-test", "-config"], &path);
+        }
+        let mut config = json!({
+            "log": { "loglevel": "warning" },
+            "inbounds": [{
+                "tag": "socks", "listen": "127.0.0.1", "port": 10808,
+                "protocol": "socks", "settings": { "auth": "noauth", "udp": true }
+            }],
+            "outbounds": [{ "tag": "direct", "protocol": "freedom" }],
+        });
+        apply(
+            &mut config,
+            &warp_connector(warp_existing()),
+            ConnectorSide::Outbound,
+        )
+        .unwrap();
+        let (_d, path) = temp_config(&config.to_string());
+        assert_command_ok("xray", &["run", "-test", "-config"], &path);
+    }
+
+    #[test]
+    fn vless_fingerprint_is_validated_and_preserved_on_reapply() {
+        use crate::backend::connector::sample_vless;
+
+        for fingerprint in [
+            "chrome",
+            "firefox",
+            "safari",
+            "ios",
+            "android",
+            "edge",
+            "random",
+            "randomized",
+            "360",
+            "qq",
+        ] {
+            let inbound = sample_vless("127.0.0.1");
+            let mut outbound = sample_vless("1.2.3.4");
+            outbound.fingerprint = fingerprint.into();
+            let connector = Connector::new("fp", inbound, outbound);
+            let mut config = base();
+            apply(&mut config, &connector, ConnectorSide::Outbound).unwrap();
+            let once = config.clone();
+            apply(&mut config, &connector, ConnectorSide::Outbound).unwrap();
+            assert_eq!(config, once, "{fingerprint}");
+            let rendered = config["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["tag"] == "connector-fp-out")
+                .unwrap();
+            assert_eq!(
+                rendered["streamSettings"]["realitySettings"]["fingerprint"],
+                fingerprint
+            );
+        }
+
+        for invalid in [
+            "go", "Go", "GO", "golang", "none", "off", "raw", "", "unknown",
+        ] {
+            let inbound = sample_vless("127.0.0.1");
+            let mut outbound = sample_vless("1.2.3.4");
+            outbound.fingerprint = invalid.into();
+            let connector = Connector::new("fp", inbound, outbound);
+            let mut config = base();
+            let before = config.clone();
+            let err = apply(&mut config, &connector, ConnectorSide::Outbound).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid fingerprint"),
+                "{invalid}: {err}"
+            );
+            assert_eq!(config, before, "{invalid}");
+        }
     }
 
     #[test]

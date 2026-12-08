@@ -356,8 +356,9 @@ export interface Template {
   status?: TemplateKind | null;
 }
 
-/** `amneziawg`: an AmneziaWG protocol's clients (A) into a sing-box or xray tun (B) on the same node. */
-export type ConnectorKind = "socks5" | "interface" | "vless" | "vless-kcp" | "amneziawg";
+/** `amneziawg`: an AmneziaWG protocol's clients (A) into a sing-box or xray tun (B) on the same node.
+ *  `warp`: a Cloudflare WARP output of A only, fail-closed. */
+export type ConnectorKind = "socks5" | "interface" | "vless" | "vless-kcp" | "amneziawg" | "warp";
 
 export interface ConnectorTemplate extends Template {
   kind: ConnectorKind;

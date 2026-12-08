@@ -26,7 +26,7 @@ use crate::error::{config_err, BackendError};
 use crate::runner::CommandRunner;
 pub use connector::{
     AwgPolicyRoute, AwgTun, Bound, Connector, ConnectorSide, LinuxInterface, Socks5, Socks5Auth,
-    VlessKcp, VlessReality,
+    VlessKcp, VlessReality, Warp, WarpInbound, WarpMode, WarpWireGuard,
 };
 pub use types::{ClientConfig, Protocol};
 
@@ -119,7 +119,10 @@ pub fn validate_fingerprint(fp: &str) -> Result<(), BackendError> {
     let accepted = ACCEPTED_FINGERPRINTS.join(", ");
     let folded = fp.trim().to_ascii_lowercase();
     let extra = match folded.as_str() {
-        "go" | "golang" => ": Go's default TLS fingerprint exposes proxying; use a browser",
+        "go" | "golang" => concat!(
+            ": Go's default TLS fingerprint exposes proxying; ",
+            "use \"chrome\", \"firefox\", \"safari\", \"random\", or \"randomized\""
+        ),
         "" => ": empty/whitespace is not allowed",
         _ => "",
     };
@@ -293,6 +296,19 @@ mod tests {
         ];
         for fp in accepted {
             validate_fingerprint(fp).unwrap();
+        }
+    }
+
+    #[test]
+    fn go_fingerprint_error_names_rationale_and_accepted_replacements() {
+        let msg = validate_fingerprint("go").unwrap_err().to_string();
+        assert!(msg.contains("invalid fingerprint \"go\""), "{msg}");
+        assert!(
+            msg.contains("Go's default TLS fingerprint exposes proxying"),
+            "{msg}"
+        );
+        for replacement in ["chrome", "firefox", "safari", "random", "randomized"] {
+            assert!(msg.contains(replacement), "{replacement}: {msg}");
         }
     }
 

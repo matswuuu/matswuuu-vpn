@@ -1217,6 +1217,9 @@ button {
 .kind-amneziawg {
   --edge: var(--graph-violet);
 }
+.kind-warp {
+  --edge: var(--md-secondary);
+}
 /* Split routing, from a sing-box entry to its exits: dashed, solid to the default exit. */
 .kind-routing {
   --edge: var(--md-secondary);

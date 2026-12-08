@@ -202,7 +202,9 @@ pub fn xray_from_singbox(c: &SingBoxClientConfig) -> Result<XrayClientConfig, St
         } => ClientSecurity::Tls {
             server_name: server_name.clone(),
             fingerprint: checked_fingerprint(
-                fingerprint.clone().unwrap_or_else(|| "chrome".into()),
+                fingerprint
+                    .clone()
+                    .unwrap_or_else(|| vpn_api::DEFAULT_FINGERPRINT.into()),
             )?,
             alpn: alpn.clone(),
         },
@@ -765,6 +767,28 @@ allowed_ip=::/0
         }))
         .unwrap_err();
         assert!(err.contains("hysteria2"), "{err}");
+    }
+
+    #[test]
+    fn singbox_conversion_rejects_insecure_or_unknown_fingerprints_without_fallback() {
+        let mut user = singbox_user(Credentials::Vless {
+            uuid: "11111111-2222-3333-4444-555555555555".into(),
+            flow: None,
+        });
+        for fingerprint in [
+            "go", "Go", "GO", "golang", "none", "off", "raw", "", "unknown",
+        ] {
+            user.security = singbox::ClientSecurity::Tls {
+                server_name: "vpn.example.com".into(),
+                fingerprint: Some(fingerprint.into()),
+                alpn: vec![],
+            };
+            let err = xray_from_singbox(&user).unwrap_err();
+            assert!(
+                err.contains("invalid fingerprint"),
+                "{fingerprint:?}: {err}"
+            );
+        }
     }
 
     #[test]

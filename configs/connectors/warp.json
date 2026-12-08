@@ -1,0 +1,5 @@
+{
+  "id": "warp",
+  "mode": "existing-interface",
+  "interface": "CloudflareWARP"
+}

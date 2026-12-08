@@ -24,6 +24,12 @@ fn opt(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
+/// `opt`, but no trimming: a chosen uTLS fingerprint must already be an accepted name.
+/// An entirely empty field remains "use the backend default"; whitespace-only does not.
+fn opt_fingerprint(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.to_string())
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Backend {
@@ -600,7 +606,13 @@ impl ConnectorForm {
             serde_json::from_str(&self.settings).map_err(|e| tr!("connector settings: {e}"))?;
         ConnectorSettings::from_json(self.kind, self.settings.as_bytes())
             .map_err(|e| e.to_string())?;
-        for (end, name) in [(&self.a, "A"), (&self.b, "B")] {
+        // WARP is an outbound of A only: B is not used.
+        let b = if self.kind == ConnectorType::Warp {
+            &self.a
+        } else {
+            &self.b
+        };
+        for (end, name) in [(&self.a, "A"), (b, "B")] {
             if end.node.is_empty() {
                 return Err(tr!("choose node {name}"));
             }
@@ -616,8 +628,8 @@ impl ConnectorForm {
                 protocol: self.a.protocol.clone(),
             },
             b: ConnectorEndSpec {
-                node: self.b.node.clone(),
-                protocol: self.b.protocol.clone(),
+                node: b.node.clone(),
+                protocol: b.protocol.clone(),
             },
         })
     }
@@ -651,7 +663,7 @@ impl AddUserForm {
     /// The request for a protocol of `protocol`'s backend.
     pub fn request(&self, protocol: Protocol) -> Result<AddUserRequest, String> {
         let user = self.user.trim().to_string();
-        if let Some(fingerprint) = opt(&self.fingerprint) {
+        if let Some(fingerprint) = opt_fingerprint(&self.fingerprint) {
             vpn_api::validate_fingerprint(&fingerprint).map_err(|e| e.to_string())?;
         }
         let port = opt_port(&self.port, &tr!("port"))?;
@@ -678,7 +690,7 @@ impl AddUserForm {
                     address: opt(&self.address),
                     port,
                     server_name: opt(&self.sni),
-                    fingerprint: opt(&self.fingerprint),
+                    fingerprint: opt_fingerprint(&self.fingerprint),
                     short_id: opt(&self.short_id),
                     remark: opt(&self.remark),
                     xhttp_tuning: None,
@@ -692,7 +704,7 @@ impl AddUserForm {
                     address: opt(&self.address),
                     port,
                     server_name: opt(&self.sni),
-                    fingerprint: opt(&self.fingerprint),
+                    fingerprint: opt_fingerprint(&self.fingerprint),
                     short_id: opt(&self.short_id),
                     level: opt(&self.level)
                         .map(|l| l.parse::<u32>().map_err(|_| tr!("level must be a number")))
@@ -778,6 +790,37 @@ mod tests {
             ..form
         };
         assert!(bad.request(Protocol::Xray).is_err());
+    }
+
+    #[test]
+    fn add_user_form_rejects_insecure_or_unknown_fingerprints_and_preserves_browser_choices() {
+        let form = AddUserForm {
+            user: "alice".into(),
+            ..Default::default()
+        };
+        for fingerprint in [
+            "go", "Go", "GO", "go ", "Go\t", "golang", "none", "off", "disable", "disabled",
+            "unsafe", "native", "tls", "tls-go", "raw", " ", "Chrome", "unknown",
+        ] {
+            let bad = AddUserForm {
+                fingerprint: fingerprint.into(),
+                ..form.clone()
+            };
+            let Err(err) = bad.request(Protocol::Xray) else {
+                panic!("{fingerprint:?} was accepted")
+            };
+            assert!(
+                err.contains("invalid fingerprint"),
+                "{fingerprint:?}: {err}"
+            );
+        }
+        for fingerprint in ["chrome", "firefox", "safari", "random", "randomized"] {
+            let good = AddUserForm {
+                fingerprint: fingerprint.into(),
+                ..form.clone()
+            };
+            good.request(Protocol::Xray).unwrap();
+        }
     }
 
     #[test]

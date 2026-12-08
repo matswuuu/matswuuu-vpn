@@ -126,6 +126,7 @@ impl<R: CommandRunner> SingBoxBackend<R> {
     /// Write `value` to a temp file, check it with `sing-box check`, then move it into place
     /// and restart the service. A config sing-box rejects never replaces the live one.
     async fn apply_config(&self, value: &Value) -> Result<(), BackendError> {
+        crate::backend::validate_template_fingerprints(value)?;
         let data = serde_json::to_vec_pretty(value).map_err(|e| config_err(e.to_string()))?;
         let target = self.runner.canonicalize(&self.config_path).await;
         // Not `.json`: the packaged service runs with `-C /etc/sing-box`, which loads every
@@ -1081,7 +1082,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_user_quic_has_no_fingerprint() {
+    async fn add_user_quic_accepts_none_rejects_go_but_does_not_render_fingerprint() {
         let config = server_config(vec![json!({
             "type": "tuic",
             "tag": "tuic",
@@ -1090,10 +1091,8 @@ mod tests {
             "tls": { "enabled": true, "server_name": "vpn.example.com", "alpn": ["h3"] }
         })]);
         let (_d, path) = temp_config(&config.to_string());
-        let cfg = backend(FakeRunner::new(vec![]), &path)
-            .add_user("carol", &Default::default())
-            .await
-            .unwrap();
+        let b = backend(FakeRunner::new(vec![]), &path);
+        let cfg = b.add_user("carol", &Default::default()).await.unwrap();
         let user = &read_json(&path)["inbounds"][0]["users"][0];
         assert!(cfg.share_string().starts_with(&format!(
             "tuic://{}:{}@vpn.example.com:443?sni=vpn.example.com&alpn=h3&congestion_control=bbr",
@@ -1108,6 +1107,24 @@ mod tests {
                 alpn: vec!["h3".into()]
             }
         );
+        for invalid in [
+            "go", "Go", "GO", "golang", "none", "off", "raw", "unknown", "",
+        ] {
+            let err = b
+                .add_user(
+                    "carol",
+                    &SingBoxClientOptions {
+                        fingerprint: Some(invalid.into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid fingerprint"),
+                "{invalid}: {err}"
+            );
+        }
     }
 
     fn naive_inbound(tag: &str, network: Option<&str>) -> Value {
@@ -1537,6 +1554,44 @@ mod tests {
         let reinstall = read_json(&path);
         b.install(&settings).await.unwrap();
         assert_eq!(read_json(&path), reinstall);
+    }
+
+    /// No rewrite happens while any TLS fingerprint is insecure or unknown, even when
+    /// `fix_lint` found unrelated repairs. Nothing is converted to `chrome`.
+    #[tokio::test]
+    async fn apply_config_rejects_insecure_or_unknown_fingerprints_without_touching_file() {
+        for invalid in [
+            json!("go"),
+            json!("Go"),
+            json!("GO"),
+            json!("golang"),
+            json!("none"),
+            json!("off"),
+            json!("unsafe"),
+            json!("native"),
+            json!("raw"),
+            json!(""),
+            json!(" "),
+            json!("Chrome"),
+            json!("unknown"),
+            Value::Null,
+        ] {
+            let mut inbound = reality_inbound();
+            inbound["tls"]["utls"] = json!({
+                "enabled": true,
+                "fingerprint": invalid.clone(),
+            });
+            let config = server_config(vec![inbound]);
+            let (_d, path) = temp_config(&config.to_string());
+            let before = read_json(&path);
+            let b = backend(FakeRunner::new(vec![]), &path);
+            let err = b.apply_config(&config).await.unwrap_err();
+            assert!(
+                err.to_string().contains("invalid fingerprint"),
+                "{invalid}: {err}"
+            );
+            assert_eq!(read_json(&path), before, "{invalid}");
+        }
     }
 
     /// The recommended template's sing-box client config, and a config `fix_lint` repaired,

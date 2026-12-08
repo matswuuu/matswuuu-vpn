@@ -177,14 +177,18 @@ XHTTP fields (`hMaxReusableSecs`, `hMaxRequestTimes` are XMUX); don't render unk
 JSON. `xPadding*`, `sc*` core version requirements: Xray-core `xhttpSettings`, pinned
 26.11.9; sing-box-extended XHTTP transport, pinned 1.14.6-extended-2.7.4; stock
 sing-box unsupported.
-- **A browser's TLS fingerprint**: links and client configs carry `fp=chrome` (uTLS),
-  real browser/randomized uTLS, not `go`; `fp`, `fingerprint`, share links, Xray +
-  sing-box outputs reject insecure/default-fallback/unknown values. `chrome` is the
-  default; `firefox`, `safari`, `random`, `randomized`, `360`, `qq`, `ios`, `android`,
-  `edge`, `randomized` are preserved on reinstall; `go`, `Go`, `GO`, `golang`, `none`,
-  `off`, `unsafe`, `native`, `raw`, empty rejected. **Rationale:** Go's implicit/default
-  TLS fingerprint reveals proxying; use browser uTLS `fp=chrome`.
-  never `go`, Go's own TLS stack, which gives a proxy away.
+- **A browser's TLS fingerprint**: Xray renders `fingerprint=chrome`; sing-box renders
+  `tls.utls.fingerprint=chrome`; share links render `fp=chrome`. CLI `--fingerprint` /
+  API `fingerprint`, `fp`, `fingerprint`, uTLS, Xray + sing-box outputs require a real
+  browser/randomized uTLS name, not `go`. `chrome` is `DEFAULT_FINGERPRINT`; accepted
+  names are `chrome`, `firefox`, `safari`, `ios`, `android`, `edge`, `random`,
+  `randomized`, `360`, `qq`, and every accepted choice is preserved on reinstall.
+  Reject case-insensitive `go`, `Go`, `GO`, `go `, `Go\t`, `golang`, `none`, `off`,
+  `disable`, `disabled`, `unsafe`, `native`, `tls`, `tls-go`, `raw`, `""`, whitespace-only,
+  unknown names; `null` where it would mean Go's default; nothing converts `go` or `Go`
+  to `chrome`. **Rationale:** Go's implicit/default TLS fingerprint exposes proxying;
+  use browser uTLS `fp=chrome`. Sing-box QUIC has no uTLS; `None` is ok when no
+  fingerprint applies, but an explicitly passed `go` is rejected.
 - **Sniffing on and `IPOnDemand`**: the shipped xray templates sniff `http`, `tls` and
   `quic` and route with `domainStrategy: "IPOnDemand"`, so the `geoip:private` → `block`
   (blackhole) rule also catches domains that resolve to private addresses.
@@ -549,10 +553,10 @@ matswuuu-vpn connector install --type socks5 --settings configs/connectors/socks
 
 | Flag                          | Default |                                                            |
 |-------------------------------|---------|------------------------------------------------------------|
-| `--type socks5\|interface\|vless\|vless-kcp\|amneziawg` | | connector kind; decides the settings file format |
+| `--type socks5\|interface\|vless\|vless-kcp\|amneziawg\|warp` | | connector kind; decides the settings file format |
 | `--settings FILE`             |         | connector settings (see below)                             |
 | `--server-a SERVER`           |         | sends traffic on: `local` or an SSH destination           |
-| `--server-b SERVER`           |         | receives it: `local` or an SSH destination; may equal A   |
+| `--server-b SERVER`           |         | receives it: `local` or an SSH destination; may equal A; not needed for `warp`, which only changes A |
 | `--protocol-a xray\|sing-box\|amneziawg` | `xray` | protocol instance on A; `amneziawg` only with `--type amneziawg`, which needs it |
 | `--protocol-b xray\|sing-box` | `xray`  | protocol instance on B                                     |
 | `--interface-a NAME`          | `awg0`  | AmneziaWG interface on A, with `--protocol-a amneziawg`    |
@@ -603,6 +607,7 @@ Examples in `configs/connectors/` (the file name starts with the type):
 | `socks5-relay.json`    | sing-box → a local xray relay instance over `127.0.0.1:10802`        |
 | `vless-chain.json`     | A → B over VLESS + REALITY + XHTTP on port 8443, all secrets generated |
 | `vless-kcp-chain.json` | A → B over VLESS + mKCP on UDP port 8444, all secrets generated       |
+| `warp.json`            | A sends traffic out through an existing WARP interface (`CloudflareWARP`), fail-closed |
 | `amneziawg-singbox.json` | AmneziaWG clients into tun `awg-sb` of sing-box (or xray) on the same server, fail-closed |
 
 **`vless` settings**: a VLESS + REALITY + XHTTP inbound on B and the matching
@@ -641,6 +646,58 @@ Placeholders are generated once per `connector install`, so both ends match.
 Installing again issues new secrets to both. B's inbound has one client,
 `connector-<id>-in`. Its port is opened in B's own firewall like an install's
 (UDP for `vless-kcp`); a provider firewall in front of B you open yourself.
+
+**`warp` settings**: a Cloudflare WARP output of A (xray or sing-box), applied as
+A's outbound only (`--server-b` is not needed). WARP never falls back to a direct
+connection: the generated routing names an explicit `block` target (xray
+`blackhole`, sing-box `block`), and no balancer fallback or `route.final` points at
+`freedom`/`direct`.
+
+| Field         | Default                                                          |
+|---------------|------------------------------------------------------------------|
+| `id`          | required                                                         |
+| `mode`        | `warp-only`: `existing-interface`, `warp-only`, `gateway-fallback`, `warp-fallback` or `russian-direct-rest-warp` |
+| `interface`   | none; the WARP interface for `existing-interface`, e.g. `CloudflareWARP` or `wgcf`, checked with `ip link show` |
+| `gateway`     | none; outbound tag of the other fallback member; defaults to the outbound that was the default (xray) / `route.final` (sing-box) |
+| `wireguard`   | none; required for every mode but `existing-interface`           |
+| `fail_open`   | `false`; `true` is rejected                                      |
+
+`wireguard` is a WARP endpoint's credentials: `private_key`, `address` (list of
+CIDRs), `peer_public_key`, `endpoint` (`host:port`), and optionally
+`preshared_key`, `reserved` (the three WARP bytes), `mtu` and `allowed_ips`.
+`allowed_ips` defaults to `0.0.0.0/0`, plus `::/0` only when `address` has an
+IPv6 address, so WARP can't leak IPv6 it doesn't carry. This repo does not
+register with Cloudflare (no WARP API call): run the WARP client and use
+`existing-interface`, or export the credentials from `wgcf`/`warp-cli` and put
+them in the settings. They end up in the server config (like every other
+connector secret) and `show-config` prints them as `<hidden>`.
+
+- `existing-interface` / `warp-only`: WARP is the route. The first binds to an
+  interface WARP already runs; the second dials the WireGuard endpoint itself.
+- `gateway-fallback` / `warp-fallback`: xray gets an observatory and a
+  `leastPing` balancer over the gateway and WARP with `fallbackTag` set to the
+  blackhole (`block`); sing-box gets a `urltest` over both as `route.final`.
+  This is latency-based selection between live members, not a strict order;
+  sing-box's `urltest` has no "all dead → block" member, but a failed
+  connection never falls through to `direct`.
+- `russian-direct-rest-warp`: Russian domains (the `.ru` TLDs, `geosite-category-ru`)
+  and addresses (`geoip-ru`) go out directly, everything else through WARP.
+  Blocked-vs-Russian ordering is the split-routing work in
+  [split tunneling](#example-split-tunneling-through-a-relay-chain).
+
+A native WARP endpoint is an xray `wireguard` outbound (`secretKey`,
+`address`, `peers[].endpoint/publicKey/allowedIPs`, `reserved`, `mtu`,
+`noKernelTun`) and a sing-box `wireguard` **endpoint** (`address`,
+`private_key`, `peers[].address/port/public_key/allowed_ips/reserved`) in
+`endpoints`, not the deprecated WireGuard outbound removed in sing-box 1.13.
+Both shapes were checked against the pinned cores' docs, and the sing-box
+ones with `sing-box check`. The WARP endpoint is dialed outside WARP
+(xray routes it to a direct outbound, sing-box sets the endpoint's
+`detour`), so it can't loop into the tunnel it establishes.
+
+Not covered yet: registering, rotating or removing the WARP account. This
+never calls Cloudflare's API; use the WARP client or `wgcf` for that and put
+the result in the settings (or bind their interface).
 
 **`amneziawg` settings**: the clients of an AmneziaWG interface (A,
 `--protocol-a amneziawg --interface-a awg0`) enter sing-box or xray (B) on the

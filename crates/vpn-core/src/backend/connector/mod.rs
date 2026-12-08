@@ -11,6 +11,7 @@ mod amneziawg;
 mod interface;
 mod socks5;
 mod vless;
+mod warp;
 
 use std::any::Any;
 use std::fmt;
@@ -29,6 +30,9 @@ pub use socks5::{Socks5, Socks5Auth};
 #[cfg(test)]
 pub(crate) use vless::{sample as sample_vless, sample_kcp as sample_vless_kcp};
 pub use vless::{VlessKcp, VlessReality};
+#[cfg(test)]
+pub(crate) use warp::sample as sample_warp;
+pub use warp::{mode_name as warp_mode_name, Warp, WarpInbound, WarpMode, WarpWireGuard};
 
 /// One end of a [`Connector`]: a protocol-neutral description of how traffic leaves or enters
 /// an instance. Backends translate the bounds they support into their own config (finding the

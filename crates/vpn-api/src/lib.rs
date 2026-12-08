@@ -20,7 +20,6 @@ use vpn_core::backend::VpnBackend;
 use vpn_core::runner::{CommandRunner, HostRunner, SystemRunner};
 use vpn_core::ssh::SshRunner;
 
-pub use vpn_core::backend::validate_fingerprint;
 pub use vpn_core::backend::xhttp::{
     RangeU32, XHttpTuning, XMux, XPaddingMethod, XPaddingPlacement,
 };
@@ -31,6 +30,7 @@ pub use vpn_core::backend::xray::{
     ClientSecurity, Flow, InboundProtocol, InboundSettings, RealitySettings, Security, TlsSettings,
     Transport, XHttpMode, XrayClientConfig, XrayClientOptions, XrayServerSettings,
 };
+pub use vpn_core::backend::{validate_fingerprint, DEFAULT_FINGERPRINT};
 /// sing-box types. They live in their own module because several share names with xray's.
 pub mod singbox {
     pub use vpn_core::backend::singbox::DEFAULT_CONFIG_PATH;
@@ -61,9 +61,9 @@ pub mod placeholders {
     };
 }
 pub use connector::{
-    connector_steps, AmneziaWgConnectorSettings, ConnectorSettings, ConnectorType,
-    InterfaceConnectorSettings, Link, Socks5ConnectorSettings, VlessConnectorSettings,
-    VlessKcpConnectorSettings,
+    connector_steps, connector_steps_for, AmneziaWgConnectorSettings, ConnectorSettings,
+    ConnectorType, InterfaceConnectorSettings, Link, Socks5ConnectorSettings,
+    VlessConnectorSettings, VlessKcpConnectorSettings, WarpConnectorSettings,
 };
 pub use placeholders as xray_placeholders;
 /// Custom upstream DNS servers for [`InstallRequest::set_dns`].
@@ -93,7 +93,8 @@ pub mod runner {
 }
 pub use vpn_core::backend::{
     is_valid_user_name, AwgPolicyRoute, AwgTun, Bound, ClientConfig, Connector, ConnectorSide,
-    LinuxInterface, Protocol, Socks5, Socks5Auth, VlessKcp, VlessReality,
+    LinuxInterface, Protocol, Socks5, Socks5Auth, VlessKcp, VlessReality, Warp, WarpInbound,
+    WarpMode, WarpWireGuard,
 };
 pub use vpn_core::error::BackendError;
 pub use vpn_core::ssh::{bare_host, endpoint, SshAuth, SshTarget};
@@ -654,6 +655,9 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
         connector: &Connector,
         side: ConnectorSide,
     ) -> Result<Vec<String>, ApiError> {
+        if let Some(warp) = connector.outbound.as_any().downcast_ref::<Warp>() {
+            warp.check(&self.runner).await?;
+        }
         match protocol {
             Protocol::Xray => Ok(self.xray.apply_connector(connector, side).await?),
             Protocol::SingBox => Ok(self.singbox.apply_connector(connector, side).await?),
@@ -1267,21 +1271,19 @@ mod tests {
         settings: &ConnectorSettings,
     ) -> Vec<(ConnectorSide, PathBuf)> {
         let server = vision_install(protocol);
-        let cases = [
-            (
-                ConnectorSide::Inbound,
-                Link::Remote {
-                    b_host: Some("203.0.113.20".into()),
-                },
-            ),
-            (
-                ConnectorSide::Outbound,
-                Link::Remote {
-                    b_host: Some("203.0.113.20".into()),
-                },
-            ),
-            (ConnectorSide::Both, Link::SameServer),
-        ];
+        let remote = Link::Remote {
+            b_host: Some("203.0.113.20".into()),
+        };
+        let cases = if settings.kind() == ConnectorType::Warp {
+            // WARP is an outbound of A only: no inbound, no both-sides step.
+            vec![(ConnectorSide::Outbound, remote)]
+        } else {
+            vec![
+                (ConnectorSide::Inbound, remote.clone()),
+                (ConnectorSide::Outbound, remote),
+                (ConnectorSide::Both, Link::SameServer),
+            ]
+        };
         let mut out = Vec::new();
         for (side, link) in cases {
             let path = dir.join(format!("{side:?}.json"));
@@ -1312,7 +1314,7 @@ mod tests {
         match settings.kind() {
             ConnectorType::Amneziawg => false,
             ConnectorType::Vless | ConnectorType::VlessKcp => protocol != Protocol::SingBox,
-            ConnectorType::Socks5 | ConnectorType::Interface => true,
+            ConnectorType::Socks5 | ConnectorType::Interface | ConnectorType::Warp => true,
         }
     }
 
@@ -1460,16 +1462,48 @@ mod tests {
                     Protocol::Xray => 2,
                     _ => 1,
                 };
-                assert_eq!(
-                    outbounds.len(),
-                    example_outbounds + usize::from(side.has_outbound()),
-                    "{name}"
-                );
-                if side.has_outbound() {
+                if settings.kind() == ConnectorType::Warp {
+                    // WARP adds an output (the example binds an existing interface) and an
+                    // explicit block target; the count depends on what the config already has.
+                    assert!(outbounds.len() > example_outbounds, "{name}");
                     assert!(
-                        outbounds[0]["tag"].as_str().unwrap().ends_with("-out"),
+                        outbounds[0]["tag"]
+                            .as_str()
+                            .is_some_and(|t| t.ends_with("-out")),
                         "{name}"
                     );
+                    let blocked = if protocol == Protocol::Xray {
+                        outbounds.iter().any(|o| o["protocol"] == "blackhole")
+                    } else {
+                        outbounds.iter().any(|o| o["type"] == "block")
+                    };
+                    assert!(blocked, "{name}: no block target");
+                    // Never a direct/freedom fallback for WARP-selected traffic.
+                    if protocol == Protocol::Xray {
+                        let balancer = &config["routing"]["balancers"][0];
+                        let fallback = balancer["fallbackTag"].as_str().unwrap();
+                        assert!(
+                            outbounds
+                                .iter()
+                                .any(|o| o["tag"] == fallback && o["protocol"] == "blackhole"),
+                            "{name}: fallback {fallback}"
+                        );
+                    } else {
+                        let fin = config["route"]["final"].as_str().unwrap();
+                        assert!(fin.ends_with("-out"), "{name}: route.final {fin}");
+                    }
+                } else {
+                    assert_eq!(
+                        outbounds.len(),
+                        example_outbounds + usize::from(side.has_outbound()),
+                        "{name}"
+                    );
+                    if side.has_outbound() {
+                        assert!(
+                            outbounds[0]["tag"].as_str().unwrap().ends_with("-out"),
+                            "{name}"
+                        );
+                    }
                 }
                 assert!(!config.to_string().contains("{{"), "{name}");
             }

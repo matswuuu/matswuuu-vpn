@@ -205,6 +205,42 @@ mod tests {
     }
 
     #[test]
+    fn rejects_insecure_or_unknown_tls_fingerprints_without_fallback() {
+        for fingerprint in [
+            "go", "Go", "GO", "go ", "Go\t", "golang", "none", "off", "disable", "disabled",
+            "unsafe", "native", "tls", "tls-go", "raw", "", " ", "GO\t", "Chrome", "unknown",
+        ] {
+            let b = VlessReality {
+                fingerprint: fingerprint.into(),
+                ..sample("203.0.113.20")
+            };
+            let err = b.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("invalid fingerprint"),
+                "{fingerprint:?}: {err}"
+            );
+            assert!(err.contains("chrome"), "{fingerprint:?}: {err}");
+        }
+        for fingerprint in [
+            "chrome",
+            "firefox",
+            "safari",
+            "ios",
+            "android",
+            "edge",
+            "random",
+            "randomized",
+        ] {
+            VlessReality {
+                fingerprint: fingerprint.into(),
+                ..sample("203.0.113.20")
+            }
+            .validate()
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn validate_kcp() {
         let ok = sample_kcp("203.0.113.20");
         ok.validate().unwrap();

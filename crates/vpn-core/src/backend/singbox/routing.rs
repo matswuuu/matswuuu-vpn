@@ -69,8 +69,8 @@ pub const RU_DOMAIN_SUFFIXES: &[&str] = &[
     "moscow",
     "tatar",
 ];
-const RU_GEOSITE: &str = "geosite-category-ru";
-const RU_GEOIP: &str = "geoip-ru";
+pub(crate) const RU_GEOSITE: &str = "geosite-category-ru";
+pub(crate) const RU_GEOIP: &str = "geoip-ru";
 
 /// Country-code TLDs that are mostly used as generic ones (`.io`, `.ai`, `.tv`, ...): sites
 /// under them are not in that country, so they get no country rule.
@@ -213,7 +213,7 @@ fn country_tld(code: &str) -> Option<String> {
 /// A remote binary rule set from SagerNet's sing-geoip / sing-geosite, downloaded directly by
 /// the entry (`download_detour: direct`): GitHub is reachable from Russia, and an exit that is
 /// down must not keep sing-box from starting.
-fn remote_rule_set(tag: &str) -> Value {
+pub(crate) fn remote_rule_set(tag: &str) -> Value {
     let repo = if tag.starts_with("geoip-") {
         "sing-geoip"
     } else {

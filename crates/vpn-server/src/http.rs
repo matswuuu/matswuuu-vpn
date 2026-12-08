@@ -1141,7 +1141,12 @@ async fn install_connector(
         .build(&Link::new(same_node, || b_node.link_host()))
         .map_err(|e| ApiErr::bad_request(e.to_string()))?;
     let same_instance = same_node && a_protocol.id == b_protocol.id;
-    let steps = vpn_api::connector_steps((a_node, a_protocol), (b_node, b_protocol), same_instance);
+    let steps = vpn_api::connector_steps_for(
+        spec.kind,
+        (a_node, a_protocol),
+        (b_node, b_protocol),
+        same_instance,
+    );
 
     let mut conns: Vec<(String, NodeConn)> = Vec::new();
     let mut result = Ok(Vec::new());

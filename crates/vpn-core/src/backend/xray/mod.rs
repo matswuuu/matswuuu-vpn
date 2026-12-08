@@ -175,6 +175,7 @@ impl<R: CommandRunner> XrayBackend<R> {
     /// Write `value` to a temp file, check it with `xray run -test`, then move it into place
     /// and restart the service. A config xray rejects never replaces the live one.
     async fn apply_config(&self, value: &Value) -> Result<(), BackendError> {
+        crate::backend::validate_template_fingerprints(value)?;
         let data = serde_json::to_vec_pretty(value).map_err(|e| config_err(e.to_string()))?;
         let target = self.runner.canonicalize(&self.config_path).await;
         // Keep a .json extension: xray picks the config format from it.
@@ -1265,6 +1266,41 @@ mod tests {
             let before = read_json(&path);
             b.install(&settings).await.unwrap();
             assert_eq!(read_json(&path), before, "{name}");
+        }
+    }
+
+    /// No rewrite happens while any TLS fingerprint is insecure or unknown, even when
+    /// `fix_lint` found unrelated repairs. Nothing is converted to `chrome`.
+    #[tokio::test]
+    async fn apply_config_rejects_insecure_or_unknown_fingerprints_without_touching_file() {
+        for invalid in [
+            json!("go"),
+            json!("Go"),
+            json!("GO"),
+            json!("golang"),
+            json!("none"),
+            json!("off"),
+            json!("unsafe"),
+            json!("native"),
+            json!("raw"),
+            json!(""),
+            json!(" "),
+            json!("Chrome"),
+            json!("unknown"),
+            Value::Null,
+        ] {
+            let mut inbound = reality_inbound();
+            inbound["streamSettings"]["realitySettings"]["fingerprint"] = invalid.clone();
+            let config = server_config(vec![inbound]);
+            let (_d, path) = temp_config(&config.to_string());
+            let before = read_json(&path);
+            let b = backend(FakeRunner::new(vec![]), &path);
+            let err = b.apply_config(&config).await.unwrap_err();
+            assert!(
+                err.to_string().contains("invalid fingerprint"),
+                "{invalid}: {err}"
+            );
+            assert_eq!(read_json(&path), before, "{invalid}");
         }
     }
 

@@ -211,6 +211,35 @@ mod tests {
     }
 
     #[test]
+    fn hides_warp_secrets() {
+        let config = json!({
+            "outbounds": [{
+                "protocol": "wireguard",
+                "settings": {
+                    "secretKey": "priv",
+                    "reserved": [0, 0, 0],
+                    "peers": [{ "publicKey": "pub", "preSharedKey": "psk" }]
+                }
+            }],
+            "endpoints": [{
+                "type": "wireguard",
+                "private_key": "priv2",
+                "peers": [{ "public_key": "pub2", "pre_shared_key": "psk2" }]
+            }]
+        });
+        let shown = json(config);
+        let xray = &shown["outbounds"][0]["settings"];
+        assert_eq!(xray["secretKey"], HIDDEN);
+        assert_eq!(xray["reserved"], json!([0, 0, 0]));
+        assert_eq!(xray["peers"][0]["preSharedKey"], HIDDEN);
+        assert_eq!(xray["peers"][0]["publicKey"], "pub");
+        let singbox = &shown["endpoints"][0];
+        assert_eq!(singbox["private_key"], HIDDEN);
+        assert_eq!(singbox["peers"][0]["pre_shared_key"], HIDDEN);
+        assert_eq!(singbox["peers"][0]["public_key"], "pub2");
+    }
+
+    #[test]
     fn hides_amneziawg_keys() {
         let text = "# Managed by matswuuu-vpn\n[Interface]\n# ClientDNS = 1.1.1.1\nPrivateKey = abc=\nAddress = 10.8.0.1/24\nListenPort = 51820\nJc = 4\n\n[Peer]\n# Name = alice\nPublicKey = pub=\npresharedkey=psk= # note\nAllowedIPs = 10.8.0.2/32\n";
         assert_eq!(

@@ -13,4 +13,5 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("ok {protocol} config: REALITY borrows the handshake of the own site {}", "ok конфигурация {protocol}: REALITY заимствует рукопожатие собственного сайта {}"),
     ("self-steal REALITY is for xray and sing-box", "self-steal REALITY доступен только для xray и sing-box"),
     ("lint checks xray and sing-box configs", "lint проверяет конфигурации xray и sing-box"),
+    ("a warp connector runs on xray or sing-box (A), not AmneziaWG", "коннектор warp работает на xray или sing-box (A), а не на AmneziaWG"),
 ];

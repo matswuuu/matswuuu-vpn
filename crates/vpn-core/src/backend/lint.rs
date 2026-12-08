@@ -410,8 +410,8 @@ fn sniffing() -> Value {
 }
 
 /// Repair the fixable findings of an xray config in place (see [`LintRule::fixable`]): enable
-/// sniffing, `IPOnDemand` with IP rules, `chrome` instead of `go`, no mux or vision on XHTTP.
-/// Returns what changed, one line each; nothing for a clean config.
+/// sniffing, `IPOnDemand` with IP rules, no mux or vision on XHTTP. `go` fingerprints
+/// are rejected, not converted. Returns what changed, one line each; nothing for a clean config.
 pub fn fix_xray(config: &mut Value) -> Vec<String> {
     let mut fixed = Vec::new();
     for (kind, list) in [("inbound", "inbounds"), ("outbound", "outbounds")] {
