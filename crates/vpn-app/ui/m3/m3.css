@@ -1,9 +1,14 @@
 /* Material Design 3: design tokens (color roles, type scale, shape, elevation, state layers,
    motion) and the components the app uses. Colors are the M3 baseline scheme (seed #6750A4);
-   the scheme follows the system's light/dark preference. */
+   the scheme follows the app's theme setting: light, dark, or the system's preference.
+   `data-theme` on <html> is "light" or "dark" (resolved from "system" by the app). */
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
 
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
 
   /* Color roles (https://m3.material.io/styles/color/roles). */
   --md-primary: #6750a4;
@@ -76,41 +81,39 @@
     env(safe-area-inset-left);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --md-primary: #d0bcff;
-    --md-on-primary: #381e72;
-    --md-primary-container: #4f378b;
-    --md-on-primary-container: #eaddff;
-    --md-secondary: #ccc2dc;
-    --md-on-secondary: #332d41;
-    --md-secondary-container: #4a4458;
-    --md-on-secondary-container: #e8def8;
-    --md-tertiary: #efb8c8;
-    --md-on-tertiary: #492532;
-    --md-tertiary-container: #633b48;
-    --md-on-tertiary-container: #ffd8e4;
-    --md-error: #f2b8b5;
-    --md-on-error: #601410;
-    --md-error-container: #8c1d18;
-    --md-on-error-container: #f9dedc;
-    --md-surface: #141218;
-    --md-on-surface: #e6e0e9;
-    --md-surface-variant: #49454f;
-    --md-on-surface-variant: #cac4d0;
-    --md-surface-container-lowest: #0f0d13;
-    --md-surface-container-low: #1d1b20;
-    --md-surface-container: #211f26;
-    --md-surface-container-high: #2b2930;
-    --md-surface-container-highest: #36343b;
-    --md-outline: #938f99;
-    --md-outline-variant: #49454f;
-    --md-inverse-surface: #e6e0e9;
-    --md-inverse-on-surface: #322f35;
-    --md-inverse-primary: #6750a4;
-    --md-inverse-error: #b3261e;
-    --md-shadow: rgb(0 0 0 / 0.5);
-  }
+:root[data-theme="dark"] {
+  --md-primary: #d0bcff;
+  --md-on-primary: #381e72;
+  --md-primary-container: #4f378b;
+  --md-on-primary-container: #eaddff;
+  --md-secondary: #ccc2dc;
+  --md-on-secondary: #332d41;
+  --md-secondary-container: #4a4458;
+  --md-on-secondary-container: #e8def8;
+  --md-tertiary: #efb8c8;
+  --md-on-tertiary: #492532;
+  --md-tertiary-container: #633b48;
+  --md-on-tertiary-container: #ffd8e4;
+  --md-error: #f2b8b5;
+  --md-on-error: #601410;
+  --md-error-container: #8c1d18;
+  --md-on-error-container: #f9dedc;
+  --md-surface: #141218;
+  --md-on-surface: #e6e0e9;
+  --md-surface-variant: #49454f;
+  --md-on-surface-variant: #cac4d0;
+  --md-surface-container-lowest: #0f0d13;
+  --md-surface-container-low: #1d1b20;
+  --md-surface-container: #211f26;
+  --md-surface-container-high: #2b2930;
+  --md-surface-container-highest: #36343b;
+  --md-outline: #938f99;
+  --md-outline-variant: #49454f;
+  --md-inverse-surface: #e6e0e9;
+  --md-inverse-on-surface: #322f35;
+  --md-inverse-primary: #6750a4;
+  --md-inverse-error: #b3261e;
+  --md-shadow: rgb(0 0 0 / 0.5);
 }
 
 /* ---- base ------------------------------------------------------------------------------ */
@@ -602,6 +605,50 @@ button {
   border-radius: var(--md-shape-sm);
   background: var(--md-surface-container-highest);
   color: var(--md-on-surface);
+}
+
+/* Syntax-colored read-only config / share link / `.conf`, rendered by CodeView. */
+.code-view {
+  overflow: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+  user-select: text;
+  -webkit-user-select: text;
+  font-size: 13px;
+  line-height: 18px;
+  letter-spacing: 0;
+}
+.code-view-pre {
+  margin: 0;
+  font: inherit;
+  color: inherit;
+}
+.hl-key {
+  color: var(--md-primary);
+}
+.hl-string {
+  color: var(--md-tertiary);
+}
+.hl-number {
+  color: var(--md-error);
+}
+.hl-bool {
+  color: var(--md-secondary);
+}
+.hl-null {
+  color: var(--md-secondary);
+  opacity: 0.8;
+}
+.hl-punct {
+  color: var(--md-on-surface-variant);
+}
+.hl-comment {
+  color: var(--md-on-surface-variant);
+  opacity: 0.75;
+}
+.hl-section {
+  color: var(--md-primary);
+  font-weight: 500;
 }
 
 .form-error {
@@ -1123,13 +1170,11 @@ button {
     transparent 1.5px
   );
 }
-@media (prefers-color-scheme: dark) {
-  .graph {
-    --graph-teal: #4dd9e1;
-    --graph-amber: #ffb95c;
-    --graph-violet: #cfbcff;
-    --graph-card: var(--md-surface-container-high);
-  }
+:root[data-theme="dark"] .graph {
+  --graph-teal: #4dd9e1;
+  --graph-amber: #ffb95c;
+  --graph-violet: #cfbcff;
+  --graph-card: var(--md-surface-container-high);
 }
 .graph.panning {
   cursor: grabbing;

@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::backend::firewall::{self, PortRange, Proto};
 use crate::backend::inbound::{self, pick_short_id, resolve_flow};
 use crate::backend::service::{self, ConfigCheck, Package};
-use crate::backend::{awg_route, redact};
+use crate::backend::{awg_route, lint, redact, self_steal};
 use crate::backend::{
     check_running, keys, validate_user, Connector, ConnectorSide, Protocol, VpnBackend,
     DEFAULT_FINGERPRINT,
@@ -94,6 +94,35 @@ impl<R: CommandRunner> SingBoxBackend<R> {
         redact::json_text(self.read_config().await?)
     }
 
+    /// Run the strict self-steal checks ([`self_steal::check_singbox`]) on the installed
+    /// config.
+    pub async fn check_self_steal(&self, s: &self_steal::SelfSteal) -> Result<(), BackendError> {
+        s.validate()?;
+        self_steal::check_singbox(&self.read_config().await?, s)
+    }
+
+    /// The modern-only checks ([`lint::lint_singbox`]) on the installed config.
+    pub async fn lint(
+        &self,
+        options: &lint::LintOptions,
+    ) -> Result<Vec<lint::LintFinding>, BackendError> {
+        Ok(lint::lint_singbox(&self.read_config().await?, options))
+    }
+
+    /// Repair the fixable findings of the installed config ([`lint::fix_singbox`]); a
+    /// changed config goes live like any other (`sing-box check`, then a restart). Returns
+    /// what changed, nothing (and no restart) for a clean config.
+    pub async fn fix_lint(&self) -> Result<Vec<String>, BackendError> {
+        PACKAGE.ensure_installed(&self.runner).await?;
+        let _guard = self.lock.lock().await;
+        let mut root = self.read_config().await?;
+        let fixed = lint::fix_singbox(&mut root);
+        if !fixed.is_empty() {
+            self.apply_config(&root).await?;
+        }
+        Ok(fixed)
+    }
+
     /// Write `value` to a temp file, check it with `sing-box check`, then move it into place
     /// and restart the service. A config sing-box rejects never replaces the live one.
     async fn apply_config(&self, value: &Value) -> Result<(), BackendError> {
@@ -126,6 +155,8 @@ impl<R: CommandRunner> SingBoxBackend<R> {
         plan: Option<&RoutingPlan>,
     ) -> Result<Vec<String>, BackendError> {
         settings.validate()?;
+        crate::backend::validate_template_fingerprints(settings.config())?;
+        self_steal::reject_unfilled(settings.config())?;
         if let Some(plan) = plan {
             plan.validate()?;
         }
@@ -405,12 +436,24 @@ fn new_user(
     })
 }
 
+/// Whether `inbound` is the recommended VLESS + REALITY + XHTTP (see [`lint`](crate::backend::lint)).
+fn is_recommended(inbound: &Value) -> bool {
+    settings::parse_inbound(inbound).is_ok_and(|i| {
+        i.protocol == InboundProtocol::Vless
+            && matches!(i.transport, Transport::XHttp { .. })
+            && matches!(i.security, Security::Reality(_))
+    })
+}
+
+/// The inbound tagged `tag`, or by default the first VLESS + REALITY + XHTTP one (the
+/// recommended setup), else the first that takes users.
 fn find_inbound(inbounds: &[Value], tag: Option<&str>) -> Result<usize, BackendError> {
     match tag {
         Some(tag) => inbound::position_tagged(inbounds, tag),
         None => inbounds
             .iter()
-            .position(settings::is_user_type)
+            .position(is_recommended)
+            .or_else(|| inbounds.iter().position(settings::is_user_type))
             .ok_or_else(|| {
                 config_err(tr!(
                     "no {} inbound in config",
@@ -476,13 +519,32 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
             &tr!("vless without transport, with tls/reality"),
         )?;
         let security = self.client_security(&inbound, options)?;
+        // A self-steal inbound's domain points at this server (see the xray backend).
+        let own_domain = match &inbound.security {
+            Security::Reality(reality)
+                if inbounds[idx]
+                    .pointer("/tls/reality/handshake/server")
+                    .and_then(Value::as_str)
+                    .is_some_and(self_steal::is_loopback_host)
+                    && self_steal::validate_domain(&reality.server_name).is_ok() =>
+            {
+                Some(reality.server_name.clone())
+            }
+            _ => None,
+        };
         let (entry, credentials) = new_user(user, &inbound, flow)?;
-        let transport = match inbound.protocol {
+        let mut transport = match inbound.protocol {
             InboundProtocol::Vless | InboundProtocol::Vmess | InboundProtocol::Trojan => {
                 inbound.transport.clone()
             }
             _ => Transport::Tcp,
         };
+        if let Transport::XHttp { mode, tuning, .. } = &mut transport {
+            if let Some(overrides) = &options.xhttp_tuning {
+                *tuning = overrides.clone();
+            }
+            tuning.validate(*mode)?;
+        }
         let config = SingBoxClientConfig {
             name: user.to_string(),
             inbound: inbound.tag.clone(),
@@ -492,6 +554,7 @@ impl<R: CommandRunner + 'static> VpnBackend for SingBoxBackend<R> {
             address: options
                 .address
                 .clone()
+                .or(own_domain)
                 .unwrap_or_else(|| self.server_host.clone()),
             port: options.port.unwrap_or(inbound.port),
             remark: options.remark.clone().unwrap_or_else(|| user.to_string()),
@@ -1320,8 +1383,221 @@ mod tests {
         sing_box_check(&path);
     }
 
+    /// The examples, self-steal ones filled with [`SELF_STEAL_DOMAIN`].
     fn example_configs() -> Vec<(PathBuf, SingBoxServerSettings)> {
-        crate::test_support::example_configs("sing-box", 3, SingBoxServerSettings::from_json)
+        let mut examples =
+            crate::test_support::example_configs("sing-box", 3, SingBoxServerSettings::from_json);
+        for (_, settings) in &mut examples {
+            if self_steal::mentions_placeholders(settings.config()) {
+                let s = self_steal::SelfSteal::new(SELF_STEAL_DOMAIN).unwrap();
+                settings.set_self_steal(&s).unwrap();
+            }
+        }
+        examples
+    }
+
+    const SELF_STEAL_DOMAIN: &str = "home.owner-site.net";
+
+    /// The address clients of an example connect to: the own domain for self-steal.
+    fn example_address(file: &Path) -> &'static str {
+        if file.to_string_lossy().contains("self-steal") {
+            SELF_STEAL_DOMAIN
+        } else {
+            "vpn.example.com"
+        }
+    }
+
+    /// A self-steal install: XHTTP + REALITY with the own site as handshake, clients connect
+    /// to the own domain with its SNI and `fp=chrome`; reinstalling keeps everything.
+    #[tokio::test]
+    async fn self_steal_installs_and_links_to_the_own_domain() {
+        let mut settings =
+            SingBoxServerSettings::from_json(self_steal::SINGBOX_TEMPLATE.as_bytes()).unwrap();
+        let (_d, path) = temp_config("{}");
+        let err = backend(FakeRunner::new(vec![]), &path)
+            .install(&settings)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("self-steal install"), "{err}");
+
+        let s = self_steal::SelfSteal::new(SELF_STEAL_DOMAIN).unwrap();
+        settings.set_self_steal(&s).unwrap();
+        let (_d, path, clients) = install_with_users(&settings).await;
+        let installed = read_json(&path);
+        let inbound = &installed["inbounds"][0];
+        assert_eq!(inbound["tls"]["server_name"], SELF_STEAL_DOMAIN);
+        assert_eq!(
+            inbound["tls"]["reality"]["handshake"],
+            json!({ "server": "127.0.0.1", "server_port": 8443 })
+        );
+        let link = clients[0].share_string();
+        assert!(
+            link.starts_with(&format!(
+                "vless://{}@{SELF_STEAL_DOMAIN}:443?",
+                inbound["users"][0]["uuid"].as_str().unwrap()
+            )),
+            "{link}"
+        );
+        for part in [
+            "security=reality",
+            &format!("sni={SELF_STEAL_DOMAIN}"),
+            "fp=chrome",
+            "type=xhttp",
+            "encryption=none",
+        ] {
+            assert!(link.contains(part), "{part}: {link}");
+        }
+        for absent in ["fp=go", "flow=", "www.microsoft.com"] {
+            assert!(!link.contains(absent), "{absent}: {link}");
+        }
+        let out = &clients[0].client_json()["outbounds"][0];
+        assert_eq!(out["server"], SELF_STEAL_DOMAIN);
+        assert_eq!(out["tls"]["server_name"], SELF_STEAL_DOMAIN);
+        assert_eq!(out["tls"]["utls"]["fingerprint"], "chrome");
+
+        let b = backend(FakeRunner::new(vec![]), &path);
+        let before = read_json(&path);
+        b.install(&settings).await.unwrap();
+        assert_eq!(read_json(&path), before);
+        b.check_self_steal(&s).await.unwrap();
+        let shown = b.redacted_config().await.unwrap();
+        let private = inbound["tls"]["reality"]["private_key"].as_str().unwrap();
+        assert!(!shown.contains(private));
+    }
+
+    fn example(name: &str) -> SingBoxServerSettings {
+        let path = crate::test_support::example_config(&format!("sing-box/{name}"));
+        SingBoxServerSettings::from_json(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// The recommended sing-box template: VLESS + REALITY + XHTTP (sing-box-extended), with
+    /// links of `type=xhttp`, `fp=chrome` and no flow, and a client config that passes the
+    /// modern-only checks.
+    #[tokio::test]
+    async fn recommended_template_links_xhttp_without_flow() {
+        let settings = example("vless-reality-xhttp.json");
+        assert!(settings.lint(&lint::LintOptions::default()).is_empty());
+        assert_eq!(
+            lint::classify_singbox(settings.config()),
+            lint::TemplateKind::Recommended
+        );
+        let (_d, path) = temp_config("{}");
+        let b = backend(FakeRunner::new(vec![]), &path);
+        b.install(&settings).await.unwrap();
+        let cfg = b
+            .add_user("alice", &SingBoxClientOptions::default())
+            .await
+            .unwrap();
+        let installed = read_json(&path);
+        let inbound = &installed["inbounds"][0];
+        let user = &inbound["users"][0];
+        assert!(user.get("flow").is_none());
+        let link = cfg.share_string();
+        assert!(
+            link.starts_with(&format!(
+                "vless://{}@vpn.example.com:443?encryption=none&security=reality&sni=dl.google.com&fp=chrome&pbk=",
+                user["uuid"].as_str().unwrap()
+            )),
+            "{link}"
+        );
+        let sid = inbound["tls"]["reality"]["short_id"][0].as_str().unwrap();
+        let xpath = inbound["transport"]["path"].as_str().unwrap();
+        for part in [
+            format!("&sid={sid}"),
+            format!("&type=xhttp&path={}", xpath.replace('/', "%2F")),
+            "&mode=auto".to_string(),
+        ] {
+            assert!(link.contains(&part), "{part}: {link}");
+        }
+        assert!(!link.contains("flow="), "{link}");
+
+        let out = &cfg.client_json()["outbounds"][0];
+        assert!(out.get("flow").is_none());
+        assert_eq!(out["transport"]["type"], "xhttp");
+        assert_eq!(out["transport"]["path"], xpath);
+        // xray's client picks stream-one over REALITY for `auto`; so does this one.
+        assert_eq!(out["transport"]["mode"], "stream-one");
+        assert_eq!(
+            out["transport"]["x_padding_bytes"],
+            inbound["transport"]["x_padding_bytes"]
+        );
+        assert!(out["transport"].get("xmux").is_some());
+        assert!(!out["transport"].get("sc_min_posts_interval_ms").is_some()); // stream-one
+        let xpad = out["transport"]["x_padding_bytes"].as_str().unwrap();
+        let (lo, hi) = xpad.split_once('-').unwrap();
+        let lo: u32 = lo.parse().unwrap();
+        let hi: u32 = hi.parse().unwrap();
+        assert!(lo < hi && lo >= 100 && hi <= 1000, "{xpad}");
+        assert_eq!(out["tls"]["utls"]["fingerprint"], "chrome");
+        assert_eq!(out["tls"]["server_name"], "dl.google.com");
+        assert!(out.get("multiplex").is_none());
+        assert!(lint::lint_singbox(&cfg.client_json(), &lint::LintOptions::default()).is_empty());
+
+        // Reinstalling changes nothing: same key, short id, path and users.
+        let reinstall = read_json(&path);
+        b.install(&settings).await.unwrap();
+        assert_eq!(read_json(&path), reinstall);
+    }
+
+    /// The recommended template's sing-box client config, and a config `fix_lint` repaired,
+    /// pass `sing-box check`: `cargo test -p vpn-core -- --ignored` with `sing-box`
+    /// (sing-box-extended) in PATH.
+    #[tokio::test]
+    #[ignore = "needs a sing-box binary in PATH"]
+    async fn recommended_client_config_passes_sing_box_check() {
+        let (_d, path) = temp_config("{}");
+        let b = backend(FakeRunner::new(vec![]), &path);
+        b.install(&example("vless-reality-xhttp.json"))
+            .await
+            .unwrap();
+        let cfg = b
+            .add_user("alice", &SingBoxClientOptions::default())
+            .await
+            .unwrap();
+        let (_c, client) = temp_config(&cfg.client_json().to_string());
+        assert_command_ok("sing-box", &["check", "-c"], &client);
+
+        let mut broken = read_json(&path);
+        broken["route"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|r| r["action"] != "sniff");
+        std::fs::write(&path, broken.to_string()).unwrap();
+        assert_eq!(b.fix_lint().await.unwrap().len(), 1);
+        assert_command_ok("sing-box", &["check", "-c"], &path);
+    }
+
+    /// Without `--inbound`, the XHTTP + REALITY inbound wins over an earlier raw-TCP one.
+    #[tokio::test]
+    async fn add_user_prefers_the_xhttp_inbound() {
+        let mut xhttp = reality_inbound();
+        xhttp["tag"] = json!("vless-xhttp");
+        xhttp["listen_port"] = json!(8443);
+        xhttp["transport"] =
+            json!({ "type": "xhttp", "path": "/x", "mode": "auto", "x_padding_bytes": "100-1000" });
+        let settings =
+            SingBoxServerSettings::from_value(server_config(vec![reality_inbound(), xhttp]));
+        let (_d, path) = temp_config("{}");
+        let b = backend(FakeRunner::new(vec![]), &path);
+        b.install(&settings).await.unwrap();
+        let cfg = b
+            .add_user("alice", &SingBoxClientOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(cfg.port, 8443);
+        assert!(cfg.share_string().contains("type=xhttp"));
+        assert!(!cfg.share_string().contains("flow="));
+        // By tag, the legacy one with vision.
+        let legacy = SingBoxClientOptions {
+            inbound_tag: Some("vless-reality".into()),
+            ..Default::default()
+        };
+        let cfg = b.add_user("bob", &legacy).await.unwrap();
+        assert!(cfg.share_string().contains("flow=xtls-rprx-vision"));
+
+        // The raw-TCP legacy templates keep vision by default.
+        let (_d, _path, clients) = install_with_users(&example("vless-reality-vision.json")).await;
+        assert!(clients[0].share_string().contains("flow=xtls-rprx-vision"));
     }
 
     /// Installs `settings` and adds a user `tester` to every user inbound; returns the
@@ -1358,7 +1634,7 @@ mod tests {
             let (_d, path, clients) = install_with_users(&settings).await;
             assert!(!read_json(&path).to_string().contains("{{"), "{name}");
             for cfg in &clients {
-                assert_eq!(cfg.address, "vpn.example.com", "{name}");
+                assert_eq!(cfg.address, example_address(&file), "{name}");
                 assert!(!cfg.share_string().contains("{{"), "{name}");
             }
 

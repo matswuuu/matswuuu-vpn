@@ -10,4 +10,7 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("connector settings: {e}", "настройки коннектора: {e}"),
     ("no server host configured for {0}: set it in the manager config or pass an address", "для {0} не задан адрес сервера: укажите его в конфигурации менеджера или передайте адрес"),
     ("{kind} connector: B's host is unknown; set \"address\"", "коннектор {kind}: адрес B неизвестен; задайте \"address\""),
+    ("ok {protocol} config: REALITY borrows the handshake of the own site {}", "ok конфигурация {protocol}: REALITY заимствует рукопожатие собственного сайта {}"),
+    ("self-steal REALITY is for xray and sing-box", "self-steal REALITY доступен только для xray и sing-box"),
+    ("lint checks xray and sing-box configs", "lint проверяет конфигурации xray и sing-box"),
 ];

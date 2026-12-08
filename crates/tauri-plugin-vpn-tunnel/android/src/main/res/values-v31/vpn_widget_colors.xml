@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <color name="vpn_widget_surface">@android:color/system_neutral1_50</color>
+  <color name="vpn_widget_on_surface">@android:color/system_neutral1_900</color>
+  <color name="vpn_widget_on_surface_variant">@android:color/system_neutral2_700</color>
+  <color name="vpn_widget_off">@android:color/system_neutral2_100</color>
+  <color name="vpn_widget_busy">@android:color/system_accent1_100</color>
+  <color name="vpn_widget_on">@android:color/system_accent1_600</color>
+  <color name="vpn_widget_on_icon">@android:color/system_accent1_0</color>
+</resources>

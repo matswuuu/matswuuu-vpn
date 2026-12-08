@@ -705,6 +705,48 @@ mod tests {
     }
 
     #[test]
+    fn vless_connector_rejects_go_and_unknown_accepts_browser_and_randomized() {
+        fn vless_settings(fingerprint: &str) -> ConnectorSettings {
+            ConnectorSettings::from_json(
+                ConnectorType::Vless,
+                serde_json::json!({
+                    "id": "w",
+                    "port": 8443,
+                    "server_name": "vpn.example.com",
+                    "fingerprint": fingerprint,
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap()
+        }
+        for fp in [
+            "go", "Go", "GO", "golang", "none", "off", "unsafe", "native", "raw", "", "unknown",
+        ] {
+            let err = vless_settings(fp)
+                .build(&Link::SameServer)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("invalid fingerprint"), "{fp:?}: {err}");
+            assert!(err.contains("chrome"), "{fp:?}: {err}");
+        }
+        for fp in [
+            "chrome",
+            "firefox",
+            "safari",
+            "ios",
+            "android",
+            "edge",
+            "random",
+            "randomized",
+            "360",
+            "qq",
+        ] {
+            vless_settings(fp).build(&Link::SameServer).unwrap();
+        }
+    }
+
+    #[test]
     fn build_validates() {
         let settings = socks_settings(json!({ "id": "a b", "port": 1080 }));
         assert!(settings.build(&Link::SameServer).is_err());

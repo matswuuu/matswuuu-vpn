@@ -16,7 +16,20 @@
         "network": "xhttp",
         "xhttpSettings": {
           "path": "{{RANDOM_PATH}}",
-          "mode": "auto"
+          "mode": "auto",
+          "xPaddingBytes": "{{XHTTP_X_PADDING_BYTES}}",
+          "xPaddingObfsMode": "{{XHTTP_X_PADDING_OBFS_MODE}}",
+          "xPaddingKey": "{{XHTTP_X_PADDING_KEY}}",
+          "xPaddingHeader": "{{XHTTP_X_PADDING_HEADER}}",
+          "xPaddingPlacement": "{{XHTTP_X_PADDING_PLACEMENT}}",
+          "xPaddingMethod": "{{XHTTP_X_PADDING_METHOD}}",
+          "xmux": {
+            "maxConcurrency": "{{XHTTP_XMUX_MAX_CONCURRENCY}}",
+            "cMaxReuseTimes": "{{XHTTP_XMUX_C_MAX_REUSE_TIMES}}",
+            "hMaxRequestTimes": "{{XHTTP_XMUX_H_MAX_REQUEST_TIMES}}",
+            "hMaxReusableSecs": "{{XHTTP_XMUX_H_MAX_REUSABLE_SECS}}",
+            "hKeepAlivePeriod": "{{XHTTP_XMUX_H_KEEP_ALIVE_PERIOD}}"
+          }
         },
         "security": "reality",
         "realitySettings": {
@@ -53,7 +66,7 @@
     }
   ],
   "routing": {
-    "domainStrategy": "AsIs",
+    "domainStrategy": "IPOnDemand",
     "rules": [
       {
         "type": "field",

@@ -1,5 +1,6 @@
-//! What the app remembers between runs: its vpn-server logins and their certificates.
-//! Everything else (nodes, protocols, users, accounts) is kept by the vpn-server.
+//! What the app remembers between runs: its vpn-server logins and their certificates, its
+//! language, and (Android) the VPN it connected through last. Everything else (nodes,
+//! protocols, users, accounts) is kept by the vpn-server.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub use vpn_api::runner::ssh_client::SshAuth as Auth;
 use vpn_api::runner::ssh_client::{self, SshLogin};
+use vpn_api::AddUserResponse;
 
 /// A machine to set up vpn-server on, reached over SSH. Only used while setting it up: the
 /// app saves no SSH logins (nodes and their credentials live on the vpn-server).
@@ -93,6 +95,19 @@ impl RemoteServer {
     }
 }
 
+/// The VPN this device connected through last: a protocol user, with its config as it was
+/// then, so it connects again without its vpn-server (Android's home-screen widget).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastTunnel {
+    /// Id of the login the user is from.
+    pub remote: String,
+    /// The protocol user's id.
+    pub user: String,
+    /// `user · node · protocol`, for showing.
+    pub label: String,
+    pub config: AddUserResponse,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
@@ -103,6 +118,13 @@ pub struct Store {
     /// Id of the vpn-server opened last.
     #[serde(default)]
     pub workspace: Option<String>,
+    /// BCP 47 tag of the UI's language: messages are in it from the start, also when the app
+    /// is started by something other than its UI (the widget).
+    #[serde(default)]
+    pub locale: Option<String>,
+    /// Android: the VPN connected through last, for the home-screen widget.
+    #[serde(default)]
+    pub last_tunnel: Option<LastTunnel>,
 }
 
 impl Store {
@@ -176,11 +198,15 @@ impl Store {
         }
     }
 
-    /// Forget a login, and the certificate of its server once no login uses it.
+    /// Forget a login, the VPN connected through last if it is the login's, and the
+    /// certificate of its server once no login uses it.
     pub fn remove_remote(&mut self, id: &str, endpoint: Option<&str>) {
         self.remotes.retain(|r| r.id != id);
         if self.workspace.as_deref() == Some(id) {
             self.workspace = None;
+        }
+        if self.last_tunnel.as_ref().is_some_and(|t| t.remote == id) {
+            self.last_tunnel = None;
         }
         if let Some(endpoint) = endpoint {
             let used = self.remotes.iter().any(|r| {
@@ -281,6 +307,13 @@ mod tests {
             .known_certs
             .insert("203.0.113.10:8443".into(), "SHA256:x".into());
         store.workspace = Some("r".into());
+        store.locale = Some("ru".into());
+        store.last_tunnel = Some(LastTunnel {
+            remote: "r".into(),
+            user: "u".into(),
+            label: "alice · n1 · xray".into(),
+            config: AddUserResponse::Xray(crate::tunnel::config::tests::xray_user()),
+        });
         store.save(&path).unwrap();
         #[cfg(unix)]
         {
@@ -354,8 +387,18 @@ mod tests {
             .known_certs
             .insert("203.0.113.10:8443".into(), "SHA256:x".into());
         store.workspace = Some("a".into());
+        store.last_tunnel = Some(LastTunnel {
+            remote: "a".into(),
+            user: "u".into(),
+            label: "alice".into(),
+            config: AddUserResponse::Xray(crate::tunnel::config::tests::xray_user()),
+        });
+        store.remove_remote("c", None);
+        assert!(store.last_tunnel.is_some());
+        store.upsert_remote(remote("c", "acc2", "k3"));
         store.remove_remote("a", Some("203.0.113.10:8443"));
         assert_eq!(store.workspace, None);
+        assert_eq!(store.last_tunnel, None);
         assert!(store.known_certs.contains_key("203.0.113.10:8443"));
         store.remove_remote("c", Some("203.0.113.10:8443"));
         assert!(store.known_certs.is_empty());

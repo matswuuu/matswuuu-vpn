@@ -4,6 +4,7 @@ use serde_json::Value;
 use super::link;
 use super::settings::{InboundProtocol, Transport};
 use crate::backend::{ClientConfig, Protocol};
+use crate::error::BackendError;
 
 /// Everything a client needs to connect to one xray inbound, already resolved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +46,17 @@ impl XrayClientConfig {
     pub fn client_json(&self) -> Value {
         link::client_json(self)
     }
+
+    /// Checked [`client_json`](Self::client_json): rejects `go`, unknown fingerprints, invalid
+    /// XHTTP tuning instead of rendering or silently converting them.
+    pub fn try_client_json(&self) -> Result<Value, BackendError> {
+        link::try_client_json(self)
+    }
+
+    /// Checked share link (vless://, vmess://, trojan://); rejects `go` / unknown fingerprints.
+    pub fn try_share_string(&self) -> Result<String, BackendError> {
+        link::try_share_link(self)
+    }
 }
 
 impl ClientConfig for XrayClientConfig {
@@ -59,5 +71,9 @@ impl ClientConfig for XrayClientConfig {
     /// Share link (vless://, vmess://, trojan://).
     fn share_string(&self) -> String {
         link::share_link(self)
+    }
+
+    fn try_share_string(&self) -> Result<String, BackendError> {
+        link::try_share_link(self)
     }
 }

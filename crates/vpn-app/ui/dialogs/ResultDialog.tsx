@@ -1,10 +1,23 @@
 import type { Shown } from "../api";
+import { CodeView } from "../CodeView";
 import { useApp } from "../context";
 import { useT } from "../i18n";
-import { Dialog, Hint, IconButton, TextArea } from "../m3/components";
+import { Dialog, Hint, IconButton } from "../m3/components";
+import type { CodeFormat } from "../highlight";
 
-/** Read-only monospace text with a copy button. */
-export function CopyArea({ label, text, rows }: { label: string; text: string; rows: number }) {
+/** Read-only monospace text with a copy button; configs are syntax-colored. */
+export function CopyArea({
+  label,
+  text,
+  rows,
+  format,
+}: {
+  label: string;
+  text: string;
+  rows: number;
+  /** Overrides format detection (JSON / `.conf` / link / plain). */
+  format?: CodeFormat;
+}) {
   const { copy } = useApp();
   const t = useT();
   return (
@@ -13,7 +26,7 @@ export function CopyArea({ label, text, rows }: { label: string; text: string; r
         <span className="label-large field-label grow">{label}</span>
         <IconButton icon="copy" label={t("common.copyLabel", { label })} onClick={() => copy(text)} />
       </div>
-      <TextArea value={text} readOnly mono rows={rows} />
+      <CodeView code={text} rows={rows} format={format} label={label} />
     </div>
   );
 }

@@ -460,7 +460,7 @@ mod tests {
         let crate::Backend::SingBox(args) = cli.backend else {
             panic!("expected sing-box");
         };
-        let Err(args) = args.command.action() else {
+        let Err(crate::Special::InstallSplit(args)) = args.command.action() else {
             panic!("expected install-split");
         };
         assert_eq!(args.exits.len(), 2);

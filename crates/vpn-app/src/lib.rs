@@ -18,6 +18,8 @@ pub mod store;
 mod templates;
 pub mod tunnel;
 mod view;
+#[cfg(target_os = "android")]
+mod widget;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -28,7 +30,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use vpn_api::runner::ssh_client::ConnectError;
-use vpn_api::{AddUserRequest, ConnectorType, Protocol};
+use vpn_api::{AddUserRequest, ConnectorType, Protocol, TemplateKind};
 use vpn_i18n::tr;
 use vpn_server::api::{
     default_ssh_port, default_ssh_user, Account, CloudServerImport, MapPositions, MigrationImport,
@@ -45,7 +47,7 @@ use crate::forms::{
 use crate::ops::OpError;
 use crate::progress::Progress;
 use crate::remote::{Client, RemoteError, ServerUrl, Snapshot};
-use crate::store::{Auth, RemoteServer, SshMachine, Store};
+use crate::store::{Auth, LastTunnel, RemoteServer, SshMachine, Store};
 use crate::tunnel::{Target, Tunnel, TunnelStatus, TunnelSupport};
 use crate::view::{AppView, Session, Shown, SizeItem};
 
@@ -179,6 +181,7 @@ pub struct App {
 impl App {
     /// Load the saved state under `data_dir`. An unreadable file is moved aside, so the next
     /// save doesn't overwrite it.
+    /// Messages are in the saved language from now on.
     pub fn load(data_dir: PathBuf) -> Self {
         let store_path = data_dir.join("state.json");
         let (store, load_error) = match Store::load(&store_path) {
@@ -195,6 +198,9 @@ impl App {
                 )
             }
         };
+        if let Some(locale) = store.locale.as_deref().and_then(vpn_i18n::Locale::from_tag) {
+            vpn_i18n::set_locale(locale);
+        }
         Self {
             store: Mutex::new(store),
             store_path,
@@ -357,6 +363,83 @@ impl App {
         self.done((), info, error)
     }
 
+    /// Change the saved state with `f`, which says whether it changed anything, and save it
+    /// if it did.
+    fn change_store(&self, f: impl FnOnce(&mut Store) -> bool) {
+        let changed = f(&mut lock(&self.store));
+        if changed {
+            // Nothing important is lost if this fails.
+            let _ = self.save();
+        }
+    }
+
+    /// The UI's language, to start in next time.
+    fn remember_locale(&self, locale: vpn_i18n::Locale) {
+        self.change_store(|store| {
+            let tag = Some(locale.tag().to_string());
+            let changed = store.locale != tag;
+            store.locale = tag;
+            changed
+        });
+    }
+
+    /// Android: `last` is the VPN connected through last, for the widget.
+    fn remember_tunnel(&self, last: LastTunnel) {
+        if cfg!(target_os = "android") {
+            self.change_store(|store| {
+                let changed = store.last_tunnel.as_ref() != Some(&last);
+                store.last_tunnel = Some(last);
+                changed
+            });
+        }
+    }
+
+    /// The protocol user `id` is gone: so is the VPN connected through last, if it was theirs.
+    fn forget_tunnel(&self, id: &str) {
+        self.change_store(|store| {
+            let gone = store.last_tunnel.as_ref().is_some_and(|t| t.user == id);
+            if gone {
+                store.last_tunnel = None;
+            }
+            gone
+        });
+    }
+
+    /// The VPN connected through last, as the open vpn-server has it now when it is open
+    /// there (its config may have changed), else as saved.
+    #[cfg(target_os = "android")]
+    fn last_tunnel(&self) -> Result<Option<LastTunnel>, String> {
+        let Some(mut last) = lock(&self.store).last_tunnel.clone() else {
+            return Ok(None);
+        };
+        let fresh = lock(&self.session)
+            .as_ref()
+            .filter(|s| s.server.id == last.remote)
+            .map(|s| {
+                s.user(&last.user).map(|u| {
+                    (
+                        view::user_title(&u.name, &s.user_label(u)),
+                        u.config.clone(),
+                    )
+                })
+            });
+        match fresh {
+            Some(Some((label, config))) => {
+                last.label = label;
+                last.config = config;
+            }
+            Some(None) => {
+                self.forget_tunnel(&last.user);
+                return Err(tr!(
+                    "{label} is no longer on its vpn-server",
+                    label = last.label
+                ));
+            }
+            None => {}
+        }
+        Ok(Some(last))
+    }
+
     fn log_out(&self) -> AppView {
         *lock(&self.session) = None;
         lock(&self.store).workspace = None;
@@ -373,6 +456,9 @@ impl App {
 pub struct Template {
     pub name: &'static str,
     pub json: &'static str,
+    /// Where an xray or sing-box server template stands (recommended VLESS + REALITY + XHTTP,
+    /// alternative, legacy raw TCP); `None` for AmneziaWG.
+    pub status: Option<TemplateKind>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -430,15 +516,32 @@ fn oracle_sizes() -> Vec<SizeItem> {
 }
 
 fn templates() -> Templates {
-    let list = |l: &'static [(&'static str, &'static str)]| {
-        l.iter()
-            .map(|&(name, json)| Template { name, json })
-            .collect()
+    // Self-steal templates need the own site set up first (`xray self-steal install` in the
+    // CLI), which the app doesn't do; installed as they are, they would only fail.
+    let self_steal = |json: &str| {
+        vpn_api::placeholders::SELF_STEAL_PLACEHOLDERS
+            .iter()
+            .any(|p| json.contains(p))
+    };
+    // Recommended first, legacy (raw TCP) last; by name within each.
+    let list = |l: &'static [(&'static str, &'static str)],
+                classify: Option<fn(&serde_json::Value) -> TemplateKind>| {
+        let mut list: Vec<Template> = l
+            .iter()
+            .filter(|(_, json)| !self_steal(json))
+            .map(|&(name, json)| Template {
+                name,
+                json,
+                status: classify.and_then(|c| serde_json::from_str(json).ok().map(|v| c(&v))),
+            })
+            .collect();
+        list.sort_by_key(|t| t.status);
+        list
     };
     Templates {
-        xray: list(templates::XRAY),
-        sing_box: list(templates::SINGBOX),
-        amneziawg: list(templates::AMNEZIAWG),
+        xray: list(templates::XRAY, Some(vpn_api::lint::classify_xray)),
+        sing_box: list(templates::SINGBOX, Some(vpn_api::lint::classify_singbox)),
+        amneziawg: list(templates::AMNEZIAWG, None),
         connectors: templates::CONNECTORS
             .iter()
             .filter_map(|&(name, json)| {
@@ -455,8 +558,11 @@ fn templates() -> Templates {
 /// The language the UI shows (`en-US`, `ru`), from its settings or the device's: messages from
 /// here, and from the server, are worded in it. Returns the view in it.
 #[tauri::command]
-fn set_locale(state: State<'_, App>, locale: &str) -> AppView {
-    vpn_i18n::set_locale(vpn_i18n::Locale::from_tag(locale).unwrap_or_default());
+fn set_locale(app: AppHandle, state: State<'_, App>, locale: &str) -> AppView {
+    let locale = vpn_i18n::Locale::from_tag(locale).unwrap_or_default();
+    vpn_i18n::set_locale(locale);
+    state.remember_locale(locale);
+    widget_changed(&app);
     state.view()
 }
 
@@ -509,7 +615,7 @@ fn log_out(state: State<'_, App>) -> AppView {
 
 /// Forget a saved login and its key. Nothing changes on the server.
 #[tauri::command]
-fn remove_remote(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
+fn remove_remote(app: AppHandle, state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
     let remote = state.saved_remote(&id)?;
     let active = lock(&state.session)
         .as_ref()
@@ -520,6 +626,7 @@ fn remove_remote(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
     let endpoint = ServerUrl::parse(&remote.url).ok().map(|u| u.endpoint());
     lock(&state.store).remove_remote(&id, endpoint.as_deref());
     let error = state.save();
+    widget_changed(&app);
     Ok(state.done((), tr!("login {:?} removed", remote.name), error))
 }
 
@@ -1858,11 +1965,16 @@ fn user_config(state: State<'_, App>, id: String) -> CmdResult<Shown> {
 
 /// Remove a protocol user from its node.
 #[tauri::command]
-async fn delete_user(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
+async fn delete_user(app: AppHandle, state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
     let name = state.user(&id, |_, u| u.name.clone())?;
     let ((), error) = state
-        .remote(|c| async move { c.delete_user(&id).await })
+        .remote(|c| {
+            let id = id.clone();
+            async move { c.delete_user(&id).await }
+        })
         .await?;
+    state.forget_tunnel(&id);
+    widget_changed(&app);
     Ok(state.done((), tr!("{name} removed"), error))
 }
 
@@ -1979,12 +2091,33 @@ async fn connect(
     tunnel: State<'_, Tunnel>,
     id: String,
 ) -> CmdResult<TunnelStatus> {
-    let target = state.user(&id, |s, u| Target {
+    let last = state.user(&id, |s, u| LastTunnel {
+        remote: s.server.id.clone(),
         user: u.id.clone(),
         label: view::user_title(&u.name, &s.user_label(u)),
         config: u.config.clone(),
     })?;
-    Ok(tunnel.connect(&app, target).await?)
+    let status = tunnel.connect(&app, target(&last)).await?;
+    state.remember_tunnel(last);
+    widget_changed(&app);
+    Ok(status)
+}
+
+/// What to connect through for `last`.
+fn target(last: &LastTunnel) -> Target {
+    Target {
+        user: last.user.clone(),
+        label: last.label.clone(),
+        config: last.config.clone(),
+    }
+}
+
+/// Android: what the home-screen widget shows may have changed.
+fn widget_changed(app: &AppHandle) {
+    #[cfg(target_os = "android")]
+    widget::changed(app);
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
 }
 
 #[tauri::command]
@@ -2029,6 +2162,8 @@ pub fn run() {
             let dir = data_dir(app)?;
             app.manage(App::load(dir));
             app.manage(Tunnel::default());
+            #[cfg(target_os = "android")]
+            widget::init(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2114,6 +2249,8 @@ fn on_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
                 api.prevent_exit();
             }
         }
+        // A tap on the home-screen widget.
+        tauri::RunEvent::Opened { urls } => widget::opened(app, &urls),
         tauri::RunEvent::ActivityRequested { activity_id, .. } => {
             let Some(config) = app.config().app.windows.first() else {
                 return;
@@ -2237,5 +2374,26 @@ mod tests {
             .filter(|c| c.kind == ConnectorType::Vless)
             .all(|c| !c.name.starts_with("vless-kcp-")));
         assert!(t.xray.iter().any(|x| x.name == "vless-reality-vision.json"));
+        // The recommended setup comes first and the legacy raw-TCP ones last, marked.
+        for list in [&t.xray, &t.sing_box] {
+            assert_eq!(list[0].name, "vless-reality-xhttp.json");
+            assert_eq!(list[0].status, Some(TemplateKind::Recommended));
+            assert!(list.windows(2).all(|w| w[0].status <= w[1].status));
+            let vision = list
+                .iter()
+                .find(|x| x.name == "vless-reality-vision.json")
+                .unwrap();
+            assert_eq!(vision.status, Some(TemplateKind::Legacy));
+        }
+        assert!(t.amneziawg.iter().all(|x| x.status.is_none()));
+        // Self-steal ones need the CLI's site setup.
+        assert!(templates::XRAY
+            .iter()
+            .any(|(n, _)| n.contains("self-steal")));
+        assert!(t
+            .xray
+            .iter()
+            .chain(&t.sing_box)
+            .all(|x| !x.name.contains("self-steal")));
     }
 }

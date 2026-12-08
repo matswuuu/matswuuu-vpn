@@ -5,4 +5,9 @@
   <string name="vpn_setup_failed_plain">could not set up the VPN</string>
   <string name="vpn_start_failed">could not start the VPN service: %1$s</string>
   <string name="vpn_not_allowed">the VPN is not allowed</string>
+  <string name="widget_name">VPN</string>
+  <string name="widget_description">Connects through the VPN you connected through last</string>
+  <string name="widget_off">Tap to connect</string>
+  <string name="widget_connecting">Connecting…</string>
+  <string name="widget_none">Connect once in the app first</string>
 </resources>

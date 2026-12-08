@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::Bound;
-use crate::backend::{is_fingerprint, keys, validate_host, validate_short_id};
+use crate::backend::{keys, validate_fingerprint, validate_host, validate_short_id};
 use crate::error::BackendError;
 
 /// A VLESS + REALITY + XHTTP link. As an inbound, `address` is where to listen and the
@@ -66,10 +66,7 @@ impl Bound for VlessReality {
             Some((host, port)) if validate_host(host).is_ok() && port.parse::<u16>().is_ok() => {}
             _ => return err(tr!("target {:?} must be host:port", self.target)),
         }
-        let fp = &self.fingerprint;
-        if !is_fingerprint(fp) {
-            return err(tr!("invalid fingerprint {fp:?}"));
-        }
+        validate_fingerprint(&self.fingerprint)?;
         self.public_key().map(|_| ())
     }
 

@@ -1,3 +1,5 @@
+mod highlight;
+mod self_steal;
 mod split;
 
 use std::error::Error;
@@ -10,10 +12,10 @@ use qrcode::QrCode;
 use vpn_api::amneziawg::{interface_config_path, AmneziaWgClientOptions, DEFAULT_INTERFACE};
 use vpn_api::singbox::SingBoxClientOptions;
 use vpn_api::{
-    connector_steps, AddUserRequest, AddUserResponse, AmneziaWgConfig, ClientConfig, Connector,
-    ConnectorSettings, ConnectorSide, ConnectorType, Flow, InstallRequest, Link, ManagerConfig,
-    Protocol, RemoveUserRequest, SingBoxConfig, SshTarget, Target, VpnManager, XrayClientOptions,
-    XrayConfig, DEFAULT_SINGBOX_CONFIG_PATH,
+    connector_steps, lint, AddUserRequest, AddUserResponse, AmneziaWgConfig, Connector,
+    ConnectorSettings, ConnectorSide, ConnectorType, Flow, InstallRequest, Link, LintFinding,
+    LintOptions, ManagerConfig, Protocol, RemoveUserRequest, SingBoxConfig, SshTarget, Target,
+    VpnManager, XrayClientOptions, XrayConfig, DEFAULT_SINGBOX_CONFIG_PATH,
 };
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
@@ -27,6 +29,11 @@ type CliResult<T> = Result<T, Box<dyn Error>>;
 struct Cli {
     #[command(flatten)]
     target: TargetArgs,
+    /// Colorize printed configs (and share links): `auto`, `always`, `never`. `auto` colors
+    /// only a terminal; `NO_COLOR` disables color. JSON, `.conf` and link formats are
+    /// syntax-colored.
+    #[arg(long, global = true, value_enum, default_value = "auto")]
+    color: highlight::ColorChoice,
     #[command(subcommand)]
     backend: Backend,
 }
@@ -329,6 +336,13 @@ enum XrayCommand {
     /// Print the installed server config with its secrets (user ids and passwords, private
     /// and preshared keys, REALITY short ids, TLS keys) hidden.
     ShowConfig,
+    /// VLESS + REALITY + XHTTP borrowing its TLS handshake from the server's own site on its
+    /// own domain (self-steal SNI) instead of a foreign site.
+    SelfSteal(self_steal::SelfStealArgs),
+    /// Check a settings file (or the installed config) against the recommended VLESS +
+    /// REALITY + XHTTP setup: no REALITY or vision over raw TCP, no `go` fingerprint, sniffing
+    /// on, `IPOnDemand` with IP rules. Fails when anything is found.
+    Lint(LintArgs),
 }
 
 #[derive(Debug, Args)]
@@ -361,6 +375,12 @@ enum SingBoxCommand {
     /// picked by the destination's country. Each exit server gets a protocol user that the
     /// entry connects as; running it again keeps them.
     InstallSplit(split::InstallSplitArgs),
+    /// VLESS + REALITY + XHTTP (sing-box-extended) borrowing its TLS handshake from the
+    /// server's own site on its own domain (self-steal SNI) instead of a foreign site.
+    SelfSteal(self_steal::SelfStealArgs),
+    /// Check a settings file (or the installed config) against the recommended VLESS +
+    /// REALITY + XHTTP setup, as `xray lint`. Fails when anything is found.
+    Lint(LintArgs),
 }
 
 #[derive(Debug, Args)]
@@ -429,13 +449,60 @@ struct InstallArgs {
     /// resolve through them; AmneziaWG clients get them as DNS (plain IPs only).
     #[arg(long, value_delimiter = ',', value_name = "SERVERS")]
     dns: Option<Vec<String>>,
+    /// xray and sing-box: refuse to install settings that fail `lint` (REALITY or vision over
+    /// raw TCP, a `go` fingerprint, sniffing off, ...), checked before anything runs.
+    #[arg(long)]
+    modern_only: bool,
+    #[command(flatten)]
+    lint: LintRules,
+}
+
+/// What `lint` and `install --modern-only` tolerate.
+#[derive(Debug, Clone, Copy, Args)]
+struct LintRules {
+    /// Accept REALITY and xtls-rprx-vision over raw TCP (the legacy templates).
+    #[arg(long)]
+    allow_raw_tcp: bool,
+    /// Strict self-steal: refuse REALITY inbounds that borrow a foreign site's handshake
+    /// instead of the own site's on loopback.
+    #[arg(long)]
+    reject_foreign_sni: bool,
+}
+
+impl From<LintRules> for LintOptions {
+    fn from(r: LintRules) -> Self {
+        Self {
+            allow_raw_tcp: r.allow_raw_tcp,
+            reject_foreign_sni: r.reject_foreign_sni,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct LintArgs {
+    /// Settings file to check; without it, the installed config.
+    #[arg(long, value_name = "FILE")]
+    settings: Option<PathBuf>,
+    /// Repair what can be repaired without changing client links (sniffing, IPOnDemand,
+    /// fingerprint, mux or vision on XHTTP). With --settings, print the repaired file and leave
+    /// the file as it is; otherwise apply it to the installed config (checked, then restarted).
+    #[arg(long)]
+    fix: bool,
+    #[command(flatten)]
+    rules: LintRules,
+}
+
+fn validate_fingerprint_value(s: &str) -> Result<String, Box<dyn Error + Send + Sync + 'static>> {
+    vpn_api::validate_fingerprint(s)?;
+    Ok(s.to_string())
 }
 
 /// The add-user flags xray and sing-box share.
 #[derive(Debug, Args)]
 struct UserArgs {
     user: String,
-    /// Tag of the inbound to add the user to; defaults to the first one.
+    /// Tag of the inbound to add the user to; defaults to the first VLESS + REALITY + XHTTP
+    /// one (the recommended setup), else the first that takes users.
     #[arg(long)]
     inbound: Option<String>,
     #[arg(long, value_enum, default_value_t = FlowArg::Auto)]
@@ -449,8 +516,11 @@ struct UserArgs {
     /// SNI for the client.
     #[arg(long)]
     sni: Option<String>,
-    /// uTLS fingerprint (for sing-box, TCP protocols only).
-    #[arg(long)]
+    /// uTLS fingerprint of a browser [default: chrome] (for sing-box, TCP protocols only);
+    /// `chrome`, `firefox`, `safari`, `ios`, `android`, `edge`, `random`, `randomized`,
+    /// `360`, `qq`. Rejects `go`, `Go`, `GO`, `golang`, `none`, `off`, `unsafe`, `raw`,
+    /// unknown, empty; Go's default TLS fingerprint exposes proxying.
+    #[arg(long, value_parser = validate_fingerprint_value)]
     fingerprint: Option<String>,
     /// REALITY short id to hand out.
     #[arg(long)]
@@ -504,10 +574,65 @@ fn install_request(protocol: Protocol, args: &InstallArgs) -> CliResult<InstallR
     let bytes = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let mut request = InstallRequest::from_json(protocol, &bytes)
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    if args.modern_only {
+        let findings = request.lint(&args.lint.into())?;
+        lint::check(&findings).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     if let Some(dns) = &args.dns {
         request.set_dns(dns).map_err(|e| format!("--dns: {e}"))?;
     }
     Ok(request)
+}
+
+/// Print `findings` (to stderr when stdout carries a config); an error when there are any.
+fn report(findings: &[LintFinding], what: &str, to_stderr: bool) -> CliResult<()> {
+    if findings.is_empty() {
+        eprintln!("ok: {what} follows the recommended setup");
+        return Ok(());
+    }
+    for f in findings {
+        let fix = if f.fixable { " (--fix repairs it)" } else { "" };
+        if to_stderr {
+            eprintln!("{f}{fix}");
+        } else {
+            println!("{f}{fix}");
+        }
+    }
+    Err(format!("{what}: {} finding(s)", findings.len()).into())
+}
+
+/// `xray lint` / `sing-box lint`.
+async fn run_lint(
+    config: ManagerConfig,
+    protocol: Protocol,
+    args: &LintArgs,
+    color: bool,
+) -> CliResult<()> {
+    let options = args.rules.into();
+    if let Some(path) = &args.settings {
+        let bytes = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let mut request = InstallRequest::from_json(protocol, &bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if args.fix {
+            for change in request.fix_lint()? {
+                eprintln!("fixed {change}");
+            }
+            println!("{}", highlight::colorize(&request.to_json_pretty()?, color));
+        }
+        let what = path.display().to_string();
+        return report(&request.lint(&options)?, &what, args.fix);
+    }
+    let manager = VpnManager::new(config)?;
+    if args.fix {
+        for change in manager.fix_lint(protocol).await? {
+            eprintln!("fixed {change}");
+        }
+    }
+    report(
+        &manager.lint(protocol, &options).await?,
+        "the installed config",
+        false,
+    )
 }
 
 impl FlowArg {
@@ -545,6 +670,7 @@ fn singbox_add_user_request(args: &SingBoxAddUserArgs) -> AddUserRequest {
             fingerprint: u.fingerprint.clone(),
             short_id: u.short_id.clone(),
             remark: u.remark.clone(),
+            xhttp_tuning: None,
         },
     }
 }
@@ -563,16 +689,20 @@ fn add_user_request(args: &AddUserArgs) -> AddUserRequest {
             short_id: u.short_id.clone(),
             level: args.level,
             remark: u.remark.clone(),
+            xhttp_tuning: None,
         },
     }
 }
 
 fn render(cfg: &AddUserResponse, output: Output) -> CliResult<String> {
     Ok(match output {
-        Output::Link => cfg.share_string(),
-        Output::Qr => qr(&cfg.share_string())?,
-        Output::ClientConfig => cfg.client_config_text()?,
-        Output::Json => serde_json::to_string_pretty(cfg)?,
+        Output::Link => cfg.try_share_string()?,
+        Output::Qr => qr(&cfg.try_share_string()?)?,
+        Output::ClientConfig => cfg.try_client_config_text()?,
+        Output::Json => {
+            let _ = cfg.try_share_string()?;
+            serde_json::to_string_pretty(cfg)?
+        }
     })
 }
 
@@ -588,34 +718,60 @@ fn qr(data: &str) -> CliResult<String> {
 /// What to do with a backend, whichever one it is.
 enum Action {
     Install(InstallArgs),
-    AddUser(AddUserRequest, Output),
+    AddUser(Box<AddUserRequest>, Output),
     RemoveUser(String),
     Uninstall,
     ShowConfig,
 }
 
-impl XrayCommand {
-    fn action(self) -> Action {
+/// A backend command other than the common [`Action`]s.
+enum Special {
+    InstallSplit(Box<split::InstallSplitArgs>),
+    SelfSteal(Box<self_steal::SelfStealArgs>),
+    Lint(LintArgs),
+}
+
+impl Special {
+    async fn run(self, config: ManagerConfig, protocol: Protocol, color: bool) -> CliResult<()> {
         match self {
-            Self::Install(install) => Action::Install(install),
-            Self::AddUser(add) => Action::AddUser(add_user_request(&add), add.user.output),
-            Self::RemoveUser { user } => Action::RemoveUser(user),
-            Self::Uninstall => Action::Uninstall,
-            Self::ShowConfig => Action::ShowConfig,
+            Self::InstallSplit(args) => split::install_split(config, &args).await,
+            Self::SelfSteal(args) => self_steal::run(config, protocol, *args).await,
+            Self::Lint(args) => run_lint(config, protocol, &args, color).await,
         }
     }
 }
 
-impl SingBoxCommand {
-    /// The common action, or `Err` with the split-routing arguments.
-    fn action(self) -> Result<Action, Box<split::InstallSplitArgs>> {
+impl XrayCommand {
+    /// The common action, or `Err` with the command's own arguments.
+    fn action(self) -> Result<Action, Special> {
         Ok(match self {
             Self::Install(install) => Action::Install(install),
-            Self::AddUser(add) => Action::AddUser(singbox_add_user_request(&add), add.user.output),
+            Self::AddUser(add) => {
+                Action::AddUser(Box::new(add_user_request(&add)), add.user.output)
+            }
             Self::RemoveUser { user } => Action::RemoveUser(user),
             Self::Uninstall => Action::Uninstall,
             Self::ShowConfig => Action::ShowConfig,
-            Self::InstallSplit(args) => return Err(Box::new(args)),
+            Self::SelfSteal(args) => return Err(Special::SelfSteal(Box::new(args))),
+            Self::Lint(args) => return Err(Special::Lint(args)),
+        })
+    }
+}
+
+impl SingBoxCommand {
+    /// The common action, or `Err` with the command's own arguments.
+    fn action(self) -> Result<Action, Special> {
+        Ok(match self {
+            Self::Install(install) => Action::Install(install),
+            Self::AddUser(add) => {
+                Action::AddUser(Box::new(singbox_add_user_request(&add)), add.user.output)
+            }
+            Self::RemoveUser { user } => Action::RemoveUser(user),
+            Self::Uninstall => Action::Uninstall,
+            Self::ShowConfig => Action::ShowConfig,
+            Self::InstallSplit(args) => return Err(Special::InstallSplit(Box::new(args))),
+            Self::SelfSteal(args) => return Err(Special::SelfSteal(Box::new(args))),
+            Self::Lint(args) => return Err(Special::Lint(args)),
         })
     }
 }
@@ -624,7 +780,9 @@ impl AmneziaWgCommand {
     fn action(self) -> Action {
         match self {
             Self::Install(install) => Action::Install(install),
-            Self::AddUser(add) => Action::AddUser(amneziawg_add_user_request(&add), add.output),
+            Self::AddUser(add) => {
+                Action::AddUser(Box::new(amneziawg_add_user_request(&add)), add.output)
+            }
             Self::RemoveUser { user } => Action::RemoveUser(user),
             Self::Uninstall => Action::Uninstall,
             Self::ShowConfig => Action::ShowConfig,
@@ -633,12 +791,13 @@ impl AmneziaWgCommand {
 }
 
 /// Do `action` with the `protocol` backend of `config`; `installed` is what to report after
-/// an install.
+/// an install. `color` syntax-colors printed configs (and share links).
 async fn execute(
     config: ManagerConfig,
     protocol: Protocol,
     action: Action,
     installed: &str,
+    color: bool,
 ) -> CliResult<()> {
     let manager = VpnManager::new(config)?;
     match action {
@@ -652,8 +811,14 @@ async fn execute(
             }
         }
         Action::AddUser(request, output) => {
-            let cfg = manager.add_user(&request).await?;
-            println!("{}", render(&cfg, output)?);
+            let cfg = manager.add_user(request.as_ref()).await?;
+            let rendered = render(&cfg, output)?;
+            if !color || output == Output::Qr {
+                println!("{rendered}");
+            } else {
+                let trimmed = rendered.trim_end_matches(['\r', '\n']);
+                println!("{}", highlight::colorize(trimmed, true));
+            }
         }
         Action::RemoveUser(user) => {
             manager
@@ -664,7 +829,8 @@ async fn execute(
             eprintln!("{}", manager.uninstall(protocol).await?);
         }
         Action::ShowConfig => {
-            println!("{}", manager.server_config(protocol).await?.text.trim_end());
+            let shown = manager.server_config(protocol).await?;
+            println!("{}", highlight::colorize(shown.text.trim_end(), color));
         }
     }
     Ok(())
@@ -672,6 +838,7 @@ async fn execute(
 
 async fn run(cli: Cli) -> CliResult<()> {
     let target = cli.target.target();
+    let color = highlight::color_enabled(cli.color);
     match cli.backend {
         Backend::Connector(args) => {
             if cli.target.ssh.is_some() {
@@ -694,7 +861,10 @@ async fn run(cli: Cli) -> CliResult<()> {
                 ..Default::default()
             };
             let installed = "xray installed and configured";
-            execute(config, Protocol::Xray, args.command.action(), installed).await
+            match args.command.action() {
+                Ok(action) => execute(config, Protocol::Xray, action, installed, color).await,
+                Err(special) => special.run(config, Protocol::Xray, color).await,
+            }
         }
         Backend::SingBox(args) => {
             let config = ManagerConfig {
@@ -707,8 +877,8 @@ async fn run(cli: Cli) -> CliResult<()> {
             };
             let installed = "sing-box installed and configured";
             match args.command.action() {
-                Ok(action) => execute(config, Protocol::SingBox, action, installed).await,
-                Err(split) => split::install_split(config, &split).await,
+                Ok(action) => execute(config, Protocol::SingBox, action, installed, color).await,
+                Err(special) => special.run(config, Protocol::SingBox, color).await,
             }
         }
         Backend::AmneziaWg(args) => {
@@ -726,6 +896,7 @@ async fn run(cli: Cli) -> CliResult<()> {
                 Protocol::AmneziaWg,
                 args.command.action(),
                 &installed,
+                color,
             )
             .await
         }
@@ -745,6 +916,69 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn add_user_rejects_go_fingerprint_cli_xray_and_singbox() {
+        for backend in ["xray", "sing-box"] {
+            for fp in ["go", "Go", "GO"] {
+                let err = Cli::try_parse_from([
+                    "matswuuu-vpn",
+                    backend,
+                    "add-user",
+                    "alice",
+                    "--fingerprint",
+                    fp,
+                ])
+                .unwrap_err();
+                let msg = err.to_string();
+                assert!(msg.contains("invalid fingerprint"), "{backend} {fp}: {msg}");
+                assert!(msg.contains("chrome"), "{backend} {fp}: {msg}");
+                assert!(msg.contains("firefox"), "{backend} {fp}: {msg}");
+                assert!(msg.contains("randomized"), "{backend} {fp}: {msg}");
+            }
+            for fp in [
+                "golang", "none", "off", "disabled", "unsafe", "native", "raw", "", "unknown",
+            ] {
+                assert!(
+                    Cli::try_parse_from([
+                        "matswuuu-vpn",
+                        backend,
+                        "add-user",
+                        "alice",
+                        "--fingerprint",
+                        fp,
+                    ])
+                    .is_err(),
+                    "{backend} {fp:?}"
+                );
+            }
+            for fp in [
+                "chrome",
+                "firefox",
+                "safari",
+                "ios",
+                "android",
+                "edge",
+                "random",
+                "randomized",
+                "360",
+                "qq",
+            ] {
+                assert!(
+                    Cli::try_parse_from([
+                        "matswuuu-vpn",
+                        backend,
+                        "add-user",
+                        "alice",
+                        "--fingerprint",
+                        fp,
+                    ])
+                    .is_ok(),
+                    "{backend} {fp}"
+                );
+            }
+        }
+    }
+
     use clap::CommandFactory;
     use vpn_api::{ClientSecurity, InboundProtocol, Transport, XrayClientConfig};
 
@@ -765,7 +999,7 @@ mod tests {
         else {
             panic!("expected xray");
         };
-        assert!(matches!(command.action(), Action::ShowConfig));
+        assert!(matches!(command.action(), Ok(Action::ShowConfig)));
         let Backend::SingBox(SingBoxArgs { command, .. }) =
             parse(&["sing-box", "show-config"]).backend
         else {
@@ -805,6 +1039,142 @@ mod tests {
 
         std::fs::write(&file, "not json").unwrap();
         assert!(install_request(Protocol::Xray, &args).is_err());
+    }
+
+    fn shipped(rel: &str) -> String {
+        format!("{}/../../configs/{rel}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn xray_install(args: &[&str]) -> InstallArgs {
+        let argv: Vec<&str> = ["xray", "install"].iter().chain(args).copied().collect();
+        let Backend::Xray(XrayArgs {
+            command: XrayCommand::Install(args),
+            ..
+        }) = parse(&argv).backend
+        else {
+            panic!("expected install");
+        };
+        args
+    }
+
+    /// `install --modern-only` refuses the legacy raw-TCP templates before anything runs,
+    /// unless raw TCP is allowed; the recommended ones pass. Without the flag, anything goes.
+    #[test]
+    fn install_modern_only_checks_the_settings() {
+        let vision = shipped("xray/vless-reality-vision.json");
+        let xhttp = shipped("xray/vless-reality-xhttp.json");
+        assert!(install_request(Protocol::Xray, &xray_install(&["--settings", &vision])).is_ok());
+        let err = install_request(
+            Protocol::Xray,
+            &xray_install(&["--settings", &vision, "--modern-only"]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("[raw-tcp-reality]"), "{err}");
+        assert!(err.contains("vless-reality-vision.json"), "{err}");
+        assert!(install_request(
+            Protocol::Xray,
+            &xray_install(&["--settings", &vision, "--modern-only", "--allow-raw-tcp"])
+        )
+        .is_ok());
+        assert!(install_request(
+            Protocol::Xray,
+            &xray_install(&["--settings", &xhttp, "--modern-only"])
+        )
+        .is_ok());
+        // Strict self-steal refuses the foreign-site XHTTP template.
+        let err = install_request(
+            Protocol::Xray,
+            &xray_install(&[
+                "--settings",
+                &xhttp,
+                "--modern-only",
+                "--reject-foreign-sni",
+            ]),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("[foreign-sni]"), "{err}");
+    }
+
+    #[test]
+    fn lint_parses_for_xray_and_sing_box() {
+        let Backend::Xray(XrayArgs { command, .. }) = parse(&[
+            "xray",
+            "lint",
+            "--settings",
+            "a.json",
+            "--fix",
+            "--allow-raw-tcp",
+        ])
+        .backend
+        else {
+            panic!("expected xray");
+        };
+        let Err(Special::Lint(args)) = command.action() else {
+            panic!("expected lint");
+        };
+        assert_eq!(args.settings, Some(PathBuf::from("a.json")));
+        assert!(args.fix && args.rules.allow_raw_tcp && !args.rules.reject_foreign_sni);
+
+        let Backend::SingBox(SingBoxArgs { command, .. }) =
+            parse(&["sing-box", "lint", "--reject-foreign-sni"]).backend
+        else {
+            panic!("expected sing-box");
+        };
+        let Err(Special::Lint(args)) = command.action() else {
+            panic!("expected lint");
+        };
+        assert!(args.settings.is_none() && !args.fix && args.rules.reject_foreign_sni);
+    }
+
+    /// `lint --settings` reports findings (and fails) without a server; `--fix` repairs the
+    /// fixable ones in the printed copy only.
+    #[tokio::test]
+    async fn lint_checks_settings_files() {
+        let lint = |settings: String, fix: bool, protocol| async move {
+            let args = LintArgs {
+                settings: Some(PathBuf::from(settings)),
+                fix,
+                rules: LintRules {
+                    allow_raw_tcp: false,
+                    reject_foreign_sni: false,
+                },
+            };
+            run_lint(ManagerConfig::default(), protocol, &args, false).await
+        };
+        assert!(lint(
+            shipped("xray/vless-reality-xhttp.json"),
+            false,
+            Protocol::Xray
+        )
+        .await
+        .is_ok());
+        assert!(lint(
+            shipped("sing-box/vless-reality-xhttp.json"),
+            false,
+            Protocol::SingBox
+        )
+        .await
+        .is_ok());
+        let err = lint(
+            shipped("xray/vless-reality-vision.json"),
+            false,
+            Protocol::Xray,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("1 finding(s)"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("asis.json");
+        let original = std::fs::read_to_string(shipped("xray/vless-reality-xhttp.json"))
+            .unwrap()
+            .replace("IPOnDemand", "AsIs");
+        std::fs::write(&file, &original).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        assert!(lint(path.clone(), false, Protocol::Xray).await.is_err());
+        assert!(lint(path, true, Protocol::Xray).await.is_ok());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
     }
 
     #[test]

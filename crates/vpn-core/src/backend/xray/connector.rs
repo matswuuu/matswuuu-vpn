@@ -199,6 +199,7 @@ pub(crate) fn apply(
     connector: &Connector,
     side: ConnectorSide,
 ) -> Result<(), BackendError> {
+    connector.validate()?;
     let (in_tag, out_tag) = (connector.inbound_tag(), connector.outbound_tag());
     let rule_tag = loop_rule_tag(&connector.id);
     let root = config

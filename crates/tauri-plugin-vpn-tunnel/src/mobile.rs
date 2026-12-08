@@ -2,6 +2,8 @@ use serde::de::DeserializeOwned;
 use tauri::plugin::{PluginApi, PluginHandle};
 use tauri::{AppHandle, Manager, Runtime};
 
+#[cfg(target_os = "android")]
+use crate::WidgetArgs;
 use crate::{Prepared, StartArgs, Started, Status};
 
 #[cfg(target_os = "android")]
@@ -51,6 +53,23 @@ impl<R: Runtime> VpnTunnel<R> {
 
     pub async fn status(&self) -> Result<Status, String> {
         self.call("status", ()).await
+    }
+
+    /// Android: show `args` on the home-screen widget.
+    #[cfg(target_os = "android")]
+    pub async fn update_widget(&self, args: &WidgetArgs) -> Result<(), String> {
+        self.call::<serde_json::Value>("updateWidget", args)
+            .await
+            .map(drop)
+    }
+
+    /// Android: send the app to the background (back to the home screen, for one), if it is
+    /// in the foreground.
+    #[cfg(target_os = "android")]
+    pub async fn move_to_back(&self) -> Result<(), String> {
+        self.call::<serde_json::Value>("moveToBack", ())
+            .await
+            .map(drop)
     }
 }
 

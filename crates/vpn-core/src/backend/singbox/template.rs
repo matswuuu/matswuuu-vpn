@@ -2,7 +2,7 @@
 //! be placeholders (see [`PLACEHOLDERS`](crate::backend::template::PLACEHOLDERS)) that `install`
 //! replaces with fresh random values.
 
-use crate::backend::template::{json_server_settings, UserLayout};
+use crate::backend::template::{json_server_settings, UserLayout, SELF_STEAL_PLACEHOLDERS};
 
 /// Protocol users have a `name`; socks/http/mixed inbound users a `username`.
 pub(super) const USERS: UserLayout = UserLayout {
@@ -12,11 +12,13 @@ pub(super) const USERS: UserLayout = UserLayout {
 
 json_server_settings!(
     /// Server settings for `SingBoxBackend::install`: a complete sing-box server
-    /// `config.json`, optionally containing placeholders. sing-box itself checks the config
-    /// (`sing-box check`) before it goes live.
+    /// `config.json`, optionally containing placeholders (including
+    /// [`SELF_STEAL_PLACEHOLDERS`]). sing-box itself checks the config (`sing-box check`)
+    /// before it goes live.
     SingBoxServerSettings,
     "sing-box",
-    USERS
+    USERS,
+    &SELF_STEAL_PLACEHOLDERS
 );
 
 #[cfg(test)]
@@ -62,6 +64,58 @@ mod tests {
             json!([{ "name": "seed", "password": "s" }])
         );
         assert_eq!(second["inbounds"][1]["tls"], first["inbounds"][1]["tls"]);
+    }
+
+    #[test]
+    fn reinstall_preserves_xhttp_tuning_and_is_idempotent() {
+        let path = crate::test_support::example_config("sing-box/vless-reality-xhttp.json");
+        let shipped = SingBoxServerSettings::from_json(&std::fs::read(path).unwrap()).unwrap();
+        let first = shipped.resolve(None).unwrap();
+        assert_eq!(shipped.resolve(Some(&first)).unwrap(), first);
+
+        let mut customized = first;
+        let t = customized["inbounds"][0]["transport"]
+            .as_object_mut()
+            .unwrap();
+        t.insert("x_padding_bytes".into(), json!("222-333"));
+        t.insert("x_padding_obfs_mode".into(), json!(true));
+        t.insert("x_padding_key".into(), json!("xp"));
+        t.insert("x_padding_header".into(), json!("X-Pad"));
+        t.insert("x_padding_placement".into(), json!("header"));
+        t.insert("x_padding_method".into(), json!("tokenish"));
+        t.insert("sc_max_each_post_bytes".into(), json!("1100000-1200000"));
+        t.insert("sc_min_posts_interval_ms".into(), json!("31-62"));
+        t.insert("sc_max_buffered_posts".into(), json!(33));
+        t.insert("sc_stream_up_server_secs".into(), json!("21-79"));
+        t.insert(
+            "xmux".into(),
+            json!({"max_concurrency": "17-33", "h_max_request_times": "601-899"}),
+        );
+        let reapply = shipped.resolve(Some(&customized)).unwrap();
+        let got = &reapply["inbounds"][0]["transport"];
+        for key in [
+            "x_padding_bytes",
+            "x_padding_obfs_mode",
+            "x_padding_key",
+            "x_padding_header",
+            "x_padding_placement",
+            "x_padding_method",
+            "sc_max_each_post_bytes",
+            "sc_min_posts_interval_ms",
+            "sc_max_buffered_posts",
+            "sc_stream_up_server_secs",
+        ] {
+            let want = customized["inbounds"][0]["transport"][key].clone();
+            assert_eq!(got[key], want, "{key}");
+        }
+        assert_eq!(
+            got["xmux"]["max_concurrency"],
+            customized["inbounds"][0]["transport"]["xmux"]["max_concurrency"]
+        );
+        assert_eq!(
+            got["xmux"]["h_max_request_times"],
+            customized["inbounds"][0]["transport"]["xmux"]["h_max_request_times"]
+        );
     }
 
     #[test]

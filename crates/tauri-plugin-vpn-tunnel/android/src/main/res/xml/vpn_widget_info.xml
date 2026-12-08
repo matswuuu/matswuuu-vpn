@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Updated every 30 min (the least there is) also when the app is not running: a widget left
+     showing "Connected" by a process that died since then shows the truth again. -->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+  android:description="@string/widget_description"
+  android:initialLayout="@layout/vpn_widget"
+  android:minWidth="180dp"
+  android:minHeight="40dp"
+  android:minResizeWidth="110dp"
+  android:previewLayout="@layout/vpn_widget"
+  android:resizeMode="horizontal"
+  android:targetCellWidth="3"
+  android:targetCellHeight="1"
+  android:updatePeriodMillis="1800000"
+  android:widgetCategory="home_screen|keyguard" />

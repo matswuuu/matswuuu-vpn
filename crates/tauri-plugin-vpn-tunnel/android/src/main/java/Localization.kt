@@ -9,5 +9,5 @@ fun Context.localizedFor(localeTag: String): Context {
   if (localeTag.isBlank()) return this
   val config = Configuration(resources.configuration)
   config.setLocale(JavaLocale.forLanguageTag(localeTag))
-  return createLocalizedContext(config)
+  return createConfigurationContext(config)
 }

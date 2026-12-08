@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The home-screen widget (VpnWidget): a power button, the VPN it connects through, its state. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+  android:id="@android:id/background"
+  android:layout_width="match_parent"
+  android:layout_height="match_parent"
+  android:background="@drawable/vpn_widget_background"
+  android:gravity="center_vertical"
+  android:orientation="horizontal"
+  android:paddingStart="8dp"
+  android:paddingEnd="16dp">
+
+  <ImageView
+    android:id="@+id/vpn_widget_button"
+    android:layout_width="48dp"
+    android:layout_height="48dp"
+    android:background="@drawable/vpn_widget_button_off"
+    android:contentDescription="@string/widget_off" />
+
+  <LinearLayout
+    android:layout_width="0dp"
+    android:layout_height="wrap_content"
+    android:layout_marginStart="12dp"
+    android:layout_weight="1"
+    android:orientation="vertical">
+
+    <TextView
+      android:id="@+id/vpn_widget_label"
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:ellipsize="end"
+      android:maxLines="1"
+      android:text="@string/widget_name"
+      android:textColor="@color/vpn_widget_on_surface"
+      android:textSize="14sp"
+      android:textStyle="bold" />
+
+    <TextView
+      android:id="@+id/vpn_widget_status"
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:ellipsize="end"
+      android:maxLines="1"
+      android:text="@string/widget_off"
+      android:textColor="@color/vpn_widget_on_surface_variant"
+      android:textSize="12sp" />
+  </LinearLayout>
+</LinearLayout>

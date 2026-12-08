@@ -1,0 +1,64 @@
+{
+  "log": {
+    "level": "warn"
+  },
+  "inbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-xhttp",
+      "listen": "::",
+      "listen_port": 443,
+      "users": [],
+      "transport": {
+        "type": "xhttp",
+        "path": "{{RANDOM_PATH}}",
+        "mode": "auto",
+        "x_padding_bytes": "{{XHTTP_X_PADDING_BYTES}}",
+        "x_padding_obfs_mode": "{{XHTTP_X_PADDING_OBFS_MODE}}",
+        "x_padding_key": "{{XHTTP_X_PADDING_KEY}}",
+        "x_padding_header": "{{XHTTP_X_PADDING_HEADER}}",
+        "x_padding_placement": "{{XHTTP_X_PADDING_PLACEMENT}}",
+        "x_padding_method": "{{XHTTP_X_PADDING_METHOD}}",
+        "xmux": {
+          "max_concurrency": "{{XHTTP_XMUX_MAX_CONCURRENCY}}",
+          "c_max_reuse_times": "{{XHTTP_XMUX_C_MAX_REUSE_TIMES}}",
+          "h_max_request_times": "{{XHTTP_XMUX_H_MAX_REQUEST_TIMES}}",
+          "h_max_reusable_secs": "{{XHTTP_XMUX_H_MAX_REUSABLE_SECS}}",
+          "h_keep_alive_period": "{{XHTTP_XMUX_H_KEEP_ALIVE_PERIOD}}"
+        }
+      },
+      "tls": {
+        "enabled": true,
+        "server_name": "dl.google.com",
+        "reality": {
+          "enabled": true,
+          "handshake": {
+            "server": "dl.google.com",
+            "server_port": 443
+          },
+          "private_key": "{{RANDOM_REALITY_PRIVATE_KEY}}",
+          "short_id": [
+            "{{RANDOM_SHORT_ID}}"
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "ip_is_private": true,
+        "action": "reject"
+      }
+    ]
+  }
+}

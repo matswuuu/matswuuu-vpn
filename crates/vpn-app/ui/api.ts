@@ -346,9 +346,14 @@ export function cmdError(e: unknown): CmdError {
   return { kind: "failed", message: e instanceof Error ? e.message : String(e) };
 }
 
+/** Where an example stands: VLESS + REALITY + XHTTP is recommended, raw TCP legacy (see the README). */
+export type TemplateKind = "recommended" | "alternative" | "legacy";
+
 export interface Template {
   name: string;
   json: string;
+  /** Server templates of xray and sing-box; none for AmneziaWG and connectors. */
+  status?: TemplateKind | null;
 }
 
 /** `amneziawg`: an AmneziaWG protocol's clients (A) into a sing-box or xray tun (B) on the same node. */

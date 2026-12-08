@@ -55,6 +55,8 @@ export const forms = {
     "Addresses or CIDR blocks, comma-separated. Include the vpn-server's own address, or it locks itself out.",
 
   "forms.template.startFrom": "Start from example",
+  "forms.template.recommended": "{name} (recommended)",
+  "forms.template.legacy": "{name} (legacy: raw TCP)",
   "forms.node": "Node",
   "forms.protocol": "Protocol",
 

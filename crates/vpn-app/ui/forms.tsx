@@ -333,6 +333,18 @@ export const startFrom = (template: Template | undefined): TemplateChoice => ({
   settings: template?.json ?? "",
 });
 
+/** An example's name, marked when it is the recommended setup or legacy raw TCP. */
+function templateLabel(t: Translate, template: Template): string {
+  switch (template.status) {
+    case "recommended":
+      return t("forms.template.recommended", { name: template.name });
+    case "legacy":
+      return t("forms.template.legacy", { name: template.name });
+    default:
+      return template.name;
+  }
+}
+
 /** A choice of example to start from, and the JSON it fills in to edit. */
 export function TemplateEditor({
   templates,
@@ -354,7 +366,7 @@ export function TemplateEditor({
   };
   return (
     <>
-      <Select label={t("forms.template.startFrom")} value={value.template} options={templates.map((x) => x.name)} onChange={select} />
+      <Select label={t("forms.template.startFrom")} value={value.template} options={templates.map((x) => ({ value: x.name, label: templateLabel(t, x) }))} onChange={select} />
       <TextArea label={label} value={value.settings} onChange={(settings) => onChange({ settings })} code rows={rows} />
     </>
   );

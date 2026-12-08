@@ -6,6 +6,9 @@
 //! - iOS: [`VpnTunnel::start`] starts the app's Packet Tunnel extension, which runs xray
 //!   (LibXray) on the tunnel itself with the given config.
 //!
+//! - Android: a home-screen widget ([`VpnTunnel::update_widget`]), whose taps open the app
+//!   with the link `matswuuu-vpn://widget/toggle`.
+//!
 //! On desktop the plugin does nothing.
 
 use serde::{Deserialize, Serialize};
@@ -66,6 +69,20 @@ pub struct Status {
     pub state: String,
     /// Why it disconnected, if it said.
     pub error: Option<String>,
+}
+
+/// Android: what the home-screen widget shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetArgs {
+    /// The VPN connected through last; empty for none yet.
+    pub label: String,
+    /// `off`, `connecting` or `on`.
+    pub state: String,
+    /// What is happening now, while connecting; empty for the default text.
+    pub detail: String,
+    /// BCP 47 tag of the app's language.
+    pub locale: String,
 }
 
 pub fn init<R: Runtime>() -> TauriPlugin<R> {

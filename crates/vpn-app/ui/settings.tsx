@@ -1,5 +1,13 @@
 // This app's own settings, kept on this device only (not on any vpn-server).
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 
 /** A language the UI is translated to. */
 export const LOCALES = ["en-US", "ru"] as const;
@@ -8,16 +16,23 @@ export type Locale = (typeof LOCALES)[number];
 /** The chosen language, or "system": follow the device's. */
 export type LanguageSetting = "system" | Locale;
 
+/** The chosen color scheme, or "system": follow the device's. */
+export type ThemeSetting = "system" | "light" | "dark";
+
 export interface AppSettings {
   language: LanguageSetting;
+  theme: ThemeSetting;
 }
 
-const DEFAULTS: AppSettings = { language: "system" };
+const DEFAULTS: AppSettings = { language: "system", theme: "system" };
 
 const STORAGE_KEY = "vpn-app.settings";
 
 const isLanguage = (v: unknown): v is LanguageSetting =>
   v === "system" || (LOCALES as readonly unknown[]).includes(v);
+
+const isTheme = (v: unknown): v is ThemeSetting =>
+  v === "system" || v === "light" || v === "dark";
 
 /** The saved settings; anything missing or unreadable is the default. */
 function load(): AppSettings {
@@ -27,6 +42,7 @@ function load(): AppSettings {
     const saved = JSON.parse(raw) as Partial<Record<keyof AppSettings, unknown>> | null;
     return {
       language: isLanguage(saved?.language) ? saved.language : DEFAULTS.language,
+      theme: isTheme(saved?.theme) ? saved.theme : DEFAULTS.theme,
     };
   } catch {
     return DEFAULTS;
@@ -47,6 +63,22 @@ interface SettingsContext {
   update(patch: Partial<AppSettings>): void;
 }
 
+/** The device's color scheme, kept current when it changes. */
+function useSystemDark(): boolean {
+  const [dark, setDark] = useState(
+    () => window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false,
+  );
+  useEffect(() => {
+    const query = window.matchMedia?.("(prefers-color-scheme: dark)");
+    if (!query) return;
+    const update = () => setDark(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  return dark;
+}
+
 const Ctx = createContext<SettingsContext | null>(null);
 
 export function SettingsProvider({ children }: { children: ReactNode }) {
@@ -58,6 +90,12 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       return next;
     });
   }, []);
+  const systemDark = useSystemDark();
+  // What is shown: the chosen scheme, or the device's when it chooses "system".
+  const scheme = settings.theme === "system" ? (systemDark ? "dark" : "light") : settings.theme;
+  useEffect(() => {
+    document.documentElement.dataset.theme = scheme;
+  }, [scheme]);
   const value = useMemo(() => ({ settings, update }), [settings, update]);
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

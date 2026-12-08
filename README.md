@@ -9,9 +9,12 @@ Supported protocols:
 
 - **Xray**: VLESS, VMess, Trojan over TCP, WebSocket, gRPC, HTTPUpgrade or
   XHTTP, secured with REALITY, TLS or nothing.
-- **sing-box**: VLESS, VMess, Trojan over TCP, WebSocket, gRPC or HTTPUpgrade
-  (REALITY, TLS or nothing), plus Shadowsocks-2022, Hysteria2, TUIC and
-  NaiveProxy. See [sing-box](#sing-box).
+- **sing-box** (sing-box-extended): VLESS, VMess, Trojan over TCP, WebSocket, gRPC,
+  HTTPUpgrade or XHTTP (REALITY, TLS or nothing), plus Shadowsocks-2022, Hysteria2, TUIC
+  and NaiveProxy. See [sing-box](#sing-box).
+
+The recommended setup is VLESS + REALITY + XHTTP with your own domain (self-steal); REALITY
+over raw TCP is legacy. See [Recommended setup](#recommended-setup-vless--reality--xhttp).
 - **AmneziaWG**: WireGuard with DPI obfuscation (junk packets, padded and
   relabeled handshakes). See [AmneziaWG](#amneziawg).
 
@@ -61,15 +64,23 @@ All you need is SSH access as root (or as a user with passwordless sudo) to a
 Linux server with systemd.
 
 ```sh
-# 1. Install xray with a VLESS + REALITY inbound on port 443
-matswuuu-vpn --ssh root@203.0.113.10 xray install --settings configs/xray/vless-reality-vision.json
+# 1. Install xray with VLESS + REALITY + XHTTP on port 443, borrowing the TLS handshake of
+#    your own site on your own domain (self-steal; point its A record at the server first)
+matswuuu-vpn --ssh root@203.0.113.10 xray self-steal install --domain www.your-domain.net
 
-# 2. Add a user: prints a vless:// link to import into a client app
+#    No domain? The same transport, borrowing a foreign site's handshake (dl.google.com):
+#    matswuuu-vpn --ssh root@203.0.113.10 xray install --settings configs/xray/vless-reality-xhttp.json
+
+# 2. Add a user: prints a vless:// link (type=xhttp, fp=chrome, no flow) for a client app
 matswuuu-vpn --ssh root@203.0.113.10 xray add-user alice
 
 # 3. Remove the user again
 matswuuu-vpn --ssh root@203.0.113.10 xray remove-user alice
 ```
+
+Why this setup and not the older raw-TCP ones: see [Recommended setup](#recommended-setup-vless--reality--xhttp).
+`self-steal install` is described in [`xray self-steal`](#xray-self-steal-installrendercheck-own-domain-reality);
+it sets up the site and then installs like `xray install`.
 
 `install` does the following on the server:
 
@@ -87,6 +98,111 @@ matswuuu-vpn --ssh root@203.0.113.10 xray remove-user alice
    loopback are skipped. A failure here doesn't fail the install, it is reported.
    A firewall at your cloud provider (security group) you still open yourself, and
    uninstalling leaves the rules in place, since another service may share the port.
+
+## Recommended setup: VLESS + REALITY + XHTTP
+
+On the networks that matter today (Russia's TSPU in particular), VLESS + REALITY over
+**raw TCP** is cut massively: the connection works for the first ~16 KB, then stalls.
+`xtls-rprx-vision` on raw TCP doesn't help against that. **XHTTP** sends the proxied
+traffic as ordinary HTTP/2 requests inside the REALITY TLS session, which is what
+passes. So the recommended shape, and what the quick start installs, is:
+
+- **VLESS + REALITY + XHTTP**: `configs/xray/vless-reality-xhttp-self-steal.json` (or
+  `vless-reality-xhttp.json` without a domain); for sing-box-extended the files of the same
+  names in `configs/sing-box/`.
+- **Self-steal SNI**: REALITY borrows the handshake of your own site on your own domain
+  ([`self-steal install`](#xray-self-steal-installrendercheck-own-domain-reality)), not of a
+  foreign one such as `dl.google.com` that obviously isn't hosted on a VPS. `{{AUTO_REALITY_TARGET}}`
+  (probing well-known sites) still works for backwards compatibility, but it picks a foreign
+  site too: it is not the recommended setup.
+- **No flow.** XHTTP doesn't carry `xtls-rprx-vision` over TLS/REALITY; `add-user` leaves
+  the flow off on XHTTP inbounds, and links have no `flow=`.
+- **No Mux.Cool.** XHTTP multiplexes by itself (XMUX) and pads its requests
+  (`x_padding_bytes` / `xPaddingBytes`); don't turn on the legacy `mux` (sing-box
+  `multiplex`) on an XHTTP outbound.
+
+### XHTTP anti-pattern tuning
+
+Explicit `XHttpTuning` (all fields optional; `Default` emits nothing new;
+`XHttpTuning::non_patterned()` picks per-instance randomized safe in-range values).
+`RangeU32` renders a number or `"min-max"`; rejects negative, reversed, overflow and
+invalid strings; render `"min-max"` instead of a fixed value where a range is allowed.
+Shipped `vless-reality-xhttp*` templates render conservative per-instance ranges;
+reinstall reuses existing values; explicitly rendered values win; reapplying a template
+keeps XHTTP tuning. Ranges are chosen per connection inside `[min,max]`, not a startup
+burst; `xmux.maxConcurrency` lets connections grow with load (not `maxConnections`,
+which would open up to N connections; don't set both; `0` isn't rendered);
+`maxConcurrency=1`, `maxConnections`, reuse, `hMaxRequestTimes`, `hMaxReusableSecs`
+and keepalive are only rendered in core-accepted combinations.
+
+Fields (names verified against **pinned Xray-core 26.11.9** and
+**sing-box-extended 1.14.6-extended-2.7.4**; stock sing-box doesn't take XHTTP):
+
+| `XHttpTuning` | Xray `xhttpSettings` | sing-box `transport` | Side | Applies `mode` | Security + transport | Requested-but-unsupported → error |
+|---|---|---|---|---|---|---|
+| `x_padding_bytes` | `xPaddingBytes` | `x_padding_bytes` | client + server; both read matching range | all modes | VLESS + REALITY + XHTTP and any XHTTP | invalid range; sing-box requires padding, repo renders `100-1000` default when `None` |
+| `x_padding_obfs_mode` | `xPaddingObfsMode` | `x_padding_obfs_mode` | client + server | all | XHTTP | invalid bool; both ends must match |
+| `x_padding_key` | `xPaddingKey` | `x_padding_key` | client + server | all when obfs mode; rendered when set | XHTTP | invalid HTTP token; mismatch breaks padding |
+| `x_padding_header` | `xPaddingHeader` | `x_padding_header` | client + server | all when obfs mode; rendered when set | XHTTP | invalid header-name token |
+| `x_padding_placement` | `xPaddingPlacement` | `x_padding_placement` | client + server | all when obfs mode; rendered when set | XHTTP | `queryInHeader`, `query`, `header`, `cookie` only |
+| `x_padding_method` | `xPaddingMethod` | `x_padding_method` | client + server | all when obfs mode; rendered when set | XHTTP | `repeat-x`, `tokenish` only |
+| `sc_max_each_post_bytes` | `scMaxEachPostBytes` | `sc_max_each_post_bytes` | client chunking + server clamp | `packet-up` | XHTTP; not `stream-one`, `stream-up` per P3 checks | `min >= 1`, `min <= max`; rejected for incompatible rendered modes |
+| `sc_min_posts_interval_ms` | `scMinPostsIntervalMs` | `sc_min_posts_interval_ms` | client | `packet-up` | XHTTP; not `stream-one`, `stream-up` | invalid range; rejected for incompatible rendered modes |
+| `sc_max_buffered_posts` | `scMaxBufferedPosts` | `sc_max_buffered_posts` | server | `packet-up`; not `stream-one`, `stream-up` | XHTTP | number `>= 1`, no range; rejected for incompatible rendered modes |
+| `sc_stream_up_server_secs` | `scStreamUpServerSecs` | `sc_stream_up_server_secs` | server | `stream-up`; `packet-up` where required; not `stream-one` | XHTTP | `min >= 1`, `min <= max`; rejected for incompatible rendered modes |
+| `xmux.max_concurrency` | `xmux.maxConcurrency` | `xmux.max_concurrency` | client | `auto`, `packet-up`, `stream-up`, `stream-one` | XHTTP; with or without REALITY | `min >= 1`; conflicts with `maxConnections` |
+| `xmux.max_connections` | `xmux.maxConnections` | `xmux.max_connections` | client | `auto`, `packet-up`, `stream-up`, `stream-one` | XHTTP; with or without REALITY | `min >= 1`; conflicts with `maxConcurrency`; not shipped |
+| `xmux.c_max_reuse_times` | `xmux.cMaxReuseTimes` | `xmux.c_max_reuse_times` | client | `auto`, `packet-up`, `stream-up`, `stream-one` | XHTTP; with or without REALITY | `min >= 1` |
+| `xmux.h_max_request_times` | `xmux.hMaxRequestTimes` | `xmux.h_max_request_times` | client | `auto`, `packet-up`, `stream-up`, `stream-one` | XHTTP; with or without REALITY | `min >= 1` |
+| `xmux.h_max_reusable_secs` | `xmux.hMaxReusableSecs` | `xmux.h_max_reusable_secs` | client | `auto`, `packet-up`, `stream-up`, `stream-one` | XHTTP; with or without REALITY | `min >= 1` |
+| `xmux.h_keep_alive_period` | `xmux.hKeepAlivePeriod` | `xmux.h_keep_alive_period` | client | `auto`, `packet-up`, `stream-up`, `stream-one` | XHTTP; with or without REALITY | positive seconds or unset; `0`, `-1`, negative rejected; core `-1` disable isn't rendered; no range |
+
+Generated Xray + sing-box `client-config`, VLESS share links (XHTTP `extra`, base64url
+JSON, where supported; `type=xhttp`, `mode`, `path`, `host`, `fp=chrome`, `sni`, `pbk`,
+`sid`, `encryption=none`, no `flow`) render chosen fields; requested unsupported or
+mode-incompatible fields are rejected, not silently dropped. `XrayClientOptions` /
+`SingBoxClientOptions` `xhttp_tuning` can override per client. REALITY itself doesn't
+change XHTTP; raw TCP + REALITY + VLESS is legacy, XHTTP + REALITY + VLESS is
+recommended; no XHTTP + `xtls-rprx-vision`; no Mux.Cool; XHTTP uses XMUX /
+`x_padding_bytes`, not `multiplex`. `mode=stream-one` emits no incompatible packet-up
+fields; `mode=packet-up`, `mode=stream-up`, `mode=auto`, `mode=stream-one` differ;
+`scMaxEachPostBytes`, `scMinPostsIntervalMs`, `scMaxBufferedPosts`,
+`scStreamUpServerSecs` render only on cores/modes that read them; `xmux` never renders
+on server-only output. `xPadding*`, `sc*`, `xmux`, `x_padding_*`, `sc_*` placeholders
+(see shipped templates) preserve tuning across reinstall; `{{XHTTP_X_PADDING_BYTES}}`
+etc. render per instance.
+
+Omitted `scMaxConcurrentPosts` / `scMaxReusableSecs`: pinned Xray-core has no such
+XHTTP fields (`hMaxReusableSecs`, `hMaxRequestTimes` are XMUX); don't render unknown
+JSON. `xPadding*`, `sc*` core version requirements: Xray-core `xhttpSettings`, pinned
+26.11.9; sing-box-extended XHTTP transport, pinned 1.14.6-extended-2.7.4; stock
+sing-box unsupported.
+- **A browser's TLS fingerprint**: links and client configs carry `fp=chrome` (uTLS),
+  real browser/randomized uTLS, not `go`; `fp`, `fingerprint`, share links, Xray +
+  sing-box outputs reject insecure/default-fallback/unknown values. `chrome` is the
+  default; `firefox`, `safari`, `random`, `randomized`, `360`, `qq`, `ios`, `android`,
+  `edge`, `randomized` are preserved on reinstall; `go`, `Go`, `GO`, `golang`, `none`,
+  `off`, `unsafe`, `native`, `raw`, empty rejected. **Rationale:** Go's implicit/default
+  TLS fingerprint reveals proxying; use browser uTLS `fp=chrome`.
+  never `go`, Go's own TLS stack, which gives a proxy away.
+- **Sniffing on and `IPOnDemand`**: the shipped xray templates sniff `http`, `tls` and
+  `quic` and route with `domainStrategy: "IPOnDemand"`, so the `geoip:private` → `block`
+  (blackhole) rule also catches domains that resolve to private addresses.
+
+A link of the recommended setup looks like
+`vless://UUID@www.your-domain.net:443?encryption=none&security=reality&sni=www.your-domain.net&fp=chrome&pbk=…&sid=…&type=xhttp&path=%2F…&mode=auto#alice`;
+`--output client-config` gives the same as an xray (or sing-box) client config.
+
+The raw-TCP templates (`vless-reality-vision.json`, `trojan-reality.json`,
+`multi-inbound.json`, sing-box's `split-ru-multi.json`) are **legacy**: they still install,
+reinstall and take users exactly as before, and existing configs are never rewritten, but
+don't start new servers with them. gRPC, WebSocket, HTTPUpgrade, mKCP, Shadowsocks-2022,
+Hysteria2, TUIC, NaiveProxy and AmneziaWG stay available as explicit **alternatives**. The
+[template tables](#example-configs) mark each file.
+
+To check a config against all this, use [`xray lint`](#xray-lint-and-install---modern-only)
+(`sing-box lint`), or `install --modern-only`, which refuses to install a config that fails
+it. Neither is on by default.
 
 ## Where it runs
 
@@ -139,7 +255,7 @@ and the DNS servers of `--dns` (see [Custom DNS servers](#custom-dns-servers-ins
 `--settings` is required.
 
 ```sh
-matswuuu-vpn --ssh root@203.0.113.10 xray install --settings configs/xray/multi-inbound.json
+matswuuu-vpn --ssh root@203.0.113.10 xray install --settings configs/xray/vless-reality-xhttp.json
 ```
 
 Running `install` again is safe:
@@ -158,9 +274,9 @@ anything is installed, so the server resolves through them instead of its system
 (for AmneziaWG, clients get them). Without `--dns` the settings file is installed as it is.
 
 ```sh
-matswuuu-vpn --ssh root@203.0.113.10 xray install --settings configs/xray/vless-reality-vision.json \
+matswuuu-vpn --ssh root@203.0.113.10 xray install --settings configs/xray/vless-reality-xhttp.json \
   --dns https://1.1.1.1/dns-query,8.8.8.8
-matswuuu-vpn --ssh root@203.0.113.10 sing-box install --settings configs/sing-box/vless-reality-vision.json \
+matswuuu-vpn --ssh root@203.0.113.10 sing-box install --settings configs/sing-box/vless-reality-xhttp.json \
   --dns tls://9.9.9.9,https://dns.google
 matswuuu-vpn --ssh root@203.0.113.10 amneziawg install --settings configs/amneziawg/basic.json --dns 9.9.9.9,149.112.112.112
 ```
@@ -209,16 +325,21 @@ replaces them, which issues new credentials.
 
 | Flag                         | Default                          |                                                       |
 |------------------------------|----------------------------------|-------------------------------------------------------|
-| `--inbound TAG`              | first VLESS/VMess/Trojan inbound | which inbound to add the user to                     |
-| `--flow auto\|none\|vision`  | `auto`                           | `auto` uses `xtls-rprx-vision` when the inbound supports it (VLESS over TCP with TLS/REALITY) |
+| `--inbound TAG`              | first VLESS + REALITY + XHTTP inbound, else the first VLESS/VMess/Trojan one | which inbound to add the user to |
+| `--flow auto\|none\|vision`  | `auto`                           | `auto` uses `xtls-rprx-vision` when the inbound supports it (VLESS over raw TCP with TLS/REALITY, legacy); never on XHTTP |
 | `--address HOST`             | `--host`                         | address in the link, e.g. a CDN domain               |
 | `--port PORT`                | inbound port                     | port in the link, e.g. when behind a proxy           |
 | `--sni NAME`                 | inbound's (first) server name    | must be one of the REALITY server names              |
-| `--fingerprint FP`           | `chrome`                         | uTLS fingerprint                                      |
+| `--fingerprint FP`           | `chrome`                         | browser/randomized uTLS `fp=`; accepted `chrome`, `firefox`, `safari`, `ios`, `android`, `edge`, `random`, `randomized`, `360`, `qq`; rejects `go`, `Go`, `GO`, `golang`, `none`, `off`, `disable`, `disabled`, `unsafe`, `native`, `tls`, `tls-go`, `raw`, empty, unknown, case-mismatched `go`; **Go's default TLS fingerprint exposes proxying**; never converted to `chrome`. Sing-box QUIC has no uTLS; `None` ok. |
 | `--short-id ID`              | first short id                   | must be one of the inbound's short ids               |
 | `--level N`                  | `0`                              | xray user level                                       |
 | `--remark TEXT`              | user name                        | name shown in client apps                            |
 | `--output link\|client-config\|json` | `link`                   | what to print (see below)                            |
+
+Without `--inbound`, a config with both a raw-TCP and an XHTTP inbound (such as
+`multi-inbound.json`: vision on 443, XHTTP on 8443) gets the user on the XHTTP one
+(`vless-xhttp`); pass `--inbound vless-reality` for the legacy one. A config with one
+user inbound works as before.
 
 Outputs:
 
@@ -263,6 +384,157 @@ when asking for help. `sing-box show-config` does the same for sing-box, and
 and every peer's `PresharedKey` hidden; public keys and the obfuscation
 parameters stay visible. An empty REALITY short id stays visible as `""`,
 because it only means clients may send none.
+
+Printed configs (and share links) are syntax-colored when output goes to a
+terminal: JSON, wg-quick `.conf`, share-link and plain formats, with keys,
+strings, numbers, booleans, `null`, sections, comments, query keys and link
+schemes in color. `--color always` colors even piped output, `--color never`
+disables it, and `--color auto` (the default) colors only a terminal;
+`NO_COLOR` turns color off. The flag applies to `show-config`, `add-user`
+output and every backend.
+
+### `xray lint` and `install --modern-only`
+
+`lint` checks a config against the [recommended setup](#recommended-setup-vless--reality--xhttp):
+a settings file with `--settings FILE`, otherwise the installed config. It prints one line
+per finding and exits with an error when there are any. Nothing runs these checks unless
+you ask: `install` takes any config xray accepts.
+
+```sh
+matswuuu-vpn xray lint --settings configs/xray/vless-reality-xhttp.json          # ok
+matswuuu-vpn xray lint --settings configs/xray/vless-reality-vision.json         # fails: raw TCP
+matswuuu-vpn --ssh root@203.0.113.10 xray lint                                   # the installed config
+matswuuu-vpn --ssh root@203.0.113.10 xray lint --fix                             # repair it on the server
+matswuuu-vpn xray lint --settings my.json --fix > fixed.json                     # print a repaired copy
+matswuuu-vpn --ssh root@203.0.113.10 xray install --settings my.json --modern-only
+```
+
+| Rule                  | Finds                                                                 | `--fix` |
+|-----------------------|-----------------------------------------------------------------------|---------|
+| `raw-tcp-reality`     | REALITY over raw TCP (`network` `raw`/`tcp`/unset; sing-box: no `transport`), in an inbound or outbound | no: needs a new inbound and new links |
+| `raw-tcp-vision`      | `xtls-rprx-vision` over raw TCP                                       | no |
+| `xhttp-vision`        | `xtls-rprx-vision` on XHTTP with TLS/REALITY, which doesn't carry it  | drops the flow |
+| `mux-over-xhttp`      | legacy Mux.Cool (`mux`, sing-box `multiplex`) on an XHTTP outbound    | removes it |
+| `go-fingerprint`      | uTLS fingerprint `go` (any case): Go's own TLS stack                  | no: rejected, not converted; choose `chrome`, `firefox`, `safari`, `random`, `randomized`, … |
+| `as-is-with-ip-rules` | xray `domainStrategy` `AsIs` (or unset) with `ip` routing rules (`geoip:…`, CIDRs), which then never see a domain's address | sets `IPOnDemand` |
+| `sniffing-disabled`   | a VLESS/VMess/Trojan/Shadowsocks inbound without sniffing (sing-box: no `sniff` rule) | enables `http`, `tls`, `quic` (sing-box: a `sniff` rule first) |
+| `foreign-sni`         | with `--reject-foreign-sni`: a REALITY inbound borrowing a foreign site instead of the own one on loopback | no |
+
+`--allow-raw-tcp` accepts the legacy raw-TCP findings; `--reject-foreign-sni` adds the
+strict self-steal check. Inbounds a connector manages (`connector-*`) are left out of the
+sniffing check, since applying the connector again rewrites them.
+
+`--fix` repairs only what keeps every client link valid. With `--settings` it prints the
+repaired file and leaves the file alone; on the installed config it goes live like any
+change: `xray run -test` first, then a restart, and nothing happens when there is nothing
+to fix. Findings `--fix` can't repair are still reported (and fail the command).
+
+`install --modern-only` runs the same checks (with `--allow-raw-tcp` /
+`--reject-foreign-sni`) on the settings before anything touches the server, and refuses
+to install when they fail. `sing-box lint` and `sing-box install --modern-only` do the same
+for sing-box; `as-is-with-ip-rules` is xray-only.
+
+### `xray self-steal install|render|check` (own-domain REALITY)
+
+A REALITY inbound borrows its TLS handshake from a site. With a foreign site
+(`dl.google.com`, `www.microsoft.com`, ...) the server claims to be a name it
+doesn't host, and anyone can see that the address belongs to some VPS rather
+than to that company. *Self-steal* borrows the handshake from the server's own
+website on your own domain instead. The domain points at the server, the server
+holds a real certificate for it, and anyone who connects without client
+credentials gets an ordinary website.
+
+```sh
+# Point an A (and AAAA, if you use IPv6) record for www.your-domain.net at the server first.
+matswuuu-vpn --ssh root@203.0.113.10 xray self-steal install \
+  --domain www.your-domain.net --email you@your-domain.net
+matswuuu-vpn --ssh root@203.0.113.10 xray add-user alice
+# vless://…@www.your-domain.net:443?encryption=none&security=reality&sni=www.your-domain.net&fp=chrome&pbk=…&sid=…&type=xhttp&path=…&mode=auto#alice
+```
+
+`self-steal install` does this, stopping at the first problem:
+
+1. It checks `--domain`. The domain must be one fully qualified name: not an IP
+   address, a wildcard, a reserved name (`.local`, `.test`, `example.com`, ...)
+   or a well-known site (the REALITY targets the probe below uses, public
+   resolvers such as `dns.google`).
+2. It fills the self-steal placeholders of the settings and runs the strict
+   checks below. The settings default to the shipped VLESS + REALITY + XHTTP
+   template (`configs/xray/vless-reality-xhttp-self-steal.json`); pass your own
+   with `--settings FILE`. Nothing has touched the server yet.
+3. It checks that the domain points at the server. Every address the domain
+   resolves to (resolved on the server) must be one of the server's: on its
+   interfaces, or as Cloudflare's `cdn-cgi/trace` sees it (the endpoint country
+   detection already uses). DNS records are never changed. `--skip-dns-check`
+   skips this step.
+4. It sets up the site with nginx (see below), unless you pass
+   `--external-site`.
+5. It checks the site on `127.0.0.1:LOCAL_PORT`: it must answer with a
+   certificate valid for the domain. Only then does the proxy go live in front
+   of it.
+6. It installs the config, like `xray install` (`xray run -test` first, users
+   and keys kept on reinstall).
+7. It checks again, through port 443: a visitor without credentials must get
+   the same site with the same certificate. `https://DOMAIN` through public DNS
+   is also checked, but only as a warning, since some networks don't route a
+   server's own public address back to it.
+
+**The site.** nginx serves `--site-dir` (default `/var/www/DOMAIN`) on
+`127.0.0.1:LOCAL_PORT` only (`--local-port`, default 8443), with HTTP/2. An
+empty directory gets a placeholder page. Replace it with your own content: a
+real-looking site is the point. Files that exist are never replaced. Port 80
+answers the ACME challenge and redirects everything else to `https://DOMAIN`,
+as a normal site does. The nginx config is
+`/etc/nginx/conf.d/matswuuu-vpn-self-steal-DOMAIN.conf`. Every change is checked
+with `nginx -t` and rolled back if nginx rejects it.
+
+**The certificate.** By default it comes from Let's Encrypt: `certbot certonly
+--webroot` (HTTP-01 through port 80, which is opened in the server's firewall;
+open it in your cloud provider's firewall too). certbot's own timer renews it
+and reloads nginx. `--email` is the contact address; without one, certbot
+registers without one. To use a certificate you already have, pass
+`--cert-path FILE --key-path FILE` (paths on the server). It must be valid for
+the domain, and renewing it is then up to you.
+
+**What it won't take over.** It refuses, and changes nothing, when:
+
+- port 443 is used by anything but xray or sing-box;
+- port 80 or `LOCAL_PORT` is used by anything but nginx;
+- another nginx site serves the domain or listens on `LOCAL_PORT`;
+- a file at the config's path exists that it didn't write.
+
+It never stops a service. With `--external-site` it doesn't touch nginx at all.
+You then serve the site yourself on `127.0.0.1:LOCAL_PORT` with a certificate
+for the domain, and step 5 checks it.
+
+**Strict checks.** Every REALITY inbound in the config must target the own
+site (`127.0.0.1:LOCAL_PORT`, or `[::1]`/`localhost`), list only the domain in
+`serverNames` (sing-box: `tls.server_name`), and have `show: false` and
+`xver: 0` (nginx takes no PROXY protocol). An inbound that still borrows a
+foreign site fails the install. `--allow-foreign-sni` tolerates such inbounds
+next to the self-steal ones; the self-steal ones are checked either way.
+
+**Clients.** `add-user` on a self-steal inbound puts the domain into the link
+as the address (pass `--address` to override), with `sni=DOMAIN` and
+`fp=chrome`. Reinstalling keeps the REALITY key, short ids, XHTTP path and
+users, so links stay valid.
+
+`self-steal render --domain DOMAIN [--settings FILE]` prints the settings with
+the self-steal values filled in and checked, without touching a server. The
+random placeholders are left for `install`, so the output is itself a settings
+file for `xray install`. `self-steal check --domain DOMAIN` checks an installed
+setup: the config, the site, port 443 and DNS.
+
+`matswuuu-vpn sing-box self-steal install|render|check` does the same for
+sing-box-extended, the sing-box fork the installer puts on servers. It uses
+`configs/sing-box/vless-reality-xhttp-self-steal.json`, where
+`tls.reality.handshake` becomes `127.0.0.1:LOCAL_PORT` and `tls.server_name`
+the domain. The app doesn't set up the site, so it doesn't offer the
+self-steal templates; use the CLI for them.
+
+Not covered yet: setting the domain's DNS record through a configured DNS
+provider (see [DNS names for nodes](#dns-names-for-nodes)), and certificates
+over DNS-01. Manage the record yourself; the install checks it.
 
 ### `connector install`
 
@@ -494,7 +766,9 @@ be random, write one of these placeholders as the whole string:
 Each occurrence gets its own value. Any other `{{...}}` string is rejected, so a
 typo cannot reach the server.
 
-xray can also pick the site a REALITY inbound borrows its handshake from:
+xray can also pick the site a REALITY inbound borrows its handshake from. This is kept
+for backwards compatibility; it is not the recommended setup (it still picks a foreign
+site, see [Recommended setup](#recommended-setup-vless--reality--xhttp)):
 
 | Placeholder                       | Replaced with                                   | Where                           |
 |-----------------------------------|-------------------------------------------------|---------------------------------|
@@ -510,6 +784,18 @@ is. On reinstall, an inbound with the same tag keeps its earlier site without ne
 probes, so client links stay valid. In the app, this is the **Pick the REALITY site
 automatically** switch under the server config.
 
+The automatic pick still borrows a foreign site. Prefer your own domain with
+`self-steal` (see [`xray self-steal`](#xray-self-steal-installrendercheck-own-domain-reality)),
+which fills these two:
+
+| Placeholder                          | Replaced with                     | Where                                                    |
+|--------------------------------------|-----------------------------------|----------------------------------------------------------|
+| `{{SELF_STEAL_REALITY_TARGET}}`      | `127.0.0.1:<local port>`          | xray `realitySettings.target`; sing-box `tls.reality.handshake.server` (and `server_port`) |
+| `{{SELF_STEAL_REALITY_SERVER_NAME}}` | the own domain                    | xray `realitySettings.serverNames[]`; sing-box `tls.server_name` |
+
+Use them together. A plain `install` refuses a config that still holds them: the
+domain and site come from `self-steal install`.
+
 On reinstall, a placeholder takes the value at the same place in the old
 inbound with the same tag. Clients are matched by `email` instead of by their
 position in the list. Values written out literally are always used as written.
@@ -519,12 +805,13 @@ position in the list. Values written out literally are always used as written.
   "log": { "loglevel": "warning" },
   "inbounds": [
     {
-      "tag": "vless-reality",
+      "tag": "vless-xhttp",
       "port": 443,
       "protocol": "vless",
       "settings": { "clients": [], "decryption": "none" },
       "streamSettings": {
-        "network": "raw",
+        "network": "xhttp",
+        "xhttpSettings": { "path": "{{RANDOM_PATH}}", "mode": "auto" },
         "security": "reality",
         "realitySettings": {
           "target": "www.example.com:443",
@@ -532,7 +819,8 @@ position in the list. Values written out literally are always used as written.
           "privateKey": "{{RANDOM_REALITY_PRIVATE_KEY}}",
           "shortIds": ["{{RANDOM_SHORT_ID}}"]
         }
-      }
+      },
+      "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] }
     }
   ],
   "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
@@ -551,18 +839,21 @@ inbounds and outbounds are kept as they are.
 
 ### Example configs
 
-`configs/xray/` has ready-to-use configs. Each one works on a fresh server
-without certificates or a domain:
+`configs/xray/` has ready-to-use configs, the recommended ones first. Each one works on a
+fresh server without certificates or a domain, except the self-steal one. *Status* is
+what [`xray lint`](#xray-lint-and-install---modern-only) makes of it (the test suite keeps
+this table and the files in step):
 
-| File                        | Inbounds                                                        |
-|-----------------------------|-----------------------------------------------------------------|
-| `vless-reality-vision.json` | VLESS + REALITY over raw TCP with `xtls-rprx-vision`, port 443  |
-| `vless-reality-xhttp.json`  | VLESS + REALITY over XHTTP, port 443                            |
-| `vless-reality-grpc.json`   | VLESS + REALITY over gRPC, port 443                             |
-| `trojan-reality.json`       | Trojan + REALITY over raw TCP, port 443                         |
-| `vmess-ws.json`             | VMess over WebSocket without TLS, port 8080                     |
-| `multi-inbound.json`        | vision on 443, XHTTP on 8443, Trojan on 2053 and VMess-WS on 8080, with an `admin` user preset on the first and third |
-| `relay.json`                | no client inbounds: a base for a relay or exit server that connectors fill in, with a test socks on `127.0.0.1:10810` |
+| File                        | Status | Inbounds                                              |
+|-----------------------------|--------|-------------------------------------------------------|
+| `vless-reality-xhttp-self-steal.json` | **recommended** | VLESS + REALITY over XHTTP on 443, borrowing the handshake of the server's own site (needs a domain; install with `xray self-steal install`) |
+| `vless-reality-xhttp.json`  | **recommended** | VLESS + REALITY over XHTTP, port 443, borrowing `dl.google.com`'s handshake (no domain needed) |
+| `vless-reality-grpc.json`   | **alternative** | VLESS + REALITY over gRPC, port 443                |
+| `vmess-ws.json`             | **alternative** | VMess over WebSocket without TLS, port 8080        |
+| `relay.json`                | **alternative** | no client inbounds: a base for a relay or exit server that connectors fill in, with a test socks on `127.0.0.1:10810` |
+| `vless-reality-vision.json` | **legacy** | VLESS + REALITY over raw TCP with `xtls-rprx-vision`, port 443 |
+| `trojan-reality.json`       | **legacy** | Trojan + REALITY over raw TCP, port 443                 |
+| `multi-inbound.json`        | **legacy** | vision on 443, XHTTP on 8443, Trojan on 2053 and VMess-WS on 8080, with an `admin` user preset on the first and third; `add-user` defaults to the XHTTP one |
 
 Change `target`/`serverNames` to a TLS 1.3 site that is reachable from your
 server and not too popular (xray warns about well-known ones).
@@ -579,7 +870,7 @@ commands, with a [sing-box](https://sing-box.sagernet.org/configuration/)
 server config as the settings file and the same placeholders.
 
 ```sh
-matswuuu-vpn --ssh root@203.0.113.10 sing-box install --settings configs/sing-box/vless-reality-vision.json
+matswuuu-vpn --ssh root@203.0.113.10 sing-box install --settings configs/sing-box/vless-reality-xhttp.json
 matswuuu-vpn --ssh root@203.0.113.10 sing-box add-user alice
 matswuuu-vpn --ssh root@203.0.113.10 sing-box add-user bob --inbound ss-2022 --output qr
 ```
@@ -636,8 +927,11 @@ it. `--output client-config` prints a sing-box client config with a mixed
 (SOCKS + HTTP) proxy on `127.0.0.1:2080`.
 
 Unlike xray, a sing-box settings file may have no inbounds, e.g. when its
-input comes from a connector. sing-box has no XHTTP transport, so chain it to
-xray with vision, gRPC, WebSocket or HTTPUpgrade instead.
+input comes from a connector. XHTTP is a sing-box-extended transport (`transport.type:
+"xhttp"` with `path`, `mode` and `x_padding_bytes`; stock sing-box rejects it), which is
+what this project installs, so a sing-box XHTTP inbound takes xray and sing-box-extended
+clients alike. Without `--inbound`, `add-user` picks the first VLESS + REALITY + XHTTP
+inbound, else the first user inbound.
 
 On reinstall, users of an inbound are kept when its tag and `type` stay the
 same (for shadowsocks, also the `method`, since user keys are sized for it).
@@ -657,20 +951,22 @@ the connector there, name it as an exit.
 
 Examples in `configs/sing-box/` (no certificates or domain needed, except for `naive.json`):
 
-| File                        | Inbounds                                                   |
-|-----------------------------|------------------------------------------------------------|
-| `vless-reality-vision.json` | VLESS + REALITY with `xtls-rprx-vision`, port 443          |
-| `vless-reality-grpc.json`   | VLESS + REALITY over gRPC, port 443                        |
-| `trojan-reality.json`       | Trojan + REALITY, port 443                                 |
-| `vmess-ws.json`             | VMess over WebSocket without TLS, port 8080                |
-| `shadowsocks-2022.json`     | Shadowsocks `2022-blake3-aes-128-gcm`, port 8388           |
-| `multi-inbound.json`        | all of the above on 443, 8443, 2053, 8080 and 8388, with an `admin` user on the first and third |
-| `naive.json`                | NaiveProxy (HTTP/2 and HTTP/3) on 443 with an `admin` user; **needs a domain**: replace `vpn.example.com`, and sing-box gets a certificate for it over ACME |
-| `split-ru-socks5.json`      | split tunneling on server A: socks5 in on 1080, Russian sites direct, the rest to server B over socks5 |
-| `socks5-exit.json`          | server B for the above: socks5 in on 10800, everything out directly |
-| `split-ru.json`             | the same split rules for use with connectors: socks5 on `127.0.0.1:1080`, the rest to whichever outbound a connector adds (see [the relay chain](#example-split-tunneling-through-a-relay-chain)) |
-| `split-ru-multi.json`       | an entry for [split routing through several exits](#split-tunneling-through-several-exits): VLESS + REALITY vision on 443 for clients, socks5 on `127.0.0.1:1080` for connectors, the same Russian `direct` rules; the exits are added by `sing-box install-split` or vpn-server |
-| `socks5-to-vless-reality.json` | no inbounds (add one with a connector), everything out to an xray VLESS + REALITY vision server; fill the outbound from that server's `xray add-user --output json` |
+| File                        | Status | Inbounds                                              |
+|-----------------------------|--------|-------------------------------------------------------|
+| `vless-reality-xhttp-self-steal.json` | **recommended** | VLESS + REALITY over XHTTP (sing-box-extended) on 443, borrowing the handshake of the server's own site (needs a domain; install with `sing-box self-steal install`) |
+| `vless-reality-xhttp.json`  | **recommended** | VLESS + REALITY over XHTTP (sing-box-extended) on 443, borrowing `dl.google.com`'s handshake (no domain needed) |
+| `vless-reality-grpc.json`   | **alternative** | VLESS + REALITY over gRPC, port 443                |
+| `vmess-ws.json`             | **alternative** | VMess over WebSocket without TLS, port 8080        |
+| `shadowsocks-2022.json`     | **alternative** | Shadowsocks `2022-blake3-aes-128-gcm`, port 8388   |
+| `naive.json`                | **alternative** | NaiveProxy (HTTP/2 and HTTP/3) on 443 with an `admin` user; **needs a domain**: replace `vpn.example.com`, and sing-box gets a certificate for it over ACME |
+| `split-ru-socks5.json`      | **alternative** | split tunneling on server A: socks5 in on 1080, Russian sites direct, the rest to server B over socks5 |
+| `socks5-exit.json`          | **alternative** | server B for the above: socks5 in on 10800, everything out directly |
+| `split-ru.json`             | **alternative** | the same split rules for use with connectors: socks5 on `127.0.0.1:1080`, the rest to whichever outbound a connector adds (see [the relay chain](#example-split-tunneling-through-a-relay-chain)) |
+| `vless-reality-vision.json` | **legacy** | VLESS + REALITY over raw TCP with `xtls-rprx-vision`, port 443 |
+| `trojan-reality.json`       | **legacy** | Trojan + REALITY over raw TCP, port 443                 |
+| `multi-inbound.json`        | **legacy** | vision, gRPC, Trojan, VMess-WS and Shadowsocks on 443, 8443, 2053, 8080 and 8388, with an `admin` user on the first and third |
+| `split-ru-multi.json`       | **legacy** | an entry for [split routing through several exits](#split-tunneling-through-several-exits): VLESS + REALITY vision (raw TCP) on 443 for clients, socks5 on `127.0.0.1:1080` for connectors, the same Russian `direct` rules; the exits are added by `sing-box install-split` or vpn-server |
+| `socks5-to-vless-reality.json` | | no inbounds (add one with a connector), everything out to an xray VLESS + REALITY vision server; fill the outbound from that server's `xray add-user --output json` |
 
 `sing-box uninstall` stops and disables `sing-box`, deletes the config and, unless a
 `sing-box@` unit still runs or is enabled, removes sing-box (the binary and units, or a
@@ -1574,6 +1870,10 @@ How it works:
   program in `crates/tauri-plugin-vpn-tunnel/amneziawg`) runs on it as a child process,
   configured over its stdin; they count as connected once the server answers the handshake.
   A notification shows while it's on.
+  A home-screen widget connects through the VPN connected through last, or disconnects:
+  a tap opens the app, which does that and goes back to the background (it stays open when
+  connecting fails, saying why). The VPN's client config is saved for it, so it connects also
+  before its vpn-server is opened; with that vpn-server open, its current config is used.
 - **iOS**: the Packet Tunnel extension gets the xray config from the app and runs xray on the
   tunnel itself.
 
@@ -1623,7 +1923,10 @@ The delete button next to one offers *Uninstall*, which removes it from the node
 else on the node uses it, as `xray uninstall` does) and shows what the node did,
 or *Only forget it*, which leaves the node as it is.
 The eye button next to a protocol (admins) reads its config from the node and shows it
-with its secrets hidden, as `xray show-config` does, with a button to copy it.
+with its secrets hidden, as `xray show-config` does, with a button to copy it. Configs are
+syntax-colored: JSON (xray, sing-box), AmneziaWG `.conf`, share links and plain text,
+with keys, strings, numbers, booleans, `null`, sections, comments, query keys and link
+schemes in color; the copy button copies the plain text.
 
 *Add node → New cloud server* has the vpn-server rent a server from one of its cloud
 accounts and add it as a node once it is set up (`POST /cloud/servers`). The accounts are
@@ -1636,7 +1939,9 @@ Open the ports of the protocols you install there. *Delete* on such a node termi
 server at the provider, or only forgets it.
 
 The app keeps its logins (with their API keys, in plain text) and the trusted
-server certificates in `state.json`. On Unix the file is created mode 0600.
+server certificates in `state.json`, along with the UI's language and, on
+Android, the client config of the VPN connected through last (for the home-screen
+widget). On Unix the file is created mode 0600.
 Older versions also kept SSH servers and their users there. Those are ignored,
 and the next save removes them; add the machines as nodes of a vpn-server
 instead. The file lives in:

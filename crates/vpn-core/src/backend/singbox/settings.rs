@@ -140,6 +140,10 @@ pub enum Transport {
         host: Option<String>,
         #[serde(default)]
         mode: XHttpMode,
+        /// Validated XHTTP anti-pattern tuning; `Default` renders `x_padding_bytes` only
+        /// (sing-box-extended requires it); other verified fields are emitted when set.
+        #[serde(default)]
+        tuning: crate::backend::xhttp::XHttpTuning,
     },
 }
 
@@ -197,12 +201,16 @@ pub struct SingBoxClientOptions {
     /// SNI for the client; defaults to the inbound's server name. With REALITY it must be
     /// the inbound's server name.
     pub server_name: Option<String>,
-    /// uTLS fingerprint for TCP protocols; defaults to `chrome`.
+    /// uTLS fingerprint for TCP protocols; defaults to `chrome`. Browser/randomized uTLS
+    /// only; `go` rejected. QUIC protocols (`hysteria2`, `tuic`) don't apply it; `None` ok.
     pub fingerprint: Option<String>,
     /// REALITY short id to hand out; must be one of the inbound's ids. Defaults to the first.
     pub short_id: Option<String>,
     /// Name shown in client apps; defaults to the user name.
     pub remark: Option<String>,
+    /// XHTTP per-client overrides; `None` uses the inbound's tuning.
+    #[serde(default)]
+    pub xhttp_tuning: Option<crate::backend::xhttp::XHttpTuning>,
 }
 
 impl SingBoxClientOptions {
@@ -213,8 +221,136 @@ impl SingBoxClientOptions {
             self.port,
             self.fingerprint.as_deref(),
             self.short_id.as_deref(),
-        )
+        )?;
+        if let Some(tuning) = &self.xhttp_tuning {
+            tuning.validate(crate::backend::xray::XHttpMode::Auto)?;
+        }
+        Ok(())
     }
+}
+
+fn range_at(
+    v: &Value,
+    ptr: &str,
+    what: &str,
+) -> Result<Option<crate::backend::xhttp::RangeU32>, BackendError> {
+    match v.pointer(ptr) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => Ok(Some(crate::backend::xhttp::RangeU32::parse(value, what)?)),
+    }
+}
+
+fn parse_xhttp_tuning(t: &Value) -> Result<crate::backend::xhttp::XHttpTuning, BackendError> {
+    use crate::backend::xhttp::{XMux, XPaddingMethod, XPaddingPlacement};
+
+    let bool_at = |name: &str| -> Result<Option<bool>, BackendError> {
+        match t.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(other) => Err(config_err(tr!(
+                "invalid {name} {other}: expected true/false"
+            ))),
+        }
+    };
+    let string_at = |name: &str| -> Result<Option<String>, BackendError> {
+        match t.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(other) => Err(config_err(tr!("invalid {name} {other}: expected a string"))),
+        }
+    };
+
+    let x_padding_placement = match string_at("x_padding_placement")? {
+        None => None,
+        Some(s) => Some(XPaddingPlacement::parse(&s).ok_or_else(|| {
+            config_err(tr!(
+                "invalid x_padding_placement {s:?}; expected queryInHeader, query, header or cookie"
+            ))
+        })?),
+    };
+    let x_padding_method = match string_at("x_padding_method")? {
+        None => None,
+        Some(s) => Some(XPaddingMethod::parse(&s).ok_or_else(|| {
+            config_err(tr!(
+                "invalid x_padding_method {s:?}; expected repeat-x or tokenish"
+            ))
+        })?),
+    };
+
+    let sc_max_buffered_posts = match t.get("sc_max_buffered_posts") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let n = n.as_u64().ok_or_else(|| {
+                config_err(tr!(
+                    "invalid sc_max_buffered_posts {n}: negative or invalid"
+                ))
+            })?;
+            Some(
+                u32::try_from(n)
+                    .map_err(|_| config_err(tr!("invalid sc_max_buffered_posts {n}: overflow")))?,
+            )
+        }
+        Some(other) => {
+            return Err(config_err(tr!(
+                "invalid sc_max_buffered_posts {other}: expected a number"
+            )))
+        }
+    };
+
+    let xmux = match t.get("xmux") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(_)) => {
+            let mux_value = t.get("xmux").unwrap();
+            let read_range = |name: &str| range_at(mux_value, &format!("/{name}"), name);
+            let h_keep_alive_period = match mux_value.get("h_keep_alive_period") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let n = n.as_u64().ok_or_else(|| {
+                        config_err(tr!("invalid h_keep_alive_period {n}: negative or invalid"))
+                    })?;
+                    Some(u32::try_from(n).map_err(|_| {
+                        config_err(tr!("invalid h_keep_alive_period {n}: overflow"))
+                    })?)
+                }
+                Some(other) => {
+                    return Err(config_err(tr!(
+                        "invalid h_keep_alive_period {other}: expected a number"
+                    )))
+                }
+            };
+            Some(XMux {
+                max_concurrency: read_range("max_concurrency")?,
+                max_connections: read_range("max_connections")?,
+                c_max_reuse_times: read_range("c_max_reuse_times")?,
+                h_max_request_times: read_range("h_max_request_times")?,
+                h_max_reusable_secs: read_range("h_max_reusable_secs")?,
+                h_keep_alive_period,
+            })
+        }
+        Some(other) => return Err(config_err(tr!("invalid xmux {other}: expected an object"))),
+    };
+
+    Ok(crate::backend::xhttp::XHttpTuning {
+        x_padding_bytes: range_at(t, "/x_padding_bytes", "x_padding_bytes")?,
+        x_padding_obfs_mode: bool_at("x_padding_obfs_mode")?,
+        x_padding_key: string_at("x_padding_key")?,
+        x_padding_header: string_at("x_padding_header")?,
+        x_padding_placement,
+        x_padding_method,
+        sc_max_each_post_bytes: range_at(t, "/sc_max_each_post_bytes", "sc_max_each_post_bytes")?,
+        sc_min_posts_interval_ms: range_at(
+            t,
+            "/sc_min_posts_interval_ms",
+            "sc_min_posts_interval_ms",
+        )?,
+        sc_max_buffered_posts,
+        sc_stream_up_server_secs: range_at(
+            t,
+            "/sc_stream_up_server_secs",
+            "sc_stream_up_server_secs",
+        )?,
+        xmux,
+    })
 }
 
 /// Read an inbound from an existing sing-box server config.
@@ -278,13 +414,24 @@ pub(crate) fn parse_inbound(v: &Value) -> Result<InboundSettings, BackendError> 
             "grpc" => Transport::Grpc {
                 service_name: str_at(t, "/service_name").unwrap_or_default().to_string(),
             },
-            "xhttp" => Transport::XHttp {
-                path: str_at(t, "/path").unwrap_or("/").to_string(),
-                host: str_at(t, "/host").map(str::to_string),
-                mode: str_at(t, "/mode")
-                    .and_then(XHttpMode::parse)
-                    .unwrap_or_default(),
-            },
+            "xhttp" => {
+                let mode = match str_at(t, "/mode") {
+                    None | Some("") => XHttpMode::default(),
+                    Some(mode) => XHttpMode::parse(mode).ok_or_else(|| {
+                        config_err(tr!("inbound {tag:?}: unsupported xhttp mode {mode:?}"))
+                    })?,
+                };
+                let tuning = parse_xhttp_tuning(t)?;
+                tuning
+                    .validate(mode)
+                    .map_err(|e| config_err(tr!("inbound {tag:?}: {}", e.to_string())))?;
+                Transport::XHttp {
+                    path: str_at(t, "/path").unwrap_or("/").to_string(),
+                    host: str_at(t, "/host").map(str::to_string),
+                    mode,
+                    tuning,
+                }
+            }
             other => {
                 return Err(config_err(tr!(
                     "inbound {tag:?}: unsupported transport {other:?}"
@@ -381,6 +528,10 @@ mod tests {
                 path: "/x".into(),
                 host: None,
                 mode: XHttpMode::StreamUp,
+                tuning: crate::backend::xhttp::XHttpTuning {
+                    x_padding_bytes: Some(crate::backend::xhttp::RangeU32::new(100, 1000).unwrap()),
+                    ..Default::default()
+                },
             }
         );
     }

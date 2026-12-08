@@ -1,12 +1,13 @@
 //! Xray server config templates: a real xray `config.json` in which string values can be
 //! placeholders (see [`PLACEHOLDERS`]) that `install` replaces with fresh random values.
 
-use crate::backend::template::{json_server_settings, UserLayout};
+use crate::backend::template::{json_server_settings, UserLayout, XRAY_EXTRA};
 
 pub use crate::backend::template::{
     resolve_placeholder, AUTO_REALITY_SERVER_NAME, AUTO_REALITY_TARGET, PLACEHOLDERS,
     RANDOM_BASE64_16, RANDOM_BASE64_32, RANDOM_HEX, RANDOM_PASSWORD, RANDOM_PATH,
-    RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID, RANDOM_UUID, XRAY_DISCOVERED,
+    RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID, RANDOM_UUID, SELF_STEAL_PLACEHOLDERS,
+    SELF_STEAL_REALITY_SERVER_NAME, SELF_STEAL_REALITY_TARGET, XRAY_DISCOVERED,
 };
 
 /// Clients are matched by email.
@@ -17,12 +18,13 @@ pub(super) const USERS: UserLayout = UserLayout {
 
 json_server_settings!(
     /// Server settings for `XrayBackend::install`: a complete xray server `config.json`,
-    /// optionally containing placeholders (see [`PLACEHOLDERS`] and [`XRAY_DISCOVERED`]).
-    /// xray itself checks the config (`xray run -test`) before it goes live.
+    /// optionally containing placeholders (see [`PLACEHOLDERS`], [`XRAY_DISCOVERED`] and
+    /// [`SELF_STEAL_PLACEHOLDERS`]). xray itself checks the config (`xray run -test`) before it
+    /// goes live.
     XrayServerSettings,
     "xray",
     USERS,
-    &XRAY_DISCOVERED
+    &XRAY_EXTRA
 );
 
 #[cfg(test)]
@@ -101,6 +103,60 @@ mod tests {
         assert_ne!(
             third["inbounds"][0]["streamSettings"]["realitySettings"]["privateKey"],
             first["inbounds"][0]["streamSettings"]["realitySettings"]["privateKey"]
+        );
+    }
+
+    #[test]
+    fn reinstall_preserves_xhttp_tuning_and_is_idempotent() {
+        let path = crate::test_support::example_config("xray/vless-reality-xhttp.json");
+        let shipped = settings(serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap());
+        let first = shipped.resolve(None).unwrap();
+        let second = shipped.resolve(Some(&first)).unwrap();
+        assert_eq!(first, second, "reapply is idempotent");
+
+        let mut customized = first;
+        let x = customized["inbounds"][0]["streamSettings"]["xhttpSettings"]
+            .as_object_mut()
+            .unwrap();
+        x.insert("xPaddingBytes".into(), json!("222-333"));
+        x.insert("xPaddingObfsMode".into(), json!(true));
+        x.insert("xPaddingKey".into(), json!("xp"));
+        x.insert("xPaddingHeader".into(), json!("X-Pad"));
+        x.insert("xPaddingPlacement".into(), json!("header"));
+        x.insert("xPaddingMethod".into(), json!("tokenish"));
+        x.insert("scMaxEachPostBytes".into(), json!("1100000-1200000"));
+        x.insert("scMinPostsIntervalMs".into(), json!("31-62"));
+        x.insert("scMaxBufferedPosts".into(), json!(33));
+        x.insert("scStreamUpServerSecs".into(), json!("21-79"));
+        x.insert(
+            "xmux".into(),
+            json!({"maxConcurrency": "17-33", "hMaxRequestTimes": "601-899"}),
+        );
+        let reapply = shipped.resolve(Some(&customized)).unwrap();
+        let got = &reapply["inbounds"][0]["streamSettings"]["xhttpSettings"];
+        for key in [
+            "xPaddingBytes",
+            "xPaddingObfsMode",
+            "xPaddingKey",
+            "xPaddingHeader",
+            "xPaddingPlacement",
+            "xPaddingMethod",
+            "scMaxEachPostBytes",
+            "scMinPostsIntervalMs",
+            "scMaxBufferedPosts",
+            "scStreamUpServerSecs",
+        ] {
+            let want = customized["inbounds"][0]["streamSettings"]["xhttpSettings"][key].clone();
+            assert_eq!(got[key], want, "{key}");
+        }
+        assert_eq!(
+            got["xmux"]["maxConcurrency"],
+            customized["inbounds"][0]["streamSettings"]["xhttpSettings"]["xmux"]["maxConcurrency"]
+        );
+        assert_eq!(
+            got["xmux"]["hMaxRequestTimes"],
+            customized["inbounds"][0]["streamSettings"]["xhttpSettings"]["xmux"]
+                ["hMaxRequestTimes"]
         );
     }
 

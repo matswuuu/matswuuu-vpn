@@ -121,6 +121,16 @@ impl Tunnel {
     fn set(&self, app: &AppHandle, status: TunnelStatus) {
         *lock(&self.status) = status.clone();
         let _ = app.emit(TUNNEL_EVENT, status);
+        crate::widget_changed(app);
+    }
+
+    /// Connecting failed, for `error`, with no one to tell (the UI didn't ask for it): say why
+    /// with the status, unless something else is going on already.
+    #[cfg(target_os = "android")]
+    pub fn failed(&self, app: &AppHandle, error: String) {
+        if matches!(self.status(), TunnelStatus::Off { .. }) {
+            self.set(app, TunnelStatus::Off { error: Some(error) });
+        }
     }
 
     /// Connect through `target`, after closing any connection there is. Returns the new

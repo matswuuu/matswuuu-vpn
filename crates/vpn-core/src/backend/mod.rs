@@ -7,15 +7,19 @@ pub mod firewall;
 pub(crate) mod inbound;
 pub(crate) mod json;
 pub(crate) mod keys;
+pub mod lint;
 pub mod redact;
+pub mod self_steal;
 pub(crate) mod service;
 pub mod singbox;
 pub mod template;
 pub mod types;
 pub(crate) mod uri;
+pub mod xhttp;
 pub mod xray;
 
 use async_trait::async_trait;
+use serde_json::Value;
 use vpn_i18n::tr;
 
 use crate::error::{config_err, BackendError};
@@ -88,21 +92,81 @@ pub(crate) fn validate_short_id(id: &str) -> Result<(), BackendError> {
     }
 }
 
-/// Whether `fp` can be a uTLS fingerprint name, e.g. `chrome`.
-pub(crate) fn is_fingerprint(fp: &str) -> bool {
-    is_name(fp, usize::MAX, &['_'])
-}
+/// Browser/randomized uTLS fingerprints accepted by pinned Xray-core + sing-box-extended.
+/// `chrome` default. `go`, `Go`, `GO`, `golang`, `none`, `off`, `disable`, `disabled`,
+/// `unsafe`, `native`, `tls`, `tls-go`, `raw`, `""`, whitespace-only, unknown: rejected.
+/// Checked pinned sources for `360`, `qq`, `randomizednoalpn`; only names BOTH cores accept
+/// are listed (`randomizednoalpn` is Xray-only; not rendered for sing-box).
+pub const ACCEPTED_FINGERPRINTS: &[&str] = &[
+    "chrome",
+    "firefox",
+    "safari",
+    "ios",
+    "android",
+    "edge",
+    "random",
+    "randomized",
+    "360",
+    "qq",
+];
 
-pub(crate) fn validate_fingerprint(fp: &str) -> Result<(), BackendError> {
-    if is_fingerprint(fp) {
-        Ok(())
-    } else {
-        Err(config_err(tr!("invalid fingerprint: {fp:?}")))
+/// Reject insecure, default-fallback, unknown, empty, case-mismatched `go`, or
+/// malformed uTLS `fingerprint`. Shared by CLI, API, connector, render + share-link paths.
+pub fn validate_fingerprint(fp: &str) -> Result<(), BackendError> {
+    if ACCEPTED_FINGERPRINTS.contains(&fp) {
+        return Ok(());
     }
+    let accepted = ACCEPTED_FINGERPRINTS.join(", ");
+    let folded = fp.trim().to_ascii_lowercase();
+    let extra = match folded.as_str() {
+        "go" | "golang" => ": Go's default TLS fingerprint exposes proxying; use a browser",
+        "" => ": empty/whitespace is not allowed",
+        _ => "",
+    };
+    Err(config_err(tr!(
+        "invalid fingerprint {fp:?}{extra}; accepted: {accepted}"
+    )))
 }
 
 /// The options xray and sing-box clients have in common: inbound tag, address, port,
 /// fingerprint and REALITY short id.
+/// Reject insecure/default-fallback/unknown uTLS `fingerprint` fields in a raw backend
+/// template anywhere they can appear (Xray `tlsSettings`/`realitySettings`, sing-box `utls`,
+/// generated client outputs), not only repo-built clients. `go`, `Go`, `GO`, `golang`, `none`,
+/// `off`, `unsafe`, `native`, `raw`, `""`, whitespace, unknown are errors; nothing converts.
+pub fn validate_template_fingerprints(v: &Value) -> Result<(), BackendError> {
+    fn check(location: &str, value: Option<&Value>) -> Result<(), BackendError> {
+        let Some(value) = value else { return Ok(()) };
+        let fp = value.as_str().ok_or_else(|| {
+            config_err(tr!(
+                "invalid fingerprint at {location}: expected a known uTLS name"
+            ))
+        })?;
+        validate_fingerprint(fp).map_err(|e| config_err(tr!("{location}: {e}")))
+    }
+    fn walk(v: &Value, path: &str) -> Result<(), BackendError> {
+        match v {
+            Value::Object(map) => {
+                if let Some(fp) = map.get("fingerprint") {
+                    check(path, Some(fp))?;
+                }
+                for (key, value) in map {
+                    let child = format!("{path}/{key}");
+                    walk(value, &child)?;
+                }
+            }
+            Value::Array(items) => {
+                for (i, value) in items.iter().enumerate() {
+                    walk(value, &format!("{path}/{i}"))?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    walk(v, "")
+}
+
 pub(crate) fn validate_client_options(
     inbound_tag: Option<&str>,
     address: Option<&str>,
@@ -178,6 +242,75 @@ pub trait VpnBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn strict_fingerprint_validation_rejects_insecure_default_and_unknown() {
+        let invalid = [
+            "go",
+            "Go",
+            "GO",
+            "go ",
+            "Go\t",
+            "golang",
+            "Golang",
+            "none",
+            "NONE",
+            "off",
+            "disable",
+            "disabled",
+            "unsafe",
+            "native",
+            "tls",
+            "tls-go",
+            "raw",
+            "",
+            " ",
+            "\t\n",
+            "chrome ",
+            "Chrome",
+            "unknown",
+            "randomizednoalpn", // Xray-only; not rendered to sing-box; not in shared list
+        ];
+        for fp in invalid {
+            let err = validate_fingerprint(fp).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("invalid fingerprint"), "{fp:?}: {msg}");
+            assert!(msg.contains("chrome"), "{fp:?}: {msg}");
+            assert!(msg.contains("firefox"), "{fp:?}: {msg}");
+            assert!(msg.contains("randomized"), "{fp:?}: {msg}");
+        }
+        let accepted = [
+            DEFAULT_FINGERPRINT,
+            "chrome",
+            "firefox",
+            "safari",
+            "ios",
+            "android",
+            "edge",
+            "random",
+            "randomized",
+            "360",
+            "qq",
+        ];
+        for fp in accepted {
+            validate_fingerprint(fp).unwrap();
+        }
+    }
+
+    #[test]
+    fn raw_template_fingerprints_are_checked_recursively() {
+        for fp in ["go", "Go", "GO", "golang", "none", "off", "unsafe", "", " "] {
+            let v = serde_json::json!({"outbounds": [{"tls": {"utls": {"fingerprint": fp}}}]});
+            assert!(validate_template_fingerprints(&v).is_err(), "{fp:?}");
+        }
+        assert!(
+            validate_template_fingerprints(&serde_json::json!({"x": [{"fingerprint": null}]}))
+                .is_err()
+        );
+        assert!(validate_template_fingerprints(
+            &serde_json::json!({"x": [{"fingerprint": "chrome"}]})
+        )
+        .is_ok());
+    }
 
     struct Dummy;
 

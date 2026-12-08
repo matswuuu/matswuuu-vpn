@@ -245,6 +245,7 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("{host}: the core couldn't connect (SOCKS reply {})", "{host}: ядро не смогло подключиться (ответ SOCKS {})"),
     ("{key} is {value:?}, not true or false", "{key} = {value:?}, а не true или false"),
     ("{label} installed and configured on {name}", "{label} установлен и настроен на {name}"),
+    ("{label} is no longer on its vpn-server", "{label} больше нет на его vpn-server"),
     ("{label} on {name}", "{label} на {name}"),
     ("{label} on {name} forgotten", "{label} на {name} забыт"),
     ("{label} uninstalled from {name}", "{label} удалён с {name}"),

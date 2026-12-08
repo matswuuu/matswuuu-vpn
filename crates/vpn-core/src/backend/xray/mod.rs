@@ -17,22 +17,25 @@ use crate::backend::firewall::{self, PortRange, Proto};
 use crate::backend::inbound::{self, pick_short_id, resolve_flow};
 use crate::backend::service::{self, ConfigCheck, Package};
 use crate::backend::{
-    check_running, keys, redact, validate_user, Connector, ConnectorSide, Protocol, VpnBackend,
-    DEFAULT_FINGERPRINT,
+    check_running, keys, lint, redact, self_steal, validate_user, Connector, ConnectorSide,
+    Protocol, VpnBackend, DEFAULT_FINGERPRINT,
 };
 use crate::error::{config_err, BackendError};
 use crate::runner::{CommandRunner, SystemRunner};
 
+pub use crate::backend::xhttp::XHttpTuning;
 pub use client::{ClientSecurity, XrayClientConfig};
+pub(crate) use link::xhttp_extra;
 pub use settings::{
-    Flow, InboundProtocol, InboundSettings, RealitySettings, Security, TlsSettings, Transport,
-    XHttpMode, XrayClientOptions, VISION_FLOW,
+    render_xhttp_tuning_server, Flow, InboundProtocol, InboundSettings, RealitySettings, Security,
+    TlsSettings, Transport, XHttpMode, XrayClientOptions, VISION_FLOW,
 };
 use template::USERS;
 pub use template::{
     resolve_placeholder, XrayServerSettings, AUTO_REALITY_SERVER_NAME, AUTO_REALITY_TARGET,
     PLACEHOLDERS, RANDOM_BASE64_16, RANDOM_BASE64_32, RANDOM_HEX, RANDOM_PASSWORD, RANDOM_PATH,
-    RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID, RANDOM_UUID, XRAY_DISCOVERED,
+    RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID, RANDOM_UUID, SELF_STEAL_PLACEHOLDERS,
+    SELF_STEAL_REALITY_SERVER_NAME, SELF_STEAL_REALITY_TARGET, XRAY_DISCOVERED,
 };
 
 pub const DEFAULT_CONFIG_PATH: &str = "/usr/local/etc/xray/config.json";
@@ -141,6 +144,34 @@ impl<R: CommandRunner> XrayBackend<R> {
         redact::json_text(self.read_config().await?)
     }
 
+    /// Run the strict self-steal checks ([`self_steal::check_xray`]) on the installed config.
+    pub async fn check_self_steal(&self, s: &self_steal::SelfSteal) -> Result<(), BackendError> {
+        s.validate()?;
+        self_steal::check_xray(&self.read_config().await?, s)
+    }
+
+    /// The modern-only checks ([`lint::lint_xray`]) on the installed config.
+    pub async fn lint(
+        &self,
+        options: &lint::LintOptions,
+    ) -> Result<Vec<lint::LintFinding>, BackendError> {
+        Ok(lint::lint_xray(&self.read_config().await?, options))
+    }
+
+    /// Repair the fixable findings of the installed config ([`lint::fix_xray`]); a changed
+    /// config goes live like any other (`xray run -test`, then a restart). Returns what
+    /// changed, nothing (and no restart) for a clean config.
+    pub async fn fix_lint(&self) -> Result<Vec<String>, BackendError> {
+        PACKAGE.ensure_installed(&self.runner).await?;
+        let _guard = self.lock.lock().await;
+        let mut root = self.read_config().await?;
+        let fixed = lint::fix_xray(&mut root);
+        if !fixed.is_empty() {
+            self.apply_config(&root).await?;
+        }
+        Ok(fixed)
+    }
+
     /// Write `value` to a temp file, check it with `xray run -test`, then move it into place
     /// and restart the service. A config xray rejects never replaces the live one.
     async fn apply_config(&self, value: &Value) -> Result<(), BackendError> {
@@ -221,15 +252,35 @@ impl<R: CommandRunner> XrayBackend<R> {
                 }
             }
         };
+        let mut transport = inbound.transport.clone();
+        if let Transport::XHttp { mode, tuning, .. } = &mut transport {
+            if let Some(overrides) = &options.xhttp_tuning {
+                *tuning = overrides.clone();
+            }
+            tuning.validate(*mode)?;
+        }
+        // A self-steal inbound's domain points at this server (that's how it got its
+        // certificate), so clients connect to it by name, like visitors of the site do.
+        let own_domain = match &inbound.security {
+            Security::Reality(reality) if self_steal::loopback_port(&reality.dest).is_some() => {
+                reality
+                    .server_names
+                    .first()
+                    .filter(|n| self_steal::validate_domain(n).is_ok())
+                    .cloned()
+            }
+            _ => None,
+        };
         Ok(XrayClientConfig {
             name: user.to_string(),
             inbound: inbound.tag.clone(),
             inbound_protocol: inbound.protocol,
-            transport: inbound.transport.clone(),
+            transport,
             security,
             address: options
                 .address
                 .clone()
+                .or(own_domain)
                 .unwrap_or_else(|| self.server_host.clone()),
             port: options.port.unwrap_or(inbound.port),
             secret,
@@ -248,12 +299,25 @@ fn takes_clients(inbound: &Value) -> bool {
         .is_some()
 }
 
+/// Whether `inbound` is the recommended VLESS + REALITY + XHTTP (see [`lint`]).
+fn is_recommended(inbound: &Value) -> bool {
+    settings::parse_inbound(inbound).is_ok_and(|i| {
+        i.protocol == InboundProtocol::Vless
+            && matches!(i.transport, Transport::XHttp { .. })
+            && matches!(i.security, Security::Reality(_))
+    })
+}
+
+/// The inbound tagged `tag`, or by default the first VLESS + REALITY + XHTTP one (the
+/// recommended setup, e.g. `vless-xhttp` of `multi-inbound.json`), else the first that takes
+/// clients.
 fn find_inbound(inbounds: &[Value], tag: Option<&str>) -> Result<usize, BackendError> {
     match tag {
         Some(tag) => inbound::position_tagged(inbounds, tag),
         None => inbounds
             .iter()
-            .position(takes_clients)
+            .position(is_recommended)
+            .or_else(|| inbounds.iter().position(takes_clients))
             .ok_or_else(|| config_err(tr!("no vless/vmess/trojan inbound in config"))),
     }
 }
@@ -367,6 +431,8 @@ impl<R: CommandRunner + 'static> VpnBackend for XrayBackend<R> {
     /// [`VpnBackend::install`]).
     async fn install(&self, settings: &XrayServerSettings) -> Result<Vec<String>, BackendError> {
         settings.validate()?;
+        crate::backend::validate_template_fingerprints(settings.config())?;
+        self_steal::reject_unfilled(settings.config())?;
         PACKAGE.install(&self.runner).await?;
         let _guard = self.lock.lock().await;
 
@@ -958,8 +1024,306 @@ mod tests {
             .any(|(_, a)| a.first().map(String::as_str) == Some("restart")));
     }
 
+    /// The examples, self-steal ones filled with [`SELF_STEAL_DOMAIN`].
     fn example_configs() -> Vec<(PathBuf, XrayServerSettings)> {
-        crate::test_support::example_configs("xray", 3, XrayServerSettings::from_json)
+        let mut examples =
+            crate::test_support::example_configs("xray", 3, XrayServerSettings::from_json);
+        for (_, settings) in &mut examples {
+            if self_steal::mentions_placeholders(settings.config()) {
+                let s = self_steal::SelfSteal::new(SELF_STEAL_DOMAIN).unwrap();
+                settings.set_self_steal(&s).unwrap();
+            }
+        }
+        examples
+    }
+
+    const SELF_STEAL_DOMAIN: &str = "home.owner-site.net";
+
+    /// A self-steal install keeps keys, path, the own site and users on reinstall; clients
+    /// connect to the own domain with SNI of it and `fp=chrome`.
+    #[tokio::test]
+    async fn self_steal_installs_and_links_to_the_own_domain() {
+        let mut settings =
+            XrayServerSettings::from_json(self_steal::XRAY_TEMPLATE.as_bytes()).unwrap();
+        // Not without the domain.
+        let (_d, path) = temp_config("{}");
+        let runner = FakeRunner::new(vec![]);
+        let handle = runner.clone();
+        let err = backend(runner, &path).install(&settings).await.unwrap_err();
+        assert!(err.to_string().contains("self-steal install"), "{err}");
+        assert!(handle.calls().is_empty());
+
+        let s = self_steal::SelfSteal::new(SELF_STEAL_DOMAIN).unwrap();
+        settings.set_self_steal(&s).unwrap();
+        let b = backend(FakeRunner::new(vec![]), &path);
+        b.install(&settings).await.unwrap();
+        let cfg = b
+            .add_user("alice", &XrayClientOptions::default())
+            .await
+            .unwrap();
+        let installed = read_json(&path);
+        let inbound = &installed["inbounds"][0];
+        let reality = &inbound["streamSettings"]["realitySettings"];
+        assert_eq!(reality["target"], "127.0.0.1:8443");
+        assert_eq!(reality["serverNames"], json!([SELF_STEAL_DOMAIN]));
+        let pbk = keys::reality_public_key(reality["privateKey"].as_str().unwrap()).unwrap();
+        let sid = reality["shortIds"][0].as_str().unwrap();
+        let xhttp_path = inbound["streamSettings"]["xhttpSettings"]["path"]
+            .as_str()
+            .unwrap();
+        let id = inbound["settings"]["clients"][0]["id"].as_str().unwrap();
+
+        let link = cfg.share_string();
+        let expected = format!(
+            "vless://{id}@{SELF_STEAL_DOMAIN}:443?encryption=none&security=reality&sni={SELF_STEAL_DOMAIN}&fp=chrome&pbk={pbk}&sid={sid}&type=xhttp&path={}&mode=auto",
+            xhttp_path.replace('/', "%2F")
+        );
+        assert!(link.starts_with(&format!("{expected}&extra=")), "{link}");
+        assert!(link.ends_with("#alice"), "{link}");
+        for absent in ["fp=go", "flow=", "dl.google.com", "www.microsoft.com"] {
+            assert!(!link.contains(absent), "{absent}: {link}");
+        }
+        let out = &cfg.client_json()["outbounds"][0];
+        assert_eq!(
+            out["streamSettings"]["realitySettings"]["serverName"],
+            SELF_STEAL_DOMAIN
+        );
+        assert_eq!(
+            out["streamSettings"]["realitySettings"]["fingerprint"],
+            "chrome"
+        );
+        // An explicit address still wins.
+        let other = XrayClientOptions {
+            address: Some("203.0.113.7".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            b.add_user("bob", &other).await.unwrap().address,
+            "203.0.113.7"
+        );
+
+        // Reinstalling changes nothing: same keys, short ids, path, site and users.
+        let before = read_json(&path);
+        b.install(&settings).await.unwrap();
+        assert_eq!(read_json(&path), before);
+        b.check_self_steal(&s).await.unwrap();
+
+        // The secrets don't show.
+        let shown = b.redacted_config().await.unwrap();
+        for secret in [reality["privateKey"].as_str().unwrap(), sid, id] {
+            assert!(!shown.contains(secret), "{secret}");
+        }
+        assert!(shown.contains(SELF_STEAL_DOMAIN));
+
+        // The installed config fails the checks for another domain or port.
+        let other_domain = self_steal::SelfSteal::new("other.owner-site.net").unwrap();
+        assert!(b.check_self_steal(&other_domain).await.is_err());
+    }
+
+    fn example(name: &str) -> XrayServerSettings {
+        let path = crate::test_support::example_config(&format!("xray/{name}"));
+        XrayServerSettings::from_json(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// The recommended template: VLESS + REALITY + XHTTP, clean for the modern-only checks,
+    /// with a link of `type=xhttp`, REALITY, `fp=chrome` and no flow.
+    #[tokio::test]
+    async fn recommended_template_links_xhttp_without_flow() {
+        let settings = example("vless-reality-xhttp.json");
+        assert!(settings.lint(&lint::LintOptions::default()).is_empty());
+        assert_eq!(
+            lint::classify_xray(settings.config()),
+            lint::TemplateKind::Recommended
+        );
+        let installed_routing = settings.config()["routing"]["domainStrategy"].clone();
+        assert_eq!(installed_routing, "IPOnDemand");
+
+        let (_d, path) = temp_config("{}");
+        let b = backend(FakeRunner::new(vec![]), &path);
+        b.install(&settings).await.unwrap();
+        let cfg = b
+            .add_user("alice", &XrayClientOptions::default())
+            .await
+            .unwrap();
+        let installed = read_json(&path);
+        let inbound = &installed["inbounds"][0];
+        assert_eq!(inbound["sniffing"]["enabled"], true);
+        let client = &inbound["settings"]["clients"][0];
+        assert!(client.get("flow").is_none());
+        let reality = &inbound["streamSettings"]["realitySettings"];
+        let pbk = keys::reality_public_key(reality["privateKey"].as_str().unwrap()).unwrap();
+        let sid = reality["shortIds"][0].as_str().unwrap();
+        let xpath = inbound["streamSettings"]["xhttpSettings"]["path"]
+            .as_str()
+            .unwrap();
+        let link = cfg.share_string();
+        let base = format!(
+            "vless://{}@vpn.example.com:443?encryption=none&security=reality&sni=dl.google.com&fp=chrome&pbk={pbk}&sid={sid}&type=xhttp&path={}&mode=auto",
+            client["id"].as_str().unwrap(),
+            xpath.replace('/', "%2F")
+        );
+        assert!(link.starts_with(&format!("{base}&extra=")), "{link}");
+        assert!(link.ends_with("#alice"), "{link}");
+        assert!(!link.contains("flow="), "{link}");
+        let out = &cfg.client_json()["outbounds"][0];
+        assert!(out["settings"]["vnext"][0]["users"][0]
+            .get("flow")
+            .is_none());
+        assert_eq!(out["streamSettings"]["network"], "xhttp");
+        assert_eq!(out["streamSettings"]["xhttpSettings"]["path"], xpath);
+        assert_eq!(out["streamSettings"]["xhttpSettings"]["mode"], "auto");
+        let r = &out["streamSettings"]["realitySettings"];
+        assert_eq!(r["fingerprint"], "chrome");
+        assert_eq!(r["serverName"], "dl.google.com");
+        assert_eq!(r["publicKey"], pbk);
+        assert!(out.get("mux").is_none());
+        assert!(lint::lint_xray(&cfg.client_json(), &lint::LintOptions::default()).is_empty());
+
+        // A host on the inbound goes into the link.
+        let mut with_host = settings.config().clone();
+        with_host["inbounds"][0]["streamSettings"]["xhttpSettings"]["host"] = json!("cdn.test");
+        let (_d, path) = temp_config("{}");
+        let b = backend(FakeRunner::new(vec![]), &path);
+        b.install(&XrayServerSettings::from_value(with_host))
+            .await
+            .unwrap();
+        let link = b
+            .add_user("bob", &XrayClientOptions::default())
+            .await
+            .unwrap()
+            .share_string();
+        assert!(link.contains("&host=cdn.test"), "{link}");
+    }
+
+    /// Without `--inbound`, a config with raw TCP and XHTTP inbounds gets the user on the
+    /// XHTTP one; the legacy one still takes vision when asked for by tag.
+    #[tokio::test]
+    async fn add_user_prefers_the_xhttp_inbound() {
+        let (_d, path) = temp_config("{}");
+        let b = backend(FakeRunner::new(vec![]), &path);
+        b.install(&example("multi-inbound.json")).await.unwrap();
+        let cfg = b
+            .add_user("alice", &XrayClientOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(cfg.inbound, "vless-xhttp");
+        assert_eq!(cfg.port, 8443);
+        assert_eq!(cfg.flow, None);
+        let link = cfg.share_string();
+        assert!(
+            link.contains("type=xhttp") && !link.contains("flow="),
+            "{link}"
+        );
+
+        let legacy = XrayClientOptions {
+            inbound_tag: Some("vless-reality".into()),
+            ..Default::default()
+        };
+        let cfg = b.add_user("bob", &legacy).await.unwrap();
+        assert_eq!(cfg.flow.as_deref(), Some(VISION_FLOW));
+        assert!(cfg.share_string().contains("flow=xtls-rprx-vision"));
+
+        // Vision is refused on the XHTTP inbound.
+        let vision = XrayClientOptions {
+            flow: Some(Flow::Vision),
+            ..Default::default()
+        };
+        assert!(b.add_user("carol", &vision).await.is_err());
+
+        // Without an XHTTP + REALITY inbound, the first one as before.
+        let inbounds = vec![trojan_ws_inbound(), reality_inbound()];
+        assert_eq!(find_inbound(&inbounds, None).unwrap(), 0);
+    }
+
+    /// The legacy raw-TCP templates still install, reinstall unchanged and hand out vision.
+    #[tokio::test]
+    async fn legacy_templates_still_work() {
+        for name in ["vless-reality-vision.json", "trojan-reality.json"] {
+            let settings = example(name);
+            assert_eq!(
+                lint::classify_xray(settings.config()),
+                lint::TemplateKind::Legacy,
+                "{name}"
+            );
+            let modern = settings.lint(&lint::LintOptions::default());
+            assert!(
+                modern
+                    .iter()
+                    .all(|f| f.rule == lint::LintRule::RawTcpReality),
+                "{name}: {modern:?}"
+            );
+            let (_d, path) = temp_config("{}");
+            let b = backend(FakeRunner::new(vec![]), &path);
+            b.install(&settings).await.unwrap();
+            let cfg = b
+                .add_user("alice", &XrayClientOptions::default())
+                .await
+                .unwrap();
+            if name.starts_with("vless") {
+                assert_eq!(cfg.flow.as_deref(), Some(VISION_FLOW), "{name}");
+            }
+            let before = read_json(&path);
+            b.install(&settings).await.unwrap();
+            assert_eq!(read_json(&path), before, "{name}");
+        }
+    }
+
+    /// `fix_lint` repairs an installed config through the checked path and leaves a clean one
+    /// alone (no restart).
+    #[tokio::test]
+    async fn fix_lint_repairs_the_installed_config() {
+        let mut inbound = reality_inbound();
+        inbound["streamSettings"]["network"] = json!("xhttp");
+        inbound["streamSettings"]["xhttpSettings"] = json!({ "path": "/x" });
+        inbound["streamSettings"]["realitySettings"]["privateKey"] =
+            json!(keys::generate_reality_private_key().unwrap());
+        inbound["settings"]["clients"] =
+            json!([{ "id": "u1", "email": "alice", "flow": VISION_FLOW }]);
+        let mut config = server_config(vec![inbound]);
+        config["routing"] =
+            json!({ "rules": [{ "ip": ["geoip:private"], "outboundTag": "block" }] });
+        let (_d, path) = temp_config(&config.to_string());
+
+        let runner = FakeRunner::new(vec![]);
+        let handle = runner.clone();
+        let b = backend(runner, &path);
+        let found = b.lint(&lint::LintOptions::default()).await.unwrap();
+        let rules: Vec<_> = found.iter().map(|f| f.rule).collect();
+        assert_eq!(
+            rules,
+            [
+                lint::LintRule::XhttpVision,
+                lint::LintRule::SniffingDisabled,
+                lint::LintRule::AsIsWithIpRules
+            ]
+        );
+        let fixed = b.fix_lint().await.unwrap();
+        assert_eq!(fixed.len(), 3, "{fixed:?}");
+        let saved = read_json(&path);
+        assert_eq!(saved["routing"]["domainStrategy"], "IPOnDemand");
+        assert_eq!(saved["inbounds"][0]["sniffing"]["enabled"], true);
+        assert_eq!(
+            saved["inbounds"][0]["settings"]["clients"],
+            json!([{ "id": "u1", "email": "alice" }])
+        );
+        let calls = handle.calls();
+        assert!(calls.iter().any(|(p, a)| p == "xray" && a[0] == "run"));
+        assert!(calls
+            .iter()
+            .any(|(p, a)| p == "systemctl" && a == &["restart", "xray"]));
+        assert!(b
+            .lint(&lint::LintOptions::default())
+            .await
+            .unwrap()
+            .is_empty());
+
+        let restarts = handle.calls().len();
+        assert!(b.fix_lint().await.unwrap().is_empty());
+        let after: Vec<_> = handle.calls()[restarts..].to_vec();
+        assert!(
+            !after.iter().any(|(p, _)| p == "systemctl" || p == "xray"),
+            "{after:?}"
+        );
     }
 
     /// vless/vmess/trojan inbounds take users; others (e.g. the relay's socks) are left alone.
@@ -999,7 +1363,12 @@ mod tests {
                     .add_user("tester", &options)
                     .await
                     .unwrap_or_else(|e| panic!("{name} {tag}: {e}"));
-                assert_eq!(cfg.address, "vpn.example.com", "{name} {tag}");
+                let address = if file.to_string_lossy().contains("self-steal") {
+                    SELF_STEAL_DOMAIN
+                } else {
+                    "vpn.example.com"
+                };
+                assert_eq!(cfg.address, address, "{name} {tag}");
                 assert_eq!(
                     Some(u64::from(cfg.port)),
                     inbound["port"].as_u64(),
@@ -1048,6 +1417,31 @@ mod tests {
             println!("{}", file.display());
             assert_command_ok("xray", &["run", "-test", "-config"], &path);
         }
+    }
+
+    /// The recommended template's client config, and a config `fix_lint` repaired, pass a
+    /// real `xray run -test`: `cargo test -p vpn-core -- --ignored` with `xray` in PATH.
+    #[tokio::test]
+    #[ignore = "needs an xray binary in PATH"]
+    async fn recommended_client_and_fixed_configs_pass_xray_test() {
+        let (_d, path) = temp_config("{}");
+        let b = backend(FakeRunner::new(vec![]), &path);
+        b.install(&example("vless-reality-xhttp.json"))
+            .await
+            .unwrap();
+        let cfg = b
+            .add_user("alice", &XrayClientOptions::default())
+            .await
+            .unwrap();
+        let (_c, client) = temp_config(&cfg.client_json().to_string());
+        assert_command_ok("xray", &["run", "-test", "-config"], &client);
+
+        let mut broken = read_json(&path);
+        broken["routing"]["domainStrategy"] = json!("AsIs");
+        broken["inbounds"][0]["sniffing"] = json!({ "enabled": false });
+        std::fs::write(&path, broken.to_string()).unwrap();
+        assert_eq!(b.fix_lint().await.unwrap().len(), 2);
+        assert_command_ok("xray", &["run", "-test", "-config"], &path);
     }
 
     /// The examples with custom DNS servers of every kind xray takes pass `xray run -test`:

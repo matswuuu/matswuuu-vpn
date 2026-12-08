@@ -7,8 +7,8 @@ import { useT, type Translate } from "../i18n";
 import { Actions, Button, Card, SectionTitle, Select, SwitchItem, TextField } from "../m3/components";
 import { autoReality, setAutoReality } from "../reality";
 
-/** The quick-start example from the README. */
-const START = "vless-reality-vision.json";
+/** The README's recommended setup that needs no domain (the app doesn't set up self-steal sites). */
+const START = "vless-reality-xhttp.json";
 
 const BACKENDS: Backend[] = ["xray", "sing-box", "amneziawg"];
 

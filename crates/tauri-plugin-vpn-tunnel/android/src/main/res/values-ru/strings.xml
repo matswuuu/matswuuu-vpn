@@ -5,4 +5,9 @@
   <string name="vpn_setup_failed_plain">не удалось настроить VPN</string>
   <string name="vpn_start_failed">не удалось запустить службу VPN: %1$s</string>
   <string name="vpn_not_allowed">VPN не разрешён</string>
+  <string name="widget_name">VPN</string>
+  <string name="widget_description">Подключает через VPN, через который вы подключались последним</string>
+  <string name="widget_off">Нажмите, чтобы подключиться</string>
+  <string name="widget_connecting">Подключение…</string>
+  <string name="widget_none">Сначала подключитесь в приложении</string>
 </resources>

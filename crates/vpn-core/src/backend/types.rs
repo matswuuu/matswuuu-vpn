@@ -35,4 +35,10 @@ pub trait ClientConfig: Send + Sync {
     /// Single string the user can import into a client app to connect,
     /// e.g. a `vless://` link.
     fn share_string(&self) -> String;
+
+    /// Checked share-link rendering; backends with strict checks reject instead of rendering
+    /// insecure or invalid output. Fallible backends share [`share_string`](Self::share_string).
+    fn try_share_string(&self) -> Result<String, crate::error::BackendError> {
+        Ok(self.share_string())
+    }
 }

@@ -20,6 +20,10 @@ use vpn_core::backend::VpnBackend;
 use vpn_core::runner::{CommandRunner, HostRunner, SystemRunner};
 use vpn_core::ssh::SshRunner;
 
+pub use vpn_core::backend::validate_fingerprint;
+pub use vpn_core::backend::xhttp::{
+    RangeU32, XHttpTuning, XMux, XPaddingMethod, XPaddingPlacement,
+};
 pub use vpn_core::backend::xray::instance_config_path as xray_instance_config_path;
 pub use vpn_core::backend::xray::validate_instance as validate_xray_instance;
 pub use vpn_core::backend::xray::DEFAULT_CONFIG_PATH as DEFAULT_XRAY_CONFIG_PATH;
@@ -52,7 +56,8 @@ pub mod placeholders {
     pub use vpn_core::backend::template::{
         resolve_placeholder, AUTO_REALITY_SERVER_NAME, AUTO_REALITY_TARGET, PLACEHOLDERS,
         RANDOM_BASE64_16, RANDOM_BASE64_32, RANDOM_HEX, RANDOM_PASSWORD, RANDOM_PATH,
-        RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID, RANDOM_UUID, XRAY_DISCOVERED,
+        RANDOM_REALITY_PRIVATE_KEY, RANDOM_SHORT_ID, RANDOM_UUID, SELF_STEAL_PLACEHOLDERS,
+        SELF_STEAL_REALITY_SERVER_NAME, SELF_STEAL_REALITY_TARGET, XRAY_DISCOVERED,
     };
 }
 pub use connector::{
@@ -65,8 +70,16 @@ pub use placeholders as xray_placeholders;
 pub use vpn_core::backend::dns;
 /// Opening ports in a server's own firewall (installs do it for their inbounds).
 pub use vpn_core::backend::firewall;
+/// Opt-in checks against the recommended VLESS + REALITY + XHTTP setup (see
+/// [`InstallRequest::lint`] and [`VpnManager::lint`]).
+pub use vpn_core::backend::lint;
+pub use vpn_core::backend::lint::{LintFinding, LintOptions, LintRule, TemplateKind};
 /// Hiding the secrets of server configs, for [`VpnManager::server_config`].
 pub use vpn_core::backend::redact;
+/// Self-steal REALITY: the inbound borrows its handshake from the server's own site on its own
+/// domain (see [`InstallRequest::set_self_steal`] and [`VpnManager::install_self_steal_site`]).
+pub use vpn_core::backend::self_steal;
+pub use vpn_core::backend::self_steal::{CertificateFiles, SelfSteal};
 /// Picking a REALITY target by probing well-known sites from the server.
 pub use vpn_core::backend::xray::discover as reality_discovery;
 /// How a [`VpnManager`] reaches the machine it manages, for front ends that bring their own
@@ -227,6 +240,59 @@ impl InstallRequest {
             Self::AmneziaWg { config } => config.set_dns(&servers),
         }
     }
+
+    /// Fill the self-steal placeholders of an xray or sing-box config with `s` and run the
+    /// strict self-steal checks (see [`self_steal`]). Fails, changing nothing, on invalid
+    /// settings, an inbound still borrowing a foreign site (unless allowed), or AmneziaWG.
+    pub fn set_self_steal(&mut self, s: &SelfSteal) -> Result<(), BackendError> {
+        match self {
+            Self::Xray { config } => config.set_self_steal(s),
+            Self::SingBox { config } => config.set_self_steal(s),
+            Self::AmneziaWg { .. } => Err(BackendError::Unsupported(vpn_i18n::tr!(
+                "self-steal REALITY is for xray and sing-box"
+            ))),
+        }
+    }
+
+    /// The modern-only checks ([`lint`]) on the settings: nothing for a config that follows
+    /// the recommended setup. AmneziaWG has nothing to check.
+    pub fn lint(&self, options: &LintOptions) -> Result<Vec<LintFinding>, BackendError> {
+        match self {
+            Self::Xray { config } => Ok(config.lint(options)),
+            Self::SingBox { config } => Ok(config.lint(options)),
+            Self::AmneziaWg { .. } => Err(lint_unsupported()),
+        }
+    }
+
+    /// Repair the fixable findings of [`lint`](Self::lint) in the settings (see
+    /// [`lint::fix_xray`]); returns what changed.
+    pub fn fix_lint(&mut self) -> Result<Vec<String>, BackendError> {
+        match self {
+            Self::Xray { config } => Ok(config.fix_lint()),
+            Self::SingBox { config } => Ok(config.fix_lint()),
+            Self::AmneziaWg { .. } => Err(lint_unsupported()),
+        }
+    }
+
+    /// The settings as JSON (xray/sing-box `config.json`, AmneziaWG settings), pretty-printed.
+    pub fn to_json_pretty(&self) -> Result<String, BackendError> {
+        let text = match self {
+            Self::Xray { config } => serde_json::to_string_pretty(config),
+            Self::SingBox { config } => serde_json::to_string_pretty(config),
+            Self::AmneziaWg { config } => serde_json::to_string_pretty(config),
+        };
+        text.map_err(|e| BackendError::Config(e.to_string()))
+    }
+
+    /// Whether the config holds self-steal placeholders, which [`set_self_steal`]
+    /// (Self::set_self_steal) must fill before it can be installed.
+    pub fn needs_self_steal(&self) -> bool {
+        match self {
+            Self::Xray { config } => self_steal::mentions_placeholders(config.config()),
+            Self::SingBox { config } => self_steal::mentions_placeholders(config.config()),
+            Self::AmneziaWg { .. } => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,6 +396,22 @@ impl AddUserResponse {
         }
     }
 
+    /// Checked [`client_config_text`](Self::client_config_text): rejects `go`, unknown or
+    /// insecure fingerprints, invalid XHTTP tuning instead of rendering or converting.
+    pub fn try_client_config_text(&self) -> Result<String, BackendError> {
+        let json_err =
+            |e: serde_json::Error| BackendError::Config(vpn_i18n::tr!("client config: {e}"));
+        match self {
+            Self::Xray(cfg) => {
+                serde_json::to_string_pretty(&cfg.try_client_json()?).map_err(json_err)
+            }
+            Self::SingBox(cfg) => {
+                serde_json::to_string_pretty(&cfg.try_client_json()?).map_err(json_err)
+            }
+            Self::AmneziaWg(cfg) => Ok(cfg.conf()),
+        }
+    }
+
     /// The address and port of the server the client connects to.
     pub fn server(&self) -> (&str, u16) {
         match self {
@@ -349,6 +431,18 @@ impl AddUserResponse {
     }
 }
 
+impl AddUserResponse {
+    /// Checked share link; rejects `go`, `Go`, `GO`, `golang`, `none`, `off`, `unsafe`,
+    /// `native`, `raw`, unknown, empty uTLS fingerprints and invalid XHTTP tuning.
+    pub fn try_share_string(&self) -> Result<String, BackendError> {
+        match self {
+            Self::Xray(cfg) => cfg.try_share_string(),
+            Self::SingBox(cfg) => cfg.try_share_string(),
+            Self::AmneziaWg(cfg) => cfg.try_share_string(),
+        }
+    }
+}
+
 impl ClientConfig for AddUserResponse {
     fn name(&self) -> &str {
         self.inner().name()
@@ -360,6 +454,10 @@ impl ClientConfig for AddUserResponse {
 
     fn share_string(&self) -> String {
         self.inner().share_string()
+    }
+
+    fn try_share_string(&self) -> Result<String, BackendError> {
+        Self::try_share_string(self)
     }
 }
 
@@ -590,6 +688,80 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
     pub async fn detect_country(&self) -> Result<String, ApiError> {
         Ok(vpn_core::backend::country::detect(self.runner.as_ref()).await?)
     }
+
+    /// The modern-only checks ([`lint`]) on the installed `protocol` config.
+    pub async fn lint(
+        &self,
+        protocol: Protocol,
+        options: &LintOptions,
+    ) -> Result<Vec<LintFinding>, ApiError> {
+        Ok(match protocol {
+            Protocol::Xray => self.xray.lint(options).await?,
+            Protocol::SingBox => self.singbox.lint(options).await?,
+            Protocol::AmneziaWg => return Err(lint_unsupported().into()),
+        })
+    }
+
+    /// Repair the fixable findings of [`lint`](Self::lint) in the installed `protocol`
+    /// config, which goes live checked like any change; nothing changes (and nothing
+    /// restarts) when there is nothing to fix. Returns what changed.
+    pub async fn fix_lint(&self, protocol: Protocol) -> Result<Vec<String>, ApiError> {
+        Ok(match protocol {
+            Protocol::Xray => self.xray.fix_lint().await?,
+            Protocol::SingBox => self.singbox.fix_lint().await?,
+            Protocol::AmneziaWg => return Err(lint_unsupported().into()),
+        })
+    }
+
+    /// Check that the self-steal domain points at this server (see [`self_steal::check_dns`]).
+    /// DNS records are left to whoever manages them; nothing is changed. Returns a note.
+    pub async fn check_self_steal_dns(&self, s: &SelfSteal) -> Result<String, ApiError> {
+        Ok(self_steal::check_dns(self.runner.as_ref(), &s.domain).await?)
+    }
+
+    /// Set up the own site a self-steal inbound borrows its handshake from: nginx on
+    /// `127.0.0.1:<local port>` with a certificate for the domain (see
+    /// [`self_steal::provision_site`]). Run it before installing the self-steal config.
+    /// Returns notes.
+    pub async fn install_self_steal_site(&self, s: &SelfSteal) -> Result<Vec<String>, ApiError> {
+        Ok(self_steal::provision_site(self.runner.as_ref(), s).await?)
+    }
+
+    /// Check a self-steal setup on this server: with `protocol`, the installed config passes the
+    /// strict checks ([`self_steal::check_xray`] / [`self_steal::check_singbox`]) and the proxy
+    /// on port 443 hands visitors without credentials the own site; without, only the site on
+    /// loopback is checked (before the proxy is installed). Returns one line per check; fails
+    /// on the first problem.
+    pub async fn check_self_steal(
+        &self,
+        s: &SelfSteal,
+        protocol: Option<Protocol>,
+    ) -> Result<Vec<String>, ApiError> {
+        let mut lines = Vec::new();
+        if let Some(protocol) = protocol {
+            match protocol {
+                Protocol::Xray => self.xray.check_self_steal(s).await?,
+                Protocol::SingBox => self.singbox.check_self_steal(s).await?,
+                Protocol::AmneziaWg => {
+                    return Err(BackendError::Unsupported(vpn_i18n::tr!(
+                        "self-steal REALITY is for xray and sing-box"
+                    ))
+                    .into())
+                }
+            }
+            lines.push(vpn_i18n::tr!(
+                "ok {protocol} config: REALITY borrows the handshake of the own site {}",
+                s.domain
+            ));
+        }
+        lines.extend(self_steal::check_site(self.runner.as_ref(), s, protocol.is_some()).await?);
+        Ok(lines)
+    }
+}
+
+/// `lint` has nothing to check for AmneziaWG.
+fn lint_unsupported() -> BackendError {
+    BackendError::Unsupported(vpn_i18n::tr!("lint checks xray and sing-box configs"))
 }
 
 #[cfg(test)]

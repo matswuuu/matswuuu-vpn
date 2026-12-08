@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <color name="vpn_widget_surface">#FF211F26</color>
+  <color name="vpn_widget_on_surface">#FFE6E0E9</color>
+  <color name="vpn_widget_on_surface_variant">#FFCAC4D0</color>
+  <color name="vpn_widget_off">#FF36343B</color>
+  <color name="vpn_widget_busy">#FF4F378B</color>
+  <color name="vpn_widget_on">#FFD0BCFF</color>
+  <color name="vpn_widget_on_icon">#FF381E72</color>
+</resources>

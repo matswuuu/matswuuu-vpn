@@ -108,6 +108,16 @@ impl SingBoxClientConfig {
         link::client_json(self)
     }
 
+    /// Checked `client_json`; rejects `go`, unknown fingerprints, invalid XHTTP tuning.
+    pub fn try_client_json(&self) -> Result<Value, BackendError> {
+        link::try_client_json(self)
+    }
+
+    /// Checked share link; rejects `go`, unknown fingerprints, invalid XHTTP tuning.
+    pub fn try_share_string(&self) -> Result<String, BackendError> {
+        link::try_share_link(self)
+    }
+
     /// The outbound another sing-box uses to connect as this user, tagged `tag` (e.g. an
     /// entry node's `exit-<name>`).
     pub fn outbound(&self, tag: &str) -> Value {
@@ -116,9 +126,27 @@ impl SingBoxClientConfig {
         outbound
     }
 
+    /// Checked `outbound`, with the same render-side validation as `try_client_json`.
+    pub fn try_outbound(&self, tag: &str) -> Result<Value, BackendError> {
+        let mut outbound = link::try_outbound(self)?;
+        outbound["tag"] = Value::from(tag);
+        Ok(outbound)
+    }
+
     /// The same user as a sing-box client sees it. XHTTP users need sing-box-extended (what
     /// the installer puts on servers); stock sing-box rejects the outbound.
     pub fn from_xray(c: &XrayClientConfig) -> Result<Self, BackendError> {
+        // Fingerprint hardening shared across backends: reject `go`, `Go`, `GO`, `golang`,
+        // `none`, `off`, `unsafe`, `native`, `raw`, unknown, empty; keep `chrome` default.
+        let check_fp = |fp: &str| crate::backend::validate_fingerprint(fp);
+        match &c.security {
+            xray::ClientSecurity::None => {}
+            xray::ClientSecurity::Tls { fingerprint, .. }
+            | xray::ClientSecurity::Reality { fingerprint, .. } => check_fp(fingerprint)?,
+        }
+        if let xray::Transport::XHttp { mode, tuning, .. } = &c.transport {
+            tuning.validate(*mode)?;
+        }
         let credentials = match c.inbound_protocol {
             xray::InboundProtocol::Vless => Credentials::Vless {
                 uuid: c.secret.clone(),
@@ -144,10 +172,16 @@ impl SingBoxClientConfig {
                 path: path.clone(),
                 host: host.clone(),
             },
-            xray::Transport::XHttp { path, host, mode } => Transport::XHttp {
+            xray::Transport::XHttp {
+                path,
+                host,
+                mode,
+                tuning,
+            } => Transport::XHttp {
                 path: path.clone(),
                 host: host.clone(),
                 mode: *mode,
+                tuning: tuning.clone(),
             },
         };
         let security = match &c.security {
@@ -199,6 +233,10 @@ impl ClientConfig for SingBoxClientConfig {
     /// naive+https:// or naive+quic://).
     fn share_string(&self) -> String {
         link::share_link(self)
+    }
+
+    fn try_share_string(&self) -> Result<String, BackendError> {
+        link::try_share_link(self)
     }
 }
 
@@ -252,6 +290,7 @@ mod tests {
             path: "/p".into(),
             host: None,
             mode: Default::default(),
+            tuning: Default::default(),
         });
         let out = SingBoxClientConfig::from_xray(&xhttp)
             .unwrap()

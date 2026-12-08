@@ -59,6 +59,8 @@ export const forms: Messages<typeof en> = {
     "Адреса или блоки CIDR через запятую. Укажите и адрес самого vpn-server, иначе он потеряет доступ.",
 
   "forms.template.startFrom": "Начать с примера",
+  "forms.template.recommended": "{name} (рекомендуется)",
+  "forms.template.legacy": "{name} (устаревший: голый TCP)",
   "forms.node": "Узел",
   "forms.protocol": "Протокол",
 

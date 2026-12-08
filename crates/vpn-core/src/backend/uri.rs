@@ -70,6 +70,8 @@ pub(crate) enum TransportParams<'a> {
         path: &'a str,
         host: Option<&'a str>,
         mode: Option<&'a str>,
+        /// XHTTP `extra`: base64url(JSON) of per-connection tuning; `None` for ws/httpupgrade.
+        extra: Option<String>,
     },
     Grpc {
         service_name: &'a str,
@@ -114,19 +116,27 @@ pub(crate) fn push_stream_params(
         }
     }
     q.push(("type", transport.network.into()));
-    match transport.params {
+    match &transport.params {
         TransportParams::Tcp => q.push(("headerType", "none".into())),
-        TransportParams::Http { path, host, mode } => {
-            q.push(("path", path.into()));
+        TransportParams::Http {
+            path,
+            host,
+            mode,
+            extra,
+        } => {
+            q.push(("path", (*path).into()));
             if let Some(host) = host {
-                q.push(("host", host.into()));
+                q.push(("host", (*host).into()));
             }
             if let Some(mode) = mode {
-                q.push(("mode", mode.into()));
+                q.push(("mode", (*mode).into()));
+            }
+            if let Some(extra) = extra {
+                q.push(("extra", extra.clone()));
             }
         }
         TransportParams::Grpc { service_name } => {
-            q.push(("serviceName", service_name.into()));
+            q.push(("serviceName", (*service_name).into()));
             q.push(("mode", "gun".into()));
         }
     }

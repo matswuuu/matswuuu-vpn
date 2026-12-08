@@ -1,0 +1,80 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "vless-xhttp",
+      "listen": "0.0.0.0",
+      "port": 443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "{{RANDOM_PATH}}",
+          "mode": "auto",
+          "xPaddingBytes": "{{XHTTP_X_PADDING_BYTES}}",
+          "xPaddingObfsMode": "{{XHTTP_X_PADDING_OBFS_MODE}}",
+          "xPaddingKey": "{{XHTTP_X_PADDING_KEY}}",
+          "xPaddingHeader": "{{XHTTP_X_PADDING_HEADER}}",
+          "xPaddingPlacement": "{{XHTTP_X_PADDING_PLACEMENT}}",
+          "xPaddingMethod": "{{XHTTP_X_PADDING_METHOD}}",
+          "xmux": {
+            "maxConcurrency": "{{XHTTP_XMUX_MAX_CONCURRENCY}}",
+            "cMaxReuseTimes": "{{XHTTP_XMUX_C_MAX_REUSE_TIMES}}",
+            "hMaxRequestTimes": "{{XHTTP_XMUX_H_MAX_REQUEST_TIMES}}",
+            "hMaxReusableSecs": "{{XHTTP_XMUX_H_MAX_REUSABLE_SECS}}",
+            "hKeepAlivePeriod": "{{XHTTP_XMUX_H_KEEP_ALIVE_PERIOD}}"
+          }
+        },
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "target": "{{SELF_STEAL_REALITY_TARGET}}",
+          "xver": 0,
+          "serverNames": [
+            "{{SELF_STEAL_REALITY_SERVER_NAME}}"
+          ],
+          "privateKey": "{{RANDOM_REALITY_PRIVATE_KEY}}",
+          "shortIds": [
+            "{{RANDOM_SHORT_ID}}"
+          ]
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ]
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    },
+    {
+      "tag": "block",
+      "protocol": "blackhole"
+    }
+  ],
+  "routing": {
+    "domainStrategy": "IPOnDemand",
+    "rules": [
+      {
+        "type": "field",
+        "ip": [
+          "geoip:private"
+        ],
+        "outboundTag": "block"
+      }
+    ]
+  }
+}

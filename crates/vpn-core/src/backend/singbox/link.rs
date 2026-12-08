@@ -1,5 +1,7 @@
 use serde_json::{json, Map, Value};
 
+use crate::error::BackendError;
+
 use super::client::{ClientSecurity, Credentials, SingBoxClientConfig};
 use super::settings::Transport;
 use crate::backend::uri::{
@@ -45,12 +47,19 @@ impl Transport {
                     path,
                     host: host.as_deref(),
                     mode: None,
+                    extra: None,
                 }
             }
-            Self::XHttp { path, host, mode } => TransportParams::Http {
+            Self::XHttp {
+                path,
+                host,
+                mode,
+                tuning,
+            } => TransportParams::Http {
                 path,
                 host: host.as_deref(),
                 mode: Some(mode.as_str()),
+                extra: crate::backend::xray::xhttp_extra(*mode, tuning),
             },
             Self::Grpc { service_name } => TransportParams::Grpc { service_name },
         };
@@ -61,7 +70,50 @@ impl Transport {
     }
 }
 
+pub(crate) fn try_share_link(p: &SingBoxClientConfig) -> Result<String, BackendError> {
+    validate_render(p)?;
+    Ok(share_link_unchecked(p))
+}
+
+fn validate_fingerprint(p: &SingBoxClientConfig) -> Result<(), BackendError> {
+    match &p.security {
+        ClientSecurity::None => {}
+        ClientSecurity::Tls { fingerprint, .. } => {
+            if let Some(fingerprint) = fingerprint {
+                crate::backend::validate_fingerprint(fingerprint)?;
+            }
+        }
+        ClientSecurity::Reality { fingerprint, .. } => {
+            crate::backend::validate_fingerprint(fingerprint)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_render(p: &SingBoxClientConfig) -> Result<(), BackendError> {
+    validate_fingerprint(p)?;
+    if let Transport::XHttp { mode, tuning, .. } = &p.transport {
+        tuning.validate(*mode)?;
+    }
+    Ok(())
+}
+
+fn validate_render_for_mode(
+    p: &SingBoxClientConfig,
+    xhttp_mode: Option<crate::backend::xray::XHttpMode>,
+) -> Result<(), BackendError> {
+    validate_fingerprint(p)?;
+    if let Transport::XHttp { tuning, .. } = &p.transport {
+        tuning.validate(xhttp_mode.unwrap_or_default())?;
+    }
+    Ok(())
+}
+
 pub(crate) fn share_link(p: &SingBoxClientConfig) -> String {
+    try_share_link(p).expect("invalid share link: rejected value (e.g. invalid fingerprint)")
+}
+
+fn share_link_unchecked(p: &SingBoxClientConfig) -> String {
     let host = format!("{}:{}", url_host(&p.address), p.port);
     let remark = pct(&p.remark);
     match &p.credentials {
@@ -215,6 +267,65 @@ fn xhttp_client_mode(mode: XHttpMode, security: &ClientSecurity) -> XHttpMode {
     }
 }
 
+fn render_xhttp_tuning_singbox(
+    t: &mut Value,
+    mode: crate::backend::xray::XHttpMode,
+    tuning: &crate::backend::xhttp::XHttpTuning,
+) {
+    let set = |t: &mut Value, key: &str, value: Value| t[key] = value;
+    if let Some(v) = tuning.x_padding_obfs_mode {
+        set(t, "x_padding_obfs_mode", json!(v));
+    }
+    if let Some(v) = &tuning.x_padding_key {
+        set(t, "x_padding_key", json!(v));
+    }
+    if let Some(v) = &tuning.x_padding_header {
+        set(t, "x_padding_header", json!(v));
+    }
+    if let Some(v) = tuning.x_padding_placement {
+        set(t, "x_padding_placement", json!(v.as_str()));
+    }
+    if let Some(v) = tuning.x_padding_method {
+        set(t, "x_padding_method", json!(v.as_str()));
+    }
+    let packet_up = mode == XHttpMode::PacketUp;
+    // Client `sc*`: `scMaxEachPostBytes`, `scMinPostsIntervalMs` packet-up;
+    // `scMaxBufferedPosts`, `scStreamUpServerSecs` are server-only; no `stream-one`.
+    let packet = packet_up;
+    if packet {
+        if let Some(r) = tuning.sc_max_each_post_bytes {
+            set(t, "sc_max_each_post_bytes", r.render());
+        }
+        if let Some(r) = tuning.sc_min_posts_interval_ms {
+            set(t, "sc_min_posts_interval_ms", r.render());
+        }
+    }
+    if let Some(xmux) = &tuning.xmux {
+        if !xmux.is_empty() {
+            let mut mux = json!({});
+            if let Some(r) = xmux.max_concurrency {
+                mux["max_concurrency"] = r.render();
+            }
+            if let Some(r) = xmux.max_connections {
+                mux["max_connections"] = r.render();
+            }
+            if let Some(r) = xmux.c_max_reuse_times {
+                mux["c_max_reuse_times"] = r.render();
+            }
+            if let Some(r) = xmux.h_max_request_times {
+                mux["h_max_request_times"] = r.render();
+            }
+            if let Some(r) = xmux.h_max_reusable_secs {
+                mux["h_max_reusable_secs"] = r.render();
+            }
+            if let Some(n) = xmux.h_keep_alive_period {
+                mux["h_keep_alive_period"] = json!(n);
+            }
+            set(t, "xmux", mux);
+        }
+    }
+}
+
 fn transport_json(transport: &Transport, security: &ClientSecurity) -> Option<Value> {
     match transport {
         Transport::Tcp => None,
@@ -235,15 +346,26 @@ fn transport_json(transport: &Transport, security: &ClientSecurity) -> Option<Va
         Transport::Grpc { service_name } => {
             Some(json!({ "type": "grpc", "service_name": service_name }))
         }
-        Transport::XHttp { path, host, mode } => {
+        Transport::XHttp {
+            path,
+            host,
+            mode,
+            tuning,
+        } => {
             // sing-box-extended refuses an XHTTP transport without padding; this is xray's
-            // default range, which an xray server also checks requests against.
+            // default range, which an xray server also checks requests against. Explicit
+            // XHttpTuning renders verified sing-box-extended keys; `x_padding_bytes` is
+            // required by sing-box.
+            let effective_mode = xhttp_client_mode(*mode, security);
             let mut t = json!({
                 "type": "xhttp",
                 "path": path,
-                "mode": xhttp_client_mode(*mode, security).as_str(),
-                "x_padding_bytes": "100-1000",
+                "mode": effective_mode.as_str(),
+                "x_padding_bytes": tuning
+                    .x_padding_bytes
+                    .map_or_else(|| json!("100-1000"), |r| r.render()),
             });
+            render_xhttp_tuning_singbox(&mut t, effective_mode, tuning);
             if let Some(host) = host {
                 t["host"] = json!(host);
             }
@@ -252,8 +374,24 @@ fn transport_json(transport: &Transport, security: &ClientSecurity) -> Option<Va
     }
 }
 
-/// The `proxy` outbound of the client config.
+/// Checked `outbound`, rejecting `go`, unknown fingerprints and invalid XHTTP tuning.
+pub(super) fn try_outbound(p: &SingBoxClientConfig) -> Result<Value, BackendError> {
+    validate_render_for_mode(p, client_xhttp_mode(p))?;
+    Ok(outbound_unchecked(p))
+}
+
+fn client_xhttp_mode(p: &SingBoxClientConfig) -> Option<crate::backend::xray::XHttpMode> {
+    match &p.transport {
+        Transport::XHttp { mode, .. } => Some(xhttp_client_mode(*mode, &p.security)),
+        _ => None,
+    }
+}
+
 pub(super) fn outbound(p: &SingBoxClientConfig) -> Value {
+    try_outbound(p).expect("invalid outbound: rejected value (e.g. invalid fingerprint)")
+}
+
+fn outbound_unchecked(p: &SingBoxClientConfig) -> Value {
     let mut out = Map::new();
     out.insert("type".into(), json!(p.credentials.kind()));
     out.insert("tag".into(), json!("proxy"));
@@ -336,15 +474,14 @@ pub(super) fn outbound(p: &SingBoxClientConfig) -> Value {
     Value::Object(out)
 }
 
-/// A complete client `config.json`: a local mixed (SOCKS + HTTP) proxy on 127.0.0.1:2080
-/// routed to the server, with private addresses going direct.
-pub(crate) fn client_json(p: &SingBoxClientConfig) -> Value {
-    json!({
+pub(crate) fn try_client_json(p: &SingBoxClientConfig) -> Result<Value, BackendError> {
+    let proxy = try_outbound(p)?;
+    Ok(json!({
         "log": { "level": "warn" },
         "inbounds": [
             { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080 }
         ],
-        "outbounds": [outbound(p), { "type": "direct", "tag": "direct" }],
+        "outbounds": [proxy, { "type": "direct", "tag": "direct" }],
         "route": {
             "rules": [
                 { "action": "sniff" },
@@ -352,7 +489,210 @@ pub(crate) fn client_json(p: &SingBoxClientConfig) -> Value {
             ],
             "final": "proxy"
         }
-    })
+    }))
+}
+
+/// A complete client `config.json`: a local mixed (SOCKS + HTTP) proxy on 127.0.0.1:2080
+/// routed to the server, with private addresses going direct.
+pub(crate) fn client_json(p: &SingBoxClientConfig) -> Value {
+    try_client_json(p).expect("invalid client config: rejected value (e.g. invalid fingerprint)")
+}
+
+#[cfg(test)]
+mod xhttp_tuning_tests {
+    use super::*;
+    use crate::backend::xhttp::{RangeU32, XHttpTuning, XMux, XPaddingMethod, XPaddingPlacement};
+    use crate::backend::xray::XHttpMode;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    fn r(min: u32, max: u32) -> RangeU32 {
+        RangeU32::new(min, max).unwrap()
+    }
+
+    fn config(tuning: XHttpTuning, mode: XHttpMode) -> SingBoxClientConfig {
+        SingBoxClientConfig {
+            name: "alice".into(),
+            inbound: "t".into(),
+            credentials: Credentials::Vless {
+                uuid: "u".into(),
+                flow: None,
+            },
+            transport: Transport::XHttp {
+                path: "/x".into(),
+                host: Some("cdn.example.com".into()),
+                mode,
+                tuning,
+            },
+            security: ClientSecurity::Reality {
+                server_name: "vpn.example.com".into(),
+                fingerprint: "firefox".into(),
+                public_key: "PUBKEY".into(),
+                short_id: Some("ab".into()),
+            },
+            address: "vpn.example.com".into(),
+            port: 443,
+            remark: "alice".into(),
+        }
+    }
+
+    #[test]
+    fn renders_verified_xhttp_tuning_client_share_link_and_xmux_names() {
+        let tuning = XHttpTuning {
+            x_padding_bytes: Some(r(200, 800)),
+            x_padding_obfs_mode: Some(true),
+            x_padding_key: Some("xp".into()),
+            x_padding_header: Some("X-Padding".into()),
+            x_padding_placement: Some(XPaddingPlacement::Cookie),
+            x_padding_method: Some(XPaddingMethod::RepeatX),
+            sc_max_each_post_bytes: Some(r(500_000, 1_000_000)),
+            sc_min_posts_interval_ms: Some(r(30, 60)),
+            sc_max_buffered_posts: None,
+            sc_stream_up_server_secs: None,
+            xmux: Some(XMux {
+                max_concurrency: Some(r(16, 32)),
+                max_connections: None,
+                c_max_reuse_times: Some(r(64, 128)),
+                h_max_request_times: Some(r(600, 900)),
+                h_max_reusable_secs: Some(r(1800, 3000)),
+                h_keep_alive_period: Some(30),
+            }),
+        };
+        let c = config(tuning, XHttpMode::PacketUp);
+        let out = c.try_client_json().unwrap();
+        let t = &out["outbounds"][0]["transport"];
+        assert_eq!(t["x_padding_bytes"], json!("200-800"));
+        assert_eq!(t["x_padding_obfs_mode"], json!(true));
+        assert_eq!(t["x_padding_key"], json!("xp"));
+        assert_eq!(t["x_padding_header"], json!("X-Padding"));
+        assert_eq!(t["x_padding_placement"], json!("cookie"));
+        assert_eq!(t["x_padding_method"], json!("repeat-x"));
+        assert_eq!(t["sc_max_each_post_bytes"], json!("500000-1000000"));
+        assert_eq!(t["sc_min_posts_interval_ms"], json!("30-60"));
+        assert!(t.get("sc_max_buffered_posts").is_none()); // server-only
+        assert!(t.get("sc_stream_up_server_secs").is_none()); // server-only
+        let mux = &t["xmux"];
+        assert_eq!(mux["max_concurrency"], json!("16-32"));
+        assert!(mux.get("max_connections").is_none());
+        assert_eq!(mux["c_max_reuse_times"], json!("64-128"));
+        assert_eq!(mux["h_max_request_times"], json!("600-900"));
+        assert_eq!(mux["h_max_reusable_secs"], json!("1800-3000"));
+        assert_eq!(mux["h_keep_alive_period"], json!(30));
+        assert!(t.get("multiplex").is_none());
+
+        let link = c.try_share_string().unwrap();
+        let extra = link
+            .split("&extra=")
+            .nth(1)
+            .unwrap()
+            .split(['&', '#'])
+            .next()
+            .unwrap();
+        let decoded: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(extra).unwrap()).unwrap();
+        assert_eq!(decoded["xPaddingBytes"], json!("200-800"));
+        assert_eq!(decoded["xmux"]["maxConcurrency"], json!("16-32"));
+    }
+
+    #[test]
+    fn stream_one_rejects_incompatible_packet_up_fields() {
+        let tuning = XHttpTuning {
+            sc_min_posts_interval_ms: Some(r(30, 60)),
+            ..XHttpTuning::default()
+        };
+        let err = config(tuning, XHttpMode::StreamOne)
+            .try_client_json()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("scMinPostsIntervalMs")
+                || err.to_string().contains("stream-one"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_go_go_variants_and_unknown_rendered_chrome_firefox_safari_random() {
+        let mut c = config(XHttpTuning::default(), XHttpMode::Auto);
+        for fp in [
+            "go", "Go", "GO", "golang", "none", "off", "disable", "disabled", "unsafe", "native",
+            "tls", "tls-go", "raw", "", " ",
+        ] {
+            let ClientSecurity::Reality { fingerprint, .. } = &mut c.security else {
+                panic!()
+            };
+            *fingerprint = fp.into();
+            let err = c.try_share_string().unwrap_err();
+            assert!(
+                err.to_string().contains("invalid fingerprint"),
+                "{fp:?}: {err}"
+            );
+            assert!(err.to_string().contains("chrome"), "{fp:?}: {err}");
+            assert!(c.try_client_json().is_err(), "{fp:?}");
+        }
+        for fp in ["go ", "Go\t", "unknown"] {
+            let ClientSecurity::Reality { fingerprint, .. } = &mut c.security else {
+                panic!()
+            };
+            *fingerprint = fp.into();
+            assert!(c.try_share_string().is_err(), "{fp:?}");
+        }
+        for fp in [
+            "chrome",
+            "firefox",
+            "safari",
+            "ios",
+            "android",
+            "edge",
+            "random",
+            "randomized",
+            "360",
+            "qq",
+        ] {
+            let ClientSecurity::Reality { fingerprint, .. } = &mut c.security else {
+                panic!()
+            };
+            *fingerprint = fp.into();
+            let link = c.try_share_string().unwrap();
+            assert!(link.contains(&format!("fp={fp}")), "{link}");
+            assert!(!link.contains("fp=go"), "{link}");
+            let json = c.try_client_json().unwrap();
+            assert_eq!(json["outbounds"][0]["tls"]["utls"]["fingerprint"], fp);
+            assert_eq!(json["outbounds"][0]["tls"]["utls"]["enabled"], true);
+        }
+    }
+
+    #[test]
+    fn parse_and_render_roundtrip_verified_fields() {
+        let v = json!({
+            "type": "vless", "tag": "in", "listen_port": 443,
+            "transport": {
+                "type": "xhttp", "path": "/x", "mode": "packet-up",
+                "x_padding_bytes": "100-1000",
+                "x_padding_obfs_mode": true,
+                "x_padding_key": "x_padding",
+                "x_padding_header": "X-Padding",
+                "x_padding_placement": "queryInHeader",
+                "x_padding_method": "repeat-x",
+                "sc_max_each_post_bytes": "1000000-1500000",
+                "sc_min_posts_interval_ms": "30-60",
+                "sc_max_buffered_posts": 30,
+                "sc_stream_up_server_secs": "20-80",
+                "xmux": {
+                    "max_concurrency": "16-32",
+                    "c_max_reuse_times": "64-128",
+                    "h_max_request_times": "600-900",
+                    "h_max_reusable_secs": "1800-3000",
+                    "h_keep_alive_period": 30
+                }
+            }
+        });
+        let inbound = super::super::settings::parse_inbound(&v).unwrap();
+        let Transport::XHttp { tuning, .. } = &inbound.transport else {
+            panic!()
+        };
+        assert_eq!(tuning.sc_max_buffered_posts, Some(30));
+        assert_eq!(tuning.sc_stream_up_server_secs, Some(r(20, 80)));
+    }
 }
 
 #[cfg(test)]
@@ -453,6 +793,7 @@ mod tests {
                 path: "/x".into(),
                 host: None,
                 mode: XHttpMode::Auto,
+                tuning: Default::default(),
             },
             reality(),
         );

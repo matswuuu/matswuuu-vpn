@@ -157,7 +157,7 @@
                 ];
               };
               # Update with: nix run nixpkgs#prefetch-npm-deps crates/vpn-app/package-lock.json
-              hash = "sha256-FISV+Z5hn9rrnIw75I404X9BmOrPx7tqrD874SZaq4Y=";
+              hash = "sha256-IPQa5la49DyEipXK0CHn1eyNxzUWVi9yuPAxRcnz+84=";
             };
 
             # "Connect" runs xray and sing-box, bundled next to the app's binary (Tauri

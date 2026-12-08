@@ -651,6 +651,9 @@ impl AddUserForm {
     /// The request for a protocol of `protocol`'s backend.
     pub fn request(&self, protocol: Protocol) -> Result<AddUserRequest, String> {
         let user = self.user.trim().to_string();
+        if let Some(fingerprint) = opt(&self.fingerprint) {
+            vpn_api::validate_fingerprint(&fingerprint).map_err(|e| e.to_string())?;
+        }
         let port = opt_port(&self.port, &tr!("port"))?;
         let flow = match self.flow {
             FlowChoice::Auto => None,
@@ -678,6 +681,7 @@ impl AddUserForm {
                     fingerprint: opt(&self.fingerprint),
                     short_id: opt(&self.short_id),
                     remark: opt(&self.remark),
+                    xhttp_tuning: None,
                 },
             },
             Protocol::Xray => AddUserRequest::Xray {
@@ -695,6 +699,7 @@ impl AddUserForm {
                         .transpose()?
                         .unwrap_or(0),
                     remark: opt(&self.remark),
+                    xhttp_tuning: None,
                 },
             },
         })

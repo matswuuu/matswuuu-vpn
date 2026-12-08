@@ -150,6 +150,11 @@ pub fn xray_tun(c: &XrayClientConfig) -> Value {
 
 /// The xray equivalent of a sing-box user, for platforms that only have xray (iOS). xray has
 /// no Hysteria2 or TUIC client here, so those can't be converted.
+fn checked_fingerprint(fp: String) -> Result<String, String> {
+    vpn_api::validate_fingerprint(&fp).map_err(|e| e.to_string())?;
+    Ok(fp)
+}
+
 pub fn xray_from_singbox(c: &SingBoxClientConfig) -> Result<XrayClientConfig, String> {
     let (inbound_protocol, secret, flow) = match &c.credentials {
         Credentials::Vless { uuid, flow } => (InboundProtocol::Vless, uuid.clone(), flow.clone()),
@@ -176,10 +181,16 @@ pub fn xray_from_singbox(c: &SingBoxClientConfig) -> Result<XrayClientConfig, St
             path: path.clone(),
             host: host.clone(),
         },
-        singbox::Transport::XHttp { path, host, mode } => Transport::XHttp {
+        singbox::Transport::XHttp {
+            path,
+            host,
+            mode,
+            tuning,
+        } => Transport::XHttp {
             path: path.clone(),
             host: host.clone(),
             mode: *mode,
+            tuning: tuning.clone(),
         },
     };
     let security = match &c.security {
@@ -190,7 +201,9 @@ pub fn xray_from_singbox(c: &SingBoxClientConfig) -> Result<XrayClientConfig, St
             alpn,
         } => ClientSecurity::Tls {
             server_name: server_name.clone(),
-            fingerprint: fingerprint.clone().unwrap_or_else(|| "chrome".into()),
+            fingerprint: checked_fingerprint(
+                fingerprint.clone().unwrap_or_else(|| "chrome".into()),
+            )?,
             alpn: alpn.clone(),
         },
         singbox::ClientSecurity::Reality {
@@ -200,7 +213,7 @@ pub fn xray_from_singbox(c: &SingBoxClientConfig) -> Result<XrayClientConfig, St
             short_id,
         } => ClientSecurity::Reality {
             server_name: server_name.clone(),
-            fingerprint: fingerprint.clone(),
+            fingerprint: checked_fingerprint(fingerprint.clone())?,
             public_key: public_key.clone(),
             short_id: short_id.clone(),
         },
