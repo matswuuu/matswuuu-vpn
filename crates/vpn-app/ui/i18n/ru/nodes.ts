@@ -189,5 +189,21 @@ export const nodes: Messages<typeof en> = {
   "nodes.routing.resolve": "Резолвить домены на входном узле",
   "nodes.routing.resolveHint":
     "Чтобы правила geoip сопоставляли сайты по их расположению; если выключено, домены уходят на выходные узлы как есть",
+  "nodes.routing.russianCascade": "Российский каскад: заблокировано vs только из России",
+  "nodes.routing.russianCascadeHint":
+    "Заблокированные проверки идут ПЕРЕД российскими (домен + адрес); «только изнутри» — перед российскими. Цель заблокированных — зарубежный выход; заблокированное побеждает.",
+  "nodes.routing.blockedDomainSuffix": "Заблокировано в России: доменные суффиксы",
+  "nodes.routing.blockedDomainSuffixHint":
+    "Через запятую; проверка перед российскими; например .ru, vk.com, yandex.com, ozon.ru, gosuslugi.ru, .xn--p1ai",
+  "nodes.routing.blockedDomainKeyword": "Заблокировано в России: ключевые слова в домене",
+  "nodes.routing.blockedDomainRuleSets": "Заблокировано в России: rule-set'ы доменов",
+  "nodes.routing.blockedIpCidr": "Заблокировано в России: IP / CIDR",
+  "nodes.routing.blockedIpRuleSets": "Заблокировано в России: rule-set'ы адресов",
+  "nodes.routing.blockedTarget": "Зарубежная цель для заблокированного",
+  "nodes.routing.blockedTargetHint":
+    "Пусто = маршрут по умолчанию; exit-* / connector-*-out / зарубежный outbound; не direct / block / freedom / российский шлюз",
+  "nodes.routing.availableOnlyInside": "Доступно только из России: доменные суффиксы",
+  "nodes.routing.russianGateway": "Отдельный российский шлюз",
+  "nodes.routing.russianGatewayHint": "direct или существующий outbound; российское + доступное только изнутри; не generated exit-*",
   "nodes.routing.remove": "Удалить раздельную маршрутизацию",
 };

@@ -505,6 +505,9 @@ impl Cores {
                 config::singbox_tun(config::singbox_outbound(c), &request.exclude, interface)
             }
             AddUserResponse::AmneziaWg(c) => return self.awg_up(c, dir, out, log).await,
+            AddUserResponse::NaiveProxy(_) => {
+                return Err(config::singbox_unsupported_naive());
+            }
         };
         let name = Protocol::SingBox.name();
         let singbox = core(name, request.dev_cores.sing_box.as_ref())?;

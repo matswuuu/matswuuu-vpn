@@ -187,5 +187,6 @@ export const workspace = {
     "Comma-separated: 1.1.1.1, tcp://, tls://, https://…/dns-query, quic://, h3:// or local. The first one resolves for the node (dns.final and the default domain resolver). Empty keeps the config as it is.",
   "workspace.install.dnsAwg":
     "Comma-separated IP addresses, handed to clients as their DNS. Overrides dns in the settings; empty keeps them.",
+  "workspace.install.dnsNaive": "Not set on naiveproxy: Caddy resolves with the system's DNS. Leave empty.",
   "workspace.install.button": "Install on {node}",
 } as const;

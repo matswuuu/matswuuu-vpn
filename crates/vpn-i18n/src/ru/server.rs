@@ -14,6 +14,7 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("admins only, or your own account", "только для администраторов или собственного аккаунта"),
     ("already initialized; pass --new-admin-key for a new admin key", "уже инициализировано; укажите --new-admin-key для нового ключа администратора"),
     ("amneziawg config path must be {}/<interface>.conf", "путь конфигурации amneziawg должен быть {}/<interface>.conf"),
+    ("a NaiveProxy protocol can't be an exit", "протокол NaiveProxy не может быть выходным"),
     ("an AmneziaWG protocol can't be an exit", "протокол AmneziaWG не может быть выходным"),
     ("an account called {:?} exists", "аккаунт с именем {:?} уже существует"),
     ("both sides", "обе стороны"),

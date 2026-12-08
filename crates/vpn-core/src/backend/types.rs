@@ -6,18 +6,20 @@ pub enum Protocol {
     Xray,
     SingBox,
     AmneziaWg,
+    NaiveProxy,
 }
 
 impl Protocol {
-    pub const ALL: [Self; 3] = [Self::Xray, Self::SingBox, Self::AmneziaWg];
+    pub const ALL: [Self; 4] = [Self::Xray, Self::SingBox, Self::AmneziaWg, Self::NaiveProxy];
 
     /// The backend's name, as its [`VpnBackend::name`](super::VpnBackend::name) and in
-    /// messages: `xray`, `sing-box` or `amneziawg`.
+    /// messages: `xray`, `sing-box`, `amneziawg` or `naiveproxy`.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Xray => "xray",
             Self::SingBox => "sing-box",
             Self::AmneziaWg => "amneziawg",
+            Self::NaiveProxy => "naiveproxy",
         }
     }
 }

@@ -317,6 +317,14 @@ setRouting("n3", "hy2", {
   dnsDirect: "local",
   dnsRemote: "1.1.1.1",
   resolve: true,
+  blockedInRussiaDomainSuffix: "",
+  blockedInRussiaDomainKeyword: "",
+  blockedInRussiaDomainRuleSets: "",
+  blockedInRussiaIpCidr: "",
+  blockedInRussiaIpRuleSets: "",
+  blockedInRussiaTarget: "",
+  availableOnlyInside: "",
+  russianGateway: "",
 });
 
 const remotes = [

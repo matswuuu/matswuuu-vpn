@@ -299,6 +299,7 @@ pub fn user_subtitle(config: &AddUserResponse) -> String {
         AddUserResponse::Xray(c) => tr!("inbound {}", c.inbound),
         AddUserResponse::SingBox(c) => tr!("inbound {}", c.inbound),
         AddUserResponse::AmneziaWg(c) => tr!("tunnel {}", c.tunnel_address),
+        AddUserResponse::NaiveProxy(_) => tr!("naive proxy"),
     };
     let (address, port) = config.server();
     format!("{what} · {address}:{port}")
@@ -522,6 +523,7 @@ fn node_item(n: &Node, all_users: &[ProtocolUser], cloud: Option<&CloudServer>) 
                 xray: p.protocol == Protocol::Xray,
                 amneziawg: p.protocol == Protocol::AmneziaWg,
                 singbox: p.protocol == Protocol::SingBox,
+                naiveproxy: p.protocol == Protocol::NaiveProxy,
             })
             .collect(),
         connection: n.connection.as_ref().map(|c| ConnectionItem {
@@ -847,6 +849,7 @@ pub struct ProtocolItem {
     pub amneziawg: bool,
     /// sing-box, which can be a split-routing entry.
     pub singbox: bool,
+    pub naiveproxy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

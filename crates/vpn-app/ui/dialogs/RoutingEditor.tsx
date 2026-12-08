@@ -29,6 +29,14 @@ const EMPTY: RoutingForm = {
   dnsDirect: "local",
   dnsRemote: "1.1.1.1",
   resolve: true,
+  blockedInRussiaDomainSuffix: "",
+  blockedInRussiaDomainKeyword: "",
+  blockedInRussiaDomainRuleSets: "",
+  blockedInRussiaIpCidr: "",
+  blockedInRussiaIpRuleSets: "",
+  blockedInRussiaTarget: "",
+  availableOnlyInside: "",
+  russianGateway: "",
 };
 
 /** What identifies an exit in the form. */
@@ -189,6 +197,67 @@ export function RoutingEditor({
             supporting={t("nodes.routing.resolveHint")}
             checked={form.resolve}
             onChange={(v) => set("resolve", v)}
+          />
+          <Divider />
+          <SectionTitle>{t("nodes.routing.russianCascade")}</SectionTitle>
+          <Hint>{t("nodes.routing.russianCascadeHint")}</Hint>
+          <TextArea
+            label={t("nodes.routing.blockedDomainSuffix")}
+            value={form.blockedInRussiaDomainSuffix}
+            onChange={(v) => set("blockedInRussiaDomainSuffix", v)}
+            rows={2}
+            mono
+            placeholder=".ru, vk.com, yandex.com, ozon.ru, gosuslugi.ru, .xn--p1ai"
+            hint={t("nodes.routing.blockedDomainSuffixHint")}
+          />
+          <TextArea
+            label={t("nodes.routing.blockedDomainKeyword")}
+            value={form.blockedInRussiaDomainKeyword}
+            onChange={(v) => set("blockedInRussiaDomainKeyword", v)}
+            rows={2}
+            mono
+          />
+          <TextArea
+            label={t("nodes.routing.blockedDomainRuleSets")}
+            value={form.blockedInRussiaDomainRuleSets}
+            onChange={(v) => set("blockedInRussiaDomainRuleSets", v)}
+            rows={2}
+            mono
+          />
+          <TextArea
+            label={t("nodes.routing.blockedIpCidr")}
+            value={form.blockedInRussiaIpCidr}
+            onChange={(v) => set("blockedInRussiaIpCidr", v)}
+            rows={2}
+            mono
+          />
+          <TextArea
+            label={t("nodes.routing.blockedIpRuleSets")}
+            value={form.blockedInRussiaIpRuleSets}
+            onChange={(v) => set("blockedInRussiaIpRuleSets", v)}
+            rows={2}
+            mono
+          />
+          <TextField
+            label={t("nodes.routing.blockedTarget")}
+            value={form.blockedInRussiaTarget}
+            onChange={(v) => set("blockedInRussiaTarget", v)}
+            placeholder="exit-… / connector-…-out"
+            hint={t("nodes.routing.blockedTargetHint")}
+          />
+          <TextArea
+            label={t("nodes.routing.availableOnlyInside")}
+            value={form.availableOnlyInside}
+            onChange={(v) => set("availableOnlyInside", v)}
+            rows={2}
+            mono
+          />
+          <TextField
+            label={t("nodes.routing.russianGateway")}
+            value={form.russianGateway}
+            onChange={(v) => set("russianGateway", v)}
+            placeholder="direct / connector-…-out / ru-gateway"
+            hint={t("nodes.routing.russianGatewayHint")}
           />
         </>
       )}

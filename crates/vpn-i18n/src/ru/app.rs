@@ -129,6 +129,7 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("lost the helper: {e}", "потерян помощник: {e}"),
     ("matswuuu-vpn wants to connect the VPN.", "matswuuu-vpn хочет подключить VPN."),
     ("naive users can't connect from this app (its sing-box has no naive client); import the share link into a client app with NaiveProxy support instead", "пользователи naive не могут подключаться из этого приложения (в его sing-box нет клиента naive); импортируйте ссылку для подключения в клиентское приложение с поддержкой NaiveProxy"),
+    ("naive proxy", "naive-прокси"),
     ("new API key for {name}", "новый API-ключ для {name}"),
     ("new key issued", "новый ключ выдан"),
     ("new subscription URL for {}", "новая ссылка подписки для {}"),

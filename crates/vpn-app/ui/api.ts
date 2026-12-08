@@ -236,6 +236,7 @@ export interface ProtocolItem {
   amneziawg: boolean;
   /** sing-box, which can be a split-routing entry. */
   singbox: boolean;
+  naiveproxy: boolean;
 }
 
 export interface ConnectionItem {
@@ -271,7 +272,7 @@ export interface UserItem {
   backend: UserBackend;
 }
 
-export type UserBackend = "xray" | "singbox" | "amneziawg";
+export type UserBackend = "xray" | "singbox" | "amneziawg" | "naiveproxy";
 
 /** This device's VPN connection ("Connect"). */
 export type TunnelStatus =
@@ -288,7 +289,17 @@ export interface TunnelSupport {
 }
 
 export function canConnect(support: TunnelSupport, backend: UserBackend): boolean {
-  return backend === "xray" ? support.xray : backend === "singbox" ? support.singBox : support.amneziawg;
+  switch (backend) {
+    case "xray":
+      return support.xray;
+    case "singbox":
+      return support.singBox;
+    case "amneziawg":
+      return support.amneziawg;
+    // The bundled sing-box has no naive client: import the link into a client app.
+    case "naiveproxy":
+      return false;
+  }
 }
 
 /** A share link with its config, a subscription URL or an API key, to copy or scan. */
@@ -379,7 +390,7 @@ export interface InitData {
 // ---- forms ----------------------------------------------------------------------------------
 
 export type AuthKind = "key" | "password";
-export type Backend = "xray" | "sing-box" | "amneziawg";
+export type Backend = "xray" | "sing-box" | "amneziawg" | "naiveproxy";
 export type Flow = "auto" | "none" | "vision";
 
 export type BinarySource = "release" | "url";
@@ -567,6 +578,17 @@ export interface RoutingForm {
   dnsRemote: string;
   /** Resolve domains on the entry so geoip rules see them; off, domains pass to the exits. */
   resolve: boolean;
+  /** Blocked-in-Russia checks inserted BEFORE Russian `direct`; target is foreign. */
+  blockedInRussiaDomainSuffix: string;
+  blockedInRussiaDomainKeyword: string;
+  blockedInRussiaDomainRuleSets: string;
+  blockedInRussiaIpCidr: string;
+  blockedInRussiaIpRuleSets: string;
+  blockedInRussiaTarget: string;
+  /** Sites reachable only from inside Russia; checked before Russian. */
+  availableOnlyInside: string;
+  /** Separate Russian gateway outbound (`direct` or existing); empty = `direct`. */
+  russianGateway: string;
 }
 
 export interface InstallForm {

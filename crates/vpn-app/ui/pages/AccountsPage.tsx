@@ -108,7 +108,27 @@ function AddUserPanel({ account, nodes }: { account: AccountItem; nodes: NodeIte
           />
         </div>
       )}
-      {advanced && !protocol?.amneziawg && (
+      {advanced && protocol?.naiveproxy && (
+        <div className="stack">
+          <TextField
+            label={t("accounts.addUser.addressInLink")}
+            value={opts.address}
+            onChange={(v) => set("address", v)}
+          />
+          <TextField
+            label={t("accounts.addUser.portInLink")}
+            inputMode="numeric"
+            value={opts.port}
+            onChange={(v) => set("port", v)}
+          />
+          <TextField
+            label={t("accounts.addUser.remark")}
+            value={opts.remark}
+            onChange={(v) => set("remark", v)}
+          />
+        </div>
+      )}
+      {advanced && !protocol?.amneziawg && !protocol?.naiveproxy && (
         <div className="stack">
           <TextField
             label={t("accounts.addUser.inbound")}

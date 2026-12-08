@@ -136,10 +136,16 @@ impl Tunnel {
     /// Connect through `target`, after closing any connection there is. Returns the new
     /// status, or why connecting failed.
     pub async fn connect(&self, app: &AppHandle, target: Target) -> Result<TunnelStatus, String> {
-        if let AddUserResponse::SingBox(c) = &target.config {
-            if let Some(why) = config::singbox_unsupported(c) {
-                return Err(why);
+        match &target.config {
+            AddUserResponse::SingBox(c) => {
+                if let Some(why) = config::singbox_unsupported(c) {
+                    return Err(why);
+                }
             }
+            AddUserResponse::NaiveProxy(_) => {
+                return Err(config::singbox_unsupported_naive());
+            }
+            _ => {}
         }
         let mut running = self.running.lock().await;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -277,7 +283,8 @@ fn keep_host(config: &mut AddUserResponse, name: &str) {
             S::WebSocket { host, .. } | S::HttpUpgrade { host, .. } => host,
             _ => return,
         },
-        AddUserResponse::AmneziaWg(_) => return,
+        // Neither has a v2ray transport.
+        AddUserResponse::AmneziaWg(_) | AddUserResponse::NaiveProxy(_) => return,
     };
     if host.is_none() {
         *host = Some(name.to_string());

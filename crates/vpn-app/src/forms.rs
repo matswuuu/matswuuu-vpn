@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use vpn_api::amneziawg::AmneziaWgClientOptions;
-use vpn_api::routing::{normalize_country, DnsSettings, ServiceRule};
+use vpn_api::routing::{normalize_country, BlockedInRussia, DnsSettings, ServiceRule};
 use vpn_api::singbox::SingBoxClientOptions;
 use vpn_api::{
     AddUserRequest, ConnectorSettings, ConnectorType, Flow, InstallRequest, Protocol,
@@ -38,6 +38,8 @@ pub enum Backend {
     SingBox,
     #[serde(rename = "amneziawg")]
     AmneziaWg,
+    #[serde(rename = "naiveproxy")]
+    NaiveProxy,
 }
 
 impl Backend {
@@ -46,6 +48,7 @@ impl Backend {
             Self::Xray => Protocol::Xray,
             Self::SingBox => Protocol::SingBox,
             Self::AmneziaWg => Protocol::AmneziaWg,
+            Self::NaiveProxy => Protocol::NaiveProxy,
         }
     }
 }
@@ -407,6 +410,23 @@ pub struct RoutingForm {
     pub dns_direct: String,
     pub dns_remote: String,
     pub resolve: bool,
+    /// Blocked-in-Russia domain suffixes, comma-separated; checked before Russian `direct`.
+    pub blocked_in_russia_domain_suffix: String,
+    /// Blocked-in-Russia domain keywords, comma-separated.
+    pub blocked_in_russia_domain_keyword: String,
+    /// Blocked-in-Russia sing-geosite rule sets, comma-separated.
+    pub blocked_in_russia_domain_rule_sets: String,
+    /// Blocked-in-Russia IP addresses/CIDRs, comma-separated.
+    pub blocked_in_russia_ip_cidr: String,
+    /// Blocked-in-Russia sing-geoip / custom rule sets, comma-separated.
+    pub blocked_in_russia_ip_rule_sets: String,
+    /// Foreign target tag; empty = routing default. Never `direct`, `block`, `freedom`, or the
+    /// Russian gateway.
+    pub blocked_in_russia_target: String,
+    /// Sites reachable only from inside Russia, comma-separated; checked before Russian.
+    pub available_only_inside: String,
+    /// Separate Russian gateway outbound tag (`direct` or existing); empty = `direct`.
+    pub russian_gateway: String,
 }
 
 impl Default for RoutingForm {
@@ -463,6 +483,14 @@ impl RoutingForm {
             dns_direct: spec.dns.direct.clone(),
             dns_remote: spec.dns.remote.clone(),
             resolve: spec.dns.resolve,
+            blocked_in_russia_domain_suffix: spec.blocked_in_russia.domain_suffix.join(", "),
+            blocked_in_russia_domain_keyword: spec.blocked_in_russia.domain_keyword.join(", "),
+            blocked_in_russia_domain_rule_sets: spec.blocked_in_russia.domain_rule_sets.join(", "),
+            blocked_in_russia_ip_cidr: spec.blocked_in_russia.ip_cidr.join(", "),
+            blocked_in_russia_ip_rule_sets: spec.blocked_in_russia.ip_rule_sets.join(", "),
+            blocked_in_russia_target: spec.blocked_in_russia.target.clone().unwrap_or_default(),
+            available_only_inside: spec.available_only_inside.join(", "),
+            russian_gateway: spec.russian_gateway.clone().unwrap_or_default(),
         }
     }
 
@@ -532,6 +560,16 @@ impl RoutingForm {
                 remote: opt(&self.dns_remote).unwrap_or(defaults.remote),
                 resolve: self.resolve,
             },
+            blocked_in_russia: BlockedInRussia {
+                domain_suffix: list(&self.blocked_in_russia_domain_suffix),
+                domain_keyword: list(&self.blocked_in_russia_domain_keyword),
+                domain_rule_sets: list(&self.blocked_in_russia_domain_rule_sets),
+                ip_cidr: list(&self.blocked_in_russia_ip_cidr),
+                ip_rule_sets: list(&self.blocked_in_russia_ip_rule_sets),
+                target: opt(&self.blocked_in_russia_target),
+            },
+            available_only_inside: list(&self.available_only_inside),
+            russian_gateway: opt(&self.russian_gateway),
         })
     }
 }
@@ -562,7 +600,7 @@ impl InstallForm {
         }
         let instance = match self.backend {
             Backend::Xray => opt(&self.instance),
-            Backend::SingBox | Backend::AmneziaWg => None,
+            Backend::SingBox | Backend::AmneziaWg | Backend::NaiveProxy => None,
         };
         if let Some(instance) = &instance {
             vpn_api::validate_xray_instance(instance).map_err(|e| e.to_string())?;
@@ -673,6 +711,15 @@ impl AddUserForm {
             FlowChoice::Vision => Some(Flow::Vision),
         };
         Ok(match protocol {
+            Protocol::NaiveProxy => AddUserRequest::NaiveProxy {
+                user,
+                options: vpn_api::naiveproxy::NaiveProxyClientOptions {
+                    address: opt(&self.address),
+                    port,
+                    remark: opt(&self.remark),
+                    quic: false,
+                },
+            },
             Protocol::AmneziaWg => AddUserRequest::AmneziaWg {
                 user,
                 options: AmneziaWgClientOptions {
@@ -929,6 +976,45 @@ mod tests {
         }
         .spec(false)
         .is_err());
+    }
+
+    #[test]
+    fn routing_form_russian_cascade_fields_roundtrip() {
+        let form = RoutingForm {
+            blocked_in_russia_domain_suffix: ".ru, vk.com, ozon.ru".into(),
+            blocked_in_russia_domain_keyword: "gosuslugi, yandex".into(),
+            blocked_in_russia_domain_rule_sets: "geosite-category-ru".into(),
+            blocked_in_russia_ip_cidr: "192.0.2.0/24, 2001:db8::/32".into(),
+            blocked_in_russia_ip_rule_sets: "geoip-ru".into(),
+            blocked_in_russia_target: "exit-foreign".into(),
+            available_only_inside: ".ru, vk.com, yandex.com".into(),
+            russian_gateway: "ru-gateway".into(),
+            ..Default::default()
+        };
+        let spec = form.spec().unwrap();
+        assert_eq!(
+            spec.blocked_in_russia.domain_suffix,
+            [".ru", "vk.com", "ozon.ru"]
+        );
+        assert_eq!(
+            spec.blocked_in_russia.domain_keyword,
+            ["gosuslugi", "yandex"]
+        );
+        assert_eq!(
+            spec.blocked_in_russia.domain_rule_sets,
+            ["geosite-category-ru"]
+        );
+        assert_eq!(
+            spec.blocked_in_russia.ip_cidr,
+            ["192.0.2.0/24", "2001:db8::/32"]
+        );
+        assert_eq!(spec.blocked_in_russia.ip_rule_sets, ["geoip-ru"]);
+        assert_eq!(
+            spec.blocked_in_russia.target.as_deref(),
+            Some("exit-foreign")
+        );
+        assert_eq!(spec.available_only_inside, [".ru", "vk.com", "yandex.com"]);
+        assert_eq!(spec.russian_gateway.as_deref(), Some("ru-gateway"));
     }
 
     #[test]

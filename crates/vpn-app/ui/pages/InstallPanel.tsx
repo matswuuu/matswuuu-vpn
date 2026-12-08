@@ -10,7 +10,7 @@ import { autoReality, setAutoReality } from "../reality";
 /** The README's recommended setup that needs no domain (the app doesn't set up self-steal sites). */
 const START = "vless-reality-xhttp.json";
 
-const BACKENDS: Backend[] = ["xray", "sing-box", "amneziawg"];
+const BACKENDS: Backend[] = ["xray", "sing-box", "amneziawg", "naiveproxy"];
 
 export interface InstallState extends TemplateChoice {
   backend: Backend;
@@ -33,6 +33,8 @@ function dnsHint(t: Translate, backend: Backend): string {
       return t("workspace.install.dnsSingBox");
     case "amneziawg":
       return t("workspace.install.dnsAwg");
+    case "naiveproxy":
+      return t("workspace.install.dnsNaive");
   }
 }
 
@@ -44,6 +46,22 @@ function templatesOf(init: InitData, backend: Backend) {
       return init.templates.singBox;
     case "amneziawg":
       return init.templates.amneziawg;
+    // The naive settings are a short JSON (the Caddyfile is made from them).
+    case "naiveproxy":
+      return [
+        {
+          name: "naive.json",
+          json: JSON.stringify(
+            {
+              domain: "vpn.example.com",
+              port: 443,
+              users: [{ username: "admin", password: "{{RANDOM_PASSWORD}}" }],
+            },
+            null,
+            2,
+          ),
+        },
+      ];
   }
 }
 
@@ -57,6 +75,8 @@ function configPathOf(s: InstallState): string {
       const iface = s.awgInterface.trim();
       return iface ? `/etc/amnezia/amneziawg/${iface}.conf` : "";
     }
+    case "naiveproxy":
+      return "";
   }
 }
 
@@ -158,13 +178,13 @@ export function InstallPanel({
             value={s.awgInterface}
             onChange={(v) => set({ awgInterface: v })}
           />
-        ) : (
+        ) : s.backend === "sing-box" ? (
           <TextField
             label={t("workspace.install.singBoxConfig")}
             value={s.singBoxConfig}
             onChange={(v) => set({ singBoxConfig: v })}
           />
-        )}
+        ) : null}
       </Card>
       <TemplateEditor
         templates={templatesOf(init, s.backend)}

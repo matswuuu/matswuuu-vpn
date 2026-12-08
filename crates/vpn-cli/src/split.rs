@@ -37,6 +37,42 @@ pub struct InstallSplitArgs {
     /// `GEOSITE[,GEOSITE...]=CC[,CC...]`, e.g. `openai,anthropic=US,NL`. Repeatable.
     #[arg(long = "service", value_name = "RULE")]
     services: Vec<ServiceArg>,
+    /// Sites blocked in Russia: domain suffix to a foreign exit, checked before Russian.
+    /// Repeatable; `.ru`, `vk.com`, `yandex.com`, `ozon.ru`, `gosuslugi.ru`, `.xn--p1ai`, …
+    #[arg(
+        long = "blocked-in-russia-domain-suffix",
+        alias = "blocked-in-russia-domain",
+        value_name = "DOMAIN"
+    )]
+    blocked_in_russia_domain_suffix: Vec<String>,
+    /// sing-geosite rule-set tag matching blocked-in-Russia domains, checked before Russian.
+    #[arg(long = "blocked-in-russia-domain-rule-set", value_name = "RULE_SET")]
+    blocked_in_russia_domain_rule_sets: Vec<String>,
+    /// Blocked-in-Russia domain keyword, checked before Russian. Repeatable.
+    #[arg(long = "blocked-in-russia-domain-keyword", value_name = "KEYWORD")]
+    blocked_in_russia_domain_keyword: Vec<String>,
+    /// Blocked-in-Russia address or CIDR, checked before `geoip-ru`. Repeatable.
+    #[arg(
+        long = "blocked-in-russia-ip-cidr",
+        alias = "blocked-in-russia-ip",
+        value_name = "CIDR"
+    )]
+    blocked_in_russia_ip_cidr: Vec<String>,
+    /// Blocked-in-Russia address rule-set tag, checked before `geoip-ru`. Repeatable.
+    #[arg(long = "blocked-in-russia-ip-rule-set", value_name = "RULE_SET")]
+    blocked_in_russia_ip_rule_sets: Vec<String>,
+    /// Foreign target tag for blocked-in-Russia checks; `None` = the routing default. Never
+    /// `direct`, `block`, `freedom`, or `russian_gateway`.
+    #[arg(long = "blocked-in-russia-target", value_name = "EXIT")]
+    blocked_in_russia_target: Option<String>,
+    /// Sites reachable only from inside Russia, checked before Russian; `direct` /
+    /// `russian_gateway`. Repeatable; `.ru`, `vk.com`, `yandex.com`, `ozon.ru`, `gosuslugi.ru`.
+    #[arg(long = "available-only-inside", value_name = "DOMAIN")]
+    available_only_inside: Vec<String>,
+    /// Separate Russian gateway outbound tag (or `direct`); Russian and available-only-inside
+    /// go here instead of `direct`. Blocked-in-Russia still goes to a foreign exit.
+    #[arg(long = "russian-gateway", value_name = "OUTBOUND")]
+    russian_gateway: Option<String>,
     /// Resolver for Russian domains: `local` or an IP address.
     #[arg(long, default_value = "local", value_name = "RESOLVER")]
     dns_direct: String,
@@ -312,6 +348,16 @@ fn plan(args: &InstallSplitArgs, exits: Vec<RoutingExit>) -> RoutingPlan {
             remote: args.dns_remote.clone(),
             resolve: !args.no_resolve,
         },
+        blocked_in_russia: vpn_api::routing::BlockedInRussia {
+            domain_rule_sets: args.blocked_in_russia_domain_rule_sets.clone(),
+            ip_rule_sets: args.blocked_in_russia_ip_rule_sets.clone(),
+            domain_suffix: args.blocked_in_russia_domain_suffix.clone(),
+            domain_keyword: args.blocked_in_russia_domain_keyword.clone(),
+            ip_cidr: args.blocked_in_russia_ip_cidr.clone(),
+            target: args.blocked_in_russia_target.clone(),
+        },
+        available_only_inside: args.available_only_inside.clone(),
+        russian_gateway: args.russian_gateway.clone(),
     }
 }
 

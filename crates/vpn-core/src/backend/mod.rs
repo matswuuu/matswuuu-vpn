@@ -8,6 +8,7 @@ pub(crate) mod inbound;
 pub(crate) mod json;
 pub(crate) mod keys;
 pub mod lint;
+pub mod naiveproxy;
 pub mod redact;
 pub mod self_steal;
 pub(crate) mod service;

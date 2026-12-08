@@ -6,9 +6,9 @@ use serde_json::Value;
 
 pub use vpn_core::backend::country::{detect as detect_country, normalize as normalize_country};
 pub use vpn_core::backend::singbox::routing::{
-    exit_tag, final_tag, is_generated_tag, DefaultExit, DnsSettings, ExitOutbound, RoutingExit,
-    RoutingPlan, ServiceRule, AUTO_TAG, COUNTRY_PREFIX, DNS_DIRECT, DNS_REMOTE, EXIT_PREFIX,
-    RU_DOMAIN_SUFFIXES,
+    exit_tag, final_tag, is_generated_tag, BlockedInRussia, DefaultExit, DnsSettings, ExitOutbound,
+    RoutingExit, RoutingPlan, ServiceRule, AUTO_TAG, COUNTRY_PREFIX, DNS_DIRECT, DNS_REMOTE,
+    EXIT_PREFIX, RU_DOMAIN_SUFFIXES,
 };
 use vpn_core::backend::singbox::SingBoxClientConfig;
 use vpn_i18n::tr;
@@ -33,6 +33,12 @@ pub fn exit_outbound(config: &AddUserResponse, tag: &str) -> Result<Value, ApiEr
         AddUserResponse::AmneziaWg(_) => {
             return Err(BackendError::Unsupported(tr!(
                 "an AmneziaWG user can't be a sing-box exit; use an xray or sing-box protocol"
+            ))
+            .into());
+        }
+        AddUserResponse::NaiveProxy(_) => {
+            return Err(BackendError::Unsupported(tr!(
+                "a naive user can't be a sing-box exit; use an xray or sing-box protocol"
             ))
             .into());
         }

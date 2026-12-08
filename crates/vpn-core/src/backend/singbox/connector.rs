@@ -872,7 +872,21 @@ mod tests {
         );
         // Sniffing, then the settings' Russian `direct` rule, before any exit.
         assert_eq!(rules[0], json!({ "action": "sniff" }));
-        assert_eq!(rules[1]["outbound"], "direct");
+        let shipped_russian = rules.iter().position(|r| {
+            r.get("domain_suffix")
+                .and_then(Value::as_array)
+                .is_some_and(|suffixes| suffixes.iter().any(|s| s.as_str() == Some("ru")))
+                && r.get("outbound").and_then(Value::as_str) == Some("direct")
+        });
+        let first_exit = rules.iter().position(|r| {
+            r.get("outbound")
+                .and_then(Value::as_str)
+                .is_some_and(|tag| tag.starts_with("exit-"))
+        });
+        assert!(
+            shipped_russian.is_some() && shipped_russian < first_exit,
+            "{rules:?}"
+        );
 
         // Routing first, connector after: the same.
         let mut other = base();

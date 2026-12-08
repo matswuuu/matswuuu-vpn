@@ -993,6 +993,17 @@ inbound, else the first user inbound.
 On reinstall, users of an inbound are kept when its tag and `type` stay the
 same (for shadowsocks, also the `method`, since user keys are sized for it).
 
+The app can also install NaiveProxy on a node **without sing-box**: pick the
+`naiveproxy` backend in the install panel. It sets up Caddy with klzgrad's
+forwardproxy plugin (the naive server) as `naiveproxy.service`, from a small JSON
+settings file (`configs/naiveproxy/naive.json`): `domain` (required; Caddy gets its
+certificate over ACME, so point it at the node first), optional `email`, `port`
+(443), `probe_resistance`, `acme_ca` and `users` (passwords may be
+`{{RANDOM_PASSWORD}}`). Users are added and removed like the other backends', and
+their links are `naive+https://` or `naive+quic://`. The prebuilt Caddy is
+linux/amd64 only. This is a separate server from a `naive` inbound of sing-box:
+it needs no sing-box at all.
+
 As a connector end, sing-box gets a `socks` inbound / outbound or, for
 `interface`, a `tun` inbound and a `direct` outbound with `bind_interface`. As B
 of an [`amneziawg` connector](#connector-install) it gets a `tun` inbound with
@@ -1104,6 +1115,14 @@ matswuuu-vpn --ssh root@203.0.113.10 sing-box add-user alice    # client link to
 | `--exit SPEC` | required, repeatable | `NAME=SSH_DESTINATION[,protocol=xray\|sing-box][,instance=NAME][,inbound=TAG][,host=ADDRESS][,country=CC]`, or `NAME=connector:ID[,country=CC]` for a connector already on the entry. The outbound is tagged `exit-NAME` |
 | `--default EXIT` | `auto` | `route.final`: an exit `NAME`, `country:CC` (the fastest exit there), or `auto` (the fastest of all exits) |
 | `--service RULE` | none | `GEOSITE[,…]=CC[,…]`: those sing-geosite lists go to the first listed country that has an exit |
+| `--blocked-in-russia-domain-suffix` | none | domains blocked in Russia, checked before Russian; target is foreign; repeatable |
+| `--blocked-in-russia-domain-keyword` | none | blocked-in-Russia domain keywords; checked before Russian; repeatable |
+| `--blocked-in-russia-domain-rule-set` | none | verified sing-geosite / custom domain rule-set tags for blocked-in-Russia; repeatable |
+| `--blocked-in-russia-ip-cidr` | none | blocked-in-Russia IP / CIDR, checked before `geoip-ru`; repeatable |
+| `--blocked-in-russia-ip-rule-set` | none | verified sing-geoip / custom address rule-set tags; repeatable |
+| `--blocked-in-russia-target` | `route.final` | foreign target tag; never `direct`, `block`, `freedom`, or `russian_gateway` |
+| `--available-only-inside` | none | domain suffixes available only inside Russia; checked before Russian; `direct` / `russian_gateway`; repeatable |
+| `--russian-gateway` | `direct` | separate Russian outbound tag; blocked checks stay foreign; generated `exit-*` can't be used |
 | `--dns-direct` / `--dns-remote` | `local` / `1.1.1.1` | resolver for Russian domains; DoH server (an IP) for the rest |
 | `--no-resolve` | | don't resolve domains on the entry (see DNS below) |
 | `--entry-name NAME` | the `--ssh` host | the exits' users are called `exit-NAME` |
@@ -1123,26 +1142,59 @@ sing-box-extended, which `sing-box install` puts there; mKCP exits can't work. W
 the exit stalls, put a [`vless-kcp` connector](#connector-install) behind the entry's xray
 relay and name it as an exit.
 
-**Routing order.** The settings file's own rules come first and stay as they are: sniffing,
-private addresses → `direct`, Russian TLDs → `direct`, `geosite-category-ru` + `geoip-ru` →
-`direct`. After them come:
+**Routing order.** The settings file's own rules stay; `apply` inserts generated checks at
+the proper point and removes only what it previously generated. The generated order (with
+shipped `split-ru*` checks counted in their Russian slots) is:
 
-1. `resolve`: the remaining domains are resolved through `dns-remote` (over the default
-   exit), so the IP rules below see where a site really is;
-2. `geoip-ru` → `direct`: Russian addresses behind non-Russian domains;
-3. service rules: `geosite-<name>` → the first listed country with an exit;
-4. country rules, one pair per country with an exit (Russia excepted): its TLD (`.uk` for GB;
-   none for TLDs used as generic ones, such as `.io` or `.ai`) and `geoip-<cc>` → that
-   country's exit. Several exits in one country share an `exit-country-<cc>` urltest, which
-   picks the fastest;
-5. `route.final`: the default exit, or `exit-auto` (a urltest over all of them).
+1. `sniff`;
+2. private addresses → `direct`;
+3. **blocked in Russia, by domain** (checked BEFORE any Russian check): `domain_suffix`,
+   `domain_keyword`, `domain_rule_sets` → `blocked_in_russia.target`, or `route.final` when
+   unset. `.ru`, `.xn--p1ai`, `vk.com`, `yandex.com`, `ozon.ru`, `gosuslugi.ru`, … can be
+   listed. Blocked target must be a foreign `exit-*`, `connector-*-out`, other existing
+   foreign outbound, or `route.final`; never `direct`, `block`, `freedom`, or `russian_gateway`;
+4. `resolve` when needed for address checks, so blocked/Russian/`geoip-ru` address matching
+   sees the address;
+5. **blocked in Russia, by address**: `ip_cidr`, `ip_rule_sets` → foreign target;
+6. **`available_only_inside`**: domain suffixes checked before Russian checks →
+   `russian_gateway` or `direct`. `blocked_in_russia` still wins;
+7. Russian domain checks: `RU_DOMAIN_SUFFIXES` (`.ru`, `.su`, `.рф`, `.рус`, `.москва`,
+   `.дети`, `.moscow`, `.tatar`, in rendered/punycode form), `geosite-category-ru`, shipped
+   explicit domains → `russian_gateway` or `direct`. Anything else on Russian sites is
+   `available_only_inside` or your own earlier rule;
+8. Russian address checks: `geoip-ru`, explicit Russian CIDRs (as user rules); `resolve` if
+   needed → `russian_gateway` or `direct`;
+9. generated `services`; `services` never override `blocked_in_russia`, `available_only_inside`
+   or Russian matching that already matched; `blocked_in_russia` always wins. The first rule a
+   destination matches wins;
+10. generated country rules → `exit-*`; `blocked_in_russia` was checked first, so a site
+    blocked in Russia can't fall through to `direct`;
+11. `route.final`: a foreign exit (`exit-*`, connector `exit-*`, …); never `direct` for
+    generated output.
+
+**Russian gateway.** `russian_gateway: Option<String>` names an existing outbound (`direct`
+or a separate Russian gateway; not a generated `exit-*`). When set, Russian checks target it
+instead of `direct`, and `available_only_inside` targets it. It is separate from
+`blocked_in_russia.target`, which is always foreign.
 
 Only rule sets something refers to are added, as remote `.srs` files from SagerNet's
-sing-geoip / sing-geosite, downloaded directly by the entry (`download_detour: direct`).
-sing-geosite has no per-country lists (`geosite-de` doesn't exist), so countries match by TLD
-and geoip. A service name that sing-geosite lacks keeps sing-box from starting, because its
-rule set can't be downloaded.
+sing-geoip / sing-geosite (or a custom local/remote list you provide), downloaded directly by
+the entry (`download_detour: direct`). sing-geosite has no per-country lists (`geosite-de`
+doesn't exist), so countries match by TLD and geoip. A service or blocked rule-set name that
+no verified list provides keeps sing-box from starting, because its rule set can't be
+downloaded; verify upstream `.srs` availability. No blocked/available-only-inside list name
+is assumed. sing-geosite has no per-country lists (`geosite-de` doesn't exist).
 
+**CLI.** `install-split` accepts `--blocked-in-russia-domain-suffix`, `--blocked-in-russia-domain`
+(alias), `--blocked-in-russia-domain-keyword`, `--blocked-in-russia-domain-rule-set`,
+`--blocked-in-russia-ip-cidr`, `--blocked-in-russia-ip`, `--blocked-in-russia-ip-rule-set`,
+`--blocked-in-russia-target`, `--available-only-inside`, `--russian-gateway`. `vpn-server`
+and the app expose `blocked_in_russia`, `available_only_inside`, `russian_gateway` /
+`blockedInRussia*`, `availableOnlyInside`, `russianGateway`. JSON `RoutingPlan` fields are
+optional with serde defaults; `deny_unknown_fields` still applies.
+
+Blocked checks include domain + address and come first; `available_only_inside` comes before
+Russian. `direct` / `block` fallback for blocked-in-Russia or foreign output is never used.
 **DNS.** Russian domains (the TLDs and `geosite-category-ru`) are resolved by the entry's own
 resolver (`dns-direct`, `type: local`). Everything else goes over DoH to 1.1.1.1 through the
 default exit (`dns-remote`), so lookups of foreign sites neither leak from the entry nor get

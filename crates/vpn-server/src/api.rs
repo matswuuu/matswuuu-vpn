@@ -83,7 +83,7 @@
 use std::net::IpAddr;
 
 use serde::{Deserialize, Deserializer, Serialize};
-pub use vpn_api::routing::{DnsSettings, ServiceRule};
+pub use vpn_api::routing::{BlockedInRussia, DnsSettings, ServiceRule};
 use vpn_api::{AddUserRequest, AddUserResponse, ClientConfig, InstallRequest, Protocol};
 pub use vpn_api::{ConnectorType, SshAuth};
 
@@ -518,6 +518,18 @@ pub struct RoutingSpec {
     /// the default exit.
     #[serde(default)]
     pub dns: DnsSettings,
+    /// Sites blocked in Russia: checked before any Russian check, by domain and address, to a
+    /// foreign exit. See [`vpn_core::backend::singbox::routing::BlockedInRussia`].
+    #[serde(default)]
+    pub blocked_in_russia: BlockedInRussia,
+    /// Sites reachable only from inside Russia: checked before Russian checks; `direct` /
+    /// `russian_gateway`.
+    #[serde(default)]
+    pub available_only_inside: Vec<String>,
+    /// Separate Russian gateway (an existing outbound tag or `direct`); `None` = `direct`.
+    /// Blocked-in-Russia sites still go to a foreign exit; generated `exit-*` can't be used.
+    #[serde(default)]
+    pub russian_gateway: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

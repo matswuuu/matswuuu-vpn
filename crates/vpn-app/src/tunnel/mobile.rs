@@ -139,6 +139,7 @@ mod android {
             AddUserResponse::AmneziaWg(c) => {
                 return start_awg(app, c, &label(&config), &libs, progress, on_end).await
             }
+            AddUserResponse::NaiveProxy(_) => return Err(config::singbox_unsupported_naive()),
         };
         let program = core(&libs, file, name)?;
         let dir = app
@@ -494,6 +495,7 @@ mod ios {
                      config into the AmneziaVPN or AmneziaWG app."
             ))
             }
+            AddUserResponse::NaiveProxy(_) => return Err(config::singbox_unsupported_naive()),
         };
         let json = serde_json::to_string(&config::xray_tun(&xray)).map_err(|e| e.to_string())?;
         let tunnel = app.vpn_tunnel();

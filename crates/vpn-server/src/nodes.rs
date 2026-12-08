@@ -10,9 +10,9 @@ use vpn_api::runner::{CommandRunner, RemoteRunner, SystemRunner};
 use vpn_api::singbox::SingBoxServerSettings;
 use vpn_api::{
     AddUserRequest, AddUserResponse, AmneziaWgConfig, Connector as VpnConnector, ConnectorSide,
-    InstallRequest, ManagerConfig, Protocol, RemoveUserRequest, ServerConfigText, SingBoxConfig,
-    SshTarget, Target, VpnManager, XrayConfig, DEFAULT_AMNEZIAWG_CONFIG_PATH,
-    DEFAULT_SINGBOX_CONFIG_PATH,
+    InstallRequest, ManagerConfig, NaiveProxyConfig, Protocol, RemoveUserRequest, ServerConfigText,
+    SingBoxConfig, SshTarget, Target, VpnManager, XrayConfig, DEFAULT_AMNEZIAWG_CONFIG_PATH,
+    DEFAULT_NAIVEPROXY_CONFIG_PATH, DEFAULT_SINGBOX_CONFIG_PATH,
 };
 
 use crate::api::{NodeKind, NodeProtocol};
@@ -127,6 +127,11 @@ pub fn manager_config(node: &NodeRecord, protocol: &NodeProtocol) -> ManagerConf
         amneziawg: AmneziaWgConfig {
             config_path: path_for(Protocol::AmneziaWg)
                 .unwrap_or_else(|| DEFAULT_AMNEZIAWG_CONFIG_PATH.into()),
+            server_host: server_host.clone(),
+        },
+        naiveproxy: NaiveProxyConfig {
+            config_path: path_for(Protocol::NaiveProxy)
+                .unwrap_or_else(|| DEFAULT_NAIVEPROXY_CONFIG_PATH.into()),
             server_host,
         },
     }

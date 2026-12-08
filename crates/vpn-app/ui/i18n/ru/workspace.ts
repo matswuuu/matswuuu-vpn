@@ -181,5 +181,6 @@ export const workspace: Messages<typeof en> = {
     "Через запятую: 1.1.1.1, tcp://, tls://, https://…/dns-query, quic://, h3:// или local. Первый сервер разрешает имена для узла (dns.final и резолвер доменов по умолчанию). Если пусто, конфигурация не меняется.",
   "workspace.install.dnsAwg":
     "IP-адреса через запятую; передаются клиентам как их DNS. Переопределяют dns в настройках; если пусто, они сохраняются.",
+  "workspace.install.dnsNaive": "Для naiveproxy не задаётся: Caddy разрешает имена через системный DNS. Оставьте пустым.",
   "workspace.install.button": "Установить на {node}",
 };

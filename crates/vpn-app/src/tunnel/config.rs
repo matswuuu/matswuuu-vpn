@@ -421,15 +421,20 @@ pub fn awg_uapi(c: &AmneziaWgClientConfig) -> Result<String, String> {
 
 // ---- sing-box -------------------------------------------------------------------------------
 
-/// Why `c` can't connect from this app on any platform: naive needs a sing-box built with
-/// cronet, and the bundled sing-box-extended isn't (iOS only has xray).
+/// Why a naive user can't connect from this app on any platform: naive needs a sing-box
+/// built with cronet, and the bundled sing-box-extended isn't (iOS only has xray).
+pub fn singbox_unsupported_naive() -> String {
+    tr!(
+        "naive users can't connect from this app (its sing-box has no naive client); import \
+         the share link into a client app with NaiveProxy support instead"
+    )
+}
+
+/// [`singbox_unsupported_naive`] for `c`, if it is a naive user.
 pub fn singbox_unsupported(c: &SingBoxClientConfig) -> Option<String> {
-    c.credentials.needs_naive_outbound().then(|| {
-        tr!(
-            "naive users can't connect from this app (its sing-box has no naive client); import \
-             the share link into a client app with NaiveProxy support instead"
-        )
-    })
+    c.credentials
+        .needs_naive_outbound()
+        .then(singbox_unsupported_naive)
 }
 
 /// The user's sing-box outbound, tagged `proxy`.

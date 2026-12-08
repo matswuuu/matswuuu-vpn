@@ -1376,6 +1376,12 @@ fn reset_options(request: &mut AddUserRequest) {
             };
         }
         AddUserRequest::AmneziaWg { options, .. } => *options = Default::default(),
+        AddUserRequest::NaiveProxy { options, .. } => {
+            *options = vpn_api::naiveproxy::NaiveProxyClientOptions {
+                remark: options.remark.take(),
+                ..Default::default()
+            }
+        }
     }
 }
 

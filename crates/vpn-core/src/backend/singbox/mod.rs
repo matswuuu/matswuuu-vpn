@@ -24,7 +24,9 @@ use crate::error::{config_err, BackendError};
 use crate::runner::{CommandRunner, SystemRunner};
 
 pub use client::{ClientSecurity, Credentials, SingBoxClientConfig};
-pub use routing::{DefaultExit, DnsSettings, ExitOutbound, RoutingExit, RoutingPlan, ServiceRule};
+pub use routing::{
+    BlockedInRussia, DefaultExit, DnsSettings, ExitOutbound, RoutingExit, RoutingPlan, ServiceRule,
+};
 pub use settings::{
     InboundProtocol, InboundSettings, RealitySettings, Security, SingBoxClientOptions, TlsSettings,
     Transport,
@@ -1764,6 +1766,7 @@ mod tests {
                 countries: vec!["US".into()],
             }],
             dns: DnsSettings::default(),
+            ..Default::default()
         }
     }
 
@@ -1873,6 +1876,32 @@ mod tests {
             .apply_routing(&plan)
             .await
             .unwrap();
+        sing_box_check(&path);
+    }
+
+    /// Finding-15 generated checks render `logical` rules sing-box accepts; real `.srs` sets.
+    #[tokio::test]
+    #[ignore = "needs a sing-box binary in PATH"]
+    async fn russian_cascade_blocked_available_gateway_pass_sing_box_check() {
+        let (_d, path) = routed_entry().await;
+        let mut config = read_json(&path);
+        config["outbounds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "type": "direct", "tag": "ru-gateway" }));
+        let mut p = split_plan();
+        p.blocked_in_russia = crate::backend::singbox::routing::BlockedInRussia {
+            domain_suffix: vec![".ru".into(), "vk.com".into(), "yandex.com".into()],
+            domain_keyword: vec!["gosuslugi".into()],
+            domain_rule_sets: vec!["geosite-category-ru".into()],
+            ip_cidr: vec!["192.0.2.0/24".into(), "2001:db8::/32".into()],
+            ip_rule_sets: vec!["geoip-ru".into()],
+            target: Some("exit-nl1".into()),
+        };
+        p.available_only_inside = vec!["ozon.ru".into(), "vk.com".into()]; // blocked wins on vk.com
+        p.russian_gateway = Some("ru-gateway".into());
+        crate::backend::singbox::routing::apply(&mut config, &p).unwrap();
+        std::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
         sing_box_check(&path);
     }
 

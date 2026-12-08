@@ -134,7 +134,9 @@ fn request(protocol: Protocol, args: &RenderArgs, s: &SelfSteal) -> CliResult<In
         let template = match protocol {
             Protocol::Xray => self_steal::XRAY_TEMPLATE,
             Protocol::SingBox => self_steal::SINGBOX_TEMPLATE,
-            Protocol::AmneziaWg => return Err("self-steal is for xray and sing-box".into()),
+            Protocol::AmneziaWg | Protocol::NaiveProxy => {
+                return Err("self-steal is for xray and sing-box".into())
+            }
         };
         (
             template.as_bytes().to_vec(),
@@ -156,7 +158,7 @@ fn config_text(request: &InstallRequest) -> CliResult<String> {
     let config = match request {
         InstallRequest::Xray { config } => config.config(),
         InstallRequest::SingBox { config } => config.config(),
-        InstallRequest::AmneziaWg { .. } => {
+        InstallRequest::AmneziaWg { .. } | InstallRequest::NaiveProxy { .. } => {
             return Err("self-steal is for xray and sing-box".into())
         }
     };

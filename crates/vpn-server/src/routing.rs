@@ -226,6 +226,12 @@ fn exit_user_request(
                 "an AmneziaWG protocol can't be an exit",
             )));
         }
+        // Its client is not a sing-box outbound.
+        Protocol::NaiveProxy => {
+            return Err(ApiErr::bad_request(vpn_i18n::tr!(
+                "a NaiveProxy protocol can't be an exit",
+            )));
+        }
     })
 }
 
@@ -484,6 +490,9 @@ pub(crate) fn build_plan(
         default,
         services: spec.services.clone(),
         dns: spec.dns.clone(),
+        blocked_in_russia: spec.blocked_in_russia.clone(),
+        available_only_inside: spec.available_only_inside.clone(),
+        russian_gateway: spec.russian_gateway.clone(),
     };
     plan.validate()
         .map_err(|e| ApiErr::bad_request(e.to_string()))?;

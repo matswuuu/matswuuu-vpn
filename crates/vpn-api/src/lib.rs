@@ -12,6 +12,9 @@ use thiserror::Error;
 use vpn_core::backend::amneziawg::{
     AmneziaWgBackend, AmneziaWgClientConfig, AmneziaWgClientOptions, AmneziaWgServerSettings,
 };
+use vpn_core::backend::naiveproxy::{
+    NaiveProxyBackend, NaiveProxyClientConfig, NaiveProxyClientOptions, NaiveProxyServerSettings,
+};
 use vpn_core::backend::singbox::{
     SingBoxBackend, SingBoxClientConfig, SingBoxClientOptions, SingBoxServerSettings,
 };
@@ -50,6 +53,14 @@ pub mod amneziawg {
     };
 }
 pub use amneziawg::DEFAULT_CONFIG_PATH as DEFAULT_AMNEZIAWG_CONFIG_PATH;
+/// NaiveProxy types.
+pub mod naiveproxy {
+    pub use vpn_core::backend::naiveproxy::{
+        users_in, NaiveProxyClientConfig, NaiveProxyClientOptions, NaiveProxyServerSettings,
+        NaiveUser, DEFAULT_CONFIG_PATH, DEFAULT_PORT,
+    };
+}
+pub use naiveproxy::DEFAULT_CONFIG_PATH as DEFAULT_NAIVEPROXY_CONFIG_PATH;
 /// Placeholders a server settings config (xray or sing-box) may use for values generated on
 /// install, and the xray-only ones filled by probing the server ([`XRAY_DISCOVERED`]).
 pub mod placeholders {
@@ -110,6 +121,8 @@ pub struct ManagerConfig {
     pub singbox: SingBoxConfig,
     #[serde(default)]
     pub amneziawg: AmneziaWgConfig,
+    #[serde(default)]
+    pub naiveproxy: NaiveProxyConfig,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +208,29 @@ impl Default for AmneziaWgConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NaiveProxyConfig {
+    /// `/etc/naiveproxy/Caddyfile`.
+    #[serde(default = "default_naiveproxy_config_path")]
+    pub config_path: PathBuf,
+    /// Public address put into client links; see [`XrayConfig::server_host`].
+    #[serde(default)]
+    pub server_host: Option<String>,
+}
+
+fn default_naiveproxy_config_path() -> PathBuf {
+    DEFAULT_NAIVEPROXY_CONFIG_PATH.into()
+}
+
+impl Default for NaiveProxyConfig {
+    fn default() -> Self {
+        Self {
+            config_path: default_naiveproxy_config_path(),
+            server_host: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "protocol", rename_all = "lowercase")]
 pub enum InstallRequest {
     /// `config` is a complete xray server `config.json`, optionally with placeholders
@@ -204,6 +240,8 @@ pub enum InstallRequest {
     SingBox { config: SingBoxServerSettings },
     /// AmneziaWG interface settings; `{}` takes the defaults.
     AmneziaWg { config: AmneziaWgServerSettings },
+    /// NaiveProxy server settings (the Caddyfile is made from them); `{}` needs a `domain`.
+    NaiveProxy { config: NaiveProxyServerSettings },
 }
 
 impl InstallRequest {
@@ -219,6 +257,9 @@ impl InstallRequest {
             Protocol::AmneziaWg => Self::AmneziaWg {
                 config: AmneziaWgServerSettings::from_json(bytes)?,
             },
+            Protocol::NaiveProxy => Self::NaiveProxy {
+                config: NaiveProxyServerSettings::from_json(bytes)?,
+            },
         })
     }
 
@@ -227,6 +268,7 @@ impl InstallRequest {
             Self::Xray { .. } => Protocol::Xray,
             Self::SingBox { .. } => Protocol::SingBox,
             Self::AmneziaWg { .. } => Protocol::AmneziaWg,
+            Self::NaiveProxy { .. } => Protocol::NaiveProxy,
         }
     }
 
@@ -239,6 +281,9 @@ impl InstallRequest {
             Self::Xray { config } => config.set_dns(&servers),
             Self::SingBox { config } => config.set_dns(&servers),
             Self::AmneziaWg { config } => config.set_dns(&servers),
+            Self::NaiveProxy { .. } => Err(BackendError::Unsupported(vpn_i18n::tr!(
+                "DNS servers are not set on naiveproxy: Caddy resolves with the system's"
+            ))),
         }
     }
 
@@ -249,9 +294,9 @@ impl InstallRequest {
         match self {
             Self::Xray { config } => config.set_self_steal(s),
             Self::SingBox { config } => config.set_self_steal(s),
-            Self::AmneziaWg { .. } => Err(BackendError::Unsupported(vpn_i18n::tr!(
-                "self-steal REALITY is for xray and sing-box"
-            ))),
+            Self::AmneziaWg { .. } | Self::NaiveProxy { .. } => Err(BackendError::Unsupported(
+                vpn_i18n::tr!("self-steal REALITY is for xray and sing-box"),
+            )),
         }
     }
 
@@ -261,7 +306,7 @@ impl InstallRequest {
         match self {
             Self::Xray { config } => Ok(config.lint(options)),
             Self::SingBox { config } => Ok(config.lint(options)),
-            Self::AmneziaWg { .. } => Err(lint_unsupported()),
+            Self::AmneziaWg { .. } | Self::NaiveProxy { .. } => Err(lint_unsupported()),
         }
     }
 
@@ -271,7 +316,7 @@ impl InstallRequest {
         match self {
             Self::Xray { config } => Ok(config.fix_lint()),
             Self::SingBox { config } => Ok(config.fix_lint()),
-            Self::AmneziaWg { .. } => Err(lint_unsupported()),
+            Self::AmneziaWg { .. } | Self::NaiveProxy { .. } => Err(lint_unsupported()),
         }
     }
 
@@ -281,6 +326,7 @@ impl InstallRequest {
             Self::Xray { config } => serde_json::to_string_pretty(config),
             Self::SingBox { config } => serde_json::to_string_pretty(config),
             Self::AmneziaWg { config } => serde_json::to_string_pretty(config),
+            Self::NaiveProxy { config } => serde_json::to_string_pretty(config),
         };
         text.map_err(|e| BackendError::Config(e.to_string()))
     }
@@ -291,7 +337,7 @@ impl InstallRequest {
         match self {
             Self::Xray { config } => self_steal::mentions_placeholders(config.config()),
             Self::SingBox { config } => self_steal::mentions_placeholders(config.config()),
-            Self::AmneziaWg { .. } => false,
+            Self::AmneziaWg { .. } | Self::NaiveProxy { .. } => false,
         }
     }
 }
@@ -314,6 +360,11 @@ pub enum AddUserRequest {
         #[serde(default)]
         options: AmneziaWgClientOptions,
     },
+    NaiveProxy {
+        user: String,
+        #[serde(default)]
+        options: NaiveProxyClientOptions,
+    },
 }
 
 impl AddUserRequest {
@@ -333,6 +384,10 @@ impl AddUserRequest {
                 user,
                 options: AmneziaWgClientOptions::default(),
             },
+            Protocol::NaiveProxy => Self::NaiveProxy {
+                user,
+                options: NaiveProxyClientOptions::default(),
+            },
         }
     }
 
@@ -341,22 +396,25 @@ impl AddUserRequest {
             Self::Xray { .. } => Protocol::Xray,
             Self::SingBox { .. } => Protocol::SingBox,
             Self::AmneziaWg { .. } => Protocol::AmneziaWg,
+            Self::NaiveProxy { .. } => Protocol::NaiveProxy,
         }
     }
 
     pub fn user(&self) -> &str {
         match self {
-            Self::Xray { user, .. } | Self::SingBox { user, .. } | Self::AmneziaWg { user, .. } => {
-                user
-            }
+            Self::Xray { user, .. }
+            | Self::SingBox { user, .. }
+            | Self::AmneziaWg { user, .. }
+            | Self::NaiveProxy { user, .. } => user,
         }
     }
 
     pub fn user_mut(&mut self) -> &mut String {
         match self {
-            Self::Xray { user, .. } | Self::SingBox { user, .. } | Self::AmneziaWg { user, .. } => {
-                user
-            }
+            Self::Xray { user, .. }
+            | Self::SingBox { user, .. }
+            | Self::AmneziaWg { user, .. }
+            | Self::NaiveProxy { user, .. } => user,
         }
     }
 
@@ -366,6 +424,7 @@ impl AddUserRequest {
             Self::Xray { options, .. } => options.address.as_deref(),
             Self::SingBox { options, .. } => options.address.as_deref(),
             Self::AmneziaWg { options, .. } => options.address.as_deref(),
+            Self::NaiveProxy { options, .. } => options.address.as_deref(),
         }
     }
 }
@@ -377,6 +436,7 @@ pub enum AddUserResponse {
     Xray(XrayClientConfig),
     SingBox(SingBoxClientConfig),
     AmneziaWg(AmneziaWgClientConfig),
+    NaiveProxy(NaiveProxyClientConfig),
 }
 
 impl AddUserResponse {
@@ -385,15 +445,18 @@ impl AddUserResponse {
             Self::Xray(cfg) => cfg,
             Self::SingBox(cfg) => cfg,
             Self::AmneziaWg(cfg) => cfg,
+            Self::NaiveProxy(cfg) => cfg,
         }
     }
 
-    /// The client's own config file: xray or sing-box `config.json`, or the AmneziaWG `.conf`.
+    /// The client's own config file: xray or sing-box `config.json`, the AmneziaWG `.conf`,
+    /// or the naive client's `config.json`.
     pub fn client_config_text(&self) -> serde_json::Result<String> {
         match self {
             Self::Xray(cfg) => serde_json::to_string_pretty(&cfg.client_json()),
             Self::SingBox(cfg) => serde_json::to_string_pretty(&cfg.client_json()),
             Self::AmneziaWg(cfg) => Ok(cfg.conf()),
+            Self::NaiveProxy(cfg) => serde_json::to_string_pretty(&cfg.client_json()),
         }
     }
 
@@ -410,6 +473,9 @@ impl AddUserResponse {
                 serde_json::to_string_pretty(&cfg.try_client_json()?).map_err(json_err)
             }
             Self::AmneziaWg(cfg) => Ok(cfg.conf()),
+            Self::NaiveProxy(cfg) => {
+                serde_json::to_string_pretty(&cfg.client_json()).map_err(json_err)
+            }
         }
     }
 
@@ -419,6 +485,7 @@ impl AddUserResponse {
             Self::Xray(c) => (&c.address, c.port),
             Self::SingBox(c) => (&c.address, c.port),
             Self::AmneziaWg(c) => (&c.address, c.port),
+            Self::NaiveProxy(c) => (&c.address, c.port),
         }
     }
 
@@ -428,6 +495,7 @@ impl AddUserResponse {
             Self::Xray(c) => (&mut c.address, c.port),
             Self::SingBox(c) => (&mut c.address, c.port),
             Self::AmneziaWg(c) => (&mut c.address, c.port),
+            Self::NaiveProxy(c) => (&mut c.address, c.port),
         }
     }
 }
@@ -440,6 +508,7 @@ impl AddUserResponse {
             Self::Xray(cfg) => cfg.try_share_string(),
             Self::SingBox(cfg) => cfg.try_share_string(),
             Self::AmneziaWg(cfg) => cfg.try_share_string(),
+            Self::NaiveProxy(cfg) => cfg.try_share_string(),
         }
     }
 }
@@ -500,6 +569,8 @@ pub struct VpnManager<R: CommandRunner = HostRunner> {
     singbox: SingBoxBackend<Arc<R>>,
     amneziawg_host: Option<String>,
     amneziawg: AmneziaWgBackend<Arc<R>>,
+    naiveproxy_host: Option<String>,
+    naiveproxy: NaiveProxyBackend<Arc<R>>,
 }
 
 impl VpnManager<HostRunner> {
@@ -526,6 +597,7 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
         let xray_host = host(&config.xray.server_host);
         let singbox_host = host(&config.singbox.server_host);
         let amneziawg_host = host(&config.amneziawg.server_host);
+        let naiveproxy_host = host(&config.naiveproxy.server_host);
         let xray = match &config.xray.instance {
             Some(instance) => XrayBackend::with_instance(
                 runner.clone(),
@@ -549,6 +621,11 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             &config.amneziawg.config_path,
             amneziawg_host.clone().unwrap_or_default(),
         );
+        let naiveproxy = NaiveProxyBackend::with_runner(
+            runner.clone(),
+            &config.naiveproxy.config_path,
+            naiveproxy_host.clone().unwrap_or_default(),
+        );
         Ok(Self {
             config,
             runner,
@@ -558,6 +635,8 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             singbox,
             amneziawg_host,
             amneziawg,
+            naiveproxy_host,
+            naiveproxy,
         })
     }
 
@@ -575,6 +654,7 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             Protocol::Xray => self.xray_host.as_deref(),
             Protocol::SingBox => self.singbox_host.as_deref(),
             Protocol::AmneziaWg => self.amneziawg_host.as_deref(),
+            Protocol::NaiveProxy => self.naiveproxy_host.as_deref(),
         }
     }
 
@@ -585,6 +665,7 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             InstallRequest::Xray { config } => Ok(self.xray.install(config).await?),
             InstallRequest::SingBox { config } => Ok(self.singbox.install(config).await?),
             InstallRequest::AmneziaWg { config } => Ok(self.amneziawg.install(config).await?),
+            InstallRequest::NaiveProxy { config } => Ok(self.naiveproxy.install(config).await?),
         }
     }
 
@@ -603,6 +684,9 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             AddUserRequest::AmneziaWg { user, options } => {
                 AddUserResponse::AmneziaWg(self.amneziawg.add_user(user, options).await?)
             }
+            AddUserRequest::NaiveProxy { user, options } => {
+                AddUserResponse::NaiveProxy(self.naiveproxy.add_user(user, options).await?)
+            }
         })
     }
 
@@ -611,6 +695,7 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             Protocol::Xray => Ok(self.xray.remove_user(&request.user).await?),
             Protocol::SingBox => Ok(self.singbox.remove_user(&request.user).await?),
             Protocol::AmneziaWg => Ok(self.amneziawg.remove_user(&request.user).await?),
+            Protocol::NaiveProxy => Ok(self.naiveproxy.remove_user(&request.user).await?),
         }
     }
 
@@ -622,6 +707,7 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             Protocol::Xray => self.xray.uninstall().await?,
             Protocol::SingBox => self.singbox.uninstall().await?,
             Protocol::AmneziaWg => self.amneziawg.uninstall().await?,
+            Protocol::NaiveProxy => self.naiveproxy.uninstall().await?,
         })
     }
 
@@ -639,6 +725,10 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             Protocol::AmneziaWg => (
                 self.config.amneziawg.config_path.clone(),
                 self.amneziawg.redacted_config().await?,
+            ),
+            Protocol::NaiveProxy => (
+                self.config.naiveproxy.config_path.clone(),
+                self.naiveproxy.redacted_config().await?,
             ),
         };
         Ok(ServerConfigText {
@@ -662,6 +752,7 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             Protocol::Xray => Ok(self.xray.apply_connector(connector, side).await?),
             Protocol::SingBox => Ok(self.singbox.apply_connector(connector, side).await?),
             Protocol::AmneziaWg => Ok(self.amneziawg.apply_connector(connector, side).await?),
+            Protocol::NaiveProxy => Ok(self.naiveproxy.apply_connector(connector, side).await?),
         }
     }
 
@@ -702,7 +793,7 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
         Ok(match protocol {
             Protocol::Xray => self.xray.lint(options).await?,
             Protocol::SingBox => self.singbox.lint(options).await?,
-            Protocol::AmneziaWg => return Err(lint_unsupported().into()),
+            Protocol::AmneziaWg | Protocol::NaiveProxy => return Err(lint_unsupported().into()),
         })
     }
 
@@ -713,7 +804,7 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
         Ok(match protocol {
             Protocol::Xray => self.xray.fix_lint().await?,
             Protocol::SingBox => self.singbox.fix_lint().await?,
-            Protocol::AmneziaWg => return Err(lint_unsupported().into()),
+            Protocol::AmneziaWg | Protocol::NaiveProxy => return Err(lint_unsupported().into()),
         })
     }
 
@@ -746,7 +837,7 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             match protocol {
                 Protocol::Xray => self.xray.check_self_steal(s).await?,
                 Protocol::SingBox => self.singbox.check_self_steal(s).await?,
-                Protocol::AmneziaWg => {
+                Protocol::AmneziaWg | Protocol::NaiveProxy => {
                     return Err(BackendError::Unsupported(vpn_i18n::tr!(
                         "self-steal REALITY is for xray and sing-box"
                     ))
@@ -826,6 +917,10 @@ mod tests {
             // AmneziaWG needs a `<interface>.conf` name.
             amneziawg: AmneziaWgConfig {
                 config_path: config_path.with_extension("conf"),
+                server_host: host.map(str::to_string),
+            },
+            naiveproxy: NaiveProxyConfig {
+                config_path: config_path.with_extension("Caddyfile"),
                 server_host: host.map(str::to_string),
             },
         };
@@ -1260,6 +1355,7 @@ mod tests {
             Protocol::Xray => example_install(Protocol::Xray, "xray", "vless-reality-vision.json"),
             Protocol::SingBox => singbox_install("vless-reality-vision.json"),
             Protocol::AmneziaWg => panic!("no vision example for amneziawg"),
+            Protocol::NaiveProxy => panic!("no vision example for naiveproxy"),
         }
     }
 

@@ -1,0 +1,12 @@
+{
+  "domain": "vpn.example.com",
+  "email": "admin@vpn.example.com",
+  "port": 443,
+  "probe_resistance": true,
+  "users": [
+    {
+      "username": "admin",
+      "password": "{{RANDOM_PASSWORD}}"
+    }
+  ]
+}

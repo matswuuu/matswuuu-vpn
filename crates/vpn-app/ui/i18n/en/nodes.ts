@@ -172,5 +172,20 @@ export const nodes = {
   "nodes.routing.dnsRemoteHint": "An IP address, reached through the default exit",
   "nodes.routing.resolve": "Resolve domains on the entry",
   "nodes.routing.resolveHint": "So geoip rules match sites by where they are; off, domains go to the exits as they are",
+  "nodes.routing.russianCascade": "Russian cascade: blocked vs available-only-inside",
+  "nodes.routing.russianCascadeHint":
+    "Blocked checks run BEFORE Russian checks (domain + address); available-only-inside runs before Russian checks. Blocked target must be a foreign exit; blocked wins.",
+  "nodes.routing.blockedDomainSuffix": "Blocked in Russia: domain suffixes",
+  "nodes.routing.blockedDomainSuffixHint":
+    "Comma-separated; checked before Russian; e.g. .ru, vk.com, yandex.com, ozon.ru, gosuslugi.ru, .xn--p1ai",
+  "nodes.routing.blockedDomainKeyword": "Blocked in Russia: domain keywords",
+  "nodes.routing.blockedDomainRuleSets": "Blocked in Russia: domain rule sets",
+  "nodes.routing.blockedIpCidr": "Blocked in Russia: IPs / CIDRs",
+  "nodes.routing.blockedIpRuleSets": "Blocked in Russia: address rule sets",
+  "nodes.routing.blockedTarget": "Blocked-in-Russia foreign target",
+  "nodes.routing.blockedTargetHint": "Empty = routing default; exit-* / connector-*-out / foreign outbound; never direct / block / freedom / Russian gateway",
+  "nodes.routing.availableOnlyInside": "Available only inside Russia: domain suffixes",
+  "nodes.routing.russianGateway": "Separate Russian gateway",
+  "nodes.routing.russianGatewayHint": "direct or an existing outbound tag; Russian + available-only-inside; not a generated exit-*",
   "nodes.routing.remove": "Remove split routing",
 } as const;
