@@ -51,6 +51,15 @@ pub(crate) fn object_mut<'a>(
         .ok_or_else(|| config_err(tr!("config {key} must be an object")))
 }
 
+/// A string or number as text, and `""` for nothing (a missing or null value).
+pub(crate) fn text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

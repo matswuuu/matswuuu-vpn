@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::extract::{Request, State as AxState};
@@ -25,6 +25,7 @@ use crate::api::{
 };
 use crate::http::{ApiErr, ApiResult, Caller, Server, Shared};
 use crate::release;
+use crate::util::now;
 
 /// How often the server looks for a new release.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -62,12 +63,6 @@ pub struct Runtime {
     updating: Option<String>,
     /// The new binary is in place: changes are refused until the restart.
     restarting: bool,
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -156,6 +156,21 @@ export const workspace = {
   "workspace.tunnel.connect": "Connect",
   "workspace.tunnel.disconnect": "Disconnect",
   "workspace.tunnel.through": "Connect through",
+  "workspace.tunnel.ping": "{ms} ms",
+  "workspace.tunnel.noAnswer": "No answer",
+  "workspace.tunnel.pinging": "Measuring ping…",
+  "workspace.tunnel.fastest": "Connect to the fastest",
+
+  // The speed test.
+  "workspace.speed.title": "Speed test",
+  "workspace.speed.direct": "Measures this device's internet: through the VPN once you connect.",
+  "workspace.speed.throughVpn": "Measures through your VPN connection.",
+  "workspace.speed.ping": "Ping",
+  "workspace.speed.download": "Download",
+  "workspace.speed.upload": "Upload",
+  "workspace.speed.run": "Run speed test",
+  "workspace.speed.running": "Testing…",
+  "workspace.speed.failed": "The speed test failed: {error}",
 
   // Installing a backend.
   "workspace.install.title": "Install",

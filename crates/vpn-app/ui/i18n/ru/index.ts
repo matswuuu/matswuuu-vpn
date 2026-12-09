@@ -1,4 +1,4 @@
-// Russian.
+// `ru`.
 import type { MessageKey } from "../en";
 import type { Message } from "../types";
 import { accounts } from "./accounts";

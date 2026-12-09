@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use sha2::{Digest, Sha256};
 
@@ -39,11 +39,6 @@ pub fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// `SHA256:<base64>` of `der`, like OpenSSH prints key fingerprints.
-pub fn fingerprint(der: &[u8]) -> String {
-    format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(der)))
-}
-
 /// Compare in time independent of where the inputs differ.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -64,6 +59,5 @@ mod tests {
         assert_eq!(new_token().len(), 32);
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
-        assert!(fingerprint(b"x").starts_with("SHA256:"));
     }
 }

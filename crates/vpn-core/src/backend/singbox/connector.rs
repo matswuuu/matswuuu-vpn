@@ -12,7 +12,8 @@ use crate::backend::connector::{
     WarpMode,
 };
 use crate::backend::json::{array_mut, has_str, object_mut};
-use crate::backend::singbox::routing::{remote_rule_set, RU_DOMAIN_SUFFIXES, RU_GEOIP, RU_GEOSITE};
+use crate::backend::region_constants::{REGION_DOMAIN_SUFFIXES, REGION_GEOIP, REGION_GEOSITE};
+use crate::backend::singbox::routing::remote_rule_set;
 use crate::error::{config_err, BackendError};
 use crate::ssh::bare_host;
 
@@ -311,11 +312,11 @@ fn apply_warp(
             object_mut(root, "route")?.insert("final".into(), json!(auto));
             insert_rules(root, vec![json!({ "outbound": auto })])?;
         }
-        WarpMode::RussianDirectRestWarp => {
-            let ru_direct = format!("{prefix}ru-direct");
+        WarpMode::RegionDirectRestWarp => {
+            let region_direct = format!("{prefix}region-direct");
             let outbounds = array_mut(root, "outbounds")?;
-            if !outbounds.iter().any(|o| has_str(o, "tag", &ru_direct)) {
-                outbounds.push(json!({ "type": "direct", "tag": ru_direct }));
+            if !outbounds.iter().any(|o| has_str(o, "tag", &region_direct)) {
+                outbounds.push(json!({ "type": "direct", "tag": region_direct }));
             }
             let has_resolve = root
                 .get("route")
@@ -323,17 +324,17 @@ fn apply_warp(
                 .and_then(Value::as_array)
                 .is_some_and(|rules| rules.iter().any(|r| has_str(r, "action", "resolve")));
             let mut added = vec![
-                json!({ "domain_suffix": RU_DOMAIN_SUFFIXES, "outbound": ru_direct }),
-                json!({ "rule_set": [RU_GEOSITE], "outbound": ru_direct }),
+                json!({ "domain_suffix": REGION_DOMAIN_SUFFIXES, "outbound": region_direct }),
+                json!({ "rule_set": [REGION_GEOSITE], "outbound": region_direct }),
             ];
             if !has_resolve {
                 added.push(json!({ "action": "resolve" }));
             }
-            added.push(json!({ "rule_set": [RU_GEOIP], "outbound": ru_direct }));
+            added.push(json!({ "rule_set": [REGION_GEOIP], "outbound": region_direct }));
             added.push(json!({ "outbound": out_tag }));
             insert_rules(root, added)?;
             let sets = array_mut(object_mut(root, "route")?, "rule_set")?;
-            for tag in [RU_GEOSITE, RU_GEOIP] {
+            for tag in [REGION_GEOSITE, REGION_GEOIP] {
                 if !sets.iter().any(|s| has_str(s, "tag", tag)) {
                     sets.push(remote_rule_set(tag));
                 }
@@ -751,11 +752,11 @@ mod tests {
                 .contains(&json!("connector-warp-out")));
         }
 
-        // Russian direct, then resolve, then geoip, with WARP as the final route.
+        // Region direct, then resolve, then geoip, with WARP as the final route.
         let mut config = base();
         apply(
             &mut config,
-            &warp_with(WarpMode::RussianDirectRestWarp),
+            &warp_with(WarpMode::RegionDirectRestWarp),
             ConnectorSide::Outbound,
         )
         .unwrap();
@@ -767,7 +768,7 @@ mod tests {
                 .position(|r| r.to_string().contains(needle))
                 .unwrap_or_else(|| panic!("{needle} in {rules:?}"))
         };
-        assert!(pos("connector-warp-ru-direct") < pos("geosite-category-ru"));
+        assert!(pos("connector-warp-region-direct") < pos("geosite-category-ru"));
         assert!(pos("geosite-category-ru") < pos("\"resolve\""));
         assert!(pos("\"resolve\"") < pos("geoip-ru"));
         assert!(config["route"]["rule_set"]
@@ -809,7 +810,7 @@ mod tests {
             WarpMode::WarpOnly,
             WarpMode::GatewayFallback,
             WarpMode::WarpFallback,
-            WarpMode::RussianDirectRestWarp,
+            WarpMode::RegionDirectRestWarp,
         ] {
             let mut config = base();
             apply(&mut config, &warp_with(mode), ConnectorSide::Outbound).unwrap();
@@ -870,9 +871,9 @@ mod tests {
             !rules.iter().any(|r| r.get("inbound").is_some()),
             "{rules:?}"
         );
-        // Sniffing, then the settings' Russian `direct` rule, before any exit.
+        // Sniffing, then the settings' region `direct` rule, before any exit.
         assert_eq!(rules[0], json!({ "action": "sniff" }));
-        let shipped_russian = rules.iter().position(|r| {
+        let shipped_region = rules.iter().position(|r| {
             r.get("domain_suffix")
                 .and_then(Value::as_array)
                 .is_some_and(|suffixes| suffixes.iter().any(|s| s.as_str() == Some("ru")))
@@ -884,7 +885,7 @@ mod tests {
                 .is_some_and(|tag| tag.starts_with("exit-"))
         });
         assert!(
-            shipped_russian.is_some() && shipped_russian < first_exit,
+            shipped_region.is_some() && shipped_region < first_exit,
             "{rules:?}"
         );
 

@@ -11,7 +11,9 @@ use crate::backend::connector::{
     VlessKcp, VlessReality, Warp, WarpMode,
 };
 use crate::backend::json::{array_mut, has_str, object_mut};
-use crate::backend::singbox::routing::RU_DOMAIN_SUFFIXES;
+use crate::backend::region_constants::{
+    REGION_DOMAIN_SUFFIXES, REGION_GEOIP_XRAY, REGION_GEOSITE_XRAY,
+};
 use crate::error::{config_err, BackendError};
 use crate::ssh::bare_host;
 
@@ -477,7 +479,7 @@ fn apply_warp(
             add_observatory(root, id, &selector)?;
             rules.push(catch_all);
         }
-        WarpMode::RussianDirectRestWarp => {
+        WarpMode::RegionDirectRestWarp => {
             let direct = match direct {
                 Some(tag) => tag,
                 None => ensure_direct(root, id)?,
@@ -491,10 +493,10 @@ fn apply_warp(
                     routing.insert("domainStrategy".into(), json!("IPOnDemand"));
                 }
             }
-            let domains: Vec<String> = RU_DOMAIN_SUFFIXES
+            let domains: Vec<String> = REGION_DOMAIN_SUFFIXES
                 .iter()
                 .map(|suffix| format!("domain:{suffix}"))
-                .chain(["geosite:category-ru".to_string()])
+                .chain([REGION_GEOSITE_XRAY.to_string()])
                 .collect();
             add_balancer(root, &balancer, &[out_tag.to_string()], &block)?;
             add_observatory(root, id, &[out_tag.to_string()])?;
@@ -502,13 +504,13 @@ fn apply_warp(
                 "type": "field",
                 "domain": domains,
                 "outboundTag": direct,
-                "ruleTag": format!("connector-{id}-ru-domain"),
+                "ruleTag": format!("connector-{id}-region-domain"),
             }));
             rules.push(json!({
                 "type": "field",
-                "ip": ["geoip:ru"],
+                "ip": [REGION_GEOIP_XRAY],
                 "outboundTag": direct,
-                "ruleTag": format!("connector-{id}-ru-ip"),
+                "ruleTag": format!("connector-{id}-region-ip"),
             }));
             rules.push(catch_all);
         }
@@ -963,10 +965,10 @@ mod tests {
     }
 
     #[test]
-    fn warp_russian_direct_rules_come_before_the_warp_catch_all() {
+    fn warp_region_direct_rules_come_before_the_warp_catch_all() {
         use crate::backend::connector::sample_warp;
         let mut warp = sample_warp();
-        warp.mode = WarpMode::RussianDirectRestWarp;
+        warp.mode = WarpMode::RegionDirectRestWarp;
         let mut config = base();
         config["routing"] = json!({
             "rules": [{ "type": "field", "network": "tcp,udp", "outboundTag": "direct" }],
@@ -982,8 +984,8 @@ mod tests {
             tags,
             [
                 "connector-warp-warp-endpoint",
-                "connector-warp-ru-domain",
-                "connector-warp-ru-ip",
+                "connector-warp-region-domain",
+                "connector-warp-region-ip",
                 "connector-warp-warp",
                 ""
             ]
@@ -1002,7 +1004,7 @@ mod tests {
 
         let once = config.clone();
         let mut warp = sample_warp();
-        warp.mode = WarpMode::RussianDirectRestWarp;
+        warp.mode = WarpMode::RegionDirectRestWarp;
         apply(&mut config, &warp_connector(warp), ConnectorSide::Outbound).unwrap();
         assert_eq!(config, once);
     }
@@ -1030,7 +1032,7 @@ mod tests {
             WarpMode::WarpOnly,
             WarpMode::GatewayFallback,
             WarpMode::WarpFallback,
-            WarpMode::RussianDirectRestWarp,
+            WarpMode::RegionDirectRestWarp,
         ] {
             let mut warp = sample_warp();
             warp.mode = mode;

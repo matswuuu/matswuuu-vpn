@@ -143,6 +143,17 @@ pub(crate) async fn read_json_config<R: CommandRunner + ?Sized>(
 }
 
 /// The error for a config file that `install` has not written yet.
+/// The JSON config at `path`, which must exist.
+pub(crate) async fn read_config<R: CommandRunner + ?Sized>(
+    runner: &R,
+    path: &Path,
+    backend: &str,
+) -> Result<Value, BackendError> {
+    read_json_config(runner, path, backend)
+        .await?
+        .ok_or_else(|| config_not_found(backend, path))
+}
+
 pub(crate) fn config_not_found(backend: &str, path: &Path) -> BackendError {
     config_err(tr!(
         "{backend} config {} not found; run install first",

@@ -137,4 +137,6 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("{}: {} keeps its inbound{}; reinstall it to close it", "{}: у {} остался входящий{}; переустановите, чтобы закрыть его"),
     ("{}: {} still routes its clients into this protocol's tun: fail-closed they have no internet, otherwise they leave the node directly; install the connector again, or uninstall AmneziaWG to remove its routing", "{}: {} всё ещё направляет своих клиентов в tun этого протокола: в режиме fail-closed у них нет интернета, иначе они выходят из узла напрямую; установите коннектор снова или удалите AmneziaWG, чтобы убрать его маршрутизацию"),
     ("{}: {} still sends its traffic here, which now goes nowhere; reinstall it", "{}: {} всё ещё отправляет сюда свой трафик, который теперь никуда не идёт; переустановите его"),
+    ("node {:?} reached its traffic limit", "узел {:?} достиг своего лимита трафика"),
+    ("account {:?} reached its traffic limit", "аккаунт {:?} достиг своего лимита трафика"),
 ];

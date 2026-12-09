@@ -4,6 +4,7 @@ use vpn_i18n::tr;
 
 use crate::backend::json::{str_at, strings_at};
 use crate::backend::validate_client_options;
+use crate::backend::xhttp::range_at;
 use crate::backend::xray::{Flow, XHttpMode};
 use crate::error::{config_err, BackendError};
 
@@ -226,17 +227,6 @@ impl SingBoxClientOptions {
             tuning.validate(crate::backend::xray::XHttpMode::Auto)?;
         }
         Ok(())
-    }
-}
-
-fn range_at(
-    v: &Value,
-    ptr: &str,
-    what: &str,
-) -> Result<Option<crate::backend::xhttp::RangeU32>, BackendError> {
-    match v.pointer(ptr) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => Ok(Some(crate::backend::xhttp::RangeU32::parse(value, what)?)),
     }
 }
 

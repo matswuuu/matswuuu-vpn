@@ -105,6 +105,8 @@ export const forms = {
   "forms.node.local": "The vpn-server machine itself",
   "forms.node.publicAddress": "Public address",
   "forms.node.publicAddressPlaceholder": "optional",
+  "forms.node.limit": "Traffic limit (GB)",
+  "forms.node.limitHint": "Shared by everyone using this node; empty is unlimited",
   "forms.node.hostKey": "Trusted host key",
   "forms.node.forgetHostKey": "Forget host key",
 

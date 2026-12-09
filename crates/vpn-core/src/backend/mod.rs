@@ -10,6 +10,8 @@ pub(crate) mod keys;
 pub mod lint;
 pub mod naiveproxy;
 pub mod redact;
+
+pub mod region_constants;
 pub mod self_steal;
 pub(crate) mod service;
 pub mod singbox;
@@ -38,6 +40,37 @@ pub const DEFAULT_FINGERPRINT: &str = "chrome";
 pub(crate) const MIN_MTU: u16 = 576;
 
 /// For `#[serde(default = "default_true")]`.
+/// The `new` of a backend struct: a backend for `server_host` at its default config path.
+macro_rules! backend_new {
+    ($path:expr) => {
+        pub fn new(server_host: impl Into<String>) -> Self {
+            Self::with_runner(SystemRunner, $path, server_host)
+        }
+    };
+}
+
+/// The `with_runner` of a backend struct with `runner`, `config_path`, `server_host` and
+/// `lock` fields (see [`backend_new!`]).
+macro_rules! backend_with_runner {
+    () => {
+        pub fn with_runner(
+            runner: R,
+            config_path: impl Into<PathBuf>,
+            server_host: impl Into<String>,
+        ) -> Self {
+            Self {
+                runner,
+                config_path: config_path.into(),
+                server_host: server_host.into(),
+                lock: tokio::sync::Mutex::new(()),
+            }
+        }
+    };
+}
+
+pub(crate) use backend_new;
+pub(crate) use backend_with_runner;
+
 pub(crate) fn default_true() -> bool {
     true
 }

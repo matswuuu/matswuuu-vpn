@@ -393,7 +393,7 @@ export function TextField({
   onBlur,
 }: FieldProps & {
   type?: "text" | "password" | "url";
-  inputMode?: "numeric" | "url" | "text";
+  inputMode?: "none" | "text" | "tel" | "url" | "email" | "numeric" | "decimal" | "search";
   autoFocus?: boolean;
   onEnter?: () => void;
   onBlur?: () => void;

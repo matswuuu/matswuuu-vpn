@@ -34,6 +34,7 @@ import {
   TextField,
   type Choice,
 } from "../m3/components";
+import { SpeedTestCard } from "./SpeedTest";
 import { ConnectPanel, TunnelCard } from "./TunnelCard";
 
 const DEPLOY_DEFAULTS: DeployForm = {
@@ -780,7 +781,14 @@ export function WorkspacePage({ hidden }: { hidden: boolean }) {
   return (
     <>
       <Page title={t("workspace.title")} hidden={hidden || inSub}>
-        {session ? <ConnectPanel /> : <TunnelCard />}
+        {session ? (
+          <>
+            <ConnectPanel />
+            <SpeedTestCard />
+          </>
+        ) : (
+          <TunnelCard />
+        )}
         {view.remotes.map((r) => (
           <Card key={r.id} selected={r.active}>
             <ListItem headline={r.name} supporting={r.url} tags={r.active ? [t("workspace.open")] : []} />

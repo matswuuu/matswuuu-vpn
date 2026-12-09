@@ -26,6 +26,7 @@ use serde_json::Value;
 use vpn_i18n::tr;
 
 use super::firewall::{self, PortRange, Proto};
+use super::json::text;
 use super::singbox::SingBoxServerSettings;
 use super::template::{AUTO_REALITY_SERVER_NAME, AUTO_REALITY_TARGET};
 pub use super::template::{
@@ -415,15 +416,6 @@ fn fill_singbox(config: &mut Value, s: &SelfSteal) -> Result<(), BackendError> {
         return Err(misplaced());
     }
     Ok(())
-}
-
-/// A string or number as text (a REALITY target may be either).
-fn text(v: Option<&Value>) -> String {
-    match v {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Null) | None => String::new(),
-        Some(other) => other.to_string(),
-    }
 }
 
 /// Collects what's wrong with a config's REALITY inbounds.

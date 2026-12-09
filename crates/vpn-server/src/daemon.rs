@@ -119,6 +119,8 @@ pub async fn serve(data: DataDir) -> Result<(), String> {
     crate::cloud::routes::resume(&server);
     // New releases: looked for every hour, installed at once with auto-update on.
     crate::update::spawn_checks(server.clone());
+    // Traffic of protocol users: counted for limits and their usage.
+    crate::traffic::spawn(server.clone());
 
     if let Some(addr) = config.subscription_listen {
         let listener = tokio::net::TcpListener::bind(addr)

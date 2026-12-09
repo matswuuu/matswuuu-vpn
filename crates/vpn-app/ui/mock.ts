@@ -55,8 +55,8 @@ const nodes: NodeItem[] = [
     summary: "Xray · 2 inbounds",
     local: false,
     protocols: [
-      { id: "vless-reality", label: "VLESS Reality", configPath: null, users: 2, xray: true, amneziawg: false, singbox: false },
-      { id: "vless-ws", label: "VLESS WS", configPath: "/usr/local/etc/xray/ws.json", users: 0, xray: true, amneziawg: false, singbox: false },
+      { id: "vless-reality", label: "VLESS Reality", configPath: null, users: 2, xray: true, amneziawg: false, singbox: false, naiveproxy: false },
+      { id: "vless-ws", label: "VLESS WS", configPath: "/usr/local/etc/xray/ws.json", users: 0, xray: true, amneziawg: false, singbox: false, naiveproxy: false },
     ],
     connection: {
       host: "fra.example.com",
@@ -68,6 +68,8 @@ const nodes: NodeItem[] = [
       hostKey: "SHA256:3f9a…c1",
     },
     users: 2,
+    limit: 50 * 1024 ** 3,
+    usage: 12 * 1024 ** 3,
     cloud: "c1",
     dns: dnsItem("fra.vpn.example.com", "198.51.100.9"),
     country: "DE",
@@ -81,7 +83,7 @@ const nodes: NodeItem[] = [
     subtitle: "deploy@ams.example.com:2222",
     summary: "AmneziaWG",
     local: false,
-    protocols: [{ id: "awg", label: "AmneziaWG", configPath: null, users: 1, xray: false, amneziawg: true, singbox: false }],
+    protocols: [{ id: "awg", label: "AmneziaWG", configPath: null, users: 1, xray: false, amneziawg: true, singbox: false, naiveproxy: false }],
     connection: {
       host: "ams.example.com",
       port: 2222,
@@ -92,6 +94,8 @@ const nodes: NodeItem[] = [
       hostKey: null,
     },
     users: 1,
+    limit: null,
+    usage: 0,
     cloud: null,
     dns: {
       ...dnsItem("ams.vpn.example.com", null),
@@ -110,11 +114,13 @@ const nodes: NodeItem[] = [
     summary: "sing-box · 1 inbound, AmneziaWG",
     local: true,
     protocols: [
-      { id: "hy2", label: "Hysteria2", configPath: null, users: 0, xray: false, amneziawg: false, singbox: true },
-      { id: "awg-ru", label: "AmneziaWG", configPath: null, users: 0, xray: false, amneziawg: true, singbox: false },
+      { id: "hy2", label: "Hysteria2", configPath: null, users: 0, xray: false, amneziawg: false, singbox: true, naiveproxy: false },
+      { id: "awg-ru", label: "AmneziaWG", configPath: null, users: 0, xray: false, amneziawg: true, singbox: false, naiveproxy: false },
     ],
     connection: null,
     users: 0,
+    limit: null,
+    usage: 0,
     cloud: null,
     dns: null,
     country: "RU",
@@ -211,9 +217,9 @@ const cloud: CloudView = {
 let refreshes = 0;
 
 const accounts: AccountItem[] = [
-  { id: "a1", name: "admin", subtitle: "Admin · all nodes", admin: true, me: asAdmin, nodes: ["n1", "n2", "n3"], users: 2 },
-  { id: "a2", name: "alice", subtitle: "Frankfurt, Amsterdam", admin: false, me: !asAdmin, nodes: ["n1", "n2"], users: 1 },
-  { id: "a3", name: "bob-with-a-really-long-account-name", subtitle: "Frankfurt", admin: false, me: false, nodes: ["n1"], users: 0 },
+  { id: "a1", name: "admin", subtitle: "Admin · all nodes", admin: true, me: asAdmin, nodes: ["n1", "n2", "n3"], users: 2, limit: null, usage: 0 },
+  { id: "a2", name: "alice", subtitle: "Frankfurt, Amsterdam", admin: false, me: !asAdmin, nodes: ["n1", "n2"], users: 1, limit: 100 * 1024 ** 3, usage: 32 * 1024 ** 3 },
+  { id: "a3", name: "bob-with-a-really-long-account-name", subtitle: "Frankfurt", admin: false, me: false, nodes: ["n1"], users: 0, limit: 10 * 1024 ** 3, usage: 10 * 1024 ** 3 },
 ];
 
 const users: UserItem[] = [
@@ -224,7 +230,7 @@ const users: UserItem[] = [
 
 function user(id: string, name: string, node: NodeItem, protocol: string, account: string | null, backend: UserItem["backend"]): UserItem {
   const p = node.protocols.find((p) => p.id === protocol);
-  return { id, name, node: node.id, protocol, account, label: `${node.name} · ${p?.label ?? protocol}`, subtitle: account ?? "", backend };
+  return { id, name, node: node.id, protocol, account, label: `${node.name} · ${p?.label ?? protocol}`, subtitle: account ?? "", usage: 0, backend };
 }
 
 const connectors: ConnectorItem[] = [];
@@ -298,7 +304,7 @@ function setRouting(node: string, protocol: string, form: RoutingForm) {
     node,
     protocol,
     label: `${entry.name} · ${entry.protocols.find((p) => p.id === protocol)?.label ?? "?"}`,
-    subtitle: exits.length ? `Russia direct · ${countries.join(", ")} · default ${finalTag}` : "no exits: everything goes out directly",
+    subtitle: exits.length ? `Region direct · ${countries.join(", ")} · default ${finalTag}` : "no exits: everything goes out directly",
     finalTag,
     exits,
     error: null,
@@ -317,14 +323,14 @@ setRouting("n3", "hy2", {
   dnsDirect: "local",
   dnsRemote: "1.1.1.1",
   resolve: true,
-  blockedInRussiaDomainSuffix: "",
-  blockedInRussiaDomainKeyword: "",
-  blockedInRussiaDomainRuleSets: "",
-  blockedInRussiaIpCidr: "",
-  blockedInRussiaIpRuleSets: "",
-  blockedInRussiaTarget: "",
+  blockedInRegionDomainSuffix: "",
+  blockedInRegionDomainKeyword: "",
+  blockedInRegionDomainRuleSets: "",
+  blockedInRegionIpCidr: "",
+  blockedInRegionIpRuleSets: "",
+  blockedInRegionTarget: "",
   availableOnlyInside: "",
-  russianGateway: "",
+  regionGateway: "",
 });
 
 const remotes = [
@@ -344,6 +350,10 @@ function login(remoteId: string) {
     accountId: me.id,
     accountName: me.name,
     subscriptionUrl: `https://vpn.example.com:8443/sub/${me.id}-${id()}`,
+    traffic: me.limit
+      ? `${(me.usage / 1024 ** 3).toFixed(1)} GB of ${(me.limit / 1024 ** 3).toFixed(1)} GB used`
+      : `${(me.usage / 1024 ** 3).toFixed(1)} GB used`,
+    limited: me.limit !== null && me.usage >= me.limit,
     nodes: me.admin ? nodes : nodes.filter((n) => me.nodes.includes(n.id)),
     accounts: me.admin ? accounts : [],
     users: me.admin ? users : users.filter((u) => u.account === me.id),
@@ -428,7 +438,7 @@ async function setTunnel(t: TunnelStatus) {
 
 type Args = Record<string, any>;
 
-const readOnly = new Set(["init", "tunnel_status", "user_config", "protocol_config", "subscription", "server_releases", "check_deploy", "check_install", "check_connector"]);
+const readOnly = new Set(["init", "tunnel_status", "user_config", "protocol_config", "subscription", "server_releases", "check_deploy", "check_install", "check_connector", "ping_connections", "speed_test"]);
 
 async function handle(cmd: string, a: Args): Promise<unknown> {
   await sleep(250 + Math.random() * 350);
@@ -553,7 +563,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       if (++refreshes >= 2)
         for (const s of cloud.servers.filter((s) => s.busy && !s.deleting)) {
           const record = s.dns && { ...s.dns, ip: "198.51.100.9", subtitle: `→ 198.51.100.9 · TTL ${s.dns.ttl}` };
-          const n = { id: id(), name: s.name, subtitle: "vpnadmin@198.51.100.9:40022 · key · sudo", summary: "nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: s.id, dns: record, country: "DE", countryOverride: null, detectedCountry: "DE", position: null };
+          const n = { id: id(), name: s.name, subtitle: "vpnadmin@198.51.100.9:40022 · key · sudo", summary: "nothing installed", local: false, protocols: [], connection: null, users: 0, limit: null, usage: 0, cloud: s.id, dns: record, country: "DE", countryOverride: null, detectedCountry: "DE", position: null };
           nodes.push(n);
           Object.assign(s, { status: "Ready", stage: 2, busy: false, node: n.id, subtitle: "oci · minimal · vpnadmin@198.51.100.9:40022", dns: null });
         }
@@ -595,11 +605,12 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       let n = nodes.find((n) => n.id === a.id);
       if (!n) {
         await progress(`Connecting to "${f.name}" and adding it as a node`, "Reloading from the server");
-        nodes.push((n = { id: id(), name: "", subtitle: "", summary: "Nothing installed", local: false, protocols: [], connection: null, users: 0, cloud: null, dns: null, country: null, countryOverride: null, detectedCountry: null, position: null }));
+        nodes.push((n = { id: id(), name: "", subtitle: "", summary: "Nothing installed", local: false, protocols: [], connection: null, users: 0, limit: null, usage: 0, cloud: null, dns: null, country: null, countryOverride: null, detectedCountry: null, position: null }));
         if (f.dns) n.dns = dnsItem(String(f.dnsName).toLowerCase(), f.dnsIp || (f.local ? null : f.host) || "198.51.100.20");
       }
       n.name = f.name;
       n.local = f.local;
+      n.limit = f.limit ? Number(f.limit) * 1024 ** 3 : null;
       n.countryOverride = f.country ? String(f.country).toUpperCase() : null;
       n.country = n.countryOverride ?? n.detectedCountry;
       n.subtitle = f.local ? "local" : `${f.user}@${f.host}:${f.port || 22}`;
@@ -741,8 +752,8 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       const f = a.form;
       let acc = accounts.find((x) => x.id === a.id);
       const isNew = !acc;
-      if (!acc) accounts.push((acc = { id: id(), name: "", subtitle: "", admin: false, me: false, nodes: [], users: 0 }));
-      Object.assign(acc, { name: f.name, admin: f.admin, nodes: f.nodes, subtitle: f.admin ? "Admin" : `${f.nodes.length} nodes` });
+      if (!acc) accounts.push((acc = { id: id(), name: "", subtitle: "", admin: false, me: false, nodes: [], users: 0, limit: null, usage: 0 }));
+      Object.assign(acc, { name: f.name, admin: f.admin, nodes: f.nodes, limit: f.limit ? Number(f.limit) * 1024 ** 3 : null, subtitle: f.admin ? "Admin" : `${f.nodes.length} nodes` });
       return done(isNew ? shown(`API key for ${acc.name}`, `vpn_${id()}${id()}`) : null);
     }
     case "delete_account":
@@ -766,6 +777,11 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "disconnect":
       tunnel = { state: "off", error: null };
       return tunnel;
+    case "ping_connections":
+      return ((a.ids as string[]) ?? []).map((id, i) => ({ id, ms: 12 + ((i * 37) % 90), error: null }));
+    case "speed_test":
+      await sleep(900);
+      return { pingMs: 18, downloadMbps: 156.2, uploadMbps: 38.4, downloadBytes: 20000000, uploadBytes: 1000000, error: null };
 
     case "plugin:clipboard-manager|write_text":
       await navigator.clipboard?.writeText(a.text ?? a.data ?? "").catch(() => {});

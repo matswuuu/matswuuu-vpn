@@ -4,6 +4,7 @@ import { canConnect, type TunnelStatus, type UserItem } from "../api";
 import { useApp, useSession } from "../context";
 import { clock, useElapsed } from "../dialogs/common";
 import { useT } from "../i18n";
+import { fastestUser, usePings } from "../ping";
 import { Actions, Button, Card, Icon, ListItem, Select, Spinner } from "../m3/components";
 
 const LAST_USER = "connect.user";
@@ -56,15 +57,19 @@ export function TunnelCard() {
 export function ConnectPanel() {
   const t = useT();
   const session = useSession();
-  const { tunnel, connect, disconnect, init } = useApp();
+  const { tunnel, connect, disconnect, init, attempt } = useApp();
   const [chosen, setChosen] = useState(() => localStorage.getItem(LAST_USER) ?? "");
   const detail = useTunnelText(tunnel);
+  // The account's own users first; admins may also use everyone else's.
+  const usable = (session?.users ?? []).filter((u) => canConnect(init.tunnelSupport, u.backend));
+  const mine = usable.filter((u) => u.account === session?.accountId);
+  const candidates: UserItem[] = session?.admin ? [...mine, ...usable.filter((u) => !mine.includes(u))] : mine;
+  // Hooks come before the early return, so logging in and out keeps their order.
+  const { pings, pinging, ping } = usePings(candidates);
+  // Measured and none answered: nothing to connect to as the fastest.
+  const noFastest = Object.keys(pings).length > 0 && !candidates.some((u) => pings[u.id]?.ms != null);
   if (!session) return null;
 
-  // The account's own users first; admins may also use everyone else's.
-  const usable = session.users.filter((u) => canConnect(init.tunnelSupport, u.backend));
-  const mine = usable.filter((u) => u.account === session.accountId);
-  const candidates: UserItem[] = session.admin ? [...mine, ...usable.filter((u) => !mine.includes(u))] : mine;
   const active = tunnel.state !== "off" ? tunnel.user : null;
   const user =
     candidates.find((u) => u.id === (active ?? chosen)) ?? candidates.find((u) => u.id === chosen) ?? candidates[0];
@@ -79,6 +84,25 @@ export function ConnectPanel() {
     else if (user) {
       choose(user.id);
       connect(user);
+    }
+  };
+
+  /** How far `u`'s server is, once measured. */
+  const pingText = (u: UserItem): string => {
+    const p = pings[u.id];
+    if (p?.ms != null) return t("workspace.tunnel.ping", { ms: p.ms });
+    if (p) return t("workspace.tunnel.noAnswer");
+    return pinging ? t("workspace.tunnel.pinging") : "";
+  };
+
+  /** Ping every connection again, and connect to the one that answers fastest. */
+  const fastest = async () => {
+    const r = await attempt(ping);
+    if (!r.ok) return;
+    const best = fastestUser(candidates, r.value);
+    if (best) {
+      choose(best.id);
+      connect(best);
     }
   };
 
@@ -105,15 +129,31 @@ export function ConnectPanel() {
       </button>
       <span className="headline-small">{title}</span>
       {detail && <span className="body-medium pre-line center">{detail}</span>}
+      {user && (
+        <span className="connect-ping body-medium" aria-live="polite">
+          {pingText(user)}
+        </span>
+      )}
       {candidates.length > 1 && (
-        <div className="connect-select">
+        <div className="connect-select connect-picks">
           <Select
             label={t("workspace.tunnel.through")}
             value={user?.id ?? ""}
             disabled={state !== "off"}
-            options={candidates.map((u) => ({ value: u.id, label: `${u.name} · ${u.label}` }))}
+            options={candidates.map((u) => ({
+              value: u.id,
+              label: [u.name, u.label, pingText(u)].filter(Boolean).join(" · "),
+            }))}
             onChange={choose}
           />
+          <Button
+            variant="outlined"
+            icon="networkCheck"
+            disabled={state !== "off" || pinging || noFastest}
+            onClick={() => void fastest()}
+          >
+            {pinging ? t("workspace.tunnel.pinging") : t("workspace.tunnel.fastest")}
+          </Button>
         </div>
       )}
     </div>

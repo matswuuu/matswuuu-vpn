@@ -1,7 +1,7 @@
-//! Split routing through several exits: on an entry node (usually in Russia) Russian
-//! destinations go out directly (or through a separate Russian gateway), blocked-in-Russia
-//! sites go to a foreign exit checked first, sites reachable only inside Russia go to the
-//! Russian target checked before Russian matching, and everything else goes to one of several
+//! Split routing through several exits: on an entry node in a restricted region, region
+//! destinations go out directly (or through a separate region gateway), sites blocked in the
+//! region go to a foreign exit checked first, sites reachable only inside the region go to the
+//! region target checked before region matching, and everything else goes to one of several
 //! exit outbounds, chosen by the destination's country.
 //!
 //! [`apply`] merges a [`RoutingPlan`] into a sing-box config. It owns, and on every run first
@@ -13,9 +13,9 @@
 //!   gets a one-member selector `exit-<name>` in front of its `connector-<id>-out`, so that
 //!   every generated reference starts with `exit-` and can be found again (sing-box rejects
 //!   unknown fields, so nothing can carry a marker);
-//! - generated checks inserted before matching Russian `direct` checks, plus generated
-//!   `resolve` / `geoip-ru`, generated `services`, generated country rules, and their
-//!   `blocked_in_russia`, `available_only_inside`, `russian_gateway`, `resolve`, `geoip`,
+//! - generated checks inserted before matching Region `direct` checks, plus generated
+//!   `resolve` / `REGION_GEOIP`, generated `services`, generated country rules, and their
+//!   `blocked_in_region`, `available_only_inside`, `region_gateway`, `resolve`, `geoip`,
 //!   `services`, `country` outputs, removing only generated shapes; user checks are kept;
 //! - `route.final` when it is an `exit-*` tag, and `route.default_domain_resolver` when it is
 //!   [`DNS_DIRECT`];
@@ -23,26 +23,26 @@
 //!   when it is one of them;
 //! - `geoip-*` / `geosite-*` rule sets no rule refers to any more.
 //!
-//! Everything else stays: inbounds, the user's own outbounds and rules, shipped Russian checks
+//! Everything else stays: inbounds, the user's own outbounds and rules, shipped Region checks
 //! (before any exit, with generated checks inserted earlier when needed), and connector entries
 //! (`connector-<id>-in/-out` and their loop rules).
 //!
-//! Generated rules in canonical order (shipped settings-file checks count in their Russian
-//! slots; generated checks are inserted at the proper point before matching Russian checks):
+//! Generated rules in canonical order (shipped settings-file checks count in their Region
+//! slots; generated checks are inserted at the proper point before matching Region checks):
 //!
 //! 1. `sniff`;
 //! 2. private addresses → `direct`;
-//! 3. **blocked-in-Russia domain** checks (`domain_suffix`, `domain_keyword`, `rule_set`) →
-//!    `blocked_in_russia.target` or `route.final`, a foreign exit; checked BEFORE Russian;
+//! 3. **blocked-in-region domain** checks (`domain_suffix`, `domain_keyword`, `rule_set`) →
+//!    `blocked_in_region.target` or `route.final`, a foreign exit; checked BEFORE Region;
 //! 4. `resolve` if needed for address checks, through [`DNS_REMOTE`];
-//! 5. **blocked-in-Russia address** checks (`ip_cidr`, `rule_set`) → foreign;
-//! 6. `available_only_inside` checks → `russian_gateway` or `direct`; `blocked` still wins;
-//! 7. Russian domain checks: `RU_DOMAIN_SUFFIXES`, `geosite-category-ru`, explicit shipped
-//!    domains → `russian_gateway` or `direct`;
-//! 8. Russian address checks: `geoip-ru`, explicit CIDRs; `resolve` if needed →
-//!    `russian_gateway` or `direct`;
+//! 5. **blocked-in-region address** checks (`ip_cidr`, `rule_set`) → foreign;
+//! 6. `available_only_inside` checks → `region_gateway` or `direct`; `blocked` still wins;
+//! 7. Region domain checks: `REGION_DOMAIN_SUFFIXES`, `REGION_GEOSITE`, explicit shipped
+//!    domains → `region_gateway` or `direct`;
+//! 8. Region address checks: `REGION_GEOIP`, explicit CIDRs; `resolve` if needed →
+//!    `region_gateway` or `direct`;
 //! 9. `services` (`geosite-<name>` → first listed country with an exit); can't override
-//!    `blocked`, `available`, Russian or earlier `direct` matching; `blocked` always wins;
+//!    `blocked`, `available`, Region or earlier `direct` matching; `blocked` always wins;
 //! 10. country rules: TLD and `geoip-<cc>` → `exit-*`;
 //! 11. `route.final`: a foreign default exit. Foreign output never goes through `direct`.
 
@@ -56,6 +56,7 @@ use serde_json::{json, Map, Value};
 use crate::backend::country;
 use crate::backend::is_name;
 use crate::backend::json::{array_mut, has_str, object_mut};
+use crate::backend::region_constants::REGION_COUNTRY_CODE;
 use crate::error::{config_err, BackendError};
 
 /// Prefix of every outbound tag [`apply`] generates.
@@ -64,27 +65,15 @@ pub const EXIT_PREFIX: &str = "exit-";
 pub const AUTO_TAG: &str = "exit-auto";
 /// Prefix of the per-country urltest groups, followed by the lower-case country code.
 pub const COUNTRY_PREFIX: &str = "exit-country-";
-/// DNS server for Russian domains: the entry's own resolver, or the one configured.
+/// DNS server for Region domains: the entry's own resolver, or the one configured.
 pub const DNS_DIRECT: &str = "dns-direct";
 /// DNS server for everything else, reached through the default exit.
 pub const DNS_REMOTE: &str = "dns-remote";
 /// Outbound that sends traffic out of the entry itself.
 const DIRECT: &str = "direct";
 
-/// Russian TLDs that go out directly, as in `configs/sing-box/split-ru.json`: `.ru`, `.su`,
-/// `.рф`, `.рус`, `.москва`, `.дети`, `.moscow`, `.tatar`.
-pub const RU_DOMAIN_SUFFIXES: &[&str] = &[
-    "ru",
-    "su",
-    "xn--p1ai",
-    "xn--p1acf",
-    "xn--80adxhks",
-    "xn--d1acj3b",
-    "moscow",
-    "tatar",
-];
-pub(crate) const RU_GEOSITE: &str = "geosite-category-ru";
-pub(crate) const RU_GEOIP: &str = "geoip-ru";
+pub use crate::backend::region_constants::REGION_DOMAIN_SUFFIXES;
+pub(crate) use crate::backend::region_constants::{REGION_GEOIP, REGION_GEOSITE};
 
 /// Country-code TLDs that are mostly used as generic ones (`.io`, `.ai`, `.tv`, ...): sites
 /// under them are not in that country, so they get no country rule.
@@ -101,35 +90,35 @@ pub struct RoutingPlan {
     pub exits: Vec<RoutingExit>,
     #[serde(default)]
     pub default: DefaultExit,
-    /// Services that block Russia or need a region, e.g. `geosite-openai` → US. The first rule
+    /// Services that block in the region or need a region, e.g. `geosite-openai` → US. The first rule
     /// a destination matches wins; a rule none of whose countries has an exit is left out.
     #[serde(default)]
     pub services: Vec<ServiceRule>,
     #[serde(default)]
     pub dns: DnsSettings,
-    /// Sites blocked in Russia: checked BEFORE any Russian `direct` / gateway check, by domain
+    /// Sites blocked in region: checked BEFORE any Region `direct` / gateway check, by domain
     /// and by address, routed to a foreign exit. Blocked wins over `available_only_inside`,
-    /// Russian and `services`.
+    /// Region and `services`.
     #[serde(default)]
-    pub blocked_in_russia: BlockedInRussia,
-    /// Sites reachable only from inside Russia: checked before Russian checks; `direct` /
-    /// [`RoutingPlan::russian_gateway`]. `blocked_in_russia` still wins.
+    pub blocked_in_region: BlockedInRegion,
+    /// Sites reachable only from inside region: checked before Region checks; `direct` /
+    /// [`RoutingPlan::region_gateway`]. `blocked_in_region` still wins.
     #[serde(default)]
     pub available_only_inside: Vec<String>,
-    /// Separate Russian gateway (`direct`, or an existing outbound tag): where Russian and
-    /// `available_only_inside` traffic goes instead of `direct`. Blocked-in-Russia traffic
+    /// Separate Region gateway (`direct`, or an existing outbound tag): where Region and
+    /// `available_only_inside` traffic goes instead of `direct`. Blocked-in-region traffic
     /// still goes to a foreign exit. `None` = `direct`. Never a generated `exit-*`.
     #[serde(default)]
-    pub russian_gateway: Option<String>,
+    pub region_gateway: Option<String>,
 }
 
-/// What is blocked in Russia and must go out through a foreign node. Matches inserted before
-/// any Russian check; a destination that also matches `available_only_inside` or Russian is
+/// What is blocked in region and must go out through a foreign node. Matches inserted before
+/// any Region check; a destination that also matches `available_only_inside` or Region is
 /// still foreign. Contents are checked separately by domain and by address; rule sets name
 /// sing-geosite / sing-geoip lists verified to exist; nothing is invented here.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BlockedInRussia {
+pub struct BlockedInRegion {
     /// sing-geosite rule-set tags, referenced verbatim (e.g. `geosite-...` or a custom
     /// local/remote list verified to exist), matched on the domain.
     #[serde(default)]
@@ -137,7 +126,7 @@ pub struct BlockedInRussia {
     /// sing-geoip / custom rule-set tags, matched on the destination address.
     #[serde(default)]
     pub ip_rule_sets: Vec<String>,
-    /// Domain suffixes (`.ru` / `ru`, `example.com`, …); a leading `.` is trimmed.
+    /// Domain suffixes (`example.com`, …); a leading `.` is trimmed.
     #[serde(default)]
     pub domain_suffix: Vec<String>,
     /// Domain keyword substrings.
@@ -203,7 +192,7 @@ pub struct ServiceRule {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsSettings {
-    /// Resolver for Russian domains: `local` (the entry's own resolver) or an IP address
+    /// Resolver for Region domains: `local` (the entry's own resolver) or an IP address
     /// asked over UDP.
     #[serde(default = "default_dns_direct")]
     pub direct: String,
@@ -211,7 +200,7 @@ pub struct DnsSettings {
     /// address, so resolving it needs no DNS.
     #[serde(default = "default_dns_remote")]
     pub remote: String,
-    /// Resolve domains on the entry (through the exit) before the IP rules, so `geoip-ru` and
+    /// Resolve domains on the entry (through the exit) before the IP rules, so `REGION_GEOIP` and
     /// `geoip-<cc>` match sites by where they are, not only connections to bare addresses.
     /// Off, domains go to the exit as they are and are resolved there (like socks5h), and only
     /// TLD and geosite rules apply to them.
@@ -268,7 +257,7 @@ fn country_tld(code: &str) -> Option<String> {
 }
 
 /// A remote binary rule set from SagerNet's sing-geoip / sing-geosite, downloaded directly by
-/// the entry (`download_detour: direct`): GitHub is reachable from Russia, and an exit that is
+/// the entry (`download_detour: direct`): GitHub is reachable from the region, and an exit that is
 /// down must not keep sing-box from starting.
 pub(crate) fn remote_rule_set(tag: &str) -> Value {
     let repo = if tag.starts_with("geoip-") {
@@ -289,16 +278,16 @@ fn resolve_rule() -> Value {
     json!({ "action": "resolve", "server": DNS_REMOTE })
 }
 
-fn ru_ip_rule(outbound: &str) -> Value {
-    json!({ "rule_set": [RU_GEOIP], "outbound": outbound })
+fn region_ip_rule(outbound: &str) -> Value {
+    json!({ "rule_set": [REGION_GEOIP], "outbound": outbound })
 }
 
-fn russian_domain_suffix_rule(outbound: &str) -> Value {
-    json!({ "domain_suffix": RU_DOMAIN_SUFFIXES, "outbound": outbound })
+fn region_domain_suffix_rule(outbound: &str) -> Value {
+    json!({ "domain_suffix": REGION_DOMAIN_SUFFIXES, "outbound": outbound })
 }
 
-fn russian_geosite_rule(outbound: &str) -> Value {
-    json!({ "rule_set": [RU_GEOSITE], "outbound": outbound })
+fn region_geosite_rule(outbound: &str) -> Value {
+    json!({ "rule_set": [REGION_GEOSITE], "outbound": outbound })
 }
 
 fn is_geo_rule_set(tag: &str) -> bool {
@@ -325,7 +314,7 @@ fn normalize_domain_suffix(s: &str, what: &str) -> Result<String, BackendError> 
         || name.parse::<IpAddr>().is_ok();
     if invalid {
         return Err(config_err(tr!(
-            "invalid {what} {s:?}: expected a domain suffix like \".ru\" or \"example.com\", \
+            "invalid {what} {s:?}: expected a domain suffix like \".example\" or \"example.com\", \
              no wildcard, no IP, no slash, no whitespace"
         )));
     }
@@ -385,7 +374,7 @@ fn validate_ip_cidr(s: &str, what: &str) -> Result<(), BackendError> {
     Ok(())
 }
 
-/// A `russian_gateway` / target tag check. `direct` allowed for gateway use; `block` / `freedom`
+/// A `region_gateway` / target tag check. `direct` allowed for gateway use; `block` / `freedom`
 /// rejections are the caller's.
 fn validate_outbound_tag(s: &str, what: &str) -> Result<String, BackendError> {
     let tag = s.trim();
@@ -490,32 +479,32 @@ impl RoutingPlan {
                 country::normalize(code)?;
             }
         }
-        let blocked = &self.blocked_in_russia;
+        let blocked = &self.blocked_in_region;
         for name in &blocked.domain_rule_sets {
-            normalize_rule_set(name, "blocked_in_russia.domain_rule_sets")?;
+            normalize_rule_set(name, "blocked_in_region.domain_rule_sets")?;
         }
         for name in &blocked.ip_rule_sets {
-            normalize_rule_set(name, "blocked_in_russia.ip_rule_sets")?;
+            normalize_rule_set(name, "blocked_in_region.ip_rule_sets")?;
         }
         for name in &blocked.domain_suffix {
-            normalize_domain_suffix(name, "blocked_in_russia.domain_suffix")?;
+            normalize_domain_suffix(name, "blocked_in_region.domain_suffix")?;
         }
         for name in &blocked.domain_keyword {
-            normalize_domain_keyword(name, "blocked_in_russia.domain_keyword")?;
+            normalize_domain_keyword(name, "blocked_in_region.domain_keyword")?;
         }
         for cidr in &blocked.ip_cidr {
-            validate_ip_cidr(cidr, "blocked_in_russia.ip_cidr")?;
+            validate_ip_cidr(cidr, "blocked_in_region.ip_cidr")?;
         }
-        let russian_target = match &self.russian_gateway {
+        let region_target = match &self.region_gateway {
             Some(gateway) => {
-                let gateway = validate_outbound_tag(gateway, "russian_gateway")?;
+                let gateway = validate_outbound_tag(gateway, "region_gateway")?;
                 if is_generated_tag(&gateway) {
                     return Err(config_err(tr!(
-                        "russian_gateway {gateway:?} can't be a generated foreign exit-*"
+                        "region_gateway {gateway:?} can't be a generated foreign exit-*"
                     )));
                 }
                 if gateway == "block" {
-                    return Err(config_err(tr!("russian_gateway can't be block")));
+                    return Err(config_err(tr!("region_gateway can't be block")));
                 }
                 gateway
             }
@@ -525,23 +514,23 @@ impl RoutingPlan {
             normalize_domain_suffix(name, "available_only_inside")?;
         }
         if let Some(target) = &blocked.target {
-            let target = validate_outbound_tag(target, "blocked_in_russia.target")?;
+            let target = validate_outbound_tag(target, "blocked_in_region.target")?;
             if target == DIRECT {
                 return Err(config_err(tr!(
-                    "blocked_in_russia.target can't be {DIRECT:?}; blocked sites in Russia go \
+                    "blocked_in_region.target can't be {DIRECT:?}; blocked sites in region go \
                      to a foreign exit"
                 )));
             }
             if target == "block" || target == "freedom" {
                 return Err(config_err(tr!(
-                    "blocked_in_russia.target can't be {target:?}; blocked sites in Russia go \
+                    "blocked_in_region.target can't be {target:?}; blocked sites in region go \
                      to a foreign exit, fail closed"
                 )));
             }
-            if target == russian_target {
+            if target == region_target {
                 return Err(config_err(tr!(
-                    "blocked_in_russia.target {target:?} is the Russian target; blocked sites \
-                     in Russia go to a foreign exit"
+                    "blocked_in_region.target {target:?} is the Region target; blocked sites \
+                     in region go to a foreign exit"
                 )));
             }
         }
@@ -646,17 +635,17 @@ fn json_string_list_contains(rule: &Value, key: &str, needle: &str) -> bool {
         .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(needle)))
 }
 
-/// Where generated checks go: before the first matching Russian check (including `direct` /
-/// gateway Russian checks in shipped `split-ru*`), else after `sniff` + private.
-fn russian_insertion_index(rules: &[Value], russian_target: &str) -> usize {
+/// Where generated checks go: before the first matching Region check (including `direct` /
+/// gateway Region checks in shipped `split-ru*`), else after `sniff` + private.
+fn region_insertion_index(rules: &[Value], region_target: &str) -> usize {
     for (i, rule) in rules.iter().enumerate() {
         let outbound = rule.get("outbound").and_then(Value::as_str);
-        if outbound != Some(DIRECT) && outbound != Some(russian_target) {
+        if outbound != Some(DIRECT) && outbound != Some(region_target) {
             continue;
         }
-        let domain_match = json_str_array_contains(rule, "domain_suffix", RU_DOMAIN_SUFFIXES);
-        let rule_set_match = json_string_list_contains(rule, "rule_set", RU_GEOSITE)
-            || json_string_list_contains(rule, "rule_set", RU_GEOIP);
+        let domain_match = json_str_array_contains(rule, "domain_suffix", REGION_DOMAIN_SUFFIXES);
+        let rule_set_match = json_string_list_contains(rule, "rule_set", REGION_GEOSITE)
+            || json_string_list_contains(rule, "rule_set", REGION_GEOIP);
         if domain_match || rule_set_match {
             return i;
         }
@@ -698,7 +687,7 @@ fn merge(root: &mut Map<String, Value>, plan: &RoutingPlan) -> Result<(), Backen
     // Outbounds: the exits, then their groups, after the config's own.
     let outbounds = array_mut(root, "outbounds")?;
     if !outbounds.iter().any(|o| has_str(o, "tag", DIRECT)) {
-        // Rule sets download through it and Russian traffic leaves through it.
+        // Rule sets download through it and Region traffic leaves through it.
         outbounds.push(json!({ "type": "direct", "tag": DIRECT }));
     }
     for exit in &plan.exits {
@@ -730,14 +719,14 @@ fn merge(root: &mut Map<String, Value>, plan: &RoutingPlan) -> Result<(), Backen
     let mut early = Vec::new();
     let mut late = Vec::new();
 
-    let russian_target = plan
-        .russian_gateway
+    let region_target = plan
+        .region_gateway
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DIRECT);
     let blocked_target = plan
-        .blocked_in_russia
+        .blocked_in_region
         .target
         .as_deref()
         .map(str::trim)
@@ -745,30 +734,30 @@ fn merge(root: &mut Map<String, Value>, plan: &RoutingPlan) -> Result<(), Backen
         .unwrap_or(targets.default.as_str());
 
     // Cheap target checks shared by all generated checks; `apply` rejects anything else.
-    if blocked_target == DIRECT || blocked_target == "block" || blocked_target == russian_target {
+    if blocked_target == DIRECT || blocked_target == "block" || blocked_target == region_target {
         return Err(config_err(tr!(
-            "blocked-in-Russia target {blocked_target:?} would not go to a foreign exit"
+            "blocked-in-region target {blocked_target:?} would not go to a foreign exit"
         )));
     }
     if !outbounds.iter().any(|o| has_str(o, "tag", blocked_target)) {
         return Err(config_err(tr!(
-            "blocked-in-Russia target {blocked_target:?}, which the config doesn't have"
+            "blocked-in-region target {blocked_target:?}, which the config doesn't have"
         )));
     }
-    if !outbounds.iter().any(|o| has_str(o, "tag", russian_target)) {
+    if !outbounds.iter().any(|o| has_str(o, "tag", region_target)) {
         return Err(config_err(tr!(
-            "Russian target {russian_target:?}, which the config doesn't have; install it first"
+            "Region target {region_target:?}, which the config doesn't have; install it first"
         )));
     }
 
-    let blocked = &plan.blocked_in_russia;
+    let blocked = &plan.blocked_in_region;
     let has_blocked_domain = has_any(&blocked.domain_rule_sets)
         || has_any(&blocked.domain_suffix)
         || has_any(&blocked.domain_keyword);
     let has_blocked_ip = has_any(&blocked.ip_rule_sets) || has_any(&blocked.ip_cidr);
     // Render order inside the generated insertion point (settings-file rules stay first):
     // blocked domain → resolve → blocked address → available-only-inside →
-    // Russian domain/address (existing or generated) → services → country → final.
+    // Region domain/address (existing or generated) → services → country → final.
     needed_sets.extend(blocked.domain_rule_sets.iter().map(|s| render_rule_set(s)));
     needed_sets.extend(blocked.ip_rule_sets.iter().map(|s| render_rule_set(s)));
     if has_blocked_domain {
@@ -797,8 +786,8 @@ fn merge(root: &mut Map<String, Value>, plan: &RoutingPlan) -> Result<(), Backen
         early.push(generated_logical(rule));
     }
 
-    let russian_gateway_set = russian_target != DIRECT;
-    let need_resolve = plan.dns.resolve || has_blocked_ip || russian_gateway_set;
+    let region_gateway_set = region_target != DIRECT;
+    let need_resolve = plan.dns.resolve || has_blocked_ip || region_gateway_set;
 
     let route = object_mut(root, "route")?;
     let rules = array_mut(route, "rules")?;
@@ -836,31 +825,29 @@ fn merge(root: &mut Map<String, Value>, plan: &RoutingPlan) -> Result<(), Backen
                 .iter()
                 .map(|s| render_domain_suffix(s))
                 .collect::<Vec<_>>(),
-            "outbound": russian_target,
+            "outbound": region_target,
         })));
     }
 
-    // When a separate Russian gateway is set, generated checks must come before any shipped
-    // `direct` Russian checks, which would otherwise match first.
-    if russian_gateway_set {
-        early.push(generated_logical(russian_domain_suffix_rule(
-            russian_target,
-        )));
-        early.push(generated_logical(russian_geosite_rule(russian_target)));
-        needed_sets.push(RU_GEOSITE.to_string());
+    // When a separate Region gateway is set, generated checks must come before any shipped
+    // `direct` Region checks, which would otherwise match first.
+    if region_gateway_set {
+        early.push(generated_logical(region_domain_suffix_rule(region_target)));
+        early.push(generated_logical(region_geosite_rule(region_target)));
+        needed_sets.push(REGION_GEOSITE.to_string());
     }
 
-    // Russian address checks before services, when nothing already checks `geoip-ru`.
+    // Region address checks before services, when nothing already checks `REGION_GEOIP`.
     if need_resolve {
-        needed_sets.push(RU_GEOIP.to_string());
-        let has_ru_ip = rules.iter().any(|r| {
+        needed_sets.push(REGION_GEOIP.to_string());
+        let has_region_ip = rules.iter().any(|r| {
             r.get("rule_set")
                 .and_then(Value::as_array)
-                .is_some_and(|sets| sets.iter().any(|s| s.as_str() == Some(RU_GEOIP)))
-                && r.get("outbound").and_then(Value::as_str) == Some(russian_target)
+                .is_some_and(|sets| sets.iter().any(|s| s.as_str() == Some(REGION_GEOIP)))
+                && r.get("outbound").and_then(Value::as_str) == Some(region_target)
         });
-        if !has_ru_ip {
-            early.push(generated_logical(ru_ip_rule(russian_target)));
+        if !has_region_ip {
+            early.push(generated_logical(region_ip_rule(region_target)));
         }
     }
     for service in &plan.services {
@@ -880,8 +867,8 @@ fn merge(root: &mut Map<String, Value>, plan: &RoutingPlan) -> Result<(), Backen
         late.push(json!({ "rule_set": sets, "outbound": target }));
     }
     for (code, target) in &targets.countries {
-        // Russian destinations already went out directly.
-        if code == "RU" {
+        // Region destinations already went out directly.
+        if code == REGION_COUNTRY_CODE {
             continue;
         }
         if let Some(tld) = country_tld(code) {
@@ -892,11 +879,11 @@ fn merge(root: &mut Map<String, Value>, plan: &RoutingPlan) -> Result<(), Backen
         needed_sets.push(set);
     }
 
-    // Find insertion after sniff + private unless a matching Russian check exists; generated
-    // blocked / available checks MUST precede shipped `direct` Russian checks.
-    let insertion_index = russian_insertion_index(rules, russian_target);
-    // `early` contains generated blocked/available checks, `resolve`, generated `geoip-ru`;
-    // insert before shipped/user Russian `direct` checks. Keep services + country rules last.
+    // Find insertion after sniff + private unless a matching Region check exists; generated
+    // blocked / available checks MUST precede shipped `direct` Region checks.
+    let insertion_index = region_insertion_index(rules, region_target);
+    // `early` contains generated blocked/available checks, `resolve`, generated `REGION_GEOIP`;
+    // insert before shipped/user Region `direct` checks. Keep services + country rules last.
     let mut prefix = Vec::new();
     prefix.extend(early);
     rules.splice(insertion_index..insertion_index, prefix);
@@ -918,18 +905,18 @@ fn merge(root: &mut Map<String, Value>, plan: &RoutingPlan) -> Result<(), Backen
     Ok(())
 }
 
-/// DNS: Russian domains through [`DNS_DIRECT`], the rest through [`DNS_REMOTE`] over the
-/// default exit, so foreign lookups neither leak from the entry nor get Russian answers.
+/// DNS: Region domains through [`DNS_DIRECT`], the rest through [`DNS_REMOTE`] over the
+/// default exit, so foreign lookups neither leak from the entry nor get Region answers.
 fn write_dns(
     root: &mut Map<String, Value>,
     plan: &RoutingPlan,
     default: &str,
 ) -> Result<(), BackendError> {
-    let has_ru_geosite = root
+    let has_region_geosite = root
         .get("route")
         .and_then(|r| r.get("rule_set"))
         .and_then(Value::as_array)
-        .is_some_and(|sets| sets.iter().any(|s| has_str(s, "tag", RU_GEOSITE)));
+        .is_some_and(|sets| sets.iter().any(|s| has_str(s, "tag", REGION_GEOSITE)));
     let direct = if plan.dns.direct == "local" {
         json!({ "type": "local", "tag": DNS_DIRECT })
     } else {
@@ -946,9 +933,9 @@ fn write_dns(
     servers.push(direct);
     servers.push(remote);
     let rules = array_mut(dns, "rules")?;
-    rules.push(json!({ "domain_suffix": RU_DOMAIN_SUFFIXES, "server": DNS_DIRECT }));
-    if has_ru_geosite {
-        rules.push(json!({ "rule_set": [RU_GEOSITE], "server": DNS_DIRECT }));
+    rules.push(json!({ "domain_suffix": REGION_DOMAIN_SUFFIXES, "server": DNS_DIRECT }));
+    if has_region_geosite {
+        rules.push(json!({ "rule_set": [REGION_GEOSITE], "server": DNS_DIRECT }));
     }
     dns.insert("final".into(), json!(DNS_REMOTE));
     Ok(())
@@ -1220,17 +1207,17 @@ mod tests {
         );
         let shipped_domain = pos(
             &|r| {
-                json_list_is(r, "domain_suffix", RU_DOMAIN_SUFFIXES)
+                json_list_is(r, "domain_suffix", REGION_DOMAIN_SUFFIXES)
                     && r.get("outbound").and_then(Value::as_str) == Some(DIRECT)
             },
-            "Russian domain_suffix",
+            "Region domain_suffix",
         );
         let shipped_geoip = pos(
             &|r| {
-                json_list_is(r, "rule_set", &[RU_GEOSITE, RU_GEOIP])
+                json_list_is(r, "rule_set", &[REGION_GEOSITE, REGION_GEOIP])
                     && r.get("outbound").and_then(Value::as_str) == Some(DIRECT)
             },
-            "Russian geosite + geoip",
+            "Region geosite + geoip",
         );
         let services = pos(
             &|r| {
@@ -1252,18 +1239,18 @@ mod tests {
         assert!(resolve < shipped_geoip, "resolve before geoip: {rules:?}");
         assert!(
             resolve < shipped_domain,
-            "resolve before Russian checks: {rules:?}"
+            "resolve before Region checks: {rules:?}"
         );
         assert!(
             shipped_domain < services,
-            "Russian before services: {rules:?}"
+            "Region before services: {rules:?}"
         );
         assert!(
             shipped_geoip < services,
-            "Russian before services: {rules:?}"
+            "Region before services: {rules:?}"
         );
         assert!(services < country, "services before country: {rules:?}");
-        // The generated checks named in render order, plus shipped Russian checks.
+        // The generated checks named in render order, plus shipped Region checks.
         let generated_and_shipped = [
             json!({ "rule_set": ["geosite-openai", "geosite-anthropic"], "outbound": "exit-country-nl" }),
             json!({ "domain_suffix": ["de"], "outbound": "exit-b" }),
@@ -1311,8 +1298,8 @@ mod tests {
         assert_eq!(
             tags(&config["route"]["rule_set"]),
             [
-                "geosite-category-ru",
-                "geoip-ru",
+                REGION_GEOSITE,
+                REGION_GEOIP,
                 "geosite-openai",
                 "geosite-anthropic",
                 "geoip-de",
@@ -1339,7 +1326,7 @@ mod tests {
     }
 
     #[test]
-    fn dns_resolves_russian_domains_locally_and_the_rest_through_the_default() {
+    fn dns_resolves_region_domains_locally_and_the_rest_through_the_default() {
         let config = applied(&plan());
         assert_eq!(
             config["dns"],
@@ -1349,8 +1336,8 @@ mod tests {
                     { "type": "https", "tag": "dns-remote", "server": "1.1.1.1", "detour": "exit-auto" }
                 ],
                 "rules": [
-                    { "domain_suffix": RU_DOMAIN_SUFFIXES, "server": "dns-direct" },
-                    { "rule_set": ["geosite-category-ru"], "server": "dns-direct" }
+                    { "domain_suffix": REGION_DOMAIN_SUFFIXES, "server": "dns-direct" },
+                    { "rule_set": [REGION_GEOSITE], "server": "dns-direct" }
                 ],
                 "final": "dns-remote"
             })
@@ -1371,10 +1358,10 @@ mod tests {
         );
         assert_eq!(config["dns"]["servers"][1]["detour"], "exit-b");
         assert_eq!(config["route"]["final"], "exit-b");
-        // Without resolving, no resolve rule and no geoip-ru rule after it.
+        // Without resolving, no resolve rule and no `REGION_GEOIP` rule after it.
         let text = config["route"]["rules"].to_string();
         assert!(!text.contains("resolve"));
-        assert_eq!(text.matches("geoip-ru").count(), 1);
+        assert_eq!(text.matches(REGION_GEOIP).count(), 1);
     }
 
     #[test]
@@ -1403,10 +1390,10 @@ mod tests {
     }
 
     #[test]
-    fn blocked_in_russia_wins_over_russian_available_services_and_direct() {
+    fn blocked_in_region_wins_over_region_available_services_and_direct() {
         let mut p = plan();
         p.exits.push(exit("foreign", Some("DE")));
-        p.blocked_in_russia.domain_suffix = vec![
+        p.blocked_in_region.domain_suffix = vec![
             ".ru".into(),
             ".xn--p1ai".into(),
             "vk.com".into(),
@@ -1414,14 +1401,14 @@ mod tests {
             "ozon.ru".into(),
             "gosuslugi.ru".into(),
         ];
-        p.blocked_in_russia.domain_keyword = vec!["vk".into(), "yandex".into()];
-        p.blocked_in_russia.ip_cidr = vec!["192.0.2.10".into(), "2001:db8::/32".into()];
-        p.blocked_in_russia.target = Some("exit-foreign".into());
+        p.blocked_in_region.domain_keyword = vec!["vk".into(), "yandex".into()];
+        p.blocked_in_region.ip_cidr = vec!["192.0.2.10".into(), "2001:db8::/32".into()];
+        p.blocked_in_region.target = Some("exit-foreign".into());
         p.available_only_inside = vec![".ru".into(), "vk.com".into(), "ozon.ru".into()];
-        // Services can't override blocked or Russian matching.
+        // Services can't override blocked or Region matching.
         p.services = vec![ServiceRule {
             geosite: vec!["category-ru".into()],
-            countries: vec!["RU".into(), "DE".into()],
+            countries: vec![REGION_COUNTRY_CODE.into(), "DE".into()],
         }];
 
         let config = applied(&p);
@@ -1470,18 +1457,18 @@ mod tests {
             blocked_ip
                 < pos(
                     &|r| r.get("outbound").and_then(Value::as_str) == Some(DIRECT)
-                        && json_list_is(r, "domain_suffix", RU_DOMAIN_SUFFIXES),
-                    "Russian domain",
+                        && json_list_is(r, "domain_suffix", REGION_DOMAIN_SUFFIXES),
+                    "Region domain",
                 )
         );
-        let geoip_ru = pos(
+        let region_ip = pos(
             &|r| {
                 r.get("outbound").and_then(Value::as_str) == Some(DIRECT)
-                    && json_string_list_contains(r, "rule_set", RU_GEOIP)
+                    && json_string_list_contains(r, "rule_set", REGION_GEOIP)
             },
-            "geoip-ru",
+            REGION_GEOIP,
         );
-        assert!(blocked_ip < geoip_ru, "blocked ip before geoip-ru");
+        assert!(blocked_ip < region_ip, "blocked ip before region ip");
         let services = pos(
             &|r| {
                 r.get("outbound").and_then(Value::as_str) == Some("exit-country-ru")
@@ -1504,7 +1491,7 @@ mod tests {
     }
 
     #[test]
-    fn available_only_inside_beats_russian_but_blocked_still_wins() {
+    fn available_only_inside_beats_region_but_blocked_still_wins() {
         let mut p = plan();
         p.available_only_inside = vec![
             ".ru".into(),
@@ -1535,11 +1522,11 @@ mod tests {
             assert!(rendered.iter().any(|s| s.as_str() == Some(name)), "{name}");
         }
         let shipped_ru = rules.iter().position(|r| {
-            json_list_is(r, "domain_suffix", RU_DOMAIN_SUFFIXES)
+            json_list_is(r, "domain_suffix", REGION_DOMAIN_SUFFIXES)
                 && r.get("outbound").and_then(Value::as_str) == Some(DIRECT)
         });
         let shipped_geosite = rules.iter().position(|r| {
-            json_string_list_contains(r, "rule_set", RU_GEOSITE)
+            json_string_list_contains(r, "rule_set", REGION_GEOSITE)
                 && r.get("outbound").and_then(Value::as_str) == Some(DIRECT)
         });
         assert!(available_idx < shipped_ru.unwrap());
@@ -1554,9 +1541,9 @@ mod tests {
     }
 
     #[test]
-    fn russian_gateway_retargets_russian_checks_and_strips() {
+    fn region_gateway_retargets_region_checks_and_strips() {
         let mut p = plan();
-        p.russian_gateway = Some("ru-gateway".into());
+        p.region_gateway = Some("ru-gateway".into());
         let mut config = base();
         config["outbounds"]
             .as_array_mut()
@@ -1566,33 +1553,33 @@ mod tests {
         apply(&mut config, &p).unwrap();
         let once = config.clone();
         let rules = config["route"]["rules"].as_array().unwrap();
-        // Shipped `direct` checks aren't first for Russian matching; generated checks route to
-        // `russian_gateway`, inserted before them.
-        let first_russian = rules.iter().position(|r| {
+        // Shipped `direct` checks aren't first for Region matching; generated checks route to
+        // `region_gateway`, inserted before them.
+        let first_region = rules.iter().position(|r| {
             r.get("type").and_then(Value::as_str) == Some("logical")
                 && r.pointer("/rules/0/domain_suffix")
                     .and_then(Value::as_array)
                     .is_some_and(|suffixes| {
-                        suffixes.len() == RU_DOMAIN_SUFFIXES.len()
-                            && RU_DOMAIN_SUFFIXES
+                        suffixes.len() == REGION_DOMAIN_SUFFIXES.len()
+                            && REGION_DOMAIN_SUFFIXES
                                 .iter()
                                 .all(|suffix| suffixes.iter().any(|s| s.as_str() == Some(*suffix)))
                     })
                 && r.get("outbound").and_then(Value::as_str) == Some("ru-gateway")
         });
         let first_shipped_direct = rules.iter().position(|r| {
-            json_list_is(r, "domain_suffix", RU_DOMAIN_SUFFIXES)
+            json_list_is(r, "domain_suffix", REGION_DOMAIN_SUFFIXES)
                 && r.get("outbound").and_then(Value::as_str) == Some(DIRECT)
         });
-        assert!(first_russian.is_some() && first_russian < first_shipped_direct);
+        assert!(first_region.is_some() && first_region < first_shipped_direct);
         assert!(rules.iter().any(|r| {
             r.pointer("/rules/0")
-                .is_some_and(|inner| inner == &json!({ "rule_set": [RU_GEOSITE] }))
+                .is_some_and(|inner| inner == &json!({ "rule_set": [REGION_GEOSITE] }))
                 && r.get("outbound").and_then(Value::as_str) == Some("ru-gateway")
         }));
         assert!(rules.iter().any(|r| {
             r.pointer("/rules/0")
-                .is_some_and(|inner| inner == &json!({ "rule_set": [RU_GEOIP] }))
+                .is_some_and(|inner| inner == &json!({ "rule_set": [REGION_GEOIP] }))
                 && r.get("outbound").and_then(Value::as_str) == Some("ru-gateway")
         }));
         apply(&mut config, &p).unwrap();
@@ -1711,14 +1698,14 @@ mod tests {
     }
 
     #[test]
-    fn adds_sniff_and_direct_when_missing_and_skips_russian_and_generic_countries() {
+    fn adds_sniff_and_direct_when_missing_and_skips_region_and_generic_countries() {
         let mut config = json!({
             "inbounds": [{ "type": "socks", "tag": "in", "listen_port": 1080 }],
             "outbounds": [{ "type": "block", "tag": "block" }]
         });
         let p = RoutingPlan {
             exits: vec![
-                exit("ru", Some("RU")),
+                exit("region", Some(REGION_COUNTRY_CODE)),
                 exit("io", Some("IO")),
                 exit("uk", Some("GB")),
             ],
@@ -1733,8 +1720,8 @@ mod tests {
         assert!(!text.contains("[\"io\"]"));
         assert!(text.contains("geoip-io"));
         assert!(text.contains("[\"uk\"]"));
-        // Without the Russian geosite in the config, DNS has no rule for it.
-        assert!(!config["dns"].to_string().contains("geosite-category-ru"));
+        // Without the Region geosite in the config, DNS has no rule for it.
+        assert!(!config["dns"].to_string().contains(REGION_GEOSITE));
     }
 
     #[test]
@@ -1754,7 +1741,7 @@ mod tests {
             "ru.",
         ] {
             let mut p = plan();
-            p.blocked_in_russia.domain_suffix = vec![name.into()];
+            p.blocked_in_region.domain_suffix = vec![name.into()];
             bad.push(p);
             let mut p = plan();
             p.available_only_inside = vec![name.into()];
@@ -1772,7 +1759,7 @@ mod tests {
             "2001:db8::1/",
         ] {
             let mut p = plan();
-            p.blocked_in_russia.ip_cidr = vec![cidr.into()];
+            p.blocked_in_region.ip_cidr = vec![cidr.into()];
             bad.push(p);
         }
         for p in bad {
@@ -1780,32 +1767,32 @@ mod tests {
         }
 
         let mut p = plan();
-        p.blocked_in_russia.domain_suffix = vec![".ru".into(), "vk.com".into()];
-        p.blocked_in_russia.domain_keyword = vec!["Gosuslugi".into()];
-        p.blocked_in_russia.ip_cidr = vec!["192.0.2.0/24".into(), "2001:db8::1".into()];
-        p.blocked_in_russia.domain_rule_sets = vec!["geosite-category-ru".into()];
-        p.blocked_in_russia.ip_rule_sets = vec!["geoip-ru".into()];
+        p.blocked_in_region.domain_suffix = vec![".ru".into(), "vk.com".into()];
+        p.blocked_in_region.domain_keyword = vec!["Gosuslugi".into()];
+        p.blocked_in_region.ip_cidr = vec!["192.0.2.0/24".into(), "2001:db8::1".into()];
+        p.blocked_in_region.domain_rule_sets = vec![REGION_GEOSITE.into()];
+        p.blocked_in_region.ip_rule_sets = vec![REGION_GEOIP.into()];
         p.validate().unwrap();
 
         // Blocked target can be generated / connector / other foreign tags in `merge`, but never
-        // direct, block, freedom, russian gateway or empty.
+        // direct, block, freedom, region gateway or empty.
         for target in [DIRECT, "block", "freedom", "", "  "] {
             let mut p = plan();
-            p.blocked_in_russia.target = Some(target.into());
+            p.blocked_in_region.target = Some(target.into());
             assert!(p.validate().is_err(), "{target:?}");
         }
         let mut p = plan();
-        p.blocked_in_russia.target = Some(DIRECT.into());
+        p.blocked_in_region.target = Some(DIRECT.into());
         assert!(p.validate().is_err());
         let mut p = plan();
-        p.russian_gateway = Some("exit-nl".into());
-        p.blocked_in_russia.target = Some("exit-nl".into());
-        assert!(p.validate().is_err(), "blocked can't share Russian target");
+        p.region_gateway = Some("exit-nl".into());
+        p.blocked_in_region.target = Some("exit-nl".into());
+        assert!(p.validate().is_err(), "blocked can't share Region target");
         let mut p = plan();
-        p.russian_gateway = Some("exit-nl".into());
+        p.region_gateway = Some("exit-nl".into());
         assert!(
             p.validate().is_err(),
-            "russian_gateway can't be generated exit-*"
+            "region_gateway can't be generated exit-*"
         );
     }
 
@@ -1814,19 +1801,19 @@ mod tests {
         let mut config = base();
         let original = config.clone();
         let mut p = plan();
-        p.blocked_in_russia.domain_suffix = vec!["vk.com".into(), ".ru".into()];
-        p.blocked_in_russia.domain_keyword = vec!["yandex".into()];
-        p.blocked_in_russia.ip_cidr = vec!["192.0.2.0/24".into()];
-        p.blocked_in_russia.ip_rule_sets = vec!["geoip-ru".into()];
-        p.blocked_in_russia.domain_rule_sets = vec!["geosite-category-ru".into()];
-        p.blocked_in_russia.target = Some("exit-b".into());
+        p.blocked_in_region.domain_suffix = vec!["vk.com".into(), ".ru".into()];
+        p.blocked_in_region.domain_keyword = vec!["yandex".into()];
+        p.blocked_in_region.ip_cidr = vec!["192.0.2.0/24".into()];
+        p.blocked_in_region.ip_rule_sets = vec![REGION_GEOIP.into()];
+        p.blocked_in_region.domain_rule_sets = vec![REGION_GEOSITE.into()];
+        p.blocked_in_region.target = Some("exit-b".into());
         p.available_only_inside = vec!["ozon.ru".into(), "gosuslugi.ru".into()];
         apply(&mut config, &p).unwrap();
         let once = config.clone();
         apply(&mut config, &p).unwrap();
         assert_eq!(config, once);
         let mut other = p.clone();
-        other.blocked_in_russia.domain_suffix = vec!["ya.ru".into()];
+        other.blocked_in_region.domain_suffix = vec!["ya.ru".into()];
         other.available_only_inside = vec!["vk.com".into()];
         apply(&mut config, &other).unwrap();
         let mut fresh = original.clone();

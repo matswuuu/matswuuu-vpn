@@ -7,7 +7,6 @@
 //! or until `uninstall` clears it off its machine.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Request, State as AxState};
 use axum::http::{Method, StatusCode};
@@ -24,6 +23,7 @@ use crate::api::{
 use crate::http::{check_node_spec, ApiErr, ApiResult, Caller, Shared};
 use crate::nodes;
 use crate::state::{self, State};
+use crate::util::now;
 
 pub fn routes() -> Router<Shared> {
     Router::new()
@@ -32,12 +32,6 @@ pub fn routes() -> Router<Shared> {
         .route("/migration/complete", post(complete))
         .route("/migration/cancel", post(cancel))
         .route("/migration/uninstall", post(uninstall))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 fn moved(migration: &Migration) -> ApiErr {
@@ -185,6 +179,7 @@ fn place_old_machine(st: &mut State, mode: Option<&OldLocalNode>) -> ApiResult<V
                     public_host: node.public_host.clone(),
                     dns: None,
                     country: None,
+                    limit: None,
                 };
                 check_node_spec(&spec, None).map_err(|e| {
                     ApiErr::bad_request(vpn_i18n::tr!("the old machine: {}", e.body.message))

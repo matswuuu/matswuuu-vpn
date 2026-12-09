@@ -8,8 +8,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD_NO_PAD;
-use base64::Engine;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode};
@@ -21,7 +19,6 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use vpn_server::api::{
     codes, Account, AccountSpec, CheckResult, CloudServer, CloudServerImport, CloudServerSpec,
     ConnectorResult, ConnectorSpec, DnsConfig, DnsProvider, DnsRecordSpec, ErrorBody, Firewall,
@@ -31,6 +28,7 @@ use vpn_server::api::{
     ProtocolConfig, ProtocolInstalled, ProtocolUninstalled, ProtocolUser, Provider, ProviderSpec,
     Routing, RoutingSpec, UpdateRequest, UpdateSettings, UpdateStarted, UpdateStatus, API_PREFIX,
 };
+use vpn_server::util::fingerprint;
 
 use vpn_i18n::tr;
 
@@ -113,11 +111,6 @@ fn is_loopback(host: &str) -> bool {
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
-}
-
-/// Fingerprint of a certificate, as `vpn-server fingerprint` prints it.
-pub fn fingerprint(der: &[u8]) -> String {
-    format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(der)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -822,6 +815,17 @@ impl Client {
             .await
     }
 
+    /// Forget the traffic counted for an account, over all nodes.
+    pub async fn reset_account_usage(&self, account: &str) -> Result<Account, RemoteError> {
+        self.post(&format!("/accounts/{account}/usage/reset"), &())
+            .await
+    }
+
+    /// Forget the traffic counted on a node.
+    pub async fn reset_node_usage(&self, node: &str) -> Result<Node, RemoteError> {
+        self.post(&format!("/nodes/{node}/usage/reset"), &()).await
+    }
+
     /// Freeze the server for moving it to another machine, and get everything it keeps.
     pub async fn export_migration(&self) -> Result<MigrationBundle, RemoteError> {
         self.post("/migration/export", &())
@@ -1046,6 +1050,7 @@ mod tests {
                 name: "alice".into(),
                 admin: false,
                 nodes: vec![],
+                limit: None,
             })
             .await
             .unwrap();
@@ -1112,6 +1117,7 @@ mod tests {
                 name: "alice".into(),
                 admin: false,
                 nodes: vec![],
+                limit: None,
             })
             .await
             .unwrap();

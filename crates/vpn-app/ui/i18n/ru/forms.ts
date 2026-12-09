@@ -109,6 +109,8 @@ export const forms: Messages<typeof en> = {
   "forms.node.local": "Сама машина vpn-server",
   "forms.node.publicAddress": "Публичный адрес",
   "forms.node.publicAddressPlaceholder": "необязательно",
+  "forms.node.limit": "Лимит трафика (ГБ)",
+  "forms.node.limitHint": "Общий для всех, кто использует этот узел; пусто — без ограничения",
   "forms.node.hostKey": "Доверенный ключ хоста",
   "forms.node.forgetHostKey": "Забыть ключ хоста",
 

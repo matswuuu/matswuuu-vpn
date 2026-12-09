@@ -313,6 +313,7 @@ async fn ensure_exits(
                         name: user_name.clone(),
                         account: None,
                         config,
+                        usage: 0,
                     }
                 };
                 let country = if needs_country {
@@ -490,9 +491,9 @@ pub(crate) fn build_plan(
         default,
         services: spec.services.clone(),
         dns: spec.dns.clone(),
-        blocked_in_russia: spec.blocked_in_russia.clone(),
+        blocked_in_region: spec.blocked_in_region.clone(),
         available_only_inside: spec.available_only_inside.clone(),
-        russian_gateway: spec.russian_gateway.clone(),
+        region_gateway: spec.region_gateway.clone(),
     };
     plan.validate()
         .map_err(|e| ApiErr::bad_request(e.to_string()))?;

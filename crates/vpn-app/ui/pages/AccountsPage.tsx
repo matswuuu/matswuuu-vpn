@@ -237,6 +237,17 @@ export function AccountsPage({ hidden }: { hidden: boolean }) {
       () => api.deleteAccount(a.id),
     );
 
+  const resetUsage = (a: AccountItem) =>
+    confirmRun(
+      {
+        title: t("accounts.resetUsageTitle"),
+        text: t("accounts.resetUsageText", { name: q(a.name) }),
+        ok: t("accounts.resetUsage"),
+      },
+      t("accounts.resettingUsage", { name: a.name }),
+      () => api.resetAccountUsage(a.id),
+    );
+
   const ids = new Set(session.accounts.map((a) => a.id));
   const unowned = session.users.filter((u) => !u.account || !ids.has(u.account));
 
@@ -272,6 +283,9 @@ export function AccountsPage({ hidden }: { hidden: boolean }) {
               </Action>
               <Action narrow={narrow} icon="key" disabled={busy} onClick={() => newKey(a, a.me)}>
                 {t("accounts.newKey")}
+              </Action>
+              <Action narrow={narrow} icon="sync" disabled={busy} onClick={() => resetUsage(a)}>
+                {t("accounts.resetUsage")}
               </Action>
               <Action narrow={narrow} icon="edit" disabled={busy} onClick={() => editAccount(a)}>
                 {t("common.edit")}

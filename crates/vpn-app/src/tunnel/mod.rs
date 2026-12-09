@@ -8,7 +8,7 @@
 //!
 //! The connection belongs to the app, not to the open vpn-server: logging out keeps it.
 
-mod check;
+pub(crate) mod check;
 pub mod config;
 #[cfg(desktop)]
 mod desktop;
@@ -200,6 +200,18 @@ impl Tunnel {
                 self.set(app, TunnelStatus::Off { error: None });
                 Err(e)
             }
+        }
+    }
+
+    /// How this app's own traffic reaches the internet now: through the connection, if one is
+    /// up (a TUN on the desktop, the core's SOCKS inbound on Android), else directly.
+    pub(crate) async fn probe(&self) -> check::Probe {
+        match self.running.try_lock() {
+            Ok(running) => running
+                .as_ref()
+                .map_or(check::Probe::Direct, platform::Running::probe),
+            // Connecting or disconnecting: no stable route to measure through.
+            Err(_) => check::Probe::Direct,
         }
     }
 

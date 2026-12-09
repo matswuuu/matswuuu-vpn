@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::backend::awg_route;
+use crate::backend::backend_new;
 use crate::backend::firewall::{self, PortRange, Proto};
 use crate::backend::inbound::{self, pick_short_id, resolve_flow};
 use crate::backend::service::{self, ConfigCheck, Package};
@@ -94,9 +95,7 @@ pub struct XrayBackend<R: CommandRunner> {
 }
 
 impl XrayBackend<SystemRunner> {
-    pub fn new(server_host: impl Into<String>) -> Self {
-        Self::with_runner(SystemRunner, DEFAULT_CONFIG_PATH, server_host)
-    }
+    backend_new!(DEFAULT_CONFIG_PATH);
 }
 
 impl<R: CommandRunner> XrayBackend<R> {
@@ -130,9 +129,7 @@ impl<R: CommandRunner> XrayBackend<R> {
     }
 
     async fn read_config(&self) -> Result<Value, BackendError> {
-        self.read_config_if_exists()
-            .await?
-            .ok_or_else(|| service::config_not_found(NAME, &self.config_path))
+        service::read_config(&self.runner, &self.config_path, NAME).await
     }
 
     async fn read_config_if_exists(&self) -> Result<Option<Value>, BackendError> {

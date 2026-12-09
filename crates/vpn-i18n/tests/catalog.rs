@@ -1,4 +1,4 @@
-//! Every `tr!`/`text!` template in the workspace has a Russian translation with the same
+//! Every `tr!`/`text!` template in the workspace has a `ru` translation with the same
 //! placeholders, and the catalog keeps no translation of a template that is gone.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -101,9 +101,9 @@ fn ids(t: &str) -> BTreeSet<String> {
 }
 
 #[test]
-fn russian_is_complete() {
+fn ru_catalog_is_complete() {
     let used = templates();
-    let ru: BTreeMap<_, _> = vpn_i18n::russian_entries().collect();
+    let ru: BTreeMap<_, _> = vpn_i18n::ru_entries().collect();
     let mut problems = Vec::new();
     for (t, file) in &used {
         match ru.get(t.as_str()) {

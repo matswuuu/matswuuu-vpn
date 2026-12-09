@@ -1,0 +1,261 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::SystemTime;
+
+use tokio::sync::{Mutex, OwnedMutexGuard};
+
+use crate::api::{Account, ProtocolUser, ServerInfo};
+use crate::cloud::{Providers, RealProviders, Timings};
+use crate::nodes::{self, Connector, NodeConn, NodeError};
+use crate::state::{AccountRecord, NodeRecord, State};
+
+use super::error::{ApiErr, ApiResult, OrNotFound};
+struct Loaded {
+    state: State,
+    /// Modification time of the state file when it was last read or written, to pick up
+    /// changes `vpn-server init` makes while the server runs.
+    modified: Option<SystemTime>,
+}
+
+pub struct Server {
+    state_path: PathBuf,
+    public_url: Option<String>,
+    loaded: Mutex<Loaded>,
+    pub(crate) connector: Arc<dyn Connector>,
+    /// Operations on one node run one at a time: each reads, changes and writes its config.
+    node_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub(crate) providers: Arc<dyn Providers>,
+    pub(crate) cloud_timings: Timings,
+    /// Removes the server from its machine once it moved away.
+    pub(crate) self_removal: Arc<dyn crate::migration::SelfRemoval>,
+    /// Installs new vpn-server releases and restarts into them.
+    pub(crate) updater: Arc<dyn crate::update::Updater>,
+    pub(crate) update: StdMutex<crate::update::Runtime>,
+    /// Reads the protocol users' byte counters from the nodes.
+    pub(crate) traffic: Arc<dyn crate::traffic::TrafficMeter>,
+}
+
+pub type Shared = Arc<Server>;
+
+fn mtime(path: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+impl Server {
+    pub fn new(
+        state_path: PathBuf,
+        public_url: Option<String>,
+        connector: Arc<dyn Connector>,
+    ) -> Result<Self, String> {
+        let state = State::load(&state_path)?;
+        Ok(Self {
+            loaded: Mutex::new(Loaded {
+                state,
+                modified: mtime(&state_path),
+            }),
+            state_path,
+            public_url,
+            connector,
+            node_locks: StdMutex::new(HashMap::new()),
+            providers: Arc::new(RealProviders),
+            cloud_timings: Timings::default(),
+            self_removal: Arc::new(crate::migration::SystemdSelfRemoval),
+            updater: crate::update::real(),
+            update: StdMutex::default(),
+            traffic: Arc::new(crate::traffic::BackendMeter),
+        })
+    }
+
+    /// Install updates with `updater` (tests use a fake).
+    pub fn with_updater(mut self, updater: Arc<dyn crate::update::Updater>) -> Self {
+        self.updater = updater;
+        self
+    }
+
+    /// Run `f` while nothing writes the state file.
+    pub(crate) async fn with_state_at_rest<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _loaded = self.loaded.lock().await;
+        f()
+    }
+
+    /// Remove the server from its machine with `removal` (tests use a fake).
+    pub fn with_self_removal(mut self, removal: Arc<dyn crate::migration::SelfRemoval>) -> Self {
+        self.self_removal = removal;
+        self
+    }
+
+    /// The data directory: where the state file is.
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.state_path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
+    }
+
+    /// Use `providers` for cloud providers (tests use fakes), waiting as `timings` say.
+    pub fn with_providers(mut self, providers: Arc<dyn Providers>, timings: Timings) -> Self {
+        self.providers = providers;
+        self.cloud_timings = timings;
+        self
+    }
+
+    fn reload_if_changed(&self, loaded: &mut Loaded) -> ApiResult<()> {
+        let modified = mtime(&self.state_path);
+        if modified != loaded.modified {
+            loaded.state = State::load(&self.state_path).map_err(ApiErr::internal)?;
+            loaded.modified = modified;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn read<T>(&self, f: impl FnOnce(&State) -> T) -> ApiResult<T> {
+        let mut loaded = self.loaded.lock().await;
+        self.reload_if_changed(&mut loaded)?;
+        Ok(f(&loaded.state))
+    }
+
+    /// Change the state and save it; nothing changes if `f` fails or saving does.
+    pub(crate) async fn mutate<T>(
+        &self,
+        f: impl FnOnce(&mut State) -> ApiResult<T>,
+    ) -> ApiResult<T> {
+        let mut loaded = self.loaded.lock().await;
+        self.reload_if_changed(&mut loaded)?;
+        let mut next = loaded.state.clone();
+        let out = f(&mut next)?;
+        next.save(&self.state_path).map_err(ApiErr::internal)?;
+        loaded.modified = mtime(&self.state_path);
+        loaded.state = next;
+        Ok(out)
+    }
+
+    /// Everything [`lock_node`](Self::lock_node) has locked so far.
+    pub(crate) fn lock_keys(&self) -> Vec<String> {
+        self.node_locks.lock().unwrap().keys().cloned().collect()
+    }
+
+    pub(crate) async fn lock_node(&self, id: &str) -> OwnedMutexGuard<()> {
+        let lock = self
+            .node_locks
+            .lock()
+            .unwrap()
+            .entry(id.to_string())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
+    pub(crate) async fn connect(&self, node: &NodeRecord) -> ApiResult<NodeConn> {
+        self.connector
+            .connect(node)
+            .await
+            .map_err(|e| ApiErr::node(node, e))
+    }
+
+    pub(crate) async fn info(&self) -> ApiResult<ServerInfo> {
+        Ok(ServerInfo {
+            version: env!("CARGO_PKG_VERSION").into(),
+            public_url: self.public_url.clone(),
+            migration: self.read(|st| st.migration.clone()).await?,
+        })
+    }
+
+    pub(crate) fn account_view(&self, account: &AccountRecord) -> Account {
+        account.view(self.public_url.as_deref())
+    }
+
+    pub(crate) async fn node_record(&self, id: &str) -> ApiResult<NodeRecord> {
+        self.read(|s| s.node(id).cloned()).await?.or_404("node")
+    }
+
+    /// Lock node `id`, then read it: what operations on one node start with.
+    pub(crate) async fn locked_node(
+        &self,
+        id: &str,
+    ) -> ApiResult<(OwnedMutexGuard<()>, NodeRecord)> {
+        let guard = self.lock_node(id).await;
+        Ok((guard, self.node_record(id).await?))
+    }
+
+    /// Connect to `node`, run `op` and close the connection, whatever `op` returned.
+    pub(crate) async fn with_conn<T>(
+        &self,
+        node: &NodeRecord,
+        op: impl AsyncFnOnce(&NodeConn) -> ApiResult<T>,
+    ) -> ApiResult<T> {
+        let conn = self.connect(node).await?;
+        let result = op(&conn).await;
+        conn.close().await;
+        result
+    }
+
+    /// [`with_conn`](Self::with_conn) for one operation on the node.
+    pub(crate) async fn on_node<T>(
+        &self,
+        node: &NodeRecord,
+        op: impl AsyncFnOnce(&NodeConn) -> Result<T, NodeError>,
+    ) -> ApiResult<T> {
+        self.with_conn(node, async |conn| {
+            op(conn).await.map_err(|e| ApiErr::node(node, e))
+        })
+        .await
+    }
+
+    /// Remove `users` from their nodes, forgetting each one that is gone. Stops at the first
+    /// failure.
+    pub(crate) async fn revoke(&self, users: Vec<ProtocolUser>) -> ApiResult<()> {
+        let mut by_node: Vec<(String, Vec<ProtocolUser>)> = Vec::new();
+        for user in users {
+            match by_node.iter_mut().find(|(n, _)| *n == user.node) {
+                Some((_, list)) => list.push(user),
+                None => by_node.push((user.node.clone(), vec![user])),
+            }
+        }
+        for (node_id, users) in by_node {
+            let Some(node) = self.read(|s| s.node(&node_id).cloned()).await? else {
+                continue;
+            };
+            let _guard = self.lock_node(&node.id).await;
+            self.with_conn(&node, async |conn| {
+                for user in &users {
+                    let Some(protocol) = node.protocol(&user.protocol) else {
+                        continue;
+                    };
+                    nodes::remove_user(conn, &node, protocol, &user.name)
+                        .await
+                        .map_err(|e| ApiErr::node(&node, e))?;
+                    self.mutate(|s| {
+                        s.forget_user(&user.id);
+                        Ok(())
+                    })
+                    .await?;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Revoke `users`, then run `finish` on the state. It either completes the change, or
+    /// returns the subscriptions added meanwhile: those are revoked in the next round.
+    pub(crate) async fn revoke_then<T>(
+        &self,
+        mut users: Vec<ProtocolUser>,
+        mut finish: impl FnMut(&mut State) -> ApiResult<Result<T, Vec<ProtocolUser>>>,
+    ) -> ApiResult<T> {
+        for _ in 0..REVOKE_ROUNDS {
+            self.revoke(users).await?;
+            match self.mutate(&mut finish).await? {
+                Ok(done) => return Ok(done),
+                Err(remaining) => users = remaining,
+            }
+        }
+        Err(ApiErr::conflict(vpn_i18n::tr!(
+            "the account keeps getting new subscriptions; try again",
+        )))
+    }
+}
+
+/// How often account changes revoke subscriptions added meanwhile before giving up.
+const REVOKE_ROUNDS: usize = 5;

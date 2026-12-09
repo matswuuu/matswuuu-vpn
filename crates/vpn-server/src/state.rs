@@ -25,6 +25,12 @@ pub struct AccountRecord {
     /// [`secrets::hash_key`] of the account's API key.
     pub key_hash: String,
     pub subscription_token: String,
+    /// Total bytes it may use across all nodes; `None` is unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    /// Bytes counted for it so far.
+    #[serde(default)]
+    pub used: u64,
 }
 
 impl AccountRecord {
@@ -38,12 +44,19 @@ impl AccountRecord {
             nodes,
             key_hash: secrets::hash_key(&key),
             subscription_token: secrets::new_token(),
+            limit: None,
+            used: 0,
         };
         (record, key)
     }
 
     pub fn can_use(&self, node: &str) -> bool {
         self.admin || self.nodes.iter().any(|n| n == node)
+    }
+
+    /// Whether its limit is used up.
+    pub fn limit_reached(&self) -> bool {
+        api::limit_reached(self.limit, self.used)
     }
 
     /// `public_url` is the server's configured public URL, if any.
@@ -56,6 +69,8 @@ impl AccountRecord {
             nodes: self.nodes.clone(),
             subscription_url: public_url.map(|u| format!("{}{path}", u.trim_end_matches('/'))),
             subscription_path: path,
+            limit: self.limit,
+            usage: self.used,
         }
     }
 }
@@ -97,6 +112,12 @@ pub struct NodeRecord {
     /// Where its card is on the network map, shared by every admin's app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<api::MapPosition>,
+    /// Total bytes allowed on it, shared by every account using it; `None` is unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    /// Bytes counted on it so far.
+    #[serde(default)]
+    pub used: u64,
 }
 
 impl NodeRecord {
@@ -131,6 +152,11 @@ impl NodeRecord {
         self.protocols.iter().find(|p| p.id == id)
     }
 
+    /// Whether its limit is used up.
+    pub fn limit_reached(&self) -> bool {
+        api::limit_reached(self.limit, self.used)
+    }
+
     /// Everyone sees the name and protocols; admins also how it is reached.
     pub fn view(&self, admin: bool) -> api::Node {
         api::Node {
@@ -152,6 +178,8 @@ impl NodeRecord {
             country_override: self.country.clone().filter(|_| admin),
             detected_country: self.detected_country.clone(),
             position: self.position.filter(|_| admin),
+            limit: self.limit,
+            usage: self.used,
         }
     }
 }
@@ -221,6 +249,16 @@ pub enum DnsOwner<'a> {
     CloudServer(&'a str),
 }
 
+/// The last byte counters read from a node for one protocol user, so the next reading adds
+/// only what is new (a counter that goes backwards was reset by a restart: all of it is new).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficRecord {
+    /// [`ProtocolUser::id`].
+    pub user: String,
+    pub rx: u64,
+    pub tx: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
@@ -250,6 +288,9 @@ pub struct State {
     /// Split routing of sing-box entries, applied again when their exits change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routings: Vec<api::Routing>,
+    /// Last byte counters read per protocol user (see [`TrafficRecord`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traffic: Vec<TrafficRecord>,
 }
 
 impl State {
@@ -323,8 +364,122 @@ impl State {
 
     /// Record `user`, replacing the one with the same name on the same protocol.
     pub fn record_user(&mut self, user: ProtocolUser) {
+        if let Some(old) = self
+            .user_named(&user.node, &user.protocol, &user.name)
+            .map(|u| u.id.clone())
+        {
+            self.forget_traffic(std::slice::from_ref(&old));
+        }
         self.forget_user_named(&user.node, &user.protocol, &user.name);
         self.users.push(user);
+    }
+
+    /// Forget protocol user `id`, with its traffic counters.
+    pub fn forget_user(&mut self, id: &str) {
+        self.users.retain(|u| u.id != id);
+        self.traffic.retain(|t| t.user != id);
+    }
+
+    /// Forget the last counters of `users`.
+    fn forget_traffic(&mut self, users: &[String]) {
+        self.traffic.retain(|t| !users.contains(&t.user));
+    }
+
+    /// Count byte counters `rx`/`tx` read from `node` for the user called `name` on
+    /// `protocol`: the gain since the last reading goes to the user, its node and its
+    /// account. A counter below the last one was reset by a restart, so all of it is new.
+    /// Returns whether such a user exists.
+    pub fn record_traffic(
+        &mut self,
+        node: &str,
+        protocol: &str,
+        name: &str,
+        rx: u64,
+        tx: u64,
+    ) -> bool {
+        let Some(id) = self.user_named(node, protocol, name).map(|u| u.id.clone()) else {
+            return false;
+        };
+        let total = rx.saturating_add(tx);
+        let last = if let Some(record) = self.traffic.iter_mut().find(|t| t.user == id) {
+            let last = record.rx.saturating_add(record.tx);
+            record.rx = rx;
+            record.tx = tx;
+            last
+        } else {
+            self.traffic.push(TrafficRecord {
+                user: id.clone(),
+                rx,
+                tx,
+            });
+            0
+        };
+        // A counter below the last one was reset (the core restarted): all of it is new.
+        let delta = if total >= last { total - last } else { total };
+        if delta == 0 {
+            return true;
+        }
+        let Some(user) = self.users.iter_mut().find(|u| u.id == id) else {
+            return false;
+        };
+        user.usage = user.usage.saturating_add(delta);
+        let node_id = user.node.clone();
+        let account_id = user.account.clone();
+        if let Some(n) = self.nodes.iter_mut().find(|n| n.id == node_id) {
+            n.used = n.used.saturating_add(delta);
+        }
+        if let Some(a) = account_id.and_then(|id| self.accounts.iter_mut().find(|a| a.id == id)) {
+            a.used = a.used.saturating_add(delta);
+        }
+        true
+    }
+
+    /// Take `users`' counted traffic off them, their nodes and their accounts.
+    fn reset_users(&mut self, users: &[String]) {
+        for id in users {
+            let Some(user) = self.users.iter_mut().find(|u| &u.id == id) else {
+                continue;
+            };
+            let used = std::mem::take(&mut user.usage);
+            let node = user.node.clone();
+            let account = user.account.clone();
+            if let Some(n) = self.nodes.iter_mut().find(|n| n.id == node) {
+                n.used = n.used.saturating_sub(used);
+            }
+            if let Some(a) = account.and_then(|id| self.accounts.iter_mut().find(|a| a.id == id)) {
+                a.used = a.used.saturating_sub(used);
+            }
+        }
+    }
+
+    /// Forget the traffic counted on node `id`: its usage and that of its users, which their
+    /// accounts lose too. The last counters stay, so counting goes on from what the backend
+    /// reports now.
+    pub fn reset_node_usage(&mut self, id: &str) {
+        let users: Vec<String> = self
+            .users
+            .iter()
+            .filter(|u| u.node == id)
+            .map(|u| u.id.clone())
+            .collect();
+        self.reset_users(&users);
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+            node.used = 0;
+        }
+    }
+
+    /// Forget the traffic counted for account `id`, over all nodes.
+    pub fn reset_account_usage(&mut self, id: &str) {
+        let users: Vec<String> = self
+            .users
+            .iter()
+            .filter(|u| u.account.as_deref() == Some(id))
+            .map(|u| u.id.clone())
+            .collect();
+        self.reset_users(&users);
+        if let Some(account) = self.accounts.iter_mut().find(|a| a.id == id) {
+            account.used = 0;
+        }
     }
 
     pub fn provider(&self, id: &str) -> Option<&ProviderRecord> {
@@ -396,6 +551,13 @@ impl State {
         }
         let ids = self.queue_dns_cleanup(cleanup);
         self.nodes.retain(|n| n.id != id);
+        let gone: Vec<String> = self
+            .users
+            .iter()
+            .filter(|u| u.node == id)
+            .map(|u| u.id.clone())
+            .collect();
+        self.forget_traffic(&gone);
         self.users.retain(|u| u.node != id);
         self.forget_connectors_on(id, None);
         for account in &mut self.accounts {
@@ -593,6 +755,8 @@ impl NodeRecord {
             country: None,
             detected_country: None,
             position: None,
+            limit: None,
+            used: 0,
         }
     }
 }
@@ -622,6 +786,7 @@ mod tests {
                 flow: None,
                 remark: name.into(),
             }),
+            usage: 0,
         }
     }
 
@@ -766,6 +931,57 @@ mod tests {
             state.connector_leftovers("b", "w"),
             ["awg: exit (sing-box) keeps its inbound; reinstall it to close it"]
         );
+    }
+
+    #[test]
+    fn traffic_counts_deltas_and_resets() {
+        let mut state = State::default();
+        let (mut account, _) = AccountRecord::new("alice", false, vec![]);
+        account.limit = Some(1_000);
+        let account_id = account.id.clone();
+        state.accounts.push(account);
+        state.nodes.push(NodeRecord::test_ssh("203.0.113.10"));
+        let mut u = user("n", "alice");
+        u.account = Some(account_id.clone());
+        let user_id = u.id.clone();
+        state.record_user(u);
+
+        assert!(state.record_traffic("n", "p", "alice", 100, 50));
+        assert_eq!(state.users[0].usage, 150);
+        assert_eq!(state.nodes[0].used, 150);
+        assert_eq!(state.accounts[0].used, 150);
+        assert!(!state.account(&account_id).unwrap().limit_reached());
+        // Only the gain since the last reading counts.
+        assert!(state.record_traffic("n", "p", "alice", 120, 80));
+        assert_eq!(state.users[0].usage, 200);
+        // A restart reset the counters: all of the new reading is new.
+        assert!(state.record_traffic("n", "p", "alice", 10, 5));
+        assert_eq!(state.users[0].usage, 215);
+        // Unknown users count nothing.
+        assert!(!state.record_traffic("n", "p", "bob", 1, 1));
+
+        state.accounts[0].used = 1_000;
+        assert!(state.account(&account_id).unwrap().limit_reached());
+        state.reset_account_usage(&account_id);
+        assert_eq!(
+            (
+                state.users[0].usage,
+                state.nodes[0].used,
+                state.accounts[0].used
+            ),
+            (0, 0, 0)
+        );
+        // Counting goes on from the last reading, not from zero.
+        assert!(state.record_traffic("n", "p", "alice", 20, 10));
+        assert_eq!(state.users[0].usage, 15);
+
+        state.reset_node_usage("n");
+        assert_eq!(state.users[0].usage, 0);
+        assert_eq!(state.node("n").unwrap().used, 0);
+
+        // Removing the user forgets its counters.
+        state.forget_user(&user_id);
+        assert!(state.traffic.is_empty());
     }
 
     #[test]

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use vpn_i18n::tr;
 
+use super::json::text;
 use super::self_steal::{is_loopback_host, loopback_port};
 use super::singbox::SingBoxServerSettings;
 use super::template::{AUTO_REALITY_TARGET, SELF_STEAL_REALITY_TARGET};
@@ -160,14 +161,6 @@ fn kind_of(findings: &[LintFinding], all_recommended: bool) -> TemplateKind {
         TemplateKind::Recommended
     } else {
         TemplateKind::Alternative
-    }
-}
-
-fn text(v: Option<&Value>) -> String {
-    match v {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Null) | None => String::new(),
-        Some(other) => other.to_string(),
     }
 }
 

@@ -1,4 +1,4 @@
-// Split routing of a sing-box entry: private addresses and Russian sites go out directly, the
+// Split routing of a sing-box entry: private addresses and Region sites go out directly, the
 // rest through exits (other nodes' xray or sing-box protocols, or connectors from this entry)
 // picked by the destination's country. The vpn-server builds the exits' outbounds itself.
 import { useState } from "react";
@@ -29,14 +29,14 @@ const EMPTY: RoutingForm = {
   dnsDirect: "local",
   dnsRemote: "1.1.1.1",
   resolve: true,
-  blockedInRussiaDomainSuffix: "",
-  blockedInRussiaDomainKeyword: "",
-  blockedInRussiaDomainRuleSets: "",
-  blockedInRussiaIpCidr: "",
-  blockedInRussiaIpRuleSets: "",
-  blockedInRussiaTarget: "",
+  blockedInRegionDomainSuffix: "",
+  blockedInRegionDomainKeyword: "",
+  blockedInRegionDomainRuleSets: "",
+  blockedInRegionIpCidr: "",
+  blockedInRegionIpRuleSets: "",
+  blockedInRegionTarget: "",
   availableOnlyInside: "",
-  russianGateway: "",
+  regionGateway: "",
 };
 
 /** What identifies an exit in the form. */
@@ -199,49 +199,49 @@ export function RoutingEditor({
             onChange={(v) => set("resolve", v)}
           />
           <Divider />
-          <SectionTitle>{t("nodes.routing.russianCascade")}</SectionTitle>
-          <Hint>{t("nodes.routing.russianCascadeHint")}</Hint>
+          <SectionTitle>{t("nodes.routing.regionCascade")}</SectionTitle>
+          <Hint>{t("nodes.routing.regionCascadeHint")}</Hint>
           <TextArea
             label={t("nodes.routing.blockedDomainSuffix")}
-            value={form.blockedInRussiaDomainSuffix}
-            onChange={(v) => set("blockedInRussiaDomainSuffix", v)}
+            value={form.blockedInRegionDomainSuffix}
+            onChange={(v) => set("blockedInRegionDomainSuffix", v)}
             rows={2}
             mono
-            placeholder=".ru, vk.com, yandex.com, ozon.ru, gosuslugi.ru, .xn--p1ai"
+            placeholder="example.com, example.org, .example"
             hint={t("nodes.routing.blockedDomainSuffixHint")}
           />
           <TextArea
             label={t("nodes.routing.blockedDomainKeyword")}
-            value={form.blockedInRussiaDomainKeyword}
-            onChange={(v) => set("blockedInRussiaDomainKeyword", v)}
+            value={form.blockedInRegionDomainKeyword}
+            onChange={(v) => set("blockedInRegionDomainKeyword", v)}
             rows={2}
             mono
           />
           <TextArea
             label={t("nodes.routing.blockedDomainRuleSets")}
-            value={form.blockedInRussiaDomainRuleSets}
-            onChange={(v) => set("blockedInRussiaDomainRuleSets", v)}
+            value={form.blockedInRegionDomainRuleSets}
+            onChange={(v) => set("blockedInRegionDomainRuleSets", v)}
             rows={2}
             mono
           />
           <TextArea
             label={t("nodes.routing.blockedIpCidr")}
-            value={form.blockedInRussiaIpCidr}
-            onChange={(v) => set("blockedInRussiaIpCidr", v)}
+            value={form.blockedInRegionIpCidr}
+            onChange={(v) => set("blockedInRegionIpCidr", v)}
             rows={2}
             mono
           />
           <TextArea
             label={t("nodes.routing.blockedIpRuleSets")}
-            value={form.blockedInRussiaIpRuleSets}
-            onChange={(v) => set("blockedInRussiaIpRuleSets", v)}
+            value={form.blockedInRegionIpRuleSets}
+            onChange={(v) => set("blockedInRegionIpRuleSets", v)}
             rows={2}
             mono
           />
           <TextField
             label={t("nodes.routing.blockedTarget")}
-            value={form.blockedInRussiaTarget}
-            onChange={(v) => set("blockedInRussiaTarget", v)}
+            value={form.blockedInRegionTarget}
+            onChange={(v) => set("blockedInRegionTarget", v)}
             placeholder="exit-… / connector-…-out"
             hint={t("nodes.routing.blockedTargetHint")}
           />
@@ -253,11 +253,11 @@ export function RoutingEditor({
             mono
           />
           <TextField
-            label={t("nodes.routing.russianGateway")}
-            value={form.russianGateway}
-            onChange={(v) => set("russianGateway", v)}
-            placeholder="direct / connector-…-out / ru-gateway"
-            hint={t("nodes.routing.russianGatewayHint")}
+            label={t("nodes.routing.regionGateway")}
+            value={form.regionGateway}
+            onChange={(v) => set("regionGateway", v)}
+            placeholder="direct / connector-…-out / region-gateway"
+            hint={t("nodes.routing.regionGatewayHint")}
           />
         </>
       )}

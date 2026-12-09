@@ -480,5 +480,17 @@ fn rand_below(n: u32) -> u32 {
     u32::from_le_bytes(buf) % n
 }
 
+/// The optional `RangeU32` at JSON pointer `ptr` of `v`.
+pub(crate) fn range_at(
+    v: &serde_json::Value,
+    ptr: &str,
+    what: &str,
+) -> Result<Option<RangeU32>, BackendError> {
+    match v.pointer(ptr) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => Ok(Some(RangeU32::parse(value, what)?)),
+    }
+}
+
 #[cfg(test)]
 mod tests;

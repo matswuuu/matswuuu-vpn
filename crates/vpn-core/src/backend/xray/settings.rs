@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::backend::json::{str_at, strings_at};
+use crate::backend::xhttp::range_at;
 use crate::backend::{default_true, validate_client_options};
 use crate::error::{config_err, BackendError};
 
@@ -279,18 +280,6 @@ pub(crate) fn render_xhttp_tuning(
             }
             set(obj, "xmux", mux);
         }
-    }
-}
-
-/// Optional range field at `ptr` (Xray `"min-max"` / number); reject invalid values.
-fn range_at(
-    v: &Value,
-    ptr: &str,
-    what: &str,
-) -> Result<Option<crate::backend::xhttp::RangeU32>, BackendError> {
-    match v.pointer(ptr) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => Ok(Some(crate::backend::xhttp::RangeU32::parse(value, what)?)),
     }
 }
 

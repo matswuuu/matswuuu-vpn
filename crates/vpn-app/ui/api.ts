@@ -23,6 +23,10 @@ export interface SessionView {
   accountId: string;
   accountName: string;
   subscriptionUrl: string;
+  /** The logged-in account's traffic: `12.0 GB of 50.0 GB used`. */
+  traffic: string;
+  /** Its limit is used up. */
+  limited: boolean;
   nodes: NodeItem[];
   /** Empty for non-admins. */
   accounts: AccountItem[];
@@ -111,7 +115,7 @@ export interface ConnectorItem {
   b: ConnectorEnd;
 }
 
-/** The split routing of a sing-box entry: Russia direct, the rest through exits by country. */
+/** The split routing of a sing-box entry: Region direct, the rest through exits by country. */
 export interface RoutingItem {
   /** The entry. */
   node: string;
@@ -205,6 +209,10 @@ export interface NodeItem {
   protocols: ProtocolItem[];
   connection: ConnectionItem | null;
   users: number;
+  /** Total traffic allowed on the node, shared by everyone using it; null is unlimited. */
+  limit: number | null;
+  /** Bytes counted on it so far. */
+  usage: number;
   /** The cloud server it is, if it was rented from a provider. */
   cloud: string | null;
   /** Its DNS record; admins only. */
@@ -257,6 +265,10 @@ export interface AccountItem {
   me: boolean;
   nodes: string[];
   users: number;
+  /** Total traffic it may use across all nodes; null is unlimited. */
+  limit: number | null;
+  /** Bytes counted for it so far. */
+  usage: number;
 }
 
 export interface UserItem {
@@ -268,6 +280,8 @@ export interface UserItem {
   /** `node · protocol`. */
   label: string;
   subtitle: string;
+  /** Bytes counted for it so far. */
+  usage: number;
   /** Which core connects through it. */
   backend: UserBackend;
 }
@@ -279,6 +293,28 @@ export type TunnelStatus =
   | { state: "off"; /** Why the connection ended, if it ended by itself. */ error: string | null }
   | { state: "connecting"; /** The protocol user's id. */ user: string; label: string; step: string }
   | { state: "on"; user: string; label: string; /** Unix time, s. */ since: number; detail: string };
+
+/** How far one protocol user's connection is (see `pingConnections`). */
+export interface ConnectionPing {
+  /** The protocol user's id. */
+  id: string;
+  /** The best TCP round-trip, in milliseconds. */
+  ms: number | null;
+  /** Why it didn't answer. */
+  error: string | null;
+}
+
+/** A speed test over the route in use (through the VPN when one is up). */
+export interface SpeedTest {
+  pingMs: number | null;
+  /** Megabits per second. */
+  downloadMbps: number | null;
+  uploadMbps: number | null;
+  downloadBytes: number;
+  uploadBytes: number;
+  /** What failed, if something did. */
+  error: string | null;
+}
 
 /** Which backends can connect on this device. */
 export interface TunnelSupport {
@@ -556,6 +592,8 @@ export interface NodeForm {
   dnsIp: string;
   /** ISO 3166-1 alpha-2 set by hand; empty for the one detected on the node. */
   country: string;
+  /** Total traffic allowed on the node, in GB; empty is unlimited. */
+  limit: string;
 }
 
 export interface RoutingExitForm {
@@ -578,17 +616,17 @@ export interface RoutingForm {
   dnsRemote: string;
   /** Resolve domains on the entry so geoip rules see them; off, domains pass to the exits. */
   resolve: boolean;
-  /** Blocked-in-Russia checks inserted BEFORE Russian `direct`; target is foreign. */
-  blockedInRussiaDomainSuffix: string;
-  blockedInRussiaDomainKeyword: string;
-  blockedInRussiaDomainRuleSets: string;
-  blockedInRussiaIpCidr: string;
-  blockedInRussiaIpRuleSets: string;
-  blockedInRussiaTarget: string;
-  /** Sites reachable only from inside Russia; checked before Russian. */
+  /** Blocked-in-region checks inserted BEFORE region `direct`; target is foreign. */
+  blockedInRegionDomainSuffix: string;
+  blockedInRegionDomainKeyword: string;
+  blockedInRegionDomainRuleSets: string;
+  blockedInRegionIpCidr: string;
+  blockedInRegionIpRuleSets: string;
+  blockedInRegionTarget: string;
+  /** Sites reachable only from inside region; checked before region. */
   availableOnlyInside: string;
-  /** Separate Russian gateway outbound (`direct` or existing); empty = `direct`. */
-  russianGateway: string;
+  /** Separate Region gateway outbound (`direct` or existing); empty = `direct`. */
+  regionGateway: string;
 }
 
 export interface InstallForm {
@@ -630,6 +668,8 @@ export interface AccountForm {
   name: string;
   admin: boolean;
   nodes: string[];
+  /** Total traffic it may use across all nodes, in GB; empty is unlimited. */
+  limit: string;
 }
 
 // ---- commands -------------------------------------------------------------------------------
@@ -679,6 +719,7 @@ export const api = {
 
   saveNode: (id: string | null, form: NodeForm) => invoke<Done<string>>("save_node", { id, form }),
   forgetHostKey: (id: string) => invoke<Done<null>>("forget_host_key", { id }),
+  resetNodeUsage: (id: string) => invoke<Done<null>>("reset_node_usage", { id }),
   /** Point a node's DNS record at it; a new name replaces the old record. */
   setNodeDns: (id: string, form: DnsRecordForm) => invoke<Done<null>>("set_node_dns", { id, form }),
   deleteNodeDns: (id: string) => invoke<Done<null>>("delete_node_dns", { id }),
@@ -720,6 +761,7 @@ export const api = {
 
   subscription: (account: string) => invoke<Shown>("subscription", { account }),
   newSubscriptionUrl: (account: string) => invoke<Done<Shown>>("new_subscription_url", { account }),
+  resetAccountUsage: (account: string) => invoke<Done<null>>("reset_account_usage", { account }),
   newKey: (account: string) => invoke<Done<Shown>>("new_key", { account }),
   saveAccount: (id: string | null, form: AccountForm) =>
     invoke<Done<Shown | null>>("save_account", { id, form }),
@@ -729,6 +771,10 @@ export const api = {
   /** Connect this device through a protocol user; replaces the connection there is. */
   connect: (id: string) => invoke<TunnelStatus>("connect", { id }),
   disconnect: () => invoke<TunnelStatus>("disconnect"),
+  /** Ping the servers of these protocol users (the best of a few TCP round-trips each). */
+  pingConnections: (ids: string[]) => invoke<ConnectionPing[]>("ping_connections", { ids }),
+  /** Measure ping, download and upload over this device's route, through the VPN when connected. */
+  speedTest: () => invoke<SpeedTest>("speed_test"),
 };
 
 /** Every change of this device's VPN connection. */

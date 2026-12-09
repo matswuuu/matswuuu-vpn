@@ -20,7 +20,7 @@ use crate::runner::CommandRunner;
 /// shared CDN front such as Cloudflare's, whose IP ranges are blocked or watched).
 ///
 /// The probe runs on the server, but the name must also get through the clients' networks:
-/// a site blocked by SNI where the clients are (`www.speedtest.net` in Russia, for one) works
+/// a site blocked by SNI where the clients are (`www.speedtest.net` in a restricted region, for one) works
 /// from the server and stalls every client handshake. Sites blocked in the usual client
 /// countries stay off this list; [`unreachable`] checks a name from the client side.
 pub const CANDIDATES: &[&str] = &[

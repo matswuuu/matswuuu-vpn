@@ -15,6 +15,7 @@ export function AccountEditor({ account, onClose }: { account: AccountItem | nul
   const isNew = account === null;
   const [name, setName] = useState(account?.name ?? "");
   const [admin, setAdmin] = useState(account?.admin ?? false);
+  const [limit, setLimit] = useState(account?.limit ? String(Number((account.limit / 1024 ** 3).toFixed(3))) : "");
   const [access, setAccess] = useState(() => new Set(account?.nodes ?? []));
   const { error, submit } = useSubmit();
 
@@ -27,7 +28,7 @@ export function AccountEditor({ account, onClose }: { account: AccountItem | nul
     });
 
   const save = () => {
-    const form = { name, admin, nodes: nodes.filter((n) => access.has(n.id)).map((n) => n.id) };
+    const form = { name, admin, nodes: nodes.filter((n) => access.has(n.id)).map((n) => n.id), limit };
     void submit(
       t(isNew ? "accounts.editor.creating" : "accounts.editor.saving", { name: name.trim() }),
       () => api.saveAccount(account?.id ?? null, form),
@@ -57,6 +58,13 @@ export function AccountEditor({ account, onClose }: { account: AccountItem | nul
         text={t("accounts.editor.admin")}
         checked={admin}
         onChange={setAdmin}
+      />
+      <TextField
+        label={t("accounts.editor.limit")}
+        inputMode="text"
+        value={limit}
+        onChange={setLimit}
+        hint={t("accounts.editor.limitHint")}
       />
       {!admin && (
         <div className="field">

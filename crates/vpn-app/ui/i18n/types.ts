@@ -1,7 +1,7 @@
 /**
  * A message that depends on a count: the form for each plural category of the language
  * (https://www.unicode.org/cldr/charts/latest/supplemental/language_plural_rules.html).
- * English uses `one` and `other`; Russian `one`, `few`, `many` and `other`.
+ * English uses `one` and `other`; `ru` uses `one`, `few`, `many` and `other`.
  */
 export interface Plural {
   zero?: string;

@@ -24,6 +24,7 @@ use vpn_server::http::{router, Server};
 use vpn_server::migration::SelfRemoval;
 use vpn_server::nodes::{Connector, NodeConn, NodeError};
 use vpn_server::state::NodeRecord;
+use vpn_server::traffic::{Counter, TrafficMeter};
 use vpn_server::update::Updater;
 
 /// A cloud provider that creates servers instantly, records what it is asked, and whose
@@ -162,6 +163,19 @@ impl Connector for FakeConnector {
     }
 }
 
+/// Reports the counters the test sets, as if read from the nodes.
+#[derive(Clone, Default)]
+struct FakeMeter {
+    counters: Arc<Mutex<Vec<Counter>>>,
+}
+
+#[async_trait]
+impl TrafficMeter for FakeMeter {
+    async fn read(&self, _conn: &NodeConn, _node: &NodeRecord) -> Result<Vec<Counter>, NodeError> {
+        Ok(self.counters.lock().unwrap().clone())
+    }
+}
+
 /// Records which data directories it was asked to remove; refuses once `refuse` is set.
 #[derive(Clone, Default)]
 struct FakeSelfRemoval {
@@ -228,6 +242,7 @@ struct Api {
     admin_key: String,
     removal: FakeSelfRemoval,
     updater: FakeUpdater,
+    meter: FakeMeter,
 }
 
 impl Api {
@@ -342,14 +357,17 @@ fn open_api(dir: &Path, admin_key: String, providers: FakeProviders) -> Api {
     );
     let removal = FakeSelfRemoval::default();
     let updater = FakeUpdater::default();
+    let meter = FakeMeter::default();
     let server = server
         .with_self_removal(Arc::new(removal.clone()))
-        .with_updater(Arc::new(updater.clone()));
+        .with_updater(Arc::new(updater.clone()))
+        .with_traffic_meter(Arc::new(meter.clone()));
     Api {
         app: router(Arc::new(server)),
         admin_key,
         removal,
         updater,
+        meter,
     }
 }
 
@@ -2942,4 +2960,158 @@ async fn split_routing_through_a_connector() {
     let entry = read_json(&entry_path);
     assert!(entry["route"].get("final").is_none());
     assert!(!entry.to_string().contains("to-us"));
+}
+
+/// The links a subscription URL serves, decoded.
+async fn subscription_links(api: &Api, path: &str) -> String {
+    let (status, body) = api.raw("GET", path, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let links = base64::engine::general_purpose::STANDARD
+        .decode(body.as_str().unwrap())
+        .unwrap();
+    String::from_utf8(links).unwrap()
+}
+
+#[tokio::test]
+async fn traffic_limits_stop_new_users_and_subscriptions() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(dir.path());
+    let (node, protocol) = node_with_xray(&api, dir.path(), "203.0.113.10").await;
+    const GB: u64 = 1_000_000_000;
+    let (status, alice) = api
+        .create_account(json!({ "name": "alice", "nodes": [node], "limit": GB }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{alice}");
+    let alice_key = alice["key"].as_str().unwrap().to_string();
+    let alice_id = alice["account"]["id"].as_str().unwrap().to_string();
+    // Left out, the limit stays; 0 removes it.
+    let (status, updated) = api
+        .admin(
+            "PUT",
+            &format!("/accounts/{alice_id}"),
+            Some(json!({ "name": "alice", "nodes": [node] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["limit"], GB);
+    let (status, updated) = api
+        .admin(
+            "PUT",
+            &format!("/accounts/{alice_id}"),
+            Some(json!({ "name": "alice", "nodes": [node], "limit": 0 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert!(updated["limit"].is_null());
+    api.admin(
+        "PUT",
+        &format!("/accounts/{alice_id}"),
+        Some(json!({ "name": "alice", "nodes": [node], "limit": GB })),
+    )
+    .await;
+    let (status, user) = api
+        .add_user(
+            &alice_key,
+            &node,
+            &protocol,
+            json!({ "protocol": "xray", "user": "" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{user}");
+    let user_name = user["name"].as_str().unwrap().to_string();
+
+    // The nodes' counters count for the user, its node and its account; only gains count.
+    let count = |rx: u64, tx: u64| {
+        *api.meter.counters.lock().unwrap() = vec![Counter {
+            protocol: protocol.clone(),
+            user: user_name.clone(),
+            rx,
+            tx,
+        }];
+    };
+    count(300_000_000, 300_000_000);
+    let (status, counted) = api.admin("POST", "/traffic/collect", None).await;
+    assert_eq!(status, StatusCode::OK, "{counted}");
+    assert_eq!(counted["users"], 1);
+    let (_, me) = api.call("GET", "/me", Some(&alice_key), None).await;
+    assert_eq!(me["account"]["usage"], 600_000_000);
+    assert_eq!(me["account"]["limit"], GB);
+    // Only the gain since the last reading.
+    count(400_000_000, 400_000_000);
+    api.admin("POST", "/traffic/collect", None).await;
+
+    // Admins see every account's limit and usage.
+    let (_, accounts) = api.admin("GET", "/accounts", None).await;
+    let listed = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == alice_id.as_str())
+        .unwrap();
+    assert_eq!(listed["usage"], 800_000_000);
+    let (_, nodes) = api.admin("GET", "/nodes", None).await;
+    assert_eq!(nodes[0]["usage"], 800_000_000);
+
+    // Over its limit: no new users, and subscriptions hand nothing out.
+    count(600_000_000, 600_000_000);
+    api.admin("POST", "/traffic/collect", None).await;
+    let (status, body) = api
+        .add_user(
+            &alice_key,
+            &node,
+            &protocol,
+            json!({ "protocol": "xray", "user": "" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (_, me) = api.call("GET", "/me", Some(&alice_key), None).await;
+    let path = me["account"]["subscription_path"].as_str().unwrap();
+    assert!(subscription_links(&api, path).await.is_empty());
+
+    // Only admins reset usage; counting goes on from the last reading afterwards.
+    let (status, _) = api
+        .call(
+            "POST",
+            &format!("/accounts/{alice_id}/usage/reset"),
+            Some(&alice_key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, account) = api
+        .admin("POST", &format!("/accounts/{alice_id}/usage/reset"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{account}");
+    assert_eq!(account["usage"], 0);
+    assert!(!subscription_links(&api, path).await.is_empty());
+    let (_, counted) = api.admin("POST", "/traffic/collect", None).await;
+    assert_eq!(counted["users"], 1);
+    let (_, me) = api.call("GET", "/me", Some(&alice_key), None).await;
+    assert_eq!(me["account"]["usage"], 0);
+
+    // The node's own limit is shared by everyone using it.
+    let (status, _) = api
+        .admin(
+            "PUT",
+            &format!("/nodes/{node}"),
+            Some(json!({ "name": "vps", "kind": "ssh", "host": "203.0.113.10", "limit": 1_000 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    count(700_000_000, 700_000_000);
+    api.admin("POST", "/traffic/collect", None).await;
+    let (status, body) = api
+        .add_user(
+            &alice_key,
+            &node,
+            &protocol,
+            json!({ "protocol": "xray", "user": "" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, node_view) = api
+        .admin("POST", &format!("/nodes/{node}/usage/reset"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{node_view}");
+    assert_eq!(node_view["usage"], 0);
 }

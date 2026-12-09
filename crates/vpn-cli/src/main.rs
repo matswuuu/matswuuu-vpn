@@ -382,7 +382,7 @@ enum SingBoxCommand {
     /// Print the installed server config with its secrets (user ids and passwords, private
     /// and preshared keys, REALITY short ids, TLS keys) hidden.
     ShowConfig,
-    /// Split routing on an entry node: Russian destinations directly, the rest through exits
+    /// Split routing on an entry node: Region destinations directly, the rest through exits
     /// picked by the destination's country. Each exit server gets a protocol user that the
     /// entry connects as; running it again keeps them.
     InstallSplit(split::InstallSplitArgs),

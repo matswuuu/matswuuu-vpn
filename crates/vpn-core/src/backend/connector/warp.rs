@@ -33,8 +33,8 @@ pub enum WarpMode {
     GatewayFallback,
     /// Prefer WARP, with the gateway outbound as the other live member.
     WarpFallback,
-    /// Russian destinations directly, everything else through WARP.
-    RussianDirectRestWarp,
+    /// Region destinations directly, everything else through WARP.
+    RegionDirectRestWarp,
 }
 
 impl WarpMode {
@@ -294,7 +294,7 @@ pub fn mode_name(mode: WarpMode) -> &'static str {
         WarpMode::WarpOnly => "warp-only",
         WarpMode::GatewayFallback => "gateway-fallback",
         WarpMode::WarpFallback => "warp-fallback",
-        WarpMode::RussianDirectRestWarp => "russian-direct-rest-warp",
+        WarpMode::RegionDirectRestWarp => "region-direct-rest-warp",
     }
 }
 
@@ -392,7 +392,7 @@ mod tests {
             WarpMode::WarpOnly,
             WarpMode::GatewayFallback,
             WarpMode::WarpFallback,
-            WarpMode::RussianDirectRestWarp,
+            WarpMode::RegionDirectRestWarp,
         ] {
             let mut warp = Warp { mode, ..sample() };
             warp.validate().unwrap();
@@ -500,7 +500,7 @@ mod tests {
             WarpMode::WarpOnly,
             WarpMode::GatewayFallback,
             WarpMode::WarpFallback,
-            WarpMode::RussianDirectRestWarp,
+            WarpMode::RegionDirectRestWarp,
         ] {
             let json = serde_json::to_value(mode).unwrap();
             assert_eq!(json, mode_name(mode));

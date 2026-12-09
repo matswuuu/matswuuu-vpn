@@ -37,6 +37,7 @@ function initial(node: NodeItem | null): NodeForm {
     dnsName: "",
     dnsIp: "",
     country: node?.countryOverride ?? "",
+    limit: node?.limit ? String(Number((node.limit / 1024 ** 3).toFixed(3))) : "",
   };
 }
 
@@ -295,6 +296,13 @@ export function NodeEditor({ node, onClose }: { node: NodeItem | null; onClose: 
             placeholder={form.local ? "vpn.example.com" : t("forms.node.publicAddressPlaceholder")}
           />
           <CountryField node={node} value={form.country} onChange={(v) => set("country", v)} />
+          <TextField
+            label={t("forms.node.limit")}
+            inputMode="text"
+            value={form.limit}
+            onChange={(v) => set("limit", v)}
+            hint={t("forms.node.limitHint")}
+          />
           {!form.local && (
             <>
               <Divider />

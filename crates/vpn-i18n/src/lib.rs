@@ -149,9 +149,9 @@ pub fn translation(locale: Locale, template: &str) -> Option<&'static str> {
     catalog(locale)?.get(template).copied()
 }
 
-/// Every Russian entry: for the catalog's test.
+/// Every `ru` catalog entry: for the catalog's test.
 #[doc(hidden)]
-pub fn russian_entries() -> impl Iterator<Item = (&'static str, &'static str)> {
+pub fn ru_entries() -> impl Iterator<Item = (&'static str, &'static str)> {
     ru::CATALOG.iter().flat_map(|c| c.iter().copied())
 }
 

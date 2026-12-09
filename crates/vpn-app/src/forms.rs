@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use vpn_api::amneziawg::AmneziaWgClientOptions;
-use vpn_api::routing::{normalize_country, BlockedInRussia, DnsSettings, ServiceRule};
+use vpn_api::routing::{normalize_country, BlockedInRegion, DnsSettings, ServiceRule};
 use vpn_api::singbox::SingBoxClientOptions;
 use vpn_api::{
     AddUserRequest, ConnectorSettings, ConnectorType, Flow, InstallRequest, Protocol,
@@ -19,7 +19,7 @@ use vpn_i18n::tr;
 use crate::ops::{DeployOptions, ServerSource};
 use crate::store::{Auth, SshMachine};
 
-fn opt(s: &str) -> Option<String> {
+pub(crate) fn opt(s: &str) -> Option<String> {
     let s = s.trim();
     (!s.is_empty()).then(|| s.to_string())
 }
@@ -99,6 +99,21 @@ fn opt_port(port: &str, what: &str) -> Result<Option<u16>, String> {
     opt(port)
         .map(|p| crate::parse_port(&p).ok_or_else(|| tr!("{what} must be 1-65535")))
         .transpose()
+}
+
+/// A traffic limit in GB, as the forms write it (`""` or `0` is unlimited), in bytes.
+fn opt_limit(gb: &str) -> Result<Option<u64>, String> {
+    let gb = gb.trim();
+    if gb.is_empty() {
+        return Ok(None);
+    }
+    let gb: f64 = gb
+        .parse()
+        .ok()
+        .filter(|g: &f64| g.is_finite() && *g >= 0.0)
+        .ok_or_else(|| tr!("the traffic limit must be a number of GB"))?;
+    let bytes = (gb * 1024.0 * 1024.0 * 1024.0).round();
+    Ok((bytes >= 1.0).then_some(bytes as u64))
 }
 
 /// The SSH login fields both forms have; empty ones take vpn-server's defaults.
@@ -331,6 +346,8 @@ pub struct NodeForm {
     pub dns_ip: String,
     /// ISO 3166-1 alpha-2 code set by hand; empty for the one detected on the node.
     pub country: String,
+    /// Total traffic allowed on the node, in GB; empty is unlimited.
+    pub limit: String,
 }
 
 impl NodeForm {
@@ -380,6 +397,7 @@ impl NodeForm {
                     .map(|c| normalize_country(&c).map_err(|e| e.to_string()))
                     .transpose()?,
             ),
+            limit: Some(opt_limit(&self.limit)?),
         })
     }
 }
@@ -410,23 +428,23 @@ pub struct RoutingForm {
     pub dns_direct: String,
     pub dns_remote: String,
     pub resolve: bool,
-    /// Blocked-in-Russia domain suffixes, comma-separated; checked before Russian `direct`.
-    pub blocked_in_russia_domain_suffix: String,
-    /// Blocked-in-Russia domain keywords, comma-separated.
-    pub blocked_in_russia_domain_keyword: String,
-    /// Blocked-in-Russia sing-geosite rule sets, comma-separated.
-    pub blocked_in_russia_domain_rule_sets: String,
-    /// Blocked-in-Russia IP addresses/CIDRs, comma-separated.
-    pub blocked_in_russia_ip_cidr: String,
-    /// Blocked-in-Russia sing-geoip / custom rule sets, comma-separated.
-    pub blocked_in_russia_ip_rule_sets: String,
+    /// Blocked-in-region domain suffixes, comma-separated; checked before region `direct`.
+    pub blocked_in_region_domain_suffix: String,
+    /// Blocked-in-region domain keywords, comma-separated.
+    pub blocked_in_region_domain_keyword: String,
+    /// Blocked-in-region sing-geosite rule sets, comma-separated.
+    pub blocked_in_region_domain_rule_sets: String,
+    /// Blocked-in-region IP addresses/CIDRs, comma-separated.
+    pub blocked_in_region_ip_cidr: String,
+    /// Blocked-in-region sing-geoip / custom rule sets, comma-separated.
+    pub blocked_in_region_ip_rule_sets: String,
     /// Foreign target tag; empty = routing default. Never `direct`, `block`, `freedom`, or the
-    /// Russian gateway.
-    pub blocked_in_russia_target: String,
-    /// Sites reachable only from inside Russia, comma-separated; checked before Russian.
+    /// Region gateway.
+    pub blocked_in_region_target: String,
+    /// Sites reachable only from inside region, comma-separated; checked before region.
     pub available_only_inside: String,
-    /// Separate Russian gateway outbound tag (`direct` or existing); empty = `direct`.
-    pub russian_gateway: String,
+    /// Separate Region gateway outbound tag (`direct` or existing); empty = `direct`.
+    pub region_gateway: String,
 }
 
 impl Default for RoutingForm {
@@ -483,14 +501,14 @@ impl RoutingForm {
             dns_direct: spec.dns.direct.clone(),
             dns_remote: spec.dns.remote.clone(),
             resolve: spec.dns.resolve,
-            blocked_in_russia_domain_suffix: spec.blocked_in_russia.domain_suffix.join(", "),
-            blocked_in_russia_domain_keyword: spec.blocked_in_russia.domain_keyword.join(", "),
-            blocked_in_russia_domain_rule_sets: spec.blocked_in_russia.domain_rule_sets.join(", "),
-            blocked_in_russia_ip_cidr: spec.blocked_in_russia.ip_cidr.join(", "),
-            blocked_in_russia_ip_rule_sets: spec.blocked_in_russia.ip_rule_sets.join(", "),
-            blocked_in_russia_target: spec.blocked_in_russia.target.clone().unwrap_or_default(),
+            blocked_in_region_domain_suffix: spec.blocked_in_region.domain_suffix.join(", "),
+            blocked_in_region_domain_keyword: spec.blocked_in_region.domain_keyword.join(", "),
+            blocked_in_region_domain_rule_sets: spec.blocked_in_region.domain_rule_sets.join(", "),
+            blocked_in_region_ip_cidr: spec.blocked_in_region.ip_cidr.join(", "),
+            blocked_in_region_ip_rule_sets: spec.blocked_in_region.ip_rule_sets.join(", "),
+            blocked_in_region_target: spec.blocked_in_region.target.clone().unwrap_or_default(),
             available_only_inside: spec.available_only_inside.join(", "),
-            russian_gateway: spec.russian_gateway.clone().unwrap_or_default(),
+            region_gateway: spec.region_gateway.clone().unwrap_or_default(),
         }
     }
 
@@ -560,16 +578,16 @@ impl RoutingForm {
                 remote: opt(&self.dns_remote).unwrap_or(defaults.remote),
                 resolve: self.resolve,
             },
-            blocked_in_russia: BlockedInRussia {
-                domain_suffix: list(&self.blocked_in_russia_domain_suffix),
-                domain_keyword: list(&self.blocked_in_russia_domain_keyword),
-                domain_rule_sets: list(&self.blocked_in_russia_domain_rule_sets),
-                ip_cidr: list(&self.blocked_in_russia_ip_cidr),
-                ip_rule_sets: list(&self.blocked_in_russia_ip_rule_sets),
-                target: opt(&self.blocked_in_russia_target),
+            blocked_in_region: BlockedInRegion {
+                domain_suffix: list(&self.blocked_in_region_domain_suffix),
+                domain_keyword: list(&self.blocked_in_region_domain_keyword),
+                domain_rule_sets: list(&self.blocked_in_region_domain_rule_sets),
+                ip_cidr: list(&self.blocked_in_region_ip_cidr),
+                ip_rule_sets: list(&self.blocked_in_region_ip_rule_sets),
+                target: opt(&self.blocked_in_region_target),
             },
             available_only_inside: list(&self.available_only_inside),
-            russian_gateway: opt(&self.russian_gateway),
+            region_gateway: opt(&self.region_gateway),
         })
     }
 }
@@ -773,6 +791,8 @@ pub struct AccountForm {
     pub admin: bool,
     /// Ids of the nodes it may use; ignored for admins.
     pub nodes: Vec<String>,
+    /// Total traffic it may use across all nodes, in GB; empty is unlimited.
+    pub limit: String,
 }
 
 impl AccountForm {
@@ -789,6 +809,7 @@ impl AccountForm {
             } else {
                 self.nodes.clone()
             },
+            limit: Some(opt_limit(&self.limit)?),
         })
     }
 }
@@ -979,42 +1000,42 @@ mod tests {
     }
 
     #[test]
-    fn routing_form_russian_cascade_fields_roundtrip() {
+    fn routing_form_region_cascade_fields_roundtrip() {
         let form = RoutingForm {
-            blocked_in_russia_domain_suffix: ".ru, vk.com, ozon.ru".into(),
-            blocked_in_russia_domain_keyword: "gosuslugi, yandex".into(),
-            blocked_in_russia_domain_rule_sets: "geosite-category-ru".into(),
-            blocked_in_russia_ip_cidr: "192.0.2.0/24, 2001:db8::/32".into(),
-            blocked_in_russia_ip_rule_sets: "geoip-ru".into(),
-            blocked_in_russia_target: "exit-foreign".into(),
+            blocked_in_region_domain_suffix: ".ru, vk.com, ozon.ru".into(),
+            blocked_in_region_domain_keyword: "gosuslugi, yandex".into(),
+            blocked_in_region_domain_rule_sets: "geosite-category-ru".into(),
+            blocked_in_region_ip_cidr: "192.0.2.0/24, 2001:db8::/32".into(),
+            blocked_in_region_ip_rule_sets: "geoip-ru".into(),
+            blocked_in_region_target: "exit-foreign".into(),
             available_only_inside: ".ru, vk.com, yandex.com".into(),
-            russian_gateway: "ru-gateway".into(),
+            region_gateway: "ru-gateway".into(),
             ..Default::default()
         };
         let spec = form.spec().unwrap();
         assert_eq!(
-            spec.blocked_in_russia.domain_suffix,
+            spec.blocked_in_region.domain_suffix,
             [".ru", "vk.com", "ozon.ru"]
         );
         assert_eq!(
-            spec.blocked_in_russia.domain_keyword,
+            spec.blocked_in_region.domain_keyword,
             ["gosuslugi", "yandex"]
         );
         assert_eq!(
-            spec.blocked_in_russia.domain_rule_sets,
+            spec.blocked_in_region.domain_rule_sets,
             ["geosite-category-ru"]
         );
         assert_eq!(
-            spec.blocked_in_russia.ip_cidr,
+            spec.blocked_in_region.ip_cidr,
             ["192.0.2.0/24", "2001:db8::/32"]
         );
-        assert_eq!(spec.blocked_in_russia.ip_rule_sets, ["geoip-ru"]);
+        assert_eq!(spec.blocked_in_region.ip_rule_sets, ["geoip-ru"]);
         assert_eq!(
-            spec.blocked_in_russia.target.as_deref(),
+            spec.blocked_in_region.target.as_deref(),
             Some("exit-foreign")
         );
         assert_eq!(spec.available_only_inside, [".ru", "vk.com", "yandex.com"]);
-        assert_eq!(spec.russian_gateway.as_deref(), Some("ru-gateway"));
+        assert_eq!(spec.region_gateway.as_deref(), Some("ru-gateway"));
     }
 
     #[test]
@@ -1279,11 +1300,28 @@ mod tests {
             name: "boss".into(),
             admin: true,
             nodes: vec!["n1".into()],
+            limit: "10".into(),
         }
         .spec()
         .unwrap();
         // Admins may use every node anyway.
         assert!(spec.nodes.is_empty());
+        assert_eq!(spec.limit, Some(Some(10 * 1024 * 1024 * 1024)));
+        let unlimited = AccountForm {
+            name: "alice".into(),
+            limit: "0".into(),
+            ..Default::default()
+        }
+        .spec()
+        .unwrap();
+        assert_eq!(unlimited.limit, Some(None));
+        assert!(AccountForm {
+            name: "boss".into(),
+            limit: "lots".into(),
+            ..Default::default()
+        }
+        .spec()
+        .is_err());
         assert!(AccountForm::default().spec().is_err());
     }
 }

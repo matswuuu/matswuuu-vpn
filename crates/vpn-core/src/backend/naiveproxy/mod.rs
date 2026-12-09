@@ -15,6 +15,7 @@ use crate::backend::firewall::{self, PortRange, Proto};
 use crate::backend::service::{self, ConfigCheck, Package};
 use crate::backend::template::{self, is_placeholder_like};
 use crate::backend::uri::{pct, url_host};
+use crate::backend::{backend_new, backend_with_runner};
 use crate::backend::{
     check_running, keys, validate_host, validate_user, ClientConfig, Connector, ConnectorSide,
     Protocol, VpnBackend,
@@ -50,24 +51,11 @@ pub struct NaiveProxyBackend<R: CommandRunner> {
 }
 
 impl NaiveProxyBackend<SystemRunner> {
-    pub fn new(server_host: impl Into<String>) -> Self {
-        Self::with_runner(SystemRunner, DEFAULT_CONFIG_PATH, server_host)
-    }
+    backend_new!(DEFAULT_CONFIG_PATH);
 }
 
 impl<R: CommandRunner> NaiveProxyBackend<R> {
-    pub fn with_runner(
-        runner: R,
-        config_path: impl Into<PathBuf>,
-        server_host: impl Into<String>,
-    ) -> Self {
-        Self {
-            runner,
-            config_path: config_path.into(),
-            server_host: server_host.into(),
-            lock: tokio::sync::Mutex::new(()),
-        }
-    }
+    backend_with_runner!();
 
     async fn read_config(&self) -> Result<String, BackendError> {
         self.read_config_if_exists()

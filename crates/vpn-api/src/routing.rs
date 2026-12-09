@@ -6,9 +6,9 @@ use serde_json::Value;
 
 pub use vpn_core::backend::country::{detect as detect_country, normalize as normalize_country};
 pub use vpn_core::backend::singbox::routing::{
-    exit_tag, final_tag, is_generated_tag, BlockedInRussia, DefaultExit, DnsSettings, ExitOutbound,
+    exit_tag, final_tag, is_generated_tag, BlockedInRegion, DefaultExit, DnsSettings, ExitOutbound,
     RoutingExit, RoutingPlan, ServiceRule, AUTO_TAG, COUNTRY_PREFIX, DNS_DIRECT, DNS_REMOTE,
-    EXIT_PREFIX, RU_DOMAIN_SUFFIXES,
+    EXIT_PREFIX, REGION_DOMAIN_SUFFIXES,
 };
 use vpn_core::backend::singbox::SingBoxClientConfig;
 use vpn_i18n::tr;

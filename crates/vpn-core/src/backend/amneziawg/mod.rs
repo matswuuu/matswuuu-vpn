@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use crate::backend::connector::{AwgPolicyRoute, LinuxInterface};
 use crate::backend::firewall::{self, PortRange, Proto};
 use crate::backend::service::{self, Package};
-use crate::backend::{awg_route, redact};
+use crate::backend::{awg_route, backend_new, backend_with_runner, redact};
 use crate::backend::{
     check_running, keys, validate_user, Bound, Connector, ConnectorSide, Protocol, VpnBackend,
 };
@@ -76,26 +76,13 @@ pub struct AmneziaWgBackend<R: CommandRunner> {
 }
 
 impl AmneziaWgBackend<SystemRunner> {
-    pub fn new(server_host: impl Into<String>) -> Self {
-        Self::with_runner(SystemRunner, DEFAULT_CONFIG_PATH, server_host)
-    }
+    backend_new!(DEFAULT_CONFIG_PATH);
 }
 
 impl<R: CommandRunner> AmneziaWgBackend<R> {
-    /// `config_path` names the interface: `.../awg1.conf` is interface `awg1`, run as
-    /// `awg-quick@awg1`, which reads `/etc/amnezia/amneziawg/awg1.conf`.
-    pub fn with_runner(
-        runner: R,
-        config_path: impl Into<PathBuf>,
-        server_host: impl Into<String>,
-    ) -> Self {
-        Self {
-            runner,
-            config_path: config_path.into(),
-            server_host: server_host.into(),
-            lock: tokio::sync::Mutex::new(()),
-        }
-    }
+    // `config_path` names the interface: `.../awg1.conf` is interface `awg1`, run as
+    // `awg-quick@awg1`, which reads `/etc/amnezia/amneziawg/awg1.conf`.
+    backend_with_runner!();
 
     /// The interface name: the config file name without `.conf`.
     fn interface(&self) -> Result<String, BackendError> {

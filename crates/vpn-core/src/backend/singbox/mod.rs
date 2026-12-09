@@ -16,6 +16,7 @@ use crate::backend::firewall::{self, PortRange, Proto};
 use crate::backend::inbound::{self, pick_short_id, resolve_flow};
 use crate::backend::service::{self, ConfigCheck, Package};
 use crate::backend::{awg_route, lint, redact, self_steal};
+use crate::backend::{backend_new, backend_with_runner};
 use crate::backend::{
     check_running, keys, validate_user, Connector, ConnectorSide, Protocol, VpnBackend,
     DEFAULT_FINGERPRINT,
@@ -25,7 +26,7 @@ use crate::runner::{CommandRunner, SystemRunner};
 
 pub use client::{ClientSecurity, Credentials, SingBoxClientConfig};
 pub use routing::{
-    BlockedInRussia, DefaultExit, DnsSettings, ExitOutbound, RoutingExit, RoutingPlan, ServiceRule,
+    BlockedInRegion, DefaultExit, DnsSettings, ExitOutbound, RoutingExit, RoutingPlan, ServiceRule,
 };
 pub use settings::{
     InboundProtocol, InboundSettings, RealitySettings, Security, SingBoxClientOptions, TlsSettings,
@@ -62,29 +63,14 @@ pub struct SingBoxBackend<R: CommandRunner> {
 }
 
 impl SingBoxBackend<SystemRunner> {
-    pub fn new(server_host: impl Into<String>) -> Self {
-        Self::with_runner(SystemRunner, DEFAULT_CONFIG_PATH, server_host)
-    }
+    backend_new!(DEFAULT_CONFIG_PATH);
 }
 
 impl<R: CommandRunner> SingBoxBackend<R> {
-    pub fn with_runner(
-        runner: R,
-        config_path: impl Into<PathBuf>,
-        server_host: impl Into<String>,
-    ) -> Self {
-        Self {
-            runner,
-            config_path: config_path.into(),
-            server_host: server_host.into(),
-            lock: tokio::sync::Mutex::new(()),
-        }
-    }
+    backend_with_runner!();
 
     async fn read_config(&self) -> Result<Value, BackendError> {
-        self.read_config_if_exists()
-            .await?
-            .ok_or_else(|| service::config_not_found(NAME, &self.config_path))
+        service::read_config(&self.runner, &self.config_path, NAME).await
     }
 
     async fn read_config_if_exists(&self) -> Result<Option<Value>, BackendError> {
@@ -1882,7 +1868,7 @@ mod tests {
     /// Finding-15 generated checks render `logical` rules sing-box accepts; real `.srs` sets.
     #[tokio::test]
     #[ignore = "needs a sing-box binary in PATH"]
-    async fn russian_cascade_blocked_available_gateway_pass_sing_box_check() {
+    async fn region_cascade_blocked_available_gateway_pass_sing_box_check() {
         let (_d, path) = routed_entry().await;
         let mut config = read_json(&path);
         config["outbounds"]
@@ -1890,7 +1876,7 @@ mod tests {
             .unwrap()
             .push(json!({ "type": "direct", "tag": "ru-gateway" }));
         let mut p = split_plan();
-        p.blocked_in_russia = crate::backend::singbox::routing::BlockedInRussia {
+        p.blocked_in_region = crate::backend::singbox::routing::BlockedInRegion {
             domain_suffix: vec![".ru".into(), "vk.com".into(), "yandex.com".into()],
             domain_keyword: vec!["gosuslugi".into()],
             domain_rule_sets: vec!["geosite-category-ru".into()],
@@ -1899,7 +1885,7 @@ mod tests {
             target: Some("exit-nl1".into()),
         };
         p.available_only_inside = vec!["ozon.ru".into(), "vk.com".into()]; // blocked wins on vk.com
-        p.russian_gateway = Some("ru-gateway".into());
+        p.region_gateway = Some("ru-gateway".into());
         crate::backend::singbox::routing::apply(&mut config, &p).unwrap();
         std::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
         sing_box_check(&path);

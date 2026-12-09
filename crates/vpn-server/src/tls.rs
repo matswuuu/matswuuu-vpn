@@ -5,7 +5,6 @@ use std::path::Path;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 
-use crate::secrets;
 use crate::state::write_private;
 
 /// Create a self-signed certificate for `hosts` (plus `localhost`) at `cert` and `key`.
@@ -28,7 +27,7 @@ pub fn generate_self_signed(hosts: &[String], cert: &Path, key: &Path) -> Result
 pub fn fingerprint_of(cert: &Path) -> Result<String, String> {
     let der = CertificateDer::from_pem_file(cert)
         .map_err(|e| vpn_i18n::tr!("reading {}: {e}", cert.display(), e = e))?;
-    Ok(secrets::fingerprint(&der))
+    Ok(crate::util::fingerprint(&der))
 }
 
 #[cfg(test)]

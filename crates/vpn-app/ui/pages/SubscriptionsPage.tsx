@@ -4,7 +4,7 @@ import { api } from "../api";
 import { useApp, useSession } from "../context";
 import { CopyArea } from "../dialogs/ResultDialog";
 import { NodeProtocolSelect, useNodeProtocol } from "../forms";
-import { Actions, Button, Card, EmptyState, Page, SectionTitle, useLayout } from "../m3/components";
+import { Actions, Button, Card, EmptyState, ListItem, Page, SectionTitle, useLayout } from "../m3/components";
 import { useT } from "../i18n";
 import { UserList } from "./UserList";
 import { TunnelCard } from "./TunnelCard";
@@ -39,6 +39,12 @@ export function SubscriptionsPage({ hidden }: { hidden: boolean }) {
       <Card kind="filled">
         <SectionTitle>{t("accounts.subs.yourUrl")}</SectionTitle>
         <CopyArea label={t("accounts.subs.url")} text={session.subscriptionUrl} rows={2} />
+        <ListItem
+          icon="group"
+          headline={t("accounts.subs.traffic")}
+          supporting={session.traffic}
+          tags={session.limited ? [t("accounts.subs.limitReached")] : []}
+        />
         <Actions start>
           <Button variant="tonal" icon="qrCode" onClick={() => showFrom(() => api.subscription(me.id))}>
             {t("accounts.subs.qrCode")}

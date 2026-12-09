@@ -381,6 +381,17 @@ export function NodeMenu({
     );
   };
 
+  const resetUsage = () =>
+    confirmRun(
+      {
+        title: t("nodes.resetUsageTitle"),
+        text: t("nodes.resetUsageText", { name: q(node.name) }),
+        ok: t("nodes.resetUsage"),
+      },
+      t("nodes.resettingUsage", { name: node.name }),
+      () => api.resetNodeUsage(node.id),
+    );
+
   return (
     <>
       <Dialog title={node.name} dismissText={t("common.close")} fullScreenWhenCompact onDismiss={onClose}>
@@ -401,6 +412,9 @@ export function NodeMenu({
             onClick={() => void run(t("nodes.menu.checking", { name: node.name }), () => api.checkNode(node.id))}
           >
             {t("nodes.menu.check")}
+          </Action>
+          <Action narrow={narrow} icon="sync" label={t("nodes.resetUsage")} onClick={resetUsage}>
+            {t("nodes.resetUsage")}
           </Action>
           {server && (
             <Action narrow={narrow} icon="settingsEthernet" onClick={() => setFirewall(server)}>

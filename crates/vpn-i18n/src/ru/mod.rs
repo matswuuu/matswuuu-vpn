@@ -1,4 +1,4 @@
-//! Russian: English template → translation, one file per area whose messages it translates.
+//! `ru`: English template → translation, one file per area whose messages it translates.
 //! `tests/catalog.rs` checks that every `tr!`/`text!` template has an entry here, with the same
 //! placeholders, and that no entry is left over. A template used in several areas needs only
 //! one entry.

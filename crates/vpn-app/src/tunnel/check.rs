@@ -132,7 +132,11 @@ async fn request(probe: &Probe, t: Target) -> Result<(), String> {
 }
 
 /// A connection to `host:port` through the SOCKS5 inbound, with its login (RFC 1928, 1929).
-async fn socks_connect(s: &LocalSocks, host: &str, port: u16) -> Result<TcpStream, String> {
+pub(crate) async fn socks_connect(
+    s: &LocalSocks,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, String> {
     let io = |e: std::io::Error| tr!("the core's SOCKS inbound: {e}");
     let mut t = TcpStream::connect(("127.0.0.1", s.port))
         .await

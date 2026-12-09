@@ -8,7 +8,7 @@
 //! the provider and pins before it logs in to install vpn-server.
 
 use std::fmt::Write;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use vpn_server::api::{
@@ -23,16 +23,13 @@ use vpn_server::cloud::{
     ingress_rules, new_ssh_key, random_ssh_port, validate_admin_user, CloudProvider, ConsoleReport,
     CreateRequest, KeyPair, Phase,
 };
+use vpn_server::util::now;
 
 use vpn_i18n::tr;
 
+use crate::forms::opt;
 use crate::ops::{OpError, OpResult};
 use crate::progress::Progress;
-
-fn opt(s: &str) -> Option<String> {
-    let s = s.trim();
-    (!s.is_empty()).then(|| s.to_string())
-}
 
 // ---- firewall rules as text -----------------------------------------------------------------
 
@@ -533,12 +530,6 @@ const CONSOLE_POLL: Duration = Duration::from_secs(20);
 const BOOT: Duration = Duration::from_secs(15 * 60);
 const SETUP: Duration = Duration::from_secs(25 * 60);
 const DELETE: Duration = Duration::from_secs(10 * 60);
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
 
 /// The steps [`rent`] reports: create, start, first-boot setup.
 pub const RENT_STEPS: u32 = 3;

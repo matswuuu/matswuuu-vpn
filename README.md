@@ -101,7 +101,7 @@ it sets up the site and then installs like `xray install`.
 
 ## Recommended setup: VLESS + REALITY + XHTTP
 
-On the networks that matter today (Russia's TSPU in particular), VLESS + REALITY over
+On the networks that matter today (Region's TSPU in particular), VLESS + REALITY over
 **raw TCP** is cut massively: the connection works for the first ~16 KB, then stalls.
 `xtls-rprx-vision` on raw TCP doesn't help against that. **XHTTP** sends the proxied
 traffic as ordinary HTTP/2 requests inside the REALITY TLS session, which is what
@@ -627,7 +627,7 @@ outbound on A (xray only; sing-box has no XHTTP).
 
 **`vless-kcp` settings**: a VLESS inbound on B over mKCP (UDP) and the
 matching outbound on A (xray 26 or newer; sing-box has no mKCP). Use it where
-the path from A to B stalls TCP connections: some Russian networks freeze TCP
+the path from A to B stalls TCP connections: some Region networks freeze TCP
 connections to foreign hosts after about 13–16 KB, which breaks the `vless`
 connector while UDP still gets through. REALITY needs TCP, so this link uses
 VLESS Encryption (`mlkem768x25519plus`, X25519 authentication) for the stream
@@ -656,7 +656,7 @@ connection: the generated routing names an explicit `block` target (xray
 | Field         | Default                                                          |
 |---------------|------------------------------------------------------------------|
 | `id`          | required                                                         |
-| `mode`        | `warp-only`: `existing-interface`, `warp-only`, `gateway-fallback`, `warp-fallback` or `russian-direct-rest-warp` |
+| `mode`        | `warp-only`: `existing-interface`, `warp-only`, `gateway-fallback`, `warp-fallback` or `region-direct-rest-warp` |
 | `interface`   | none; the WARP interface for `existing-interface`, e.g. `CloudflareWARP` or `wgcf`, checked with `ip link show` |
 | `gateway`     | none; outbound tag of the other fallback member; defaults to the outbound that was the default (xray) / `route.final` (sing-box) |
 | `wireguard`   | none; required for every mode but `existing-interface`           |
@@ -680,9 +680,9 @@ connector secret) and `show-config` prints them as `<hidden>`.
   This is latency-based selection between live members, not a strict order;
   sing-box's `urltest` has no "all dead → block" member, but a failed
   connection never falls through to `direct`.
-- `russian-direct-rest-warp`: Russian domains (the `.ru` TLDs, `geosite-category-ru`)
-  and addresses (`geoip-ru`) go out directly, everything else through WARP.
-  Blocked-vs-Russian ordering is the split-routing work in
+- `region-direct-rest-warp`: Region domains (`REGION_DOMAIN_SUFFIXES`, `REGION_GEOSITE`)
+  and addresses (`REGION_GEOIP`) go out directly, everything else through WARP.
+  Blocked-vs-Region ordering is the split-routing work in
   [split tunneling](#example-split-tunneling-through-a-relay-chain).
 
 A native WARP endpoint is an xray `wireguard` outbound (`secretKey`,
@@ -702,7 +702,7 @@ the result in the settings (or bind their interface).
 **`amneziawg` settings**: the clients of an AmneziaWG interface (A,
 `--protocol-a amneziawg --interface-a awg0`) enter sing-box or xray (B) on the
 **same server**, so that instance's routing applies to them, split routing
-included: Russian sites go out directly, the rest to the exits.
+included: Region sites go out directly, the rest to the exits.
 
 ```sh
 matswuuu-vpn connector install --type amneziawg --settings configs/connectors/amneziawg-singbox.json \
@@ -750,14 +750,14 @@ never B, nor an end of another type.
 
 ### Example: split tunneling through a relay chain
 
-Clients connect to xray on A. sing-box on A sends Russian sites out directly
+Clients connect to xray on A. sing-box on A sends Region sites out directly
 and everything else to a second xray on A (`relay`), which forwards it to xray
-on B over VLESS + mKCP (UDP), because TCP from Russian servers to foreign
+on B over VLESS + mKCP (UDP), because TCP from Region servers to foreign
 hosts often stalls (see `vless-kcp` above). Where TCP works, the `vless`
 connector (`vless-chain.json`, TCP port 8443) works here too:
 
 ```
-client ─vless─▶ A: xray ─socks─▶ A: sing-box ─┬─▶ direct (Russian sites)
+client ─vless─▶ A: xray ─socks─▶ A: sing-box ─┬─▶ direct (Region sites)
                                                └─socks─▶ A: xray@relay ─vless─▶ B: xray ─▶ internet
 ```
 
@@ -1027,20 +1027,20 @@ Examples in `configs/sing-box/` (no certificates or domain needed, except for `n
 | `vmess-ws.json`             | **alternative** | VMess over WebSocket without TLS, port 8080        |
 | `shadowsocks-2022.json`     | **alternative** | Shadowsocks `2022-blake3-aes-128-gcm`, port 8388   |
 | `naive.json`                | **alternative** | NaiveProxy (HTTP/2 and HTTP/3) on 443 with an `admin` user; **needs a domain**: replace `vpn.example.com`, and sing-box gets a certificate for it over ACME |
-| `split-ru-socks5.json`      | **alternative** | split tunneling on server A: socks5 in on 1080, Russian sites direct, the rest to server B over socks5 |
+| `split-ru-socks5.json`      | **alternative** | split tunneling on server A: socks5 in on 1080, Region sites direct, the rest to server B over socks5 |
 | `socks5-exit.json`          | **alternative** | server B for the above: socks5 in on 10800, everything out directly |
 | `split-ru.json`             | **alternative** | the same split rules for use with connectors: socks5 on `127.0.0.1:1080`, the rest to whichever outbound a connector adds (see [the relay chain](#example-split-tunneling-through-a-relay-chain)) |
 | `vless-reality-vision.json` | **legacy** | VLESS + REALITY over raw TCP with `xtls-rprx-vision`, port 443 |
 | `trojan-reality.json`       | **legacy** | Trojan + REALITY over raw TCP, port 443                 |
 | `multi-inbound.json`        | **legacy** | vision, gRPC, Trojan, VMess-WS and Shadowsocks on 443, 8443, 2053, 8080 and 8388, with an `admin` user on the first and third |
-| `split-ru-multi.json`       | **legacy** | an entry for [split routing through several exits](#split-tunneling-through-several-exits): VLESS + REALITY vision (raw TCP) on 443 for clients, socks5 on `127.0.0.1:1080` for connectors, the same Russian `direct` rules; the exits are added by `sing-box install-split` or vpn-server |
+| `split-ru-multi.json`       | **legacy** | an entry for [split routing through several exits](#split-tunneling-through-several-exits): VLESS + REALITY vision (raw TCP) on 443 for clients, socks5 on `127.0.0.1:1080` for connectors, the same Region `direct` rules; the exits are added by `sing-box install-split` or vpn-server |
 | `socks5-to-vless-reality.json` | | no inbounds (add one with a connector), everything out to an xray VLESS + REALITY vision server; fill the outbound from that server's `xray add-user --output json` |
 
 `sing-box uninstall` stops and disables `sing-box`, deletes the config and, unless a
 `sing-box@` unit still runs or is enabled, removes sing-box (the binary and units, or a
 sing-box package from before) with `/etc/sing-box` and `/var/lib/sing-box`.
 
-### Split tunneling (Russian sites direct, the rest through server B)
+### Split tunneling (Region sites direct, the rest through server B)
 
 `split-ru-socks5.json` goes on server A and `socks5-exit.json` on server B:
 
@@ -1057,7 +1057,7 @@ is generated on the first install and kept on reinstall; read it from
 - the domain ends in `.ru`, `.su`, `.рф`, `.рус`, `.москва`, `.дети`,
   `.moscow` or `.tatar`,
 - the domain is in [`geosite-category-ru`](https://github.com/SagerNet/sing-geosite)
-  (Russian sites on other TLDs, e.g. `vk.com`), or
+  (Region sites on other TLDs, e.g. `vk.com`), or
 - the destination IP is in [`geoip-ru`](https://github.com/SagerNet/sing-geoip).
 
 Everything else goes to B (`route.final`), which sends it out directly. A
@@ -1084,14 +1084,14 @@ every example connector on sing-box too.
 
 ### Split tunneling through several exits
 
-An entry node (usually in Russia) runs sing-box: Russian sites go out directly, and
+An entry node (usually in region) runs sing-box: Region sites go out directly, and
 everything else goes to one of several exit nodes, chosen by the destination's country. You
 don't write the exits' outbounds by hand. Each exit gets a protocol user, `exit-<entry>`, on
 an inbound it already has, and the entry's sing-box connects as that user (encrypted,
 usually VLESS + REALITY on the exit's port 443, so no new port is opened).
 
 ```
-client ─vless─▶ entry (RU): sing-box ─┬─▶ direct              private, Russian TLDs, geosite-category-ru, geoip-ru
+client ─vless─▶ entry (RU): sing-box ─┬─▶ direct              private, Region TLDs, geosite-category-ru, geoip-ru
                                       ├─▶ exit-nl1 ┐ exit-country-nl (urltest)   .nl and geoip-nl
                                       ├─▶ exit-nl2 ┘
                                       ├─▶ exit-de                                .de, geoip-de, and the default
@@ -1115,15 +1115,15 @@ matswuuu-vpn --ssh root@203.0.113.10 sing-box add-user alice    # client link to
 | `--exit SPEC` | required, repeatable | `NAME=SSH_DESTINATION[,protocol=xray\|sing-box][,instance=NAME][,inbound=TAG][,host=ADDRESS][,country=CC]`, or `NAME=connector:ID[,country=CC]` for a connector already on the entry. The outbound is tagged `exit-NAME` |
 | `--default EXIT` | `auto` | `route.final`: an exit `NAME`, `country:CC` (the fastest exit there), or `auto` (the fastest of all exits) |
 | `--service RULE` | none | `GEOSITE[,…]=CC[,…]`: those sing-geosite lists go to the first listed country that has an exit |
-| `--blocked-in-russia-domain-suffix` | none | domains blocked in Russia, checked before Russian; target is foreign; repeatable |
-| `--blocked-in-russia-domain-keyword` | none | blocked-in-Russia domain keywords; checked before Russian; repeatable |
-| `--blocked-in-russia-domain-rule-set` | none | verified sing-geosite / custom domain rule-set tags for blocked-in-Russia; repeatable |
-| `--blocked-in-russia-ip-cidr` | none | blocked-in-Russia IP / CIDR, checked before `geoip-ru`; repeatable |
-| `--blocked-in-russia-ip-rule-set` | none | verified sing-geoip / custom address rule-set tags; repeatable |
-| `--blocked-in-russia-target` | `route.final` | foreign target tag; never `direct`, `block`, `freedom`, or `russian_gateway` |
-| `--available-only-inside` | none | domain suffixes available only inside Russia; checked before Russian; `direct` / `russian_gateway`; repeatable |
-| `--russian-gateway` | `direct` | separate Russian outbound tag; blocked checks stay foreign; generated `exit-*` can't be used |
-| `--dns-direct` / `--dns-remote` | `local` / `1.1.1.1` | resolver for Russian domains; DoH server (an IP) for the rest |
+| `--blocked-in-region-domain-suffix` | none | domains blocked in region, checked before Region; target is foreign; repeatable |
+| `--blocked-in-region-domain-keyword` | none | blocked-in-region domain keywords; checked before Region; repeatable |
+| `--blocked-in-region-domain-rule-set` | none | verified sing-geosite / custom domain rule-set tags for blocked-in-region; repeatable |
+| `--blocked-in-region-ip-cidr` | none | blocked-in-region IP / CIDR, checked before `geoip-ru`; repeatable |
+| `--blocked-in-region-ip-rule-set` | none | verified sing-geoip / custom address rule-set tags; repeatable |
+| `--blocked-in-region-target` | `route.final` | foreign target tag; never `direct`, `block`, `freedom`, or `region_gateway` |
+| `--available-only-inside` | none | domain suffixes available only inside region; checked before Region; `direct` / `region_gateway`; repeatable |
+| `--region-gateway` | `direct` | separate Region outbound tag; blocked checks stay foreign; generated `exit-*` can't be used |
+| `--dns-direct` / `--dns-remote` | `local` / `1.1.1.1` | resolver for Region domains; DoH server (an IP) for the rest |
 | `--no-resolve` | | don't resolve domains on the entry (see DNS below) |
 | `--entry-name NAME` | the `--ssh` host | the exits' users are called `exit-NAME` |
 | `--remote-sudo` | | `sudo -n` on the exits |
@@ -1144,38 +1144,38 @@ relay and name it as an exit.
 
 **Routing order.** The settings file's own rules stay; `apply` inserts generated checks at
 the proper point and removes only what it previously generated. The generated order (with
-shipped `split-ru*` checks counted in their Russian slots) is:
+shipped `split-ru*` checks counted in their Region slots) is:
 
 1. `sniff`;
 2. private addresses → `direct`;
-3. **blocked in Russia, by domain** (checked BEFORE any Russian check): `domain_suffix`,
-   `domain_keyword`, `domain_rule_sets` → `blocked_in_russia.target`, or `route.final` when
+3. **blocked in region, by domain** (checked BEFORE any Region check): `domain_suffix`,
+   `domain_keyword`, `domain_rule_sets` → `blocked_in_region.target`, or `route.final` when
    unset. `.ru`, `.xn--p1ai`, `vk.com`, `yandex.com`, `ozon.ru`, `gosuslugi.ru`, … can be
    listed. Blocked target must be a foreign `exit-*`, `connector-*-out`, other existing
-   foreign outbound, or `route.final`; never `direct`, `block`, `freedom`, or `russian_gateway`;
-4. `resolve` when needed for address checks, so blocked/Russian/`geoip-ru` address matching
+   foreign outbound, or `route.final`; never `direct`, `block`, `freedom`, or `region_gateway`;
+4. `resolve` when needed for address checks, so blocked/Region/`geoip-ru` address matching
    sees the address;
-5. **blocked in Russia, by address**: `ip_cidr`, `ip_rule_sets` → foreign target;
-6. **`available_only_inside`**: domain suffixes checked before Russian checks →
-   `russian_gateway` or `direct`. `blocked_in_russia` still wins;
-7. Russian domain checks: `RU_DOMAIN_SUFFIXES` (`.ru`, `.su`, `.рф`, `.рус`, `.москва`,
+5. **blocked in region, by address**: `ip_cidr`, `ip_rule_sets` → foreign target;
+6. **`available_only_inside`**: domain suffixes checked before Region checks →
+   `region_gateway` or `direct`. `blocked_in_region` still wins;
+7. Region domain checks: `REGION_DOMAIN_SUFFIXES` (`.ru`, `.su`, `.рф`, `.рус`, `.москва`,
    `.дети`, `.moscow`, `.tatar`, in rendered/punycode form), `geosite-category-ru`, shipped
-   explicit domains → `russian_gateway` or `direct`. Anything else on Russian sites is
+   explicit domains → `region_gateway` or `direct`. Anything else on Region sites is
    `available_only_inside` or your own earlier rule;
-8. Russian address checks: `geoip-ru`, explicit Russian CIDRs (as user rules); `resolve` if
-   needed → `russian_gateway` or `direct`;
-9. generated `services`; `services` never override `blocked_in_russia`, `available_only_inside`
-   or Russian matching that already matched; `blocked_in_russia` always wins. The first rule a
+8. Region address checks: `geoip-ru`, explicit Region CIDRs (as user rules); `resolve` if
+   needed → `region_gateway` or `direct`;
+9. generated `services`; `services` never override `blocked_in_region`, `available_only_inside`
+   or Region matching that already matched; `blocked_in_region` always wins. The first rule a
    destination matches wins;
-10. generated country rules → `exit-*`; `blocked_in_russia` was checked first, so a site
-    blocked in Russia can't fall through to `direct`;
+10. generated country rules → `exit-*`; `blocked_in_region` was checked first, so a site
+    blocked in region can't fall through to `direct`;
 11. `route.final`: a foreign exit (`exit-*`, connector `exit-*`, …); never `direct` for
     generated output.
 
-**Russian gateway.** `russian_gateway: Option<String>` names an existing outbound (`direct`
-or a separate Russian gateway; not a generated `exit-*`). When set, Russian checks target it
+**Region gateway.** `region_gateway: Option<String>` names an existing outbound (`direct`
+or a separate Region gateway; not a generated `exit-*`). When set, Region checks target it
 instead of `direct`, and `available_only_inside` targets it. It is separate from
-`blocked_in_russia.target`, which is always foreign.
+`blocked_in_region.target`, which is always foreign.
 
 Only rule sets something refers to are added, as remote `.srs` files from SagerNet's
 sing-geoip / sing-geosite (or a custom local/remote list you provide), downloaded directly by
@@ -1185,20 +1185,20 @@ no verified list provides keeps sing-box from starting, because its rule set can
 downloaded; verify upstream `.srs` availability. No blocked/available-only-inside list name
 is assumed. sing-geosite has no per-country lists (`geosite-de` doesn't exist).
 
-**CLI.** `install-split` accepts `--blocked-in-russia-domain-suffix`, `--blocked-in-russia-domain`
-(alias), `--blocked-in-russia-domain-keyword`, `--blocked-in-russia-domain-rule-set`,
-`--blocked-in-russia-ip-cidr`, `--blocked-in-russia-ip`, `--blocked-in-russia-ip-rule-set`,
-`--blocked-in-russia-target`, `--available-only-inside`, `--russian-gateway`. `vpn-server`
-and the app expose `blocked_in_russia`, `available_only_inside`, `russian_gateway` /
-`blockedInRussia*`, `availableOnlyInside`, `russianGateway`. JSON `RoutingPlan` fields are
+**CLI.** `install-split` accepts `--blocked-in-region-domain-suffix`, `--blocked-in-region-domain`
+(alias), `--blocked-in-region-domain-keyword`, `--blocked-in-region-domain-rule-set`,
+`--blocked-in-region-ip-cidr`, `--blocked-in-region-ip`, `--blocked-in-region-ip-rule-set`,
+`--blocked-in-region-target`, `--available-only-inside`, `--region-gateway`. `vpn-server`
+and the app expose `blocked_in_region`, `available_only_inside`, `region_gateway` /
+`blockedInRegion*`, `availableOnlyInside`, `regionGateway`. JSON `RoutingPlan` fields are
 optional with serde defaults; `deny_unknown_fields` still applies.
 
 Blocked checks include domain + address and come first; `available_only_inside` comes before
-Russian. `direct` / `block` fallback for blocked-in-Russia or foreign output is never used.
-**DNS.** Russian domains (the TLDs and `geosite-category-ru`) are resolved by the entry's own
+Region. `direct` / `block` fallback for blocked-in-region or foreign output is never used.
+**DNS.** Region domains (the TLDs and `geosite-category-ru`) are resolved by the entry's own
 resolver (`dns-direct`, `type: local`). Everything else goes over DoH to 1.1.1.1 through the
 default exit (`dns-remote`), so lookups of foreign sites neither leak from the entry nor get
-Russian answers, and geoip matches the addresses the exit would reach. `route.default_domain_resolver`
+Region answers, and geoip matches the addresses the exit would reach. `route.default_domain_resolver`
 is `dns-direct`, for exits given by domain name. With `--no-resolve` there is no `resolve`
 rule: domains reach the exits as they are and are resolved there (socks5h style), and geoip
 rules then only match connections to bare addresses.
@@ -1374,13 +1374,13 @@ that instance.
 
 ### Example: AmneziaWG clients through split routing, xray relays and two exits
 
-AmneziaWG clients connect to the Russian server A. Their packets enter
-sing-box on A, which sends Russian sites out directly and the rest, by country,
+AmneziaWG clients connect to the Region server A. Their packets enter
+sing-box on A, which sends Region sites out directly and the rest, by country,
 to one of two xray relay instances on A, each forwarding over VLESS to its own
 exit (NL on B, DE on C):
 
 ```
-client ─awg─▶ A: awg0 ─tun─▶ A: sing-box ─┬─▶ direct (Russian sites)
+client ─awg─▶ A: awg0 ─tun─▶ A: sing-box ─┬─▶ direct (Region sites)
                                           ├─socks─▶ A: xray@nl ─vless─▶ B (NL): xray ─▶ internet
                                           └─socks─▶ A: xray@de ─vless─▶ C (DE): xray ─▶ internet
 ```
@@ -2192,4 +2192,8 @@ Run the tests with `cargo test --workspace`.
 
 
 # Features
-- Traffic limit per node/user
+- Traffic limits per node (shared by everyone using it) and per account (across all
+  nodes), with the usage of each user, node and account shown: admins see every account's.
+  The vpn-server counts usage from the nodes' own counters every few minutes (AmneziaWG
+  peers; Xray's stats API when its config enables it). Over a limit, no new users are
+  added and subscriptions hand out no links until an admin resets the usage.

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Sets up the split-tunnel relay chain:
 #
-#   client -(xray)-> A: xray -(socks5)-> A: sing-box -+-> direct (Russian sites)
+#   client -(xray)-> A: xray -(socks5)-> A: sing-box -+-> direct (Region sites)
 #                                                     +-(socks5)-> A: xray@relay -(xray)-> B: xray -> dest
 #
 # The client link is VLESS + REALITY + XHTTP. The A -> B link is VLESS over mKCP (UDP), because
-# paths out of Russia often freeze TCP connections after a few KB. See "Example: split
+# paths out of Region often freeze TCP connections after a few KB. See "Example: split
 # tunneling through a relay chain" in README.md.
 set -euo pipefail
 # shellcheck source=scripts/lib.sh
