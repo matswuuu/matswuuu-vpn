@@ -5,18 +5,12 @@ use vpn_i18n::tr;
 use super::nodes::node_name;
 use crate::progress::Progress;
 use crate::{App, CmdResult, Done};
+/// Whether the vpn-server can reach the node over SSH right now. Quiet: no busy overlay, no
+/// reload, and failing to reach it is `false`, not an error.
 #[tauri::command]
-pub(crate) async fn check_node(
-    app: AppHandle,
-    state: State<'_, App>,
-    id: String,
-) -> CmdResult<Done<()>> {
-    let name = node_name(&state, &id)?;
-    let what = tr!("Connecting to {name} over SSH");
-    let (result, error) = state
-        .remote_steps(app, what, |c| async move { c.check_node(&id).await })
-        .await?;
-    Ok(state.done((), tr!("{name}: connected\n{}", result.info), error))
+pub(crate) async fn node_online(state: State<'_, App>, id: String) -> CmdResult<bool> {
+    let (client, _) = state.client()?;
+    Ok(client.check_node(&id).await.is_ok())
 }
 
 /// Forget a node on the vpn-server (nothing changes on the node).

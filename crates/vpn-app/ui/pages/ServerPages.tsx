@@ -1,10 +1,13 @@
-// Open a vpn-server, which keeps the nodes, their users and the accounts: log in with a key,
-// or set up a new one on a machine over SSH. Each has its own page, under the Workspace page.
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { BackLevel, useBack } from "../back";
+// The vpn-server, which keeps the nodes, their users and the accounts; the app is logged in
+// to one at a time. Its card on the Home page (with what this device connects through, its
+// version and updates, logging out), and the
+// pages under Home that log in with a key, set up a new one over SSH or on a cloud server,
+// move it to another machine, or update it over SSH.
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   api,
   errorText,
+  type AppView,
   type BinarySource,
   type CloudDeployForm,
   type DeployForm,
@@ -12,8 +15,9 @@ import {
   type OldMachineMode,
   type ProviderForm,
   type ServerRelease,
+  type SessionView,
 } from "../api";
-import { q, useApp } from "../context";
+import { q, useApp, type HomeSubPage } from "../context";
 import { EMPTY_PROVIDER, FirewallField, OracleFields, SshFields, oracleHelp, sizeChoices } from "../forms";
 import { useForm, type FieldSetter } from "../hooks";
 import { useT, type MessageKey, type Translate } from "../i18n";
@@ -21,21 +25,23 @@ import {
   Actions,
   Button,
   Card,
+  DetailList,
+  Divider,
   Form,
+  FormError,
   FormSection,
   Hint,
   LinearProgress,
   ListItem,
-  Page,
-  SectionTitle,
+  OverflowMenu,
   SegmentedButton,
   Select,
   SwitchItem,
   TextField,
   type Choice,
+  type Detail,
+  type MenuItem,
 } from "../m3/components";
-import { SpeedTestCard } from "./SpeedTest";
-import { ConnectPanel, TunnelCard } from "./TunnelCard";
 
 const DEPLOY_DEFAULTS: DeployForm = {
   host: "",
@@ -67,7 +73,7 @@ function urlError(t: Translate, url: string): string | undefined {
   }
 }
 
-function LoginForm() {
+export function LoginForm() {
   const t = useT();
   const { run, busy } = useApp();
   const [url, setUrl] = useState("");
@@ -390,7 +396,7 @@ const TARGETS: (Omit<Choice<Target>, "label"> & { label: MessageKey })[] = [
 ];
 
 /** Set up a new vpn-server: on a machine one has, over SSH, or on a new cloud server. */
-function CreateServer({ active }: { active: boolean }) {
+export function CreateServer({ active }: { active: boolean }) {
   const t = useT();
   const [target, setTarget] = useState<Target>("ssh");
   return (
@@ -429,6 +435,23 @@ const OLD_MACHINE_CHOICES: (Omit<Choice<OldMachineMode>, "label"> & { label: Mes
   { value: "forget", label: "workspace.move.oldForget" },
 ];
 
+/**
+ * Whether the Home sub-page `sub` can be open: logging in and setting up a server need no
+ * login saved (one at a time), moving and updating over SSH the open server's admins.
+ */
+export function subPageAllowed(sub: HomeSubPage, view: AppView): boolean {
+  const session = view.session;
+  switch (sub) {
+    case "login":
+    case "create":
+      return view.remote === null;
+    case "move":
+      return session !== null && session.admin && !session.moving;
+    case "update":
+      return session !== null && session.admin && session.movedTo === null;
+  }
+}
+
 /** The host of a server URL, without IPv6 brackets; empty if it doesn't parse. */
 function urlHost(url: string): string {
   try {
@@ -439,11 +462,11 @@ function urlHost(url: string): string {
 }
 
 /** Move the open vpn-server to another machine: set up vpn-server there and hand everything over. */
-function MoveServer({ active, onMoved }: { active: boolean; onMoved: () => void }) {
+export function MoveServer({ active, onMoved }: { active: boolean; onMoved: () => void }) {
   const t = useT();
   const { busy, confirmRun, view } = useApp();
   const session = view.session;
-  const current = view.remotes.find((r) => r.active);
+  const current = view.remote?.active ? view.remote : null;
   const local = session?.nodes.find((n) => n.local) ?? null;
   const [form, set] = useForm<DeployForm>(DEPLOY_DEFAULTS);
   const [old, setOld, patchOld] = useForm(OLD_MACHINE_DEFAULTS);
@@ -554,25 +577,28 @@ function statusText(t: Translate, checked: number | null, latest: string | null,
   return checked === null ? t("workspace.version.notChecked") : t("workspace.version.checked", { date });
 }
 
-/** The open server's version, and updating it: itself, or over SSH when it is too old to. */
-function ServerVersionCard({ onUpdateOverSsh }: { onUpdateOverSsh: () => void }) {
+/**
+ * The open server's version; for its admins, updating it: itself, or over SSH when it is too
+ * old to.
+ */
+function ServerVersion({ session, onUpdateOverSsh }: { session: SessionView; onUpdateOverSsh: () => void }) {
   const t = useT();
-  const { busy, run, confirmRun, view } = useApp();
-  const session = view.session;
-  if (!session?.admin || session.movedTo) return null;
+  const { busy, run, confirmRun } = useApp();
+  const headline = `vpn-server ${session.version}`;
+  if (!session.admin || session.movedTo) return <ListItem icon="newReleases" avatar="secondary" headline={headline} />;
   const u = session.update;
 
   if (!u) {
     return (
-      <Card>
-        <ListItem icon="newReleases" headline={`vpn-server ${session.version}`} supporting={t("workspace.version.tooOld")} />
+      <>
+        <ListItem icon="newReleases" avatar="secondary" headline={headline} supporting={t("workspace.version.tooOld")} />
         <Hint>{t("workspace.version.tooOldHint")}</Hint>
         <Actions>
           <Button variant="filled" icon="terminal" disabled={busy} onClick={onUpdateOverSsh}>
             {t("workspace.version.overSsh")}
           </Button>
         </Actions>
-      </Card>
+      </>
     );
   }
 
@@ -591,10 +617,11 @@ function ServerVersionCard({ onUpdateOverSsh }: { onUpdateOverSsh: () => void })
     );
 
   return (
-    <Card>
+    <>
       <ListItem
         icon="newReleases"
-        headline={`vpn-server ${session.version}`}
+        avatar="secondary"
+        headline={headline}
         supporting={status}
         tags={u.available ? [t("workspace.version.available")] : []}
       />
@@ -603,10 +630,9 @@ function ServerVersionCard({ onUpdateOverSsh }: { onUpdateOverSsh: () => void })
         <Hint>{u.unsupported}</Hint>
       ) : (
         <>
-          {u.error && <div className="form-error">{u.error}</div>}
+          {u.error && <FormError>{u.error}</FormError>}
           <SwitchItem
             text={t("workspace.version.auto")}
-            supporting={t("workspace.version.autoSupporting")}
             checked={u.auto}
             onChange={(auto) =>
               void run(auto ? t("workspace.version.autoOn") : t("workspace.version.autoOff"), () =>
@@ -630,16 +656,116 @@ function ServerVersionCard({ onUpdateOverSsh }: { onUpdateOverSsh: () => void })
           </Actions>
         </>
       )}
+    </>
+  );
+}
+
+/**
+ * The server on the Home page, under the connect button: the vpn-server logged in to (where it
+ * is, reloading it, moving it and logging out), the details of what this device connects
+ * through, then its version and, for its admins, its updates. While its login is saved but it isn't
+ * open (it couldn't be reached), logging in to it again.
+ */
+export function ServerCard({ details, onSub }: { details: Detail[]; onSub: (sub: HomeSubPage) => void }) {
+  const t = useT();
+  const { view, busy, run, confirmRun } = useApp();
+  const remote = view.remote;
+  if (!remote) return null;
+  const session = remote.active ? view.session : null;
+
+  const reopen = () => void run(t("app.loggingIn", { url: remote.url }), () => api.openServer(), { enter: true });
+  const logOut = () =>
+    confirmRun(
+      {
+        title: t("workspace.logOutTitle"),
+        text: t(session?.admin ? "workspace.logOutTextAdmin" : "workspace.logOutText", { name: q(remote.name) }),
+        ok: t("workspace.logOut"),
+      },
+      t("workspace.logOutBusy"),
+      () => api.logOut(),
+    );
+  const cancelMove = () =>
+    confirmRun(
+      {
+        title: t("workspace.cancelMove"),
+        text: t("workspace.cancelMoveText"),
+        ok: t("workspace.cancelMove"),
+      },
+      t("workspace.cancelMoveBusy"),
+      () => api.cancelMigration(),
+    );
+
+  // Less used actions, and logging out, go in the menu.
+  const more: MenuItem[] = [
+    ...(session ? [{ label: t("workspace.reload"), icon: "sync" as const, disabled: busy, onClick: reopen }] : []),
+    ...(session?.admin && !session.moving
+      ? [{ label: t("workspace.moveToAnother"), icon: "rocket" as const, disabled: busy, onClick: () => onSub("move") }]
+      : []),
+    ...(session?.admin && session.moving && !session.movedTo
+      ? [{ label: t("workspace.cancelMove"), icon: "close" as const, disabled: busy, onClick: cancelMove }]
+      : []),
+    { label: t("workspace.logOut"), icon: "logout", destructive: true, disabled: busy, onClick: logOut },
+  ];
+
+  return (
+    <Card>
+      <h2 className="title-medium">{t("home.server")}</h2>
+      <ListItem
+        icon={session ? "cloudFill" : "cloud"}
+        avatar={session ? "primary" : "secondary"}
+        headline={remote.name}
+        supporting={remote.url}
+        tags={session ? [] : [t("workspace.notOpen")]}
+      >
+        <OverflowMenu items={more} />
+      </ListItem>
+      {!session && <Hint>{t("workspace.notOpenHint")}</Hint>}
+      {session?.movedTo && <Hint>{t("workspace.movedHint", { url: session.movedTo })}</Hint>}
+      {session?.moving && !session.movedTo && (
+        <Hint>{session.admin ? t("workspace.movingHintAdmin") : t("workspace.movingHint")}</Hint>
+      )}
+      {session?.movedTo && (
+        <Actions>
+          <Button
+            variant="filled"
+            disabled={busy}
+            onClick={() =>
+              void run(t("workspace.opening", { url: session.movedTo ?? "" }), () => api.followMove(), { enter: true })
+            }
+          >
+            {t("workspace.openAtNew")}
+          </Button>
+        </Actions>
+      )}
+      {!session && (
+        <Actions>
+          <Button variant="filled" icon="login" disabled={busy} onClick={reopen}>
+            {t("workspace.logInAgain")}
+          </Button>
+        </Actions>
+      )}
+      {details.length > 0 && (
+        <>
+          <Divider />
+          <DetailList rows={details} />
+        </>
+      )}
+      {session && (
+        <>
+          <Divider />
+          <ServerVersion session={session} onUpdateOverSsh={() => onSub("update")} />
+        </>
+      )}
     </Card>
   );
 }
 
 /** Update a vpn-server too old to update itself: replace its binary over SSH. */
-function UpdateOverSsh({ active, onDone }: { active: boolean; onDone: () => void }) {
+export function UpdateOverSsh({ active, onDone }: { active: boolean; onDone: () => void }) {
   const t = useT();
   const { busy, confirmRun, view } = useApp();
   const session = view.session;
-  const current = view.remotes.find((r) => r.active);
+  const current = view.remote?.active ? view.remote : null;
   const local = session?.nodes.find((n) => n.local) ?? null;
   const [form, set, patch] = useForm<DeployForm>(DEPLOY_DEFAULTS);
 
@@ -688,198 +814,3 @@ function UpdateOverSsh({ active, onDone }: { active: boolean; onDone: () => void
   );
 }
 
-type SubPage = "login" | "create" | "move" | "update";
-
-const subPageOf = (state: unknown): SubPage | null => {
-  const sub = (state as { workspace?: unknown } | null)?.workspace;
-  return sub === "login" || sub === "create" || sub === "move" || sub === "update" ? sub : null;
-};
-
-/** Whether `sub` can be open: logging in and creating need no open server, moving and updating an admin's. */
-const subPageAllowed = (sub: SubPage, session: { admin: boolean; moving: boolean; movedTo: string | null } | null) =>
-  sub === "move"
-    ? session !== null && session.admin && !session.moving
-    : sub === "update"
-      ? session !== null && session.admin && session.movedTo === null
-      : session === null;
-
-/**
- * The open sub-page, kept in the history so the system back button (Android) and back gestures
- * return to the Workspace page. While `locked` (a setup or login is running), going back is
- * undone: the page stays, and its history entry is put back.
- */
-function useSubPage(locked: boolean, hidden: boolean): [SubPage | null, (sub: SubPage) => void, () => void] {
-  const [sub, setSub] = useState<SubPage | null>(() => subPageOf(window.history.state));
-  const current = useRef({ sub, locked });
-  current.current = { sub, locked };
-  useEffect(() => {
-    const onPop = (e: PopStateEvent) => {
-      const { sub: open, locked: stay } = current.current;
-      if (stay && open !== null) {
-        window.history.pushState({ workspace: open }, "");
-        return;
-      }
-      setSub(subPageOf(e.state));
-    };
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, []);
-  const open = useCallback((next: SubPage) => {
-    window.history.pushState({ workspace: next }, "");
-    setSub(next);
-  }, []);
-  // Closed right away, so it is never left twice before the history catches up.
-  const back = useCallback(() => {
-    setSub(null);
-    window.history.back();
-  }, []);
-  // The Android back button doesn't go through the history (see back.ts).
-  useBack(
-    BackLevel.subPage,
-    () => {
-      if (!locked) back();
-    },
-    sub !== null && !hidden,
-  );
-  return [sub, open, back];
-}
-
-export function WorkspacePage({ hidden }: { hidden: boolean }) {
-  const t = useT();
-  const { view, run, busy, confirmRun, setView } = useApp();
-  const session = view.session;
-  const [sub, openSub, back] = useSubPage(busy, hidden);
-
-  // Logging in or creating a server leaves its page; so do logging out or a move elsewhere.
-  useEffect(() => {
-    if (sub && !subPageAllowed(sub, session)) back();
-  }, [session, sub, back]);
-
-  const remove = (id: string, name: string, url: string) =>
-    confirmRun(
-      {
-        title: t("workspace.removeTitle"),
-        text: t("workspace.removeText", { name: q(name), url }),
-        ok: t("common.remove"),
-      },
-      t("workspace.removeBusy"),
-      () => api.removeRemote(id),
-    );
-
-  const cancelMove = () =>
-    confirmRun(
-      {
-        title: t("workspace.cancelMove"),
-        text: t("workspace.cancelMoveText"),
-        ok: t("workspace.cancelMove"),
-      },
-      t("workspace.cancelMoveBusy"),
-      () => api.cancelMigration(),
-    );
-
-  const inSub = sub !== null && subPageAllowed(sub, session);
-  return (
-    <>
-      <Page title={t("workspace.title")} hidden={hidden || inSub}>
-        {session ? (
-          <>
-            <ConnectPanel />
-            <SpeedTestCard />
-          </>
-        ) : (
-          <TunnelCard />
-        )}
-        {view.remotes.map((r) => (
-          <Card key={r.id} selected={r.active}>
-            <ListItem headline={r.name} supporting={r.url} tags={r.active ? [t("workspace.open")] : []} />
-            {r.active && session?.movedTo && (
-              <Hint>{t("workspace.movedHint", { url: session.movedTo })}</Hint>
-            )}
-            {r.active && session?.moving && !session.movedTo && (
-              <Hint>{session.admin ? t("workspace.movingHintAdmin") : t("workspace.movingHint")}</Hint>
-            )}
-            <Actions>
-              {r.active && (
-                <Button disabled={busy} onClick={() => void api.logOut().then(setView)}>
-                  {t("workspace.logOut")}
-                </Button>
-              )}
-              {r.active && session?.admin && !session.moving && (
-                <Button disabled={busy} onClick={() => openSub("move")}>
-                  {t("workspace.moveToAnother")}
-                </Button>
-              )}
-              {r.active && session?.admin && session.moving && !session.movedTo && (
-                <Button disabled={busy} onClick={cancelMove}>
-                  {t("workspace.cancelMove")}
-                </Button>
-              )}
-              {r.active && session?.movedTo && (
-                <Button
-                  variant="filled"
-                  disabled={busy}
-                  onClick={() => void run(t("workspace.opening", { url: session.movedTo ?? "" }), () => api.followMove(), { enter: true })}
-                >
-                  {t("workspace.openAtNew")}
-                </Button>
-              )}
-              <Button destructive onClick={() => remove(r.id, r.name, r.url)}>
-                {t("common.remove")}
-              </Button>
-              <Button
-                variant="filled"
-                disabled={busy}
-                onClick={() => void run(t("app.loggingIn", { url: r.url }), () => api.openRemote(r.id), { enter: true })}
-              >
-                {r.active ? t("workspace.reload") : t("common.open")}
-              </Button>
-            </Actions>
-          </Card>
-        ))}
-        <ServerVersionCard onUpdateOverSsh={() => openSub("update")} />
-        {!session && (
-          <Card roomy>
-            <SectionTitle>{t("workspace.addTitle")}</SectionTitle>
-            <Hint>{t("workspace.addHint")}</Hint>
-            <Actions start>
-              <Button variant="tonal" disabled={busy} onClick={() => openSub("login")}>
-                {t("workspace.logInToServer")}
-              </Button>
-              <Button variant="filled" disabled={busy} onClick={() => openSub("create")}>
-                {t("workspace.createNew")}
-              </Button>
-            </Actions>
-          </Card>
-        )}
-      </Page>
-      {/* Both stay mounted, so going back keeps what was typed. */}
-      <Page title={t("workspace.logInToServer")} hidden={hidden || !inSub || sub !== "login"} onBack={back} backDisabled={busy}>
-        <LoginForm />
-      </Page>
-      <Page
-        title={t("workspace.createNew")}
-        hidden={hidden || !inSub || sub !== "create"}
-        onBack={back}
-        backDisabled={busy}
-      >
-        <CreateServer active={!hidden && inSub && sub === "create"} />
-      </Page>
-      <Page
-        title={t("workspace.moveToAnother")}
-        hidden={hidden || !inSub || sub !== "move"}
-        onBack={back}
-        backDisabled={busy}
-      >
-        <MoveServer active={!hidden && inSub && sub === "move"} onMoved={back} />
-      </Page>
-      <Page
-        title={t("workspace.updateServer")}
-        hidden={hidden || !inSub || sub !== "update"}
-        onBack={back}
-        backDisabled={busy}
-      >
-        <UpdateOverSsh active={!hidden && inSub && sub === "update"} onDone={back} />
-      </Page>
-    </>
-  );
-}

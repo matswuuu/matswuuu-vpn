@@ -22,9 +22,11 @@ export type ThemeSetting = "system" | "light" | "dark";
 export interface AppSettings {
   language: LanguageSetting;
   theme: ThemeSetting;
+  /** Download and install new versions of this app as soon as they are out (see update.tsx). */
+  autoUpdate: boolean;
 }
 
-const DEFAULTS: AppSettings = { language: "system", theme: "system" };
+const DEFAULTS: AppSettings = { language: "system", theme: "system", autoUpdate: true };
 
 const STORAGE_KEY = "vpn-app.settings";
 
@@ -43,6 +45,7 @@ function load(): AppSettings {
     return {
       language: isLanguage(saved?.language) ? saved.language : DEFAULTS.language,
       theme: isTheme(saved?.theme) ? saved.theme : DEFAULTS.theme,
+      autoUpdate: typeof saved?.autoUpdate === "boolean" ? saved.autoUpdate : DEFAULTS.autoUpdate,
     };
   } catch {
     return DEFAULTS;

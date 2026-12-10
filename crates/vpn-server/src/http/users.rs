@@ -57,31 +57,25 @@ async fn add_user(
     let (node, owner) = s
         .read(|st| {
             let node = st.node(&node).cloned().or_404("node")?;
-            let owner = match account {
-                Some(id) if c.admin => Some(st.account(&id).cloned().or_404("account")?),
-                Some(id) if id != c.id => {
-                    return Err(ApiErr::forbidden(vpn_i18n::tr!(
-                        "you can only add your own subscriptions"
-                    )))
-                }
-                _ if c.admin => None,
-                _ => Some(c.clone()),
-            };
+            let owner = st.account(&account).cloned().or_404("account")?;
+            if !c.admin && owner.id != c.id {
+                return Err(ApiErr::forbidden(vpn_i18n::tr!(
+                    "you can only add your own subscriptions"
+                )));
+            }
             Ok((node, owner))
         })
         .await??;
-    if let Some(owner) = &owner {
-        if !owner.can_use(&node.id) {
-            return Err(if c.admin {
-                ApiErr::bad_request(vpn_i18n::tr!(
-                    "account {:?} has no access to node {:?}",
-                    owner.name,
-                    node.name,
-                ))
-            } else {
-                ApiErr::forbidden(vpn_i18n::tr!("you have no access to this node"))
-            });
-        }
+    if !owner.can_use(&node.id) {
+        return Err(if c.admin {
+            ApiErr::bad_request(vpn_i18n::tr!(
+                "account {:?} has no access to node {:?}",
+                owner.name,
+                node.name,
+            ))
+        } else {
+            ApiErr::forbidden(vpn_i18n::tr!("you have no access to this node"))
+        });
     }
     // Limits block new subscriptions; ones handed out before stay until they are revoked.
     if node.limit_reached() {
@@ -90,7 +84,7 @@ async fn add_user(
             node.name,
         )));
     }
-    if let Some(owner) = owner.as_ref().filter(|o| o.limit_reached()) {
+    if owner.limit_reached() {
         return Err(ApiErr::conflict(vpn_i18n::tr!(
             "account {:?} reached its traffic limit",
             owner.name,
@@ -107,14 +101,12 @@ async fn add_user(
             protocol.label(),
         )));
     }
-    let name = request.user_mut();
-    *name = name.trim().to_string();
-    if let Some(owner) = owner.as_ref().filter(|_| !c.admin || name.is_empty()) {
-        *name = owner.name.clone();
-    }
-    check_name("user", name)?;
-    let name = name.clone();
-    let owner_id = owner.map(|o| o.id);
+    // The account is the identity: its name is the user name on every protocol, whatever
+    // the request asked for.
+    let name = owner.name.clone();
+    *request.user_mut() = name.clone();
+    check_name("user", &name)?;
+    let owner_id = owner.id;
     let taken_by = s
         .read(|st| {
             st.user_named(&node.id, &protocol.id, &name)
@@ -122,7 +114,7 @@ async fn add_user(
         })
         .await?;
     if let Some(existing_owner) = taken_by {
-        if !c.admin && existing_owner != owner_id {
+        if existing_owner.as_deref() != Some(&owner_id) {
             return Err(ApiErr::conflict(vpn_i18n::tr!(
                 "{name:?} on {} is someone else's user",
                 protocol.label(),
@@ -140,7 +132,7 @@ async fn add_user(
                 node: node.id.clone(),
                 protocol: protocol.id.clone(),
                 name,
-                account: owner_id,
+                account: Some(owner_id),
                 config,
                 usage: 0,
             };
@@ -199,12 +191,11 @@ fn record_new_user(st: &mut State, user: ProtocolUser) -> ApiResult<()> {
         )));
     }
     // The owner may have been deleted or lost access while the node was busy.
-    if let Some(owner) = &user.account {
-        if !st.account(owner).is_some_and(|a| a.can_use(&user.node)) {
-            return Err(ApiErr::conflict(vpn_i18n::tr!(
-                "the account was deleted or lost access to the node meanwhile",
-            )));
-        }
+    let owner = user.account.as_deref().unwrap_or_default();
+    if !st.account(owner).is_some_and(|a| a.can_use(&user.node)) {
+        return Err(ApiErr::conflict(vpn_i18n::tr!(
+            "the account was deleted or lost access to the node meanwhile",
+        )));
     }
     st.record_user(user);
     Ok(())

@@ -8,9 +8,12 @@
 //! calls [`trust`], and retries the command.
 
 mod app;
+mod app_update;
 mod cloud;
 mod commands;
 mod forms;
+mod ipcheck;
+mod logs;
 mod net;
 mod ops;
 mod progress;
@@ -35,6 +38,7 @@ use crate::ops::OpError;
 use crate::remote::RemoteError;
 use crate::view::AppView;
 
+pub use crate::app_update::APP_UPDATE_EVENT;
 pub use crate::progress::{ProgressEvent, PROGRESS_EVENT};
 pub use run::run;
 pub use startup::{ConnectorTemplate, InitData, Template, Templates};
@@ -114,9 +118,11 @@ impl From<OpError> for CmdError {
                 fingerprint,
                 node: None,
             },
-            other => Self::Failed {
-                message: other.to_string(),
-            },
+            other => {
+                let message = other.to_string();
+                logs::error(&message);
+                Self::Failed { message }
+            }
         }
     }
 }
@@ -129,12 +135,14 @@ impl From<RemoteError> for CmdError {
 
 impl From<String> for CmdError {
     fn from(message: String) -> Self {
+        logs::error(&message);
         Self::Failed { message }
     }
 }
 
 impl From<&str> for CmdError {
     fn from(message: &str) -> Self {
+        logs::error(message);
         Self::Failed {
             message: message.into(),
         }
@@ -163,6 +171,13 @@ pub fn tunnel_helper(args: &[String]) -> i32 {
 
 #[cfg(desktop)]
 pub use tunnel::helper::HELPER_ARG;
+
+/// Windows: install an update downloaded for the installer before the app starts; `true` when
+/// the installer runs (and starts the new version), so the app should exit.
+#[cfg(windows)]
+pub fn install_pending_update() -> bool {
+    app_update::install_pending_at_start()
+}
 
 #[cfg(test)]
 mod tests {

@@ -11,15 +11,23 @@ import type {
   TunnelStatus,
   UserItem,
 } from "./api";
+import type { ConnectionPhase } from "./connection";
 
-export type PageName = "workspace" | "network" | "accounts" | "subscriptions" | "settings";
+/** The destinations: Home (the connection and the server) first, the app's settings last. */
+export type PageName = "home" | "network" | "accounts" | "subscriptions" | "speedtest" | "settings";
+
+/**
+ * A page under Home: logging in to a server or setting up a new one (with no login saved);
+ * moving the open server or updating it over SSH (its admins).
+ */
+export type HomeSubPage = "login" | "create" | "move" | "update";
 
 export type RunResult<T> = { ok: true; value: T } | { ok: false; error?: string };
 
 export interface RunOptions {
   /** Don't show a failure as a snackbar: the caller shows it (e.g. in its form). */
   quiet?: boolean;
-  /** After a login: go to the Workspace page, the main screen. */
+  /** After a login: go to the Home page, the main screen. */
   enter?: boolean;
 }
 
@@ -65,6 +73,13 @@ export interface AppContext {
   /** Connect this device through a protocol user (after asking, when it replaces another). */
   connect(user: UserItem): void;
   disconnect(): void;
+  /** What the connection is doing, for people (see connection.ts). */
+  phase: ConnectionPhase;
+  /** Why the last connection failed or ended by itself, until the next one or dismissed. */
+  tunnelError: string | null;
+  dismissTunnelError(): void;
+  /** Go to a destination; for Home, optionally straight to one of its sub-pages. */
+  navigate(page: PageName, sub?: HomeSubPage): void;
 }
 
 export const Ctx = createContext<AppContext | null>(null);

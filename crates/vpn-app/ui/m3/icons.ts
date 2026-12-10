@@ -1,5 +1,8 @@
 // Material Symbols (Outlined, weight 400; Apache-2.0, github.com/google/material-design-icons);
 // hub, fit_screen and auto_arrange are drawn for this app in the same style.
+// Protocol logos, single-colour so they tint like the rest: xray from XTLS/Xray-docs-next,
+// singbox from SagerNet/sing-box (its box, faces shaded by opacity), amneziawg from
+// amnezia-vpn/amnezia-client (the mono mark).
 import add from "../icons/add.svg";
 import admin from "../icons/admin_panel_settings.svg";
 import arrowBack from "../icons/arrow_back.svg";
@@ -45,6 +48,27 @@ import terminal from "../icons/terminal.svg";
 import visibility from "../icons/visibility.svg";
 import visibilityOff from "../icons/visibility_off.svg";
 import vpnLock from "../icons/vpn_lock.svg";
+import arrowDownward from "../icons/arrow_downward.svg";
+import arrowUpward from "../icons/arrow_upward.svg";
+import brightnessAuto from "../icons/brightness_auto.svg";
+import checkCircle from "../icons/check_circle.svg";
+import chevronRight from "../icons/chevron_right.svg";
+import darkMode from "../icons/dark_mode.svg";
+import home from "../icons/home.svg";
+import homeFill from "../icons/home_fill.svg";
+import language from "../icons/language.svg";
+import lightMode from "../icons/light_mode.svg";
+import locationOn from "../icons/location_on.svg";
+import moreVert from "../icons/more_vert.svg";
+import shieldLock from "../icons/shield_lock.svg";
+import speed from "../icons/speed.svg";
+import swapVert from "../icons/swap_vert.svg";
+import timer from "../icons/timer.svg";
+import translate from "../icons/translate.svg";
+import wifiOff from "../icons/wifi_off.svg";
+import amneziawg from "../icons/amneziawg.svg";
+import singbox from "../icons/singbox.svg";
+import xray from "../icons/xray.svg";
 
 export const Icons = {
   add,
@@ -92,6 +116,32 @@ export const Icons = {
   visibility,
   visibilityOff,
   vpnLock,
+  arrowDownward,
+  arrowUpward,
+  brightnessAuto,
+  checkCircle,
+  chevronRight,
+  darkMode,
+  home,
+  homeFill,
+  language,
+  lightMode,
+  locationOn,
+  moreVert,
+  shieldLock,
+  speed,
+  swapVert,
+  timer,
+  translate,
+  wifiOff,
+  amneziawg,
+  singbox,
+  xray,
 } as const;
 
 export type IconName = keyof typeof Icons;
+
+/** A protocol's logo; NaïveProxy has none, so it gets the generic VPN icon. */
+export function protocolIcon(p: { xray: boolean; singbox: boolean; amneziawg: boolean }): IconName {
+  return p.xray ? "xray" : p.singbox ? "singbox" : p.amneziawg ? "amneziawg" : "vpnLock";
+}

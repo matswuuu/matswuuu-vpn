@@ -125,7 +125,7 @@ pub enum RemoteError {
         tr!(
             "{endpoint}: CERTIFICATE CHANGED (trusted {expected}, server sent {actual}). \
              This can mean someone is intercepting the connection. If the server got a new \
-             certificate, remove the connection on the Workspace page and log in again."
+             certificate, log out on the Home page and log in again."
         )
     )]
     CertChanged {
@@ -874,7 +874,7 @@ impl Client {
 
 /// How to update the open server, for messages saying it is too old.
 fn update_hint() -> String {
-    tr!("update it first (Workspace page: Update vpn-server, or Update over SSH for old servers)")
+    tr!("update it first (Home page: Update to, or Update over SSH for old servers)")
 }
 
 /// A 404 from a `/migration` endpoint: `server` is too old to have it; `fix` says what to do.

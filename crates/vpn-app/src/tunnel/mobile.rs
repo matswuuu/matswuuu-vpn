@@ -5,7 +5,8 @@
 //!   carries everything but this app's own traffic, and tun2proxy turns its packets into
 //!   SOCKS connections (DNS over TCP, through the proxy). AmneziaWG users get a TUN with their
 //!   own tunnel addresses, and amneziawg-go (`libamneziawg.so`, built from
-//!   `crates/tauri-plugin-vpn-tunnel/amneziawg`) reads and writes it itself.
+//!   `crates/tauri-plugin-vpn-tunnel/amneziawg`) reads and writes it itself; that VPN takes
+//!   this app's traffic too, and amneziawg-go hands its UDP sockets here to be protected.
 //! - iOS: the Packet Tunnel extension runs xray on the tunnel itself; this side only starts,
 //!   watches and stops it.
 
@@ -33,6 +34,7 @@ fn start_args(session: &str) -> StartArgs {
         config: None,
         server: None,
         locale: vpn_i18n::current().tag().into(),
+        exclude_self: true,
     }
 }
 
@@ -81,8 +83,8 @@ mod android {
     }
 
     impl Running {
-        /// The VPN leaves out this app's own traffic: through the core's SOCKS inbound, or
-        /// (AmneziaWG) already checked by the handshake.
+        /// The VPN leaves out this app's own traffic (xray, sing-box): through the core's
+        /// SOCKS inbound. AmneziaWG's VPN takes it like the rest: directly.
         pub fn probe(&self) -> Probe {
             self.probe.clone()
         }
@@ -234,7 +236,9 @@ mod android {
     }
 
     /// AmneziaWG: a TUN with the user's own addresses, routes and DNS, and amneziawg-go on it.
-    /// Connected once the server answered the handshake.
+    /// Connected once the server answered the handshake. The VPN takes this app's traffic
+    /// too (amneziawg-go has no proxy for it to go through), so amneziawg-go's own UDP
+    /// sockets are protected from it ([`serve_protect`]).
     async fn start_awg(
         app: &AppHandle,
         c: &AmneziaWgClientConfig,
@@ -257,6 +261,7 @@ mod android {
             prefix6,
             dns: tun.dns.join(","),
             routes: tun.routes,
+            exclude_self: false,
             ..start_args(session)
         };
 
@@ -273,7 +278,13 @@ mod android {
 
         let starting = tr!("Starting AmneziaWG…");
         progress(&starting);
-        let started = spawn_awg(&program, fd, &settings).await;
+        let started = match std::os::unix::net::UnixStream::pair() {
+            Ok((ours, theirs)) => match serve_protect(app, ours) {
+                Ok(()) => spawn_awg(&program, fd, theirs.into(), &settings).await,
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(tr!("could not start AmneziaWG: {e}")),
+        };
         let (mut child, stdin, handshake, tail) = match started {
             Ok(started) => started,
             Err(e) => {
@@ -337,7 +348,7 @@ mod android {
                 app: app.clone(),
                 cancel: None,
                 watch,
-                probe: Probe::Checked,
+                probe: Probe::Direct,
             },
             tr!("AmneziaWG + Android VPN"),
         ))
@@ -350,13 +361,21 @@ mod android {
         Arc<Mutex<Tail>>,
     );
 
-    /// Start amneziawg-go on the TUN `fd` (passed down to it, and closed here) with
-    /// `settings`. Its stdin stays open; the receiver resolves at its first handshake.
-    async fn spawn_awg(program: &Path, fd: OwnedFd, settings: &str) -> Result<AwgChild, String> {
+    /// Start amneziawg-go on the TUN `fd` with `settings`, its UDP sockets to protect sent
+    /// over `protect` ([`serve_protect`]); both fds are passed down to it, and closed here.
+    /// Its stdin stays open; the receiver resolves at its first handshake.
+    async fn spawn_awg(
+        program: &Path,
+        fd: OwnedFd,
+        protect: OwnedFd,
+        settings: &str,
+    ) -> Result<AwgChild, String> {
         use std::os::fd::AsRawFd;
         let raw = fd.as_raw_fd();
+        let raw_protect = protect.as_raw_fd();
         let mut cmd = Command::new(program);
         cmd.arg(raw.to_string())
+            .arg(raw_protect.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -364,16 +383,19 @@ mod android {
         // SAFETY: only fcntl, which is async-signal-safe, between fork and exec.
         unsafe {
             cmd.pre_exec(move || {
-                // The child keeps the TUN across exec.
-                if libc::fcntl(raw, libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
+                // The child keeps the TUN and its end of the protect requests across exec.
+                for keep in [raw, raw_protect] {
+                    if libc::fcntl(keep, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
                 Ok(())
             });
         }
         let spawned = cmd.spawn();
-        // The child has its own copy now (or none, if it didn't start).
+        // The child has its own copies now (or none, if it didn't start).
         drop(fd);
+        drop(protect);
         let mut child = spawned.map_err(|e| tr!("could not start AmneziaWG: {e}"))?;
         let tail = Arc::new(Mutex::new(Tail::new(15)));
         if let Some(stderr) = child.stderr.take() {
@@ -408,6 +430,103 @@ mod android {
             return Err(tr!("could not configure AmneziaWG ({e}): {why}"));
         }
         Ok((child, stdin, handshake, tail))
+    }
+
+    /// Protect amneziawg-go's UDP sockets from the VPN as it opens them, until it closes its
+    /// end of `sock`: each request is one byte with the socket as SCM_RIGHTS, each answer
+    /// one byte, 1 once protected.
+    fn serve_protect(app: &AppHandle, sock: std::os::unix::net::UnixStream) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        use tokio::io::Interest;
+        let io = |e: std::io::Error| tr!("could not start AmneziaWG: {e}");
+        sock.set_nonblocking(true).map_err(io)?;
+        let sock = tokio::net::UnixStream::from_std(sock).map_err(io)?;
+        let app = app.clone();
+        tokio::spawn(async move {
+            loop {
+                if sock.readable().await.is_err() {
+                    return;
+                }
+                let request = match sock.try_io(Interest::READABLE, || recv_fd(sock.as_raw_fd())) {
+                    Ok(request) => request,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(_) => return,
+                };
+                let protected = match request {
+                    Request::Closed => return,
+                    Request::Socket(fd) => matches!(
+                        app.vpn_tunnel().protect(fd.as_raw_fd()).await,
+                        Ok(true)
+                    ),
+                    Request::NoSocket => false,
+                };
+                // Its socket was protected, not this copy, which goes now.
+                if sock.writable().await.is_err() {
+                    return;
+                }
+                if sock.try_write(&[u8::from(protected)]).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// One protect request read from amneziawg-go.
+    enum Request {
+        /// It closed its end (it quit).
+        Closed,
+        Socket(OwnedFd),
+        /// A request without a socket.
+        NoSocket,
+    }
+
+    /// Read one request (one byte, a socket with it as SCM_RIGHTS) from `sock`.
+    fn recv_fd(sock: std::os::fd::RawFd) -> std::io::Result<Request> {
+        use std::os::fd::RawFd;
+        let mut byte = [0u8; 1];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: byte.len(),
+        };
+        // Room for one fd; u64s for cmsghdr's alignment.
+        // SAFETY: arithmetic only.
+        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+        let mut control = vec![0u64; space.div_ceil(8)];
+        // SAFETY: an all-zero msghdr is a valid, empty one.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = space as _;
+        // SAFETY: msg points at the buffers above, alive for the call.
+        let n = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut socket = None;
+        // SAFETY: msg is as recvmsg filled it in; the headers walked are within `control`.
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                let header = &*cmsg;
+                if header.cmsg_level == libc::SOL_SOCKET && header.cmsg_type == libc::SCM_RIGHTS {
+                    let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                    let len = header.cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                    for i in 0..len / std::mem::size_of::<RawFd>() {
+                        // Ours now: the first is the request's, any other is closed.
+                        let fd = OwnedFd::from_raw_fd(data.add(i).read_unaligned());
+                        socket.get_or_insert(fd);
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        Ok(match socket {
+            Some(fd) => Request::Socket(fd),
+            None if n == 0 => Request::Closed,
+            None => Request::NoSocket,
+        })
     }
 
     /// Keep the last lines `pipe` prints in `tail`.

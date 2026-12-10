@@ -10,4 +10,6 @@
   <string name="widget_off">Tap to connect</string>
   <string name="widget_connecting">Connecting…</string>
   <string name="widget_none">Connect once in the app first</string>
+  <string name="update_not_allowed">installing apps from matswuuu-vpn is not allowed: allow it, then try again</string>
+  <string name="update_failed">Could not install the update: %1$s</string>
 </resources>

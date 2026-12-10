@@ -110,14 +110,13 @@ pub struct LastTunnel {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Store {
+    /// The vpn-server login: the app is logged in to one server at a time, and opens it on
+    /// start.
     #[serde(default)]
-    pub remotes: Vec<RemoteServer>,
+    pub remote: Option<RemoteServer>,
     /// Trusted vpn-server certificate fingerprints by `host:port`.
     #[serde(default)]
     pub known_certs: BTreeMap<String, String>,
-    /// Id of the vpn-server opened last.
-    #[serde(default)]
-    pub workspace: Option<String>,
     /// BCP 47 tag of the UI's language: messages are in it from the start, also when the app
     /// is started by something other than its UI (the widget).
     #[serde(default)]
@@ -125,17 +124,61 @@ pub struct Store {
     /// Android: the VPN connected through last, for the home-screen widget.
     #[serde(default)]
     pub last_tunnel: Option<LastTunnel>,
+    /// Older versions kept several logins, and the id of the one open: read once, to keep
+    /// one of them (see [`Store::keep_one_login`]), and never written.
+    #[serde(default, skip_serializing)]
+    remotes: Vec<RemoteServer>,
+    #[serde(default, skip_serializing)]
+    workspace: Option<String>,
+}
+
+/// `host:port` of a vpn-server URL: the key its trusted certificate is kept under.
+fn endpoint(url: &str) -> Option<String> {
+    crate::remote::ServerUrl::parse(url)
+        .ok()
+        .map(|u| u.endpoint())
 }
 
 impl Store {
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read(path) {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
-            }
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(|mut store: Self| {
+                    store.keep_one_login();
+                    store
+                })
+                .map_err(|e| format!("{}: {e}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(format!("{}: {e}", path.display())),
         }
+    }
+
+    /// State from versions that kept several logins: keep the one open then, else the one
+    /// the VPN connected through last is from, else the first; forget the others (with the
+    /// certificates only they used).
+    fn keep_one_login(&mut self) {
+        let mut old = std::mem::take(&mut self.remotes);
+        let open = self.workspace.take();
+        if self.remote.is_some() || old.is_empty() {
+            return;
+        }
+        let tunnel = self.last_tunnel.as_ref().map(|t| t.remote.as_str());
+        let pick = old
+            .iter()
+            .position(|r| open.as_deref() == Some(r.id.as_str()))
+            .or_else(|| old.iter().position(|r| tunnel == Some(r.id.as_str())))
+            .unwrap_or(0);
+        let kept = old.swap_remove(pick);
+        let kept_endpoint = endpoint(&kept.url);
+        for r in &old {
+            if let Some(e) = endpoint(&r.url).filter(|e| Some(e) != kept_endpoint.as_ref()) {
+                self.known_certs.remove(&e);
+            }
+        }
+        if tunnel.is_some_and(|t| t != kept.id) {
+            self.last_tunnel = None;
+        }
+        self.remote = Some(kept);
     }
 
     /// Write atomically, readable by the owner only: the file holds API keys.
@@ -156,39 +199,41 @@ impl Store {
         std::fs::rename(&tmp, path).map_err(err)
     }
 
+    /// The saved login, if it is `id`.
     pub fn remote(&self, id: &str) -> Option<&RemoteServer> {
-        self.remotes.iter().find(|r| r.id == id)
+        self.remote.as_ref().filter(|r| r.id == id)
     }
 
-    /// Save a login. A login to an account that is saved already (same URL and account)
-    /// replaces it, keeping its id; returns the id.
-    pub fn upsert_remote(&mut self, remote: RemoteServer) -> String {
-        let same = |r: &RemoteServer| {
+    /// Save a login in place of the one saved before: the app is logged in to one server at
+    /// a time. A login to the saved account (same URL and account) keeps its id; returns the
+    /// id.
+    pub fn set_remote(&mut self, remote: RemoteServer) -> String {
+        let same = self.remote.as_ref().filter(|r| {
             r.id == remote.id
                 || (!remote.account_id.is_empty()
                     && r.account_id == remote.account_id
                     && r.url == remote.url)
-        };
-        if let Some(existing) = self.remotes.iter_mut().find(|r| same(r)) {
-            let id = existing.id.clone();
-            *existing = RemoteServer {
-                id: id.clone(),
+        });
+        let remote = if let Some(r) = same {
+            RemoteServer {
+                id: r.id.clone(),
                 ..remote
-            };
-            id
+            }
         } else {
-            let id = remote.id.clone();
-            self.remotes.push(remote);
-            id
-        }
+            self.drop_remote(endpoint(&remote.url).as_deref());
+            remote
+        };
+        let id = remote.id.clone();
+        self.remote = Some(remote);
+        id
     }
 
-    /// The server at `old_url` moved to `new_url`: point every login to it there. Names made
-    /// from the old address (`admin@<host>`) get the new one.
+    /// The server at `old_url` moved to `new_url`: point the login to it there. A name made
+    /// from the old address (`admin@<host>`) gets the new one.
     pub fn repoint(&mut self, old_url: &str, new_url: &str) {
         let host = |url: &str| crate::remote::ServerUrl::parse(url).ok().map(|u| u.host);
         let (old_host, new_host) = (host(old_url), host(new_url));
-        for r in self.remotes.iter_mut().filter(|r| r.url == old_url) {
+        if let Some(r) = self.remote.as_mut().filter(|r| r.url == old_url) {
             r.url = new_url.to_string();
             if let (Some(old), Some(new)) = (&old_host, &new_host) {
                 if let Some(account) = r.name.strip_suffix(&format!("@{old}")) {
@@ -198,24 +243,27 @@ impl Store {
         }
     }
 
-    /// Forget a login, the VPN connected through last if it is the login's, and the
-    /// certificate of its server once no login uses it.
-    pub fn remove_remote(&mut self, id: &str, endpoint: Option<&str>) {
-        self.remotes.retain(|r| r.id != id);
-        if self.workspace.as_deref() == Some(id) {
-            self.workspace = None;
-        }
-        if self.last_tunnel.as_ref().is_some_and(|t| t.remote == id) {
+    /// Forget the login (returned), the VPN connected through last if it is the login's, and
+    /// the certificate of its server.
+    pub fn forget_remote(&mut self) -> Option<RemoteServer> {
+        self.drop_remote(None)
+    }
+
+    /// [`Store::forget_remote`], keeping the certificate of `keep` (`host:port`): the
+    /// server of the login saved next.
+    fn drop_remote(&mut self, keep: Option<&str>) -> Option<RemoteServer> {
+        let gone = self.remote.take()?;
+        if self
+            .last_tunnel
+            .as_ref()
+            .is_some_and(|t| t.remote == gone.id)
+        {
             self.last_tunnel = None;
         }
-        if let Some(endpoint) = endpoint {
-            let used = self.remotes.iter().any(|r| {
-                crate::remote::ServerUrl::parse(&r.url).is_ok_and(|u| u.endpoint() == endpoint)
-            });
-            if !used {
-                self.known_certs.remove(endpoint);
-            }
+        if let Some(e) = endpoint(&gone.url).filter(|e| Some(e.as_str()) != keep) {
+            self.known_certs.remove(&e);
         }
+        Some(gone)
     }
 }
 
@@ -296,7 +344,7 @@ mod tests {
         assert_eq!(Store::load(&path).unwrap(), Store::default());
 
         let mut store = Store::default();
-        store.upsert_remote(RemoteServer {
+        store.set_remote(RemoteServer {
             id: "r".into(),
             name: "vpn".into(),
             url: "https://203.0.113.10:8443".into(),
@@ -306,7 +354,6 @@ mod tests {
         store
             .known_certs
             .insert("203.0.113.10:8443".into(), "SHA256:x".into());
-        store.workspace = Some("r".into());
         store.locale = Some("ru".into());
         store.last_tunnel = Some(LastTunnel {
             remote: "r".into(),
@@ -336,71 +383,122 @@ mod tests {
         assert!(!serde_json::to_string(&store).unwrap().contains("pw"));
     }
 
-    #[test]
-    fn logins_follow_a_moved_server() {
-        let mut store = Store::default();
-        let remote = |id: &str, name: &str, url: &str| RemoteServer {
+    fn login(id: &str, name: &str, url: &str) -> RemoteServer {
+        RemoteServer {
             id: id.into(),
             name: name.into(),
             url: url.into(),
-            key: "vpns_x".into(),
+            key: format!("vpns_{id}"),
             account_id: id.into(),
-        };
-        store.remotes = vec![
-            remote("a", "admin@203.0.113.10", "https://203.0.113.10:8443"),
-            remote("b", "home", "https://203.0.113.10:8443"),
-            remote("c", "other@203.0.113.10", "https://203.0.113.10:9443"),
-        ];
-        store.repoint("https://203.0.113.10:8443", "https://198.51.100.7:8443");
-        let names: Vec<(&str, &str)> = store
-            .remotes
-            .iter()
-            .map(|r| (r.name.as_str(), r.url.as_str()))
-            .collect();
-        assert_eq!(
-            names,
-            [
-                ("admin@198.51.100.7", "https://198.51.100.7:8443"),
-                ("home", "https://198.51.100.7:8443"),
-                ("other@203.0.113.10", "https://203.0.113.10:9443"),
-            ]
-        );
+        }
     }
 
-    #[test]
-    fn remotes_dedupe_by_account() {
-        let mut store = Store::default();
-        let remote = |id: &str, account: &str, key: &str| RemoteServer {
-            id: id.into(),
-            name: "vpn".into(),
-            url: "https://203.0.113.10:8443".into(),
-            key: key.into(),
-            account_id: account.into(),
-        };
-        assert_eq!(store.upsert_remote(remote("a", "acc1", "k1")), "a");
-        // Same account again: replaces the key, keeps the id.
-        assert_eq!(store.upsert_remote(remote("b", "acc1", "k2")), "a");
-        assert_eq!(store.remotes.len(), 1);
-        assert_eq!(store.remote("a").unwrap().key, "k2");
-        assert_eq!(store.upsert_remote(remote("c", "acc2", "k3")), "c");
-        store
-            .known_certs
-            .insert("203.0.113.10:8443".into(), "SHA256:x".into());
-        store.workspace = Some("a".into());
-        store.last_tunnel = Some(LastTunnel {
-            remote: "a".into(),
+    fn tunnel_of(remote: &str) -> LastTunnel {
+        LastTunnel {
+            remote: remote.into(),
             user: "u".into(),
             label: "alice".into(),
             config: AddUserResponse::Xray(crate::tunnel::config::tests::xray_user()),
-        });
-        store.remove_remote("c", None);
-        assert!(store.last_tunnel.is_some());
-        store.upsert_remote(remote("c", "acc2", "k3"));
-        store.remove_remote("a", Some("203.0.113.10:8443"));
-        assert_eq!(store.workspace, None);
+        }
+    }
+
+    #[test]
+    fn the_login_follows_a_moved_server() {
+        let mut store = Store::default();
+        store.set_remote(login(
+            "a",
+            "admin@203.0.113.10",
+            "https://203.0.113.10:8443",
+        ));
+        store.repoint("https://203.0.113.10:9443", "https://198.51.100.7:8443");
+        assert_eq!(
+            store.remote.as_ref().unwrap().url,
+            "https://203.0.113.10:8443"
+        );
+        store.repoint("https://203.0.113.10:8443", "https://198.51.100.7:8443");
+        let r = store.remote.as_ref().unwrap();
+        assert_eq!(
+            (r.name.as_str(), r.url.as_str()),
+            ("admin@198.51.100.7", "https://198.51.100.7:8443")
+        );
+    }
+
+    /// One login at a time: another one replaces it, a login to the same account updates it.
+    #[test]
+    fn one_login_at_a_time() {
+        let mut store = Store::default();
+        let same_server = |id: &str, account: &str, key: &str| RemoteServer {
+            key: key.into(),
+            account_id: account.into(),
+            ..login(id, "vpn", "https://203.0.113.10:8443")
+        };
+        assert_eq!(store.set_remote(same_server("a", "acc1", "k1")), "a");
+        // Same account again: replaces the key, keeps the id.
+        assert_eq!(store.set_remote(same_server("b", "acc1", "k2")), "a");
+        assert_eq!(store.remote("a").unwrap().key, "k2");
+        store
+            .known_certs
+            .insert("203.0.113.10:8443".into(), "SHA256:x".into());
+        store.last_tunnel = Some(tunnel_of("a"));
+
+        // Another account of the same server: the old login and its VPN go, the certificate
+        // stays.
+        assert_eq!(store.set_remote(same_server("c", "acc2", "k3")), "c");
+        assert!(store.remote("a").is_none());
         assert_eq!(store.last_tunnel, None);
         assert!(store.known_certs.contains_key("203.0.113.10:8443"));
-        store.remove_remote("c", Some("203.0.113.10:8443"));
+
+        // Another server: its certificate goes too.
+        store.last_tunnel = Some(tunnel_of("c"));
+        store.set_remote(login("d", "other", "https://198.51.100.7:8443"));
+        assert_eq!(store.last_tunnel, None);
         assert!(store.known_certs.is_empty());
+
+        store
+            .known_certs
+            .insert("198.51.100.7:8443".into(), "SHA256:y".into());
+        store.last_tunnel = Some(tunnel_of("d"));
+        assert_eq!(store.forget_remote().unwrap().id, "d");
+        assert_eq!(store.remote, None);
+        assert_eq!(store.last_tunnel, None);
+        assert!(store.known_certs.is_empty());
+        assert_eq!(store.forget_remote(), None);
+    }
+
+    /// State from versions that kept several logins keeps the one open then, with its
+    /// certificate and VPN; the others go.
+    #[test]
+    fn several_old_logins_become_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let json = r#"{"remotes":[
+              {"id":"a","name":"a","url":"https://203.0.113.10:8443","key":"vpns_a"},
+              {"id":"b","name":"b","url":"https://198.51.100.7:8443","key":"vpns_b"},
+              {"id":"c","name":"c","url":"https://203.0.113.10:8443","key":"vpns_c"}],
+            "workspace":"c",
+            "known_certs":{"203.0.113.10:8443":"SHA256:x","198.51.100.7:8443":"SHA256:y"}}"#;
+        std::fs::write(&path, json).unwrap();
+        let store = Store::load(&path).unwrap();
+        assert_eq!(store.remote.as_ref().unwrap().id, "c");
+        assert_eq!(store.known_certs.len(), 1);
+        assert!(store.known_certs.contains_key("203.0.113.10:8443"));
+        store.save(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("vpns_a") && !saved.contains("workspace"));
+        assert_eq!(Store::load(&path).unwrap(), store);
+
+        // Logged out then: the one the VPN connected through last, else the first.
+        let mut old: Store = serde_json::from_str(
+            r#"{"remotes":[{"id":"a","name":"a","url":"https://203.0.113.10:8443","key":"k"},
+                {"id":"b","name":"b","url":"https://198.51.100.7:8443","key":"k"}]}"#,
+        )
+        .unwrap();
+        let mut first = old.clone();
+        old.last_tunnel = Some(tunnel_of("b"));
+        old.keep_one_login();
+        assert_eq!(old.remote.as_ref().unwrap().id, "b");
+        assert!(old.last_tunnel.is_some());
+        first.keep_one_login();
+        assert_eq!(first.remote.as_ref().unwrap().id, "a");
     }
 }

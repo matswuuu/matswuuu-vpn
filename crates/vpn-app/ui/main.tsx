@@ -5,6 +5,7 @@ import "./m3/m3.css";
 import { App } from "./app";
 import { I18nProvider } from "./i18n";
 import { SettingsProvider } from "./settings";
+import { AppUpdateProvider } from "./update";
 
 async function start() {
   // In a plain browser (`npm run dev`) there is no Rust side: use a fake one.
@@ -14,7 +15,9 @@ async function start() {
     <StrictMode>
       <SettingsProvider>
         <I18nProvider>
-          <App />
+          <AppUpdateProvider>
+            <App />
+          </AppUpdateProvider>
         </I18nProvider>
       </SettingsProvider>
     </StrictMode>,

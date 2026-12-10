@@ -2,7 +2,7 @@
 // http://localhost:5173). Only loaded outside Tauri, in dev builds; see main.tsx.
 //
 // URL switches:  ?as=user   log in as a non-admin account
-//                ?state=in  start already logged in
+//                ?state=in  start with a saved login, opened on start
 //                ?fail=1    make every mutating command fail, to see the error UI
 //                ?moved=1   the server opened has moved to another machine
 //                ?old=1     the server opened is too old to update itself
@@ -10,6 +10,7 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 import type {
   AccountItem,
+  AppUpdateStatus,
   AppView,
   CloudServerItem,
   CloudView,
@@ -19,13 +20,16 @@ import type {
   DnsView,
   Done,
   InitData,
+  IpReport,
   NodeItem,
   ProgressEvent,
+  RemoteItem,
   RoutingExitItem,
   RoutingForm,
   RoutingItem,
   SessionView,
   Shown,
+  SpeedReading,
   TunnelStatus,
   UpdateView,
   UserItem,
@@ -217,15 +221,15 @@ const cloud: CloudView = {
 let refreshes = 0;
 
 const accounts: AccountItem[] = [
-  { id: "a1", name: "admin", subtitle: "Admin · all nodes", admin: true, me: asAdmin, nodes: ["n1", "n2", "n3"], users: 2, limit: null, usage: 0 },
-  { id: "a2", name: "alice", subtitle: "Frankfurt, Amsterdam", admin: false, me: !asAdmin, nodes: ["n1", "n2"], users: 1, limit: 100 * 1024 ** 3, usage: 32 * 1024 ** 3 },
-  { id: "a3", name: "bob-with-a-really-long-account-name", subtitle: "Frankfurt", admin: false, me: false, nodes: ["n1"], users: 0, limit: 10 * 1024 ** 3, usage: 10 * 1024 ** 3 },
+  { id: "a1", name: "admin", subtitle: "Admin · all nodes", admin: true, me: asAdmin, nodes: ["n1", "n2", "n3"], subscriptions: 2, limit: null, usage: 0 },
+  { id: "a2", name: "alice", subtitle: "Frankfurt, Amsterdam", admin: false, me: !asAdmin, nodes: ["n1", "n2"], subscriptions: 1, limit: 100 * 1024 ** 3, usage: 32 * 1024 ** 3 },
+  { id: "a3", name: "bob-with-a-really-long-account-name", subtitle: "Frankfurt", admin: false, me: false, nodes: ["n1"], subscriptions: 0, limit: 10 * 1024 ** 3, usage: 10 * 1024 ** 3 },
 ];
 
 const users: UserItem[] = [
-  user("u1", "laptop", nodes[0]!, "vless-reality", "a1", "xray"),
-  user("u2", "phone", nodes[0]!, "vless-ws", "a1", "singbox"),
-  user("u3", "alice-pc", nodes[1]!, "awg", "a2", "amneziawg"),
+  user("u1", "admin", nodes[0]!, "vless-reality", "a1", "xray"),
+  user("u2", "admin", nodes[0]!, "vless-ws", "a1", "singbox"),
+  user("u3", "alice", nodes[1]!, "awg", "a2", "amneziawg"),
 ];
 
 function user(id: string, name: string, node: NodeItem, protocol: string, account: string | null, backend: UserItem["backend"]): UserItem {
@@ -333,19 +337,20 @@ setRouting("n3", "hy2", {
   regionGateway: "",
 });
 
-const remotes = [
-  { id: "r1", name: "main", url: "https://vpn.example.com:8443", active: false },
-  { id: "r2", name: "staging", url: "https://staging.example.com:8443", active: false },
-];
+/** The saved login: `?state=in` starts with one (opened on start). */
+let remote: RemoteItem | null =
+  params.get("state") === "in" ? { id: "r1", name: "main", url: "https://vpn.example.com:8443", active: false } : null;
 
 let session: SessionView | null = null;
 let tunnel: TunnelStatus = { state: "off", error: null };
 
-function login(remoteId: string) {
-  for (const r of remotes) r.active = r.id === remoteId;
+/** Open the saved login; saved first from `url` when given, in place of the one before. */
+function login(url?: string) {
+  if (url !== undefined && remote?.url !== url) remote = { id: id(), name: new URL(url).hostname, url, active: false };
+  remote!.active = true;
   const me = accounts.find((a) => a.me)!;
   session = {
-    name: remotes.find((r) => r.active)?.name ?? "vpn",
+    name: remote!.name,
     admin: me.admin,
     accountId: me.id,
     accountName: me.name,
@@ -367,11 +372,10 @@ function login(remoteId: string) {
     update: me.admin ? update : null,
   };
 }
-if (params.get("state") === "in") login("r1");
 
 const view = (): AppView => {
   updateDnsProvider();
-  return structuredClone({ remotes, session });
+  return structuredClone({ remote, session });
 };
 const done = <T>(value: T, info: string | null = null): Done<T> => ({ view: view(), value, info, error: null });
 const failed = (message: string) => ({ kind: "failed", message });
@@ -438,7 +442,32 @@ async function setTunnel(t: TunnelStatus) {
 
 type Args = Record<string, any>;
 
-const readOnly = new Set(["init", "tunnel_status", "user_config", "protocol_config", "subscription", "server_releases", "check_deploy", "check_install", "check_connector", "ping_connections", "speed_test"]);
+let appLog = [
+  "2026-12-10 08:30:00Z INFO  matswuuu-vpn 0.0.0-mock started (linux x86_64)",
+  "2026-12-10 08:30:02Z INFO  VPN (alice · vless-reality): Looking up the server…",
+  "2026-12-10 08:30:04Z INFO  VPN connected through alice · vless-reality: 10.8.0.2 · mock",
+  "2026-12-10 08:41:17Z ERROR could not reach vpn.example.com:8443: connection timed out",
+  "",
+].join("\n");
+
+let appUpdate: AppUpdateStatus = {
+  version: "0.0.0-mock",
+  latest: null,
+  available: false,
+  checked: null,
+  phase: { state: "idle" },
+  error: null,
+  unsupported: null,
+  releasesUrl: "https://github.com/matswuuu/matswuuu-vpn/releases/latest",
+};
+
+async function setAppUpdate(patch: Partial<AppUpdateStatus>) {
+  appUpdate = { ...appUpdate, ...patch };
+  await emit("app_update", appUpdate);
+  return appUpdate;
+}
+
+const readOnly = new Set(["app_update_status", "check_app_update", "download_app_update", "init", "tunnel_status", "user_config", "protocol_config", "subscription", "server_releases", "app_logs", "check_deploy", "check_install", "check_connector", "ping_connections", "speed_test", "ip_check"]);
 
 async function handle(cmd: string, a: Args): Promise<unknown> {
   await sleep(250 + Math.random() * 350);
@@ -457,7 +486,6 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
         },
         placeholders: ["{{host}}", "{{port}}", "{{uuid}}"],
         view: view(),
-        last: null,
         loadError: null,
         tunnel,
         tunnelSupport: { xray: true, singBox: true, amneziawg: false, note: "AmneziaWG needs the kernel module (mock)." },
@@ -468,21 +496,19 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       if (!String(a.key).trim()) throw failed("The API key is empty");
       if (String(a.url).includes("trust"))
         throw { kind: "trust", trust: "cert", endpoint: a.url, fingerprint: "SHA256:aa:bb:cc:dd", node: null };
-      let r = remotes.find((r) => r.url === a.url);
-      if (!r) remotes.push((r = { id: id(), name: new URL(a.url).hostname, url: a.url, active: false }));
-      login(r.id);
+      login(String(a.url));
       return done(null);
     }
-    case "open_remote":
-      login(a.id);
+    case "open_server":
+      if (!remote) throw failed("no vpn-server login is saved");
+      login();
       return done(null);
-    case "log_out":
+    case "log_out": {
+      const name = remote?.name;
       session = null;
-      for (const r of remotes) r.active = false;
-      return view();
-    case "remove_remote":
-      remotes.splice(remotes.findIndex((r) => r.id === a.id), 1);
-      return done(null);
+      remote = null;
+      return done(null, name ? `logged out of ${name}` : null);
+    }
     case "trust":
       return done(null, "Trusted");
 
@@ -491,6 +517,29 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
         { tag: "v0.2.0-rc.1", prerelease: true, current: false },
         { tag: "v0.1.0", prerelease: false, current: true },
       ];
+    case "app_logs":
+      return { text: appLog, path: "~/.local/share/matswuuu-vpn/app.log" };
+    case "clear_app_logs":
+      appLog = "";
+      return done(null, "Log cleared");
+    case "app_update_status":
+      return appUpdate;
+    case "check_app_update":
+      await setAppUpdate({ phase: { state: "checking" } });
+      await sleep(800);
+      return setAppUpdate({ phase: { state: "idle" }, latest: "v0.1.0", available: true, checked: Date.now() / 1000 });
+    case "download_app_update": {
+      if (appUpdate.phase.state === "ready") return appUpdate;
+      const total = 48 << 20;
+      for (let received = 0; received <= total; received += 6 << 20) {
+        await setAppUpdate({ latest: "v0.1.0", available: true, phase: { state: "downloading", tag: "v0.1.0", received, total } });
+        await sleep(300);
+      }
+      return setAppUpdate({ phase: { state: "ready", tag: "v0.1.0", apply: "restart" }, checked: Date.now() / 1000 });
+    }
+    case "apply_app_update":
+      window.location.reload();
+      return null;
     case "check_deploy":
       return { user: a.form.user || "root", endpoint: `${a.form.host}:${a.form.port || 8443}`, port: Number(a.form.port) || 8443 };
     case "deploy":
@@ -498,7 +547,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       return done(null, "Deployed");
     case "deploy_cloud":
       await progress("Creating vpn-server at Oracle Cloud (eu-frankfurt-1)", "Waiting for the server to start", "+Still waiting (429 Too Many Requests)", "203.0.113.10 is running; waiting for its first-boot setup (SSH, firewall, fail2ban; a few minutes)", "Connecting to 203.0.113.10:22 over SSH", "Downloading vpn-server v0.2.0 (aarch64)", "Initializing vpn-server", "Starting the vpn-server service", "Waiting for vpn-server to answer");
-      login(remotes[0]!.id);
+      login("https://203.0.113.10:8443");
       return done(sshKey(a.form.name || "vpn-server"), "Deployed on Oracle Cloud");
     case "migrate": {
       if (a.form.target.host === "trust")
@@ -515,38 +564,36 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
         ...(a.form.removeOld ? ["Removing vpn-server from vpn.example.com"] : []),
         "Opening the server at its new address",
       );
-      const r = remotes.find((r) => r.active)!;
-      r.url = `https://${a.form.target.host}:${a.form.target.port || 8443}`;
+      remote!.url = `https://${a.form.target.host}:${a.form.target.port || 8443}`;
       if (a.form.old.mode === "forget") nodes.splice(0, nodes.length, ...nodes.filter((n) => !n.local));
-      login(r.id);
-      return done(null, `vpn-server moved to ${r.url}; the same keys log in there.`);
+      login();
+      return done(null, `vpn-server moved to ${remote!.url}; the same keys log in there.`);
     }
     case "follow_move": {
-      const r = remotes.find((r) => r.active)!;
-      r.url = movedTo!;
+      remote!.url = movedTo!;
       movedTo = null;
-      login(r.id);
-      return done(null, `the server moved to ${r.url}: this login opens it there from now on`);
+      login();
+      return done(null, `the server moved to ${remote!.url}: this login opens it there from now on`);
     }
     case "cancel_migration":
       movedTo = null;
-      login(remotes.find((r) => r.active)!.id);
+      login();
       return done(null, "the move was cancelled");
     case "update_server": {
       const from = serverVersion;
       await progress("Downloading and checking the new version on the server", "Restarting into v0.2.0", "Reloading from the server");
       serverVersion = "0.2.0";
       update = { ...update!, available: false };
-      login(remotes.find((r) => r.active)!.id);
+      login();
       return done(null, `vpn-server was updated from ${from} to ${serverVersion}`);
     }
     case "check_server_update":
       update = { ...update!, checked: Math.floor(Date.now() / 1000) };
-      login(remotes.find((r) => r.active)!.id);
+      login();
       return done(null, update.available ? `vpn-server ${update.latest} is out` : `vpn-server ${serverVersion} is up to date`);
     case "set_auto_update":
       update = { ...update!, auto: a.auto };
-      login(remotes.find((r) => r.active)!.id);
+      login();
       return done(null, a.auto ? "automatic updates are on" : "automatic updates are off");
     case "update_over_ssh": {
       if (a.form.host === "trust")
@@ -555,7 +602,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       await progress(`Connecting to ${a.form.host}:22 over SSH`, `Downloading vpn-server ${a.form.version} (x86_64)`, "Restarting the vpn-server service", "Waiting for the server to answer");
       serverVersion = a.form.version.replace(/^v/, "");
       update = { auto: false, latest: a.form.version, available: false, checked: Math.floor(Date.now() / 1000), error: null, updating: null, unsupported: null };
-      login(remotes.find((r) => r.active)!.id);
+      login();
       return done(null, `vpn-server was updated from ${from} to ${serverVersion}; from now on it can update itself`);
     }
 
@@ -643,9 +690,8 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "forget_host_key":
       nodes.find((n) => n.id === a.id)!.connection!.hostKey = null;
       return done(null);
-    case "check_node":
-      if (a.id === "n2") throw { kind: "trust", trust: "ssh", endpoint: "ams.example.com:2222", fingerprint: "SHA256:Zk3…9q", node: "n2" };
-      return done(null, "Connected fine");
+    case "node_online":
+      return a.id !== "n2";
     case "delete_node":
       nodes.splice(nodes.findIndex((n) => n.id === a.id), 1);
       for (let i = connectors.length - 1; i >= 0; i--)
@@ -727,7 +773,8 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
 
     case "add_user": {
       const n = nodes.find((n) => n.id === a.form.node)!;
-      const u = user(id(), a.form.user || "new-user", n, a.form.protocol, a.form.account, n.protocols.find((p) => p.id === a.form.protocol)?.amneziawg ? "amneziawg" : "xray");
+      const name = accounts.find((x) => x.id === a.form.account)?.name ?? "new-user";
+      const u = user(id(), name, n, a.form.protocol, a.form.account, n.protocols.find((p) => p.id === a.form.protocol)?.amneziawg ? "amneziawg" : "xray");
       users.push(u);
       n.users++;
       return done(shown(`User ${u.name}`, `vless://${u.id}@vpn.example.com:443#${u.name}`));
@@ -752,7 +799,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       const f = a.form;
       let acc = accounts.find((x) => x.id === a.id);
       const isNew = !acc;
-      if (!acc) accounts.push((acc = { id: id(), name: "", subtitle: "", admin: false, me: false, nodes: [], users: 0, limit: null, usage: 0 }));
+      if (!acc) accounts.push((acc = { id: id(), name: "", subtitle: "", admin: false, me: false, nodes: [], subscriptions: 0, limit: null, usage: 0 }));
       Object.assign(acc, { name: f.name, admin: f.admin, nodes: f.nodes, limit: f.limit ? Number(f.limit) * 1024 ** 3 : null, subtitle: f.admin ? "Admin" : `${f.nodes.length} nodes` });
       return done(isNew ? shown(`API key for ${acc.name}`, `vpn_${id()}${id()}`) : null);
     }
@@ -779,10 +826,70 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       return tunnel;
     case "ping_connections":
       return ((a.ids as string[]) ?? []).map((id, i) => ({ id, ms: 12 + ((i * 37) % 90), error: null }));
-    case "speed_test":
-      await sleep(900);
+    case "speed_test": {
+      // Live readings over time, as the real command reports them.
+      const reading = (
+        phase: SpeedReading["phase"],
+        pingMs: number | null,
+        downloadMbps: number | null,
+        uploadMbps: number | null,
+        bytes = 0,
+      ): SpeedReading => ({ phase, pingMs, downloadMbps, uploadMbps, bytes });
+      await sleep(400);
+      await emit("speed_test", reading("ping", 18, null, null));
+      await sleep(300);
+      await emit("speed_test", reading("download", 18, null, null));
+      for (const [mbps, bytes] of [[42, 2_000_000], [118, 9_000_000], [156.2, 20_000_000]] as const) {
+        await sleep(350);
+        await emit("speed_test", reading("download", 18, mbps, null, bytes));
+      }
+      await emit("speed_test", reading("upload", 18, 156.2, null));
+      for (const [mbps, bytes] of [[12, 200_000], [31, 700_000], [38.4, 1_000_000]] as const) {
+        await sleep(350);
+        await emit("speed_test", reading("upload", 18, 156.2, mbps, bytes));
+      }
       return { pingMs: 18, downloadMbps: 156.2, uploadMbps: 38.4, downloadBytes: 20000000, uploadBytes: 1000000, error: null };
+    }
+    case "ip_check": {
+      // Through the VPN the services abroad see the exit in NL, while split routing sends
+      // Yandex and Mail.ru directly; without it they all see the home address.
+      const vpn = tunnel.state === "on";
+      const home = { ip: "203.0.113.50", country: "RU", region: "Moscow", city: "Moscow", isp: "Rostelecom", asn: "AS12389", timezone: "Europe/Moscow", hostname: null };
+      const exit = { ip: "198.51.100.9", country: "NL", region: "North Holland", city: "Amsterdam", isp: "Hostox Group", asn: "AS218721", timezone: "Europe/Amsterdam", hostname: "vpn.example.com" };
+      const none = { ip: null, country: null, region: null, city: null, isp: null, asn: null, timezone: null, hostname: null };
+      const services: [string, string, string, "ru" | "world", "full" | "country" | "ip" | "fail"][] = [
+        ["ipinfo", "ipinfo.io", "ipinfo.io", "world", "full"],
+        ["ip-api", "ip-api", "ip-api.com", "world", "full"],
+        ["ipwhois", "ipwho.is", "ipwho.is", "world", "full"],
+        ["ipsb", "IP.SB", "ip.sb", "world", "full"],
+        ["ifconfig", "ifconfig.co", "ifconfig.co", "world", "fail"],
+        ["cloudflare", "Cloudflare", "cloudflare.com", "world", "country"],
+        ["ipify", "ipify", "ipify.org", "world", "ip"],
+        ["aws", "Amazon AWS", "checkip.amazonaws.com", "world", "ip"],
+        ["2ip", "2ip", "2ip.ru", "ru", "full"],
+        ["sypexgeo", "Sypex Geo", "sypexgeo.net", "ru", "country"],
+        ["yandex", "Яндекс", "yandex.ru", "ru", "ip"],
+        ["mailru", "Mail.ru", "ip.mail.ru", "ru", "ip"],
+        ["nicru", "RU-CENTER", "ip.nic.ru", "ru", "ip"],
+      ];
+      const reports: IpReport[] = services.map(([id, name, site, group]) => ({ id, name, site, group, done: false, ...none, ms: null, error: null }));
+      const run = a.run as number;
+      await emit("ip_check", { run, reports });
+      for (const [i, [id, , , group, detail]] of services.entries()) {
+        await sleep(80 + Math.random() * 150);
+        const seen = vpn && !(group === "ru" && (id === "yandex" || id === "mailru")) ? exit : home;
+        const r = reports[i]!;
+        if (detail === "fail") Object.assign(r, { done: true, error: "ifconfig.co: no answer in time" });
+        else if (detail === "full") Object.assign(r, { done: true, ...seen, hostname: id === "ipinfo" ? seen.hostname : null, ms: 90 + i * 23 });
+        else if (detail === "country") Object.assign(r, { done: true, ip: seen.ip, country: seen.country, ms: 60 + i * 11 });
+        else Object.assign(r, { done: true, ip: seen.ip, ms: 40 + i * 9 });
+        await emit("ip_check", { run, reports: reports.map((x) => ({ ...x })) });
+      }
+      return reports;
+    }
 
+    case "plugin:app|version":
+      return "0.0.0-mock";
     case "plugin:clipboard-manager|write_text":
       await navigator.clipboard?.writeText(a.text ?? a.data ?? "").catch(() => {});
       return null;

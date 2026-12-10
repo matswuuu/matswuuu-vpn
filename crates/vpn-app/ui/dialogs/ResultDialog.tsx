@@ -35,7 +35,7 @@ export function CopyArea({
 export function ResultDialog({ shown, onClose }: { shown: Shown; onClose: () => void }) {
   const t = useT();
   return (
-    <Dialog title={shown.title} fullScreenWhenCompact dismissText={t("common.close")} onDismiss={onClose}>
+    <Dialog title={shown.title} fullScreenWhenCompact wide dismissText={t("common.close")} onDismiss={onClose}>
       {shown.hint && <Hint>{shown.hint}</Hint>}
       {shown.qr && (
         <div className="qr-frame">

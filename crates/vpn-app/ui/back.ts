@@ -1,6 +1,6 @@
 // The Android back button and back gesture. The UI keeps no history for its tabs and dialogs,
 // so by default back closed the app from anywhere. While something here can take it (a dialog,
-// a sub-page, a tab other than the Workspace page) the app listens for back and handles it;
+// a sub-page, a tab other than the Home page) the app listens for back and handles it;
 // otherwise it doesn't listen, and the system handles back as for any app (with its animation).
 import { onBackButtonPress } from "@tauri-apps/api/app";
 import type { PluginListener } from "@tauri-apps/api/core";

@@ -13,7 +13,6 @@ export const accounts = {
   "accounts.resetUsageText":
     "Start counting {name}'s traffic again from zero? Its nodes' usage goes down too.",
   "accounts.resettingUsage": "Resetting {name}'s usage…",
-  "accounts.unowned": "Users without an account",
   "accounts.deleteTitle": "Delete account",
   "accounts.deleteText":
     "Delete the account {name}? Its key and subscription URL stop working.",
@@ -27,15 +26,13 @@ export const accounts = {
   // An account's panel.
   "accounts.access": "Access",
   "accounts.noNodes": "No nodes.",
-  "accounts.users": "Users",
-  "accounts.usersEmpty": "None yet. Users added here are this account's subscriptions.",
+  "accounts.protocol.noProtocols": "No protocols installed on this node.",
+  "accounts.protocol.notSubscribed": "No subscription here yet.",
+  "accounts.protocol.add": "Subscribe to {label}",
 
-  // Adding a user.
-  "accounts.addUser.title": "Add user",
-  "accounts.addUser.button": "Add user",
-  "accounts.addUser.empty":
-    "Nothing is installed on this node yet: click the node on the Network page to install a protocol.",
-  "accounts.addUser.userName": "User name",
+  // Adding a subscription.
+  "accounts.addUser.title": "Add subscription",
+  "accounts.addUser.button": "Add subscription",
   "accounts.addUser.moreOptions": "More options",
   "accounts.addUser.endpointAddress": "Endpoint address",
   "accounts.addUser.endpointPort": "Endpoint port",
@@ -48,7 +45,7 @@ export const accounts = {
   "accounts.addUser.shortId": "REALITY short id",
   "accounts.addUser.level": "User level (xray)",
   "accounts.addUser.remark": "Remark",
-  "accounts.addUser.busy": "Adding a user on {node}…",
+  "accounts.addUser.busy": "Adding a subscription on {node}…",
 
   // The Subscriptions page.
   "accounts.subs.title": "Subscriptions",
@@ -61,11 +58,8 @@ export const accounts = {
   "accounts.subs.newUrlShort": "URL",
   "accounts.subs.newKey": "New API key",
   "accounts.subs.newKeyShort": "Key",
-  "accounts.subs.subscribe": "Subscribe",
   "accounts.subs.noAccess": "You have no access to any node yet. Ask an admin of this server.",
-  "accounts.subs.nothingInstalled": "Nothing is installed on this node yet.",
-  "accounts.subs.yours": "Your subscriptions",
-  "accounts.subs.none": "None yet.",
+  "accounts.subs.access": "Your access",
   "accounts.subs.busy": "Subscribing to {node} · {protocol}…",
 
   // The account editor.
@@ -73,6 +67,8 @@ export const accounts = {
   "accounts.editor.editTitle": "Edit account",
   "accounts.editor.create": "Create",
   "accounts.editor.name": "Name",
+  "accounts.editor.nameHint": "Its identity: its subscriptions on protocols use it as the user name",
+  "accounts.editor.nameLocked": "Can't change while it has subscriptions: their user names on the protocols are its name",
   "accounts.editor.admin": "Admin",
   "accounts.editor.limit": "Traffic limit (GB)",
   "accounts.editor.limitHint": "All nodes together; empty is unlimited",

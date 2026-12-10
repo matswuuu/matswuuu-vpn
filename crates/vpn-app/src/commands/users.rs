@@ -37,7 +37,7 @@ pub(crate) async fn add_protocol_user(
     Ok((user.name, shown, error))
 }
 
-/// Add a protocol user; shows its config.
+/// Add a subscription to a protocol; shows its config.
 #[tauri::command]
 pub(crate) async fn add_user(
     app: AppHandle,
@@ -45,11 +45,18 @@ pub(crate) async fn add_user(
     form: AddUserForm,
 ) -> CmdResult<Done<Shown>> {
     let (protocol, label) = protocol_of(&state, &form.node, &form.protocol)?;
+    let (account, name) = match &form.account {
+        Some(id) => (id.clone(), state.account(id, |_, a| a.name.clone())?),
+        None => state.session(|s| {
+            let me = &s.snapshot.me.account;
+            (me.id.clone(), me.name.clone())
+        })?,
+    };
     let body = NewProtocolUser {
         node: form.node.clone(),
         protocol: form.protocol.clone(),
-        account: form.account.clone(),
-        request: form.request(protocol)?,
+        account,
+        request: form.request(protocol, &name)?,
     };
     let (name, shown, error) = add_protocol_user(app, &state, body, &label).await?;
     Ok(state.done(shown, tr!("{name} added to {label}"), error))
@@ -69,7 +76,7 @@ pub(crate) async fn subscribe(
         node,
         protocol,
         request: AddUserRequest::new(backend, me.name),
-        account: Some(me.id),
+        account: me.id,
     };
     let (_, shown, error) = add_protocol_user(app, &state, body, &label).await?;
     Ok(state.done(shown, tr!("subscribed to {label}"), error))

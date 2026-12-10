@@ -32,7 +32,7 @@ export function DnsProviderEditor({ onClose }: { onClose: (saved?: boolean) => v
   const stored = view.session?.dns?.provider ?? null;
   // Namecheap only takes calls from whitelisted addresses: most likely the vpn-server's own.
   const serverHost = (() => {
-    const url = view.remotes.find((r) => r.active)?.url;
+    const url = view.remote?.active ? view.remote.url : undefined;
     try {
       const host = url ? new URL(url).hostname : "";
       return IPV4.test(host) ? host : "";

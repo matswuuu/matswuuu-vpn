@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
 
 use vpn_api::{AddUserRequest, AddUserResponse, ClientConfig};
-/// A VPN user on one protocol of a node. Owned by an account, it is one of that account's
-/// subscriptions and shows up in its subscription.
+/// An account's identity on one protocol of a node: one of its subscriptions, shown in its
+/// subscription. Its `name` is the account's name.
+///
+/// Unowned ones (`account: null`) are only made by split routing for its exits; they belong
+/// to no person and are never listed as a user to manage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolUser {
     pub id: String,
@@ -29,14 +32,14 @@ impl ProtocolUser {
     }
 }
 
-/// Add a protocol user. `request` must be of the protocol's backend; its user name defaults
-/// to the account's name and is always the account's name for non-admins.
+/// Add a subscription of `account` on a protocol. `request` must be of the protocol's
+/// backend; its user name is ignored, since the account's name is the user name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewProtocolUser {
     pub node: String,
     pub protocol: String,
-    #[serde(default)]
-    pub account: Option<String>,
+    /// The account it is for; non-admins may only add their own.
+    pub account: String,
     pub request: AddUserRequest,
 }
 

@@ -19,7 +19,7 @@
 //! | `POST`   | `/nodes/{id}/protocols/{pid}/remove-user` ([`RemoveByName`]) | admin  |
 //! | `POST`   | `/nodes/{id}/protocols/{pid}/uninstall` → [`ProtocolUninstalled`] | admin |
 //! | `GET`    | `/nodes/{id}/protocols/{pid}/config` → [`ProtocolConfig`] | admin   |
-//! | `GET`    | `/users?node=&account=`                     | anyone (own users only) |
+//! | `GET`    | `/users?node=&account=`                     | anyone (own subscriptions only) |
 //! | `POST`   | `/users` ([`NewProtocolUser`])              | admin, or for oneself   |
 //! | `DELETE` | `/users/{id}`                               | admin, or its owner     |
 //! | `GET`    | `/accounts`                                 | admin                   |

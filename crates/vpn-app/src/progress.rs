@@ -81,6 +81,11 @@ impl Progress {
 
     fn emit(&self, message: String, step: u32, note: bool) {
         let total = self.total.fetch_max(step, Ordering::Relaxed).max(step);
+        crate::logs::info(&if note {
+            format!("  {message}")
+        } else {
+            format!("[{step}/{total}] {message}")
+        });
         (self.sink)(ProgressEvent {
             message,
             step,

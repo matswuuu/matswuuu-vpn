@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::config::{DataDir, ServerConfig, Tls};
+use crate::acme;
+use crate::config::{AcmeConfig, DataDir, ServerConfig, Tls};
 use crate::http::{router, subscription_router, Server};
 use crate::nodes::RealConnector;
 use crate::secrets;
@@ -22,6 +23,10 @@ pub struct InitOptions {
     pub hosts: Vec<String>,
     pub public_url: Option<String>,
     pub subscription_listen: Option<SocketAddr>,
+    /// Get a certificate for these domains from Let's Encrypt (`tls: acme`).
+    pub acme_domains: Vec<String>,
+    /// Contact address for Let's Encrypt.
+    pub acme_email: Option<String>,
     /// Issue a new key for the [`ADMIN_NAME`] account on an initialized server.
     pub new_admin_key: bool,
 }
@@ -60,14 +65,30 @@ pub fn init(data: &DataDir, options: &InitOptions) -> Result<InitResult, String>
     if let Some(addr) = options.subscription_listen {
         config.subscription_listen = Some(addr);
     }
-    config.save(&data.config())?;
-    if config.tls == Tls::SelfSigned && !data.self_signed_cert().exists() {
-        tls::generate_self_signed(
-            &options.hosts,
-            &data.self_signed_cert(),
-            &data.self_signed_key(),
-        )?;
+    if !options.acme_domains.is_empty() {
+        let domains = options
+            .acme_domains
+            .iter()
+            .map(|d| d.trim().to_ascii_lowercase())
+            .collect();
+        let email = trimmed(options.acme_email.as_deref()).map(str::to_string);
+        // Settings only the config file sets (another CA, the challenge port) stay.
+        config.tls = Tls::Acme(match config.tls {
+            Tls::Acme(acme) => AcmeConfig {
+                domains,
+                email: email.or(acme.email),
+                ..acme
+            },
+            _ => AcmeConfig::new(domains, email),
+        });
+    } else if options.acme_email.is_some() {
+        return Err(vpn_i18n::tr!("--acme-email needs --acme-domain"));
     }
+    if let Tls::Acme(acme) = &config.tls {
+        acme.check()?;
+    }
+    config.save(&data.config())?;
+    ensure_self_signed(data, &config, &options.hosts)?;
 
     let mut state = State::load(&data.state())?;
     let key = if state.accounts.is_empty() || options.new_admin_key {
@@ -87,9 +108,10 @@ pub fn init(data: &DataDir, options: &InitOptions) -> Result<InitResult, String>
         None
     };
 
-    let fingerprint = match config.tls_files(data) {
-        Some((cert, _)) => Some(tls::fingerprint_of(&cert)?),
-        None => None,
+    // A CA's certificate needs no pinning (and changes with each renewal).
+    let fingerprint = match (&config.tls, config.tls_files(data)) {
+        (Tls::Acme(_), _) | (_, None) => None,
+        (_, Some((cert, _))) => Some(tls::fingerprint_of(&cert)?),
     };
     Ok(InitResult {
         admin: admin.to_string(),
@@ -98,6 +120,26 @@ pub fn init(data: &DataDir, options: &InitOptions) -> Result<InitResult, String>
         listen: config.listen,
         tls: config.tls != Tls::None,
     })
+}
+
+/// The self-signed certificate, if TLS needs it and it is missing: with `self-signed`, and
+/// with `acme` until the CA has issued one (for the domains and `hosts`).
+fn ensure_self_signed(
+    data: &DataDir,
+    config: &ServerConfig,
+    hosts: &[String],
+) -> Result<(), String> {
+    let hosts: Vec<String> = match &config.tls {
+        Tls::SelfSigned => hosts.to_vec(),
+        Tls::Acme(acme) if !data.acme_cert().exists() => {
+            acme.domains.iter().chain(hosts).cloned().collect()
+        }
+        _ => return Ok(()),
+    };
+    if data.self_signed_cert().exists() {
+        return Ok(());
+    }
+    tls::generate_self_signed(&hosts, &data.self_signed_cert(), &data.self_signed_key())
 }
 
 /// Run the server until it is stopped.
@@ -122,12 +164,25 @@ pub async fn serve(data: DataDir) -> Result<(), String> {
     // Traffic of protocol users: counted for limits and their usage.
     crate::traffic::spawn(server.clone());
 
+    let acme = match &config.tls {
+        Tls::Acme(acme) => {
+            acme.check()?;
+            ensure_self_signed(&data, &config, &[])?;
+            Some(acme.clone())
+        }
+        _ => None,
+    };
+    let challenges = acme::Challenges::default();
+
     if let Some(addr) = config.subscription_listen {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| vpn_i18n::tr!("listening on {addr}: {e}"))?;
         eprintln!("vpn-server: subscriptions on http://{addr}");
-        let app = subscription_router(server.clone());
+        let mut app = subscription_router(server.clone());
+        if acme.is_some() {
+            app = app.merge(acme::routes(challenges.clone()));
+        }
         tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, app).await {
                 eprintln!("vpn-server: subscription listener failed: {e}");
@@ -143,6 +198,12 @@ pub async fn serve(data: DataDir) -> Result<(), String> {
             .map_err(|e| {
                 vpn_i18n::tr!("loading {} / {}: {e}", cert.display(), key.display(), e = e)
             })?;
+        if let Some(acme) = acme {
+            // The subscription listener answers challenges if it is where the CA connects.
+            let listen = (config.subscription_listen != Some(acme.challenge_listen))
+                .then_some(acme.challenge_listen);
+            acme::spawn(data.clone(), acme, challenges, listen, tls.clone());
+        }
         eprintln!(
             "vpn-server {}: listening on https://{addr}",
             env!("CARGO_PKG_VERSION")
@@ -204,5 +265,56 @@ mod tests {
         assert!(state.account_by_key(&rotated.key.unwrap()).is_some());
         assert_eq!(state.accounts.len(), 1);
         assert_eq!(rotated.listen.port(), 9443);
+    }
+
+    #[test]
+    fn init_with_acme() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = DataDir(dir.path().join("data"));
+        let options = InitOptions {
+            acme_domains: vec![" VPN.example.com ".into()],
+            acme_email: Some("ops@example.com".into()),
+            ..Default::default()
+        };
+        let first = init(&data, &options).unwrap();
+        assert!(first.tls);
+        assert_eq!(first.fingerprint, None);
+        let config = ServerConfig::load(&data.config()).unwrap().unwrap();
+        let Tls::Acme(acme) = &config.tls else {
+            panic!("{:?}", config.tls)
+        };
+        assert_eq!(acme.domains, ["vpn.example.com"]);
+        assert_eq!(acme.email.as_deref(), Some("ops@example.com"));
+        // Served until the CA's certificate comes.
+        assert!(data.self_signed_cert().exists());
+        assert_eq!(config.tls_files(&data).unwrap().0, data.self_signed_cert());
+
+        // Settings only the config file has stay; the email too unless given.
+        let mut config = config;
+        if let Tls::Acme(acme) = &mut config.tls {
+            acme.directory = Some("https://acme.example.com/dir".into());
+        }
+        config.save(&data.config()).unwrap();
+        init(
+            &data,
+            &InitOptions {
+                acme_domains: vec!["vpn.example.com".into(), "b.example.com".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let config = ServerConfig::load(&data.config()).unwrap().unwrap();
+        let Tls::Acme(acme) = &config.tls else {
+            panic!("{:?}", config.tls)
+        };
+        assert_eq!(acme.domains, ["vpn.example.com", "b.example.com"]);
+        assert_eq!(acme.email.as_deref(), Some("ops@example.com"));
+        assert_eq!(acme.directory_url(), "https://acme.example.com/dir");
+
+        let bad = InitOptions {
+            acme_domains: vec!["203.0.113.10".into()],
+            ..Default::default()
+        };
+        assert!(init(&data, &bad).is_err());
     }
 }

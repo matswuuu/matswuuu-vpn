@@ -55,7 +55,7 @@ pub(crate) async fn new_key(state: State<'_, App>, account: String) -> CmdResult
     let (client, id) = state.client()?;
     let key = client.new_key(&account).await?.key;
     let save_error = if mine {
-        if let Some(r) = lock(&state.store).remotes.iter_mut().find(|r| r.id == id) {
+        if let Some(r) = lock(&state.store).remote.as_mut().filter(|r| r.id == id) {
             r.key = key.clone();
         }
         if let Some(s) = lock(&state.session).as_mut() {

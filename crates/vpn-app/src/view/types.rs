@@ -10,8 +10,9 @@ use super::session::Session;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppView {
-    pub remotes: Vec<RemoteItem>,
-    /// The open vpn-server, if any. Without one only the Workspace page works.
+    /// The vpn-server login: one at a time.
+    pub remote: Option<RemoteItem>,
+    /// The open vpn-server, if any. Without one only Home and Settings work.
     pub session: Option<SessionView>,
 }
 
@@ -19,22 +20,18 @@ impl AppView {
     pub fn new(store: &Store, session: Option<&Session>) -> Self {
         let active = session.map(|s| s.server.id.as_str());
         Self {
-            remotes: store
-                .remotes
-                .iter()
-                .map(|r| RemoteItem {
-                    id: r.id.clone(),
-                    name: r.name.clone(),
-                    url: r.url.clone(),
-                    active: active == Some(r.id.as_str()),
-                })
-                .collect(),
+            remote: store.remote.as_ref().map(|r| RemoteItem {
+                id: r.id.clone(),
+                name: r.name.clone(),
+                url: r.url.clone(),
+                active: active == Some(r.id.as_str()),
+            }),
             session: session.map(Session::view),
         }
     }
 }
 
-/// A saved vpn-server login (never its key).
+/// The saved vpn-server login (never its key).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteItem {
@@ -349,8 +346,8 @@ pub struct AccountItem {
     pub me: bool,
     /// Ids of the nodes it may use (admins may use all).
     pub nodes: Vec<String>,
-    /// Protocol users it owns.
-    pub users: usize,
+    /// Its protocol users (subscriptions).
+    pub subscriptions: usize,
     /// Total traffic it may use across all nodes.
     pub limit: Option<u64>,
     /// Bytes counted for it so far.

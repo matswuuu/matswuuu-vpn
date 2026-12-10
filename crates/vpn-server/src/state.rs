@@ -1,6 +1,6 @@
-//! What the server remembers: accounts, nodes with their protocols, and protocol users.
-//! Kept in one JSON file, written atomically and readable by root only (it holds SSH
-//! credentials).
+//! What the server remembers: accounts, nodes with their protocols, and protocol users
+//! (the accounts' subscriptions, named after them, and split routing's own). Kept in one
+//! JSON file, written atomically and readable by root only (it holds SSH credentials).
 
 use std::path::Path;
 

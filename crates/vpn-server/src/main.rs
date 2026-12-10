@@ -39,6 +39,13 @@ enum Command {
         /// certificates).
         #[arg(long)]
         subscription_listen: Option<SocketAddr>,
+        /// Get a certificate for this domain from Let's Encrypt and renew it automatically
+        /// (repeatable). The domain must point at the server, and port 80 must reach it.
+        #[arg(long = "acme-domain", value_name = "DOMAIN")]
+        acme_domains: Vec<String>,
+        /// Contact address for Let's Encrypt.
+        #[arg(long, value_name = "EMAIL", requires = "acme_domains")]
+        acme_email: Option<String>,
         /// Issue a new key for the admin account on an initialized server (the old key
         /// stops working). Also creates the account if missing.
         #[arg(long)]
@@ -62,6 +69,8 @@ fn main() -> ExitCode {
             hosts,
             public_url,
             subscription_listen,
+            acme_domains,
+            acme_email,
             new_admin_key,
             json,
         } => {
@@ -70,6 +79,8 @@ fn main() -> ExitCode {
                 hosts,
                 public_url,
                 subscription_listen,
+                acme_domains,
+                acme_email,
                 new_admin_key,
             };
             daemon::init(&data, &options).map(|r| {

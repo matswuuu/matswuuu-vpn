@@ -86,9 +86,9 @@ export const nodes = {
       "Forget the node {name} on the vpn-server? Nothing changes on the node itself. Its {count} users are forgotten too, but keep working until removed from the node.",
   },
   "nodes.menu.deletingNode": "Deleting node {name}…",
-  "nodes.menu.checkLabel": "Check connection",
-  "nodes.menu.checking": "Connecting to {name}…",
-  "nodes.menu.check": "Check",
+  "nodes.menu.online": "Online",
+  "nodes.menu.offline": "Offline",
+  "nodes.menu.checking": "Checking",
   "nodes.resetUsage": "Reset usage",
   "nodes.resetUsageTitle": "Reset traffic usage",
   "nodes.resetUsageText":

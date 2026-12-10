@@ -1,13 +1,12 @@
-// The logged-in account's own subscriptions (accounts that aren't admins).
+// The logged-in account's own access and subscriptions (accounts that aren't admins).
 import { useNewKey, useNewSubscriptionUrl } from "../actions";
-import { api } from "../api";
+import { api, type NodeItem, type ProtocolItem } from "../api";
 import { useApp, useSession } from "../context";
 import { CopyArea } from "../dialogs/ResultDialog";
-import { NodeProtocolSelect, useNodeProtocol } from "../forms";
-import { Actions, Button, Card, EmptyState, ListItem, Page, SectionTitle, useLayout } from "../m3/components";
+import { Actions, Button, Card, ListItem, Page, useLayout } from "../m3/components";
 import { useT } from "../i18n";
-import { UserList } from "./UserList";
-import { TunnelCard } from "./TunnelCard";
+import { AccessList } from "./AccessList";
+import { ConnectionBanner } from "./Connection";
 
 export function SubscriptionsPage({ hidden }: { hidden: boolean }) {
   const t = useT();
@@ -16,17 +15,12 @@ export function SubscriptionsPage({ hidden }: { hidden: boolean }) {
   const newKey = useNewKey();
   const newSubscriptionUrl = useNewSubscriptionUrl();
   const { narrow } = useLayout();
-  // The server lists only the nodes this account may use.
-  const nodes = session?.nodes ?? [];
-  const picked = useNodeProtocol(nodes);
-  const { node, protocol } = picked;
   if (!session) return <Page title={t("accounts.subs.title")} hidden={hidden} />;
 
   const me = { id: session.accountId, name: session.accountName };
   const mine = session.users.filter((u) => u.account === session.accountId);
 
-  const subscribe = async () => {
-    if (!node || !protocol) return;
+  const subscribe = async (node: NodeItem, protocol: ProtocolItem) => {
     const r = await run(t("accounts.subs.busy", { node: node.name, protocol: protocol.label }), () =>
       api.subscribe(node.id, protocol.id),
     );
@@ -35,9 +29,9 @@ export function SubscriptionsPage({ hidden }: { hidden: boolean }) {
 
   return (
     <Page title={t("accounts.subs.title")} hidden={hidden}>
-      <TunnelCard />
+      <ConnectionBanner />
       <Card kind="filled">
-        <SectionTitle>{t("accounts.subs.yourUrl")}</SectionTitle>
+        <h2 className="title-medium">{t("accounts.subs.yourUrl")}</h2>
         <CopyArea label={t("accounts.subs.url")} text={session.subscriptionUrl} rows={2} />
         <ListItem
           icon="group"
@@ -59,24 +53,15 @@ export function SubscriptionsPage({ hidden }: { hidden: boolean }) {
       </Card>
 
       <Card roomy>
-        <SectionTitle>{t("accounts.subs.subscribe")}</SectionTitle>
-        {nodes.length === 0 ? (
-          <EmptyState icon="dns">{t("accounts.subs.noAccess")}</EmptyState>
-        ) : (
-          <>
-            <NodeProtocolSelect nodes={nodes} {...picked} empty={t("accounts.subs.nothingInstalled")} />
-            <Actions>
-              <Button variant="filled" icon="add" disabled={busy || !protocol} onClick={subscribe}>
-                {t("accounts.subs.subscribe")}
-              </Button>
-            </Actions>
-          </>
-        )}
-      </Card>
-
-      <Card>
-        <SectionTitle>{t("accounts.subs.yours")}</SectionTitle>
-        <UserList users={mine} empty={t("accounts.subs.none")} icon="rss" />
+        <h2 className="title-medium">{t("accounts.subs.access")}</h2>
+        <AccessList
+          nodes={session.nodes}
+          users={mine}
+          accountId={session.accountId}
+          accountName={session.accountName}
+          empty={t("accounts.subs.noAccess")}
+          onAdd={subscribe}
+        />
       </Card>
     </Page>
   );

@@ -81,7 +81,7 @@ pub(crate) async fn migrate(
                 Ok(()) => tr!("The old server manages everything again."),
                 Err(c) => tr!(
                     "Unfreezing the old server failed too ({}): try again, or cancel the move on \
-                     the Workspace page.",
+                     the Home page.",
                     OpError::from(c)
                 ),
             };
@@ -210,10 +210,9 @@ pub(crate) async fn migrate(
         Ok(s) => s,
         Err(e) => {
             *lock(&state.session) = None;
-            lock(&state.store).workspace = None;
             let save_error = state.save();
             problems.push(tr!(
-                "opening it failed: {}. The login now points there; press Open on the Workspace page{}",
+                "opening it failed: {}. The login now points there; press Log in again on the Home page{}",
                 OpError::from(e),
                 save_error.map_or_else(String::new, |e| tr!(" ({e})"))
             ));

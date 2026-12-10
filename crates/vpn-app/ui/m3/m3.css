@@ -1,7 +1,10 @@
 /* Material Design 3: design tokens (color roles, type scale, shape, elevation, state layers,
-   motion) and the components the app uses. Colors are the M3 baseline scheme (seed #6750A4);
-   the scheme follows the app's theme setting: light, dark, or the system's preference.
-   `data-theme` on <html> is "light" or "dark" (resolved from "system" by the app). */
+   motion, spacing) and the components the app uses.
+
+   Color: the M3 baseline scheme (seed #6750A4, the app icon's colors), light and dark.
+   `data-theme` on <html> is "light" or "dark" (resolved from "system" by the app). Components
+   use color roles only; the few app-specific roles (`--app-*`: success, the connection states,
+   the map's connector kinds) are M3 custom colors, harmonized with the primary. */
 
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -46,6 +49,17 @@
   --md-scrim: rgb(0 0 0 / 0.32);
   --md-shadow: rgb(0 0 0 / 0.25);
 
+  /* Custom color "success" (#2e7d32, harmonized): a working connection. Its container has
+     half the chroma, so a status banner stays calm. */
+  --app-success: #006d43;
+  --app-on-success: #ffffff;
+  --app-success-container: #c4ecd0;
+  --app-on-success-container: #002111;
+
+  /* Custom color "warning" (amber): something not decided yet, like a status being checked. */
+  --app-warning-container: #ffdf9e;
+  --app-on-warning-container: #261a00;
+
   /* State layer opacities. */
   --md-hover: 0.08;
   --md-focus: 0.1;
@@ -63,15 +77,27 @@
   --md-shape-xl: 28px;
   --md-shape-full: 9999px;
 
-  /* Elevation (key shadow). */
+  /* Elevation (key shadow). Surfaces mostly differ by their container color instead. */
   --md-elevation-1: 0 1px 3px var(--md-shadow);
   --md-elevation-2: 0 2px 6px var(--md-shadow);
   --md-elevation-3: 0 4px 8px var(--md-shadow);
 
-  /* Motion. */
+  /* Motion (https://m3.material.io/styles/motion/easing-and-duration/tokens-specs). */
   --md-short: 150ms;
   --md-medium: 250ms;
+  --md-long: 400ms;
   --md-easing: cubic-bezier(0.2, 0, 0, 1);
+  --md-easing-decelerate: cubic-bezier(0.05, 0.7, 0.1, 1);
+  --md-easing-accelerate: cubic-bezier(0.3, 0, 0.8, 0.15);
+
+  /* Spacing: a 4dp grid. */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 48px;
 
   --md-font: "Roboto Variable", Roboto, system-ui, -apple-system, "Segoe UI", sans-serif;
   --md-mono: ui-monospace, "Roboto Mono", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
@@ -114,6 +140,12 @@
   --md-inverse-primary: #6750a4;
   --md-inverse-error: #b3261e;
   --md-shadow: rgb(0 0 0 / 0.5);
+  --app-success: #76daa1;
+  --app-on-success: #003920;
+  --app-success-container: #2b4e39;
+  --app-on-success-container: #c4ecd0;
+  --app-warning-container: #5b4300;
+  --app-on-warning-container: #ffdf9e;
 }
 
 /* ---- base ------------------------------------------------------------------------------ */
@@ -135,8 +167,8 @@ body {
   background: var(--md-surface);
   color: var(--md-on-surface);
   font-family: var(--md-font);
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
   letter-spacing: 0.25px;
   -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;
@@ -170,72 +202,125 @@ button {
   outline-offset: 2px;
 }
 
-/* ---- typography (https://m3.material.io/styles/typography/type-scale-tokens) ----------- */
+/* ---- typography (https://m3.material.io/styles/typography/type-scale-tokens) -----------
+   In rem, so the text follows the system's (or the webview's) text size. */
 
-.headline-small {
-  font-size: 24px;
-  line-height: 32px;
+.display-large,
+.display-medium,
+.display-small,
+.headline-large,
+.headline-medium,
+.headline-small,
+.title-large,
+.title-medium,
+.title-small {
+  margin: 0;
+}
+.display-large {
+  font-size: 3.5625rem;
+  line-height: 4rem;
+  font-weight: 400;
+  letter-spacing: -0.25px;
+}
+.display-medium {
+  font-size: 2.8125rem;
+  line-height: 3.25rem;
   font-weight: 400;
   letter-spacing: 0;
-  margin: 0;
+}
+.display-small {
+  font-size: 2.25rem;
+  line-height: 2.75rem;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.headline-large {
+  font-size: 2rem;
+  line-height: 2.5rem;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.headline-medium {
+  font-size: 1.75rem;
+  line-height: 2.25rem;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.headline-small {
+  font-size: 1.5rem;
+  line-height: 2rem;
+  font-weight: 400;
+  letter-spacing: 0;
 }
 .title-large {
-  font-size: 22px;
-  line-height: 28px;
+  font-size: 1.375rem;
+  line-height: 1.75rem;
   font-weight: 400;
   letter-spacing: 0;
-  margin: 0;
 }
 .title-medium {
-  font-size: 16px;
-  line-height: 24px;
+  font-size: 1rem;
+  line-height: 1.5rem;
   font-weight: 500;
   letter-spacing: 0.15px;
-  margin: 0;
 }
 .title-small {
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
   font-weight: 500;
   letter-spacing: 0.1px;
-  margin: 0;
 }
 .body-large {
-  font-size: 16px;
-  line-height: 24px;
+  font-size: 1rem;
+  line-height: 1.5rem;
   font-weight: 400;
   letter-spacing: 0.5px;
 }
+/* Body medium and small are supporting text: on-surface-variant unless set otherwise. */
 .body-medium {
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
   font-weight: 400;
   letter-spacing: 0.25px;
   color: var(--md-on-surface-variant);
   margin: 0;
 }
 .body-small {
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 0.75rem;
+  line-height: 1rem;
   font-weight: 400;
   letter-spacing: 0.4px;
   color: var(--md-on-surface-variant);
+  margin: 0;
 }
 /* Buttons' labels are label-large too. */
 .label-large,
 .btn,
 .fab,
 .segment {
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
   font-weight: 500;
   letter-spacing: 0.1px;
 }
 .label-medium {
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 0.75rem;
+  line-height: 1rem;
   font-weight: 500;
   letter-spacing: 0.5px;
+}
+.label-small {
+  font-size: 0.6875rem;
+  line-height: 1rem;
+  font-weight: 500;
+  letter-spacing: 0.5px;
+}
+/* Numbers that change in place (timers, rates) keep their width. */
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+.on-surface {
+  color: var(--md-on-surface);
 }
 .pre-line {
   white-space: pre-line;
@@ -247,8 +332,8 @@ button {
 .mono,
 .field-box > textarea.mono {
   font-family: var(--md-mono);
-  font-size: 13px;
-  line-height: 18px;
+  font-size: 0.8125rem;
+  line-height: 1.125rem;
   letter-spacing: 0;
   overflow-wrap: anywhere;
 }
@@ -327,7 +412,7 @@ button {
   gap: 8px;
   flex: none;
   min-width: 48px;
-  height: 40px;
+  min-height: 40px;
   padding: 0 24px;
   border: none;
   border-radius: var(--md-shape-full);
@@ -379,6 +464,10 @@ button {
 .btn-text.destructive {
   color: var(--md-error);
 }
+.btn-filled.destructive {
+  background: var(--md-error);
+  color: var(--md-on-error);
+}
 
 .icon-btn {
   display: inline-grid;
@@ -397,6 +486,15 @@ button {
 }
 .icon-btn:disabled {
   color: var(--md-disabled-content);
+}
+/* 48dp touch targets around the 40dp buttons on touch screens. */
+@media (pointer: coarse) {
+  .icon-btn::after,
+  .btn::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
 }
 
 /* Extended floating action button (https://m3.material.io/components/extended-fab). */
@@ -576,6 +674,45 @@ button {
   white-space: pre-line;
 }
 
+/* A list item that opens something (see ListButton): a whole-row button on an outlined
+   surface, or a filled one. */
+.list-button {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  min-height: 72px;
+  padding: 12px 12px 12px 16px;
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-shape-lg);
+  background: var(--md-surface);
+  color: var(--md-on-surface);
+  text-align: start;
+}
+.list-button.filled {
+  border-color: transparent;
+  background: var(--md-surface-container-high);
+}
+.list-button:disabled {
+  cursor: default;
+}
+.list-button:disabled .list-text {
+  opacity: var(--md-disabled-opacity);
+}
+.list-button .list-text {
+  gap: 0;
+}
+/* The overline and headline stay on one line; the supporting text wraps. */
+.list-button .list-text > .body-small,
+.list-button .list-text > .title-medium {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.list-button > .icon {
+  color: var(--md-on-surface-variant);
+}
+
 /* A small non-interactive label, styled like a selected filter chip. */
 .tag {
   display: inline-flex;
@@ -593,11 +730,44 @@ button {
   color: var(--md-on-primary);
 }
 
+/* Nothing to show yet: an icon in a tonal circle, a title, what to do, and how. */
 .empty-state {
   display: flex;
-  gap: 16px;
-  align-items: flex-start;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 32px 16px;
+  text-align: center;
   color: var(--md-on-surface-variant);
+}
+.empty-state-icon {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  margin-bottom: 8px;
+  border-radius: 50%;
+  background: var(--md-surface-container-high);
+  color: var(--md-on-surface-variant);
+}
+.empty-state .title-medium {
+  color: var(--md-on-surface);
+}
+.empty-state .body-medium {
+  max-width: 44ch;
+}
+.empty-state .actions {
+  justify-content: center;
+  margin-top: 8px;
+  gap: 8px;
+}
+/* Inside a list: one line, icon first. */
+.empty-state.inline {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 0;
+  text-align: start;
 }
 
 .code-box {
@@ -610,12 +780,13 @@ button {
 /* Syntax-colored read-only config / share link / `.conf`, rendered by CodeView. */
 .code-view {
   overflow: auto;
+  scrollbar-width: thin;
   white-space: pre;
   overflow-wrap: normal;
   user-select: text;
   -webkit-user-select: text;
-  font-size: 13px;
-  line-height: 18px;
+  font-size: 0.8125rem;
+  line-height: 1.125rem;
   letter-spacing: 0;
 }
 .code-view-pre {
@@ -652,11 +823,18 @@ button {
 }
 
 .form-error {
-  padding: 12px;
-  border-radius: var(--md-shape-sm);
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: var(--md-shape-md);
   background: var(--md-error-container);
   color: var(--md-on-error-container);
   white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.form-error > .icon {
+  margin-top: -2px;
 }
 
 /* ---- text fields and menus (outlined: https://m3.material.io/components/text-fields) ------ */
@@ -700,8 +878,8 @@ button {
   outline: none;
   background: transparent;
   color: var(--md-on-surface);
-  font-size: 16px;
-  line-height: 24px;
+  font-size: 1rem;
+  line-height: 1.5rem;
   letter-spacing: 0.5px;
   caret-color: var(--md-primary);
 }
@@ -735,6 +913,30 @@ button {
   overflow-x: auto;
 }
 .field-box > select:disabled {
+  cursor: default;
+}
+/* A field that opens something instead of choosing (see PickerField). */
+.field-box > button.field-picker {
+  width: 100%;
+  height: 56px;
+  min-width: 0;
+  margin: 0;
+  padding: 0 52px 0 var(--field-start);
+  overflow: hidden;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--md-on-surface);
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.5rem;
+  letter-spacing: 0.5px;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.field-box > button.field-picker:disabled {
   cursor: default;
 }
 .field-box option {
@@ -786,8 +988,8 @@ button {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--field-label);
-  font-size: 16px;
-  line-height: 24px;
+  font-size: 1rem;
+  line-height: 1.5rem;
   letter-spacing: 0.5px;
   pointer-events: none;
   transform-origin: left top;
@@ -804,8 +1006,8 @@ button {
   top: -8px;
   left: 16px;
   max-width: calc(100% - 32px);
-  font-size: 12px;
-  line-height: 16px;
+  font-size: 0.75rem;
+  line-height: 1rem;
   letter-spacing: 0.4px;
 }
 .field-box:focus-within > .field-label-text {
@@ -837,7 +1039,7 @@ button {
   overflow: hidden;
   white-space: nowrap;
   visibility: hidden;
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 12px;
   letter-spacing: 0.4px;
   transition: max-width var(--md-short) var(--md-easing);
@@ -991,16 +1193,27 @@ button {
   cursor: pointer;
 }
 
-/* ---- navigation (https://m3.material.io/components/navigation-rail, /navigation-bar) ------ */
+/* ---- navigation (https://m3.material.io/components/navigation-rail, /navigation-bar) ------
+   Compact windows: a navigation bar at the bottom. Medium and expanded ones: a rail. Large
+   ones: the expanded rail, with labels beside the icons. */
 
-.nav-rail {
+.nav-rail,
+.nav-drawer {
   flex: none;
   display: flex;
   flex-direction: column;
+  background: var(--md-surface);
+}
+.nav-rail {
+  align-items: center;
   gap: 12px;
   width: 80px;
-  padding-top: 44px;
-  background: var(--md-surface);
+  padding: 16px 0;
+}
+.nav-drawer {
+  gap: 4px;
+  width: 240px;
+  padding: 16px 12px;
 }
 .nav-bar {
   flex: none;
@@ -1010,6 +1223,27 @@ button {
   padding: 12px 0 16px;
   background: var(--md-surface-container);
 }
+/* The app's mark at the top of the rail and the drawer. */
+.nav-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 56px;
+  margin-bottom: 12px;
+  color: var(--md-on-surface);
+}
+.nav-drawer .nav-brand {
+  padding: 0 16px;
+}
+.nav-brand-mark {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--md-shape-md);
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
 .nav-item {
   display: flex;
   flex-direction: column;
@@ -1017,12 +1251,15 @@ button {
   justify-content: center;
   gap: 4px;
   min-width: 0;
-  height: 56px;
+  min-height: 56px;
   padding: 0;
   border: none;
   background: transparent;
   color: var(--md-on-surface-variant);
   cursor: pointer;
+}
+.nav-rail .nav-item {
+  width: 80px;
 }
 .nav-bar .nav-item {
   flex: 1 1 0;
@@ -1054,18 +1291,82 @@ button {
 .nav-item:active .nav-indicator::before {
   opacity: var(--md-pressed);
 }
-.nav-item[aria-selected="true"] {
+.nav-item:focus-visible {
+  outline: none;
+}
+.nav-item:focus-visible .nav-indicator {
+  outline: 3px solid var(--md-secondary);
+  outline-offset: 2px;
+}
+.nav-item[aria-current="page"] {
   color: var(--md-on-surface);
 }
-.nav-item[aria-selected="true"] .nav-indicator {
+.nav-item[aria-current="page"] .nav-indicator {
   background: var(--md-secondary-container);
   color: var(--md-on-secondary-container);
 }
-.nav-item[aria-selected="true"] .label-medium {
+.nav-item[aria-current="page"] .label-medium {
   font-weight: 700;
 }
 .nav-item .label-medium {
   max-width: 100%;
+  padding: 0 4px;
+}
+/* Expanded: icon and label side by side in a full-width indicator. */
+.nav-drawer .nav-item {
+  flex-direction: row;
+  justify-content: flex-start;
+  gap: 12px;
+  height: 56px;
+  padding: 0 16px;
+  border-radius: var(--md-shape-full);
+  position: relative;
+}
+.nav-drawer .nav-indicator {
+  position: static;
+  width: 24px;
+  height: 24px;
+  background: none !important;
+}
+.nav-drawer .nav-indicator::before {
+  border-radius: var(--md-shape-full);
+}
+.nav-drawer .nav-item[aria-current="page"] {
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+}
+.nav-drawer .nav-item .label-medium {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  letter-spacing: 0.1px;
+}
+.nav-drawer .nav-item:focus-visible {
+  outline: 3px solid var(--md-secondary);
+  outline-offset: -3px;
+}
+.nav-drawer .nav-item:focus-visible .nav-indicator {
+  outline: none;
+}
+
+/* A badge on a destination (https://m3.material.io/components/badges): a small dot. */
+.nav-badge {
+  position: absolute;
+  top: 4px;
+  right: 14px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--badge, var(--md-error));
+  box-shadow: 0 0 0 2px var(--md-surface);
+}
+.nav-bar .nav-badge {
+  right: 18px;
+  box-shadow: 0 0 0 2px var(--md-surface-container);
+}
+.nav-drawer .nav-badge {
+  position: static;
+  margin-inline-start: auto;
+  box-shadow: none;
 }
 
 /* ---- app layout -------------------------------------------------------------------------- */
@@ -1097,6 +1398,21 @@ button {
 .page[hidden] {
   display: none;
 }
+/* A page with two panes side by side when there is room. */
+.page.wide {
+  --content-width: 1200px;
+}
+/* A destination changes: the new page fades in (https://m3.material.io/styles/motion/transitions). */
+.page:not([hidden]) > .page-scroll,
+.page:not([hidden]) > .page-fill {
+  animation: page-in var(--md-long) var(--md-easing-decelerate);
+}
+@keyframes page-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
 @media (max-width: 599px) {
   .page {
     --page-margin: 16px;
@@ -1120,6 +1436,16 @@ button {
 }
 .top-app-bar.scrolled {
   background: var(--md-surface-container);
+}
+.top-app-bar > h1 {
+  flex: 1;
+  min-width: 0;
+}
+.top-app-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-inline-end: -8px;
 }
 .page-scroll {
   flex: 1;
@@ -1159,6 +1485,8 @@ button {
   position: relative;
   flex: 1;
   overflow: hidden;
+  /* The hint lays itself out around the FAB by the map's width. */
+  container-type: inline-size;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
@@ -1483,7 +1811,8 @@ button {
   position: absolute;
   left: 12px;
   bottom: 12px;
-  max-width: min(600px, calc(100% - 24px));
+  /* Left of the "Add node" FAB, which takes about 200px at the bottom right. */
+  max-width: min(600px, calc(100% - 240px));
   margin: 0;
   padding: 8px 12px;
   border-radius: var(--md-shape-md);
@@ -1494,6 +1823,13 @@ button {
 .graph-hint.active {
   background: var(--md-secondary-container);
   color: var(--md-on-secondary-container);
+}
+/* Too narrow to sit beside the FAB (56px tall, 16px up): go above it, full width. */
+@container (max-width: 600px) {
+  .graph-hint {
+    bottom: 84px;
+    max-width: calc(100% - 24px);
+  }
 }
 /* Top left, clear of the toolbar and of snackbars: cloud servers being set up, and the
    selected connector. */
@@ -1696,7 +2032,26 @@ button {
   color: var(--md-on-surface);
   box-shadow: var(--md-elevation-3);
   overflow: hidden;
-  animation: dialog-in var(--md-medium) var(--md-easing);
+  animation: dialog-in var(--md-medium) var(--md-easing-decelerate);
+}
+/* A dialog of long text (configs, links) uses more of a large window. */
+.dialog.wide {
+  width: min(960px, 100%);
+}
+/* Focus goes to the dialog itself when it has no field to start in. */
+.dialog:focus {
+  outline: none;
+}
+/* A bottom sheet's drag handle; only shown as one (see .sheet-compact). */
+.dialog-handle {
+  display: none;
+  flex: none;
+  width: 32px;
+  height: 4px;
+  margin: 16px auto 0;
+  border-radius: 2px;
+  background: var(--md-on-surface-variant);
+  opacity: 0.4;
 }
 /* A running operation: spinner and its current step, which may be a long URL. */
 .busy-dialog {
@@ -1788,6 +2143,17 @@ button {
   align-items: center;
   text-align: center;
 }
+/* The title with a control on its right; the control's padding hangs into the header's. */
+.dialog-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -4px -8px -4px 0;
+}
+.dialog-title-row > h2 {
+  flex: 1;
+  min-width: 0;
+}
 .dialog-header > .icon {
   color: var(--md-secondary);
 }
@@ -1864,6 +2230,33 @@ button {
     padding-bottom: 24px;
   }
 }
+/* Modal bottom sheet on phones (https://m3.material.io/components/bottom-sheets): from the
+   bottom edge, under a handle; a tap on the scrim closes it. */
+@media (max-width: 599px) {
+  .scrim.sheet-compact {
+    place-items: end stretch;
+    padding: 72px 0 0;
+  }
+  .sheet-compact .dialog {
+    width: 100%;
+    max-height: 100%;
+    border-radius: var(--md-shape-xl) var(--md-shape-xl) 0 0;
+    background: var(--md-surface-container-low);
+    padding-bottom: env(safe-area-inset-bottom);
+    animation: sheet-in var(--md-long) var(--md-easing-decelerate);
+  }
+  .sheet-compact .dialog-handle {
+    display: block;
+  }
+  .sheet-compact .dialog-header {
+    padding-top: 16px;
+  }
+}
+@keyframes sheet-in {
+  from {
+    transform: translateY(100%);
+  }
+}
 @keyframes fade-in {
   from {
     opacity: 0;
@@ -1885,84 +2278,492 @@ button {
   }
 }
 
-/* ---- the main screen's connect button ---------------------------------------------------- */
+/* ---- menus (https://m3.material.io/components/menus) ------------------------------------- */
 
-.connect-panel {
+.menu {
+  position: fixed;
+  z-index: 30;
+  min-width: 160px;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 8px 0;
+  border-radius: var(--md-shape-xs);
+  background: var(--md-surface-container);
+  color: var(--md-on-surface);
+  box-shadow: var(--md-elevation-2);
+  animation: menu-in var(--md-short) var(--md-easing-decelerate);
+}
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 48px;
+  padding: 0 16px 0 12px;
+  border: none;
+  background: transparent;
+  color: var(--md-on-surface);
+  text-align: start;
+  white-space: nowrap;
+}
+.menu-item > .icon {
+  color: var(--md-on-surface-variant);
+}
+.menu-item.destructive,
+.menu-item.destructive > .icon {
+  color: var(--md-error);
+}
+.menu-item:disabled,
+.menu-item:disabled > .icon {
+  color: var(--md-disabled-content);
+}
+.menu-item:focus-visible {
+  outline: 3px solid var(--md-secondary);
+  outline-offset: -3px;
+}
+@keyframes menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+/* ---- the connection (Home page) ------------------------------------------------------------
+   Each state has its own colors, but also its own icon and text: never color alone. */
+
+[data-phase] {
+  --conn-accent: var(--md-on-surface-variant);
+  --conn-button: var(--md-surface-container-highest);
+  --conn-on-button: var(--md-primary);
+  --conn-container: var(--md-surface-container-high);
+  --conn-on-container: var(--md-on-surface);
+}
+[data-phase="connecting"],
+[data-phase="reconnecting"] {
+  --conn-accent: var(--md-primary);
+  --conn-button: var(--md-primary-container);
+  --conn-on-button: var(--md-on-primary-container);
+  --conn-container: var(--md-primary-container);
+  --conn-on-container: var(--md-on-primary-container);
+}
+[data-phase="disconnecting"] {
+  --conn-accent: var(--md-secondary);
+  --conn-button: var(--md-secondary-container);
+  --conn-on-button: var(--md-on-secondary-container);
+  --conn-container: var(--md-secondary-container);
+  --conn-on-container: var(--md-on-secondary-container);
+}
+[data-phase="connected"] {
+  --conn-accent: var(--app-success);
+  --conn-button: var(--app-success);
+  --conn-on-button: var(--app-on-success);
+  --conn-container: var(--app-success-container);
+  --conn-on-container: var(--app-on-success-container);
+}
+[data-phase="error"] {
+  --conn-accent: var(--md-error);
+  --conn-button: var(--md-error-container);
+  --conn-on-button: var(--md-on-error-container);
+  --conn-container: var(--md-error-container);
+  --conn-on-container: var(--md-on-error-container);
+}
+
+/* The page: the connection, and the server under it. */
+.home {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+/* The status, the button, and what it connects through. */
+.conn-hero {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
-  padding: 24px 0 8px;
+  gap: 24px;
+  padding: 32px 16px 16px;
+  border-radius: var(--md-shape-xl);
+  background: var(--md-surface-container-low);
 }
-.connect-button {
+@media (min-width: 600px) {
+  .conn-hero {
+    padding: 40px 24px 24px;
+  }
+}
+.conn-toggle-wrap {
   position: relative;
   display: grid;
   place-items: center;
-  width: min(200px, 55vw);
-  aspect-ratio: 1;
-  padding: 0;
-  border: none;
-  border-radius: var(--md-shape-full);
-  background: var(--md-surface-container-highest);
-  color: var(--md-primary);
-  box-shadow: var(--md-elevation-2);
-  transition:
-    background-color var(--md-medium) var(--md-easing),
-    color var(--md-medium) var(--md-easing);
+  width: 176px;
+  height: 176px;
 }
-.connect-button.on {
-  background: var(--md-primary);
-  color: var(--md-on-primary);
-  box-shadow: var(--md-elevation-3);
-}
-.connect-button.connecting {
-  background: var(--md-primary-container);
-  color: var(--md-on-primary-container);
-}
-.connect-button > .icon {
-  width: 45%;
-  height: 45%;
-}
-.connect-button > .spinner {
+/* A ring around the button: spinning while the state changes, closed once connected. */
+.conn-ring {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
-  color: var(--md-primary);
+  color: var(--conn-accent);
+  transform: rotate(-90deg);
+  pointer-events: none;
 }
-/* Disabled raised buttons: an opaque container, over what they float above. */
-.fab:disabled,
-.connect-button:disabled {
+.conn-ring circle {
+  fill: none;
+  stroke-width: 3;
+}
+.conn-ring .track {
+  stroke: var(--md-surface-container-highest);
+}
+.conn-ring .arc {
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-dasharray: 0 300;
+  opacity: 0;
+  transition:
+    stroke-dasharray var(--md-long) var(--md-easing),
+    opacity var(--md-short) linear,
+    stroke var(--md-medium) linear;
+}
+[data-phase]:not([data-phase="disconnected"]) .conn-ring .arc {
+  opacity: 1;
+}
+[data-phase="connected"] .conn-ring .arc,
+[data-phase="error"] .conn-ring .arc {
+  stroke-dasharray: 300 0;
+}
+[data-phase="connecting"] .conn-ring,
+[data-phase="reconnecting"] .conn-ring,
+[data-phase="disconnecting"] .conn-ring {
+  animation: conn-spin 1.2s linear infinite;
+}
+[data-phase="connecting"] .conn-ring .arc,
+[data-phase="reconnecting"] .conn-ring .arc,
+[data-phase="disconnecting"] .conn-ring .arc {
+  stroke-dasharray: 70 230;
+}
+@keyframes conn-spin {
+  from {
+    transform: rotate(-90deg);
+  }
+  to {
+    transform: rotate(270deg);
+  }
+}
+.conn-toggle {
+  display: grid;
+  place-items: center;
+  width: 144px;
+  height: 144px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: var(--conn-button);
+  color: var(--conn-on-button);
+  transition:
+    background-color var(--md-medium) var(--md-easing),
+    color var(--md-medium) var(--md-easing),
+    transform var(--md-short) var(--md-easing);
+}
+.conn-toggle > .icon {
+  width: 56px;
+  height: 56px;
+}
+.conn-toggle:active:not(:disabled) {
+  transform: scale(0.96);
+}
+.conn-toggle:disabled {
+  background: var(--md-disabled-container);
   color: var(--md-disabled-content);
-  background: color-mix(in srgb, var(--md-on-surface) 12%, var(--md-surface));
-  box-shadow: none;
 }
-.connect-select {
-  align-self: stretch;
-  max-width: 420px;
-  width: 100%;
-  margin: 8px auto 0;
+.conn-toggle:focus-visible {
+  outline-offset: 6px;
 }
-.connect-picks {
+.conn-status {
   display: flex;
   flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  text-align: center;
+}
+.conn-status-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--md-on-surface);
+}
+.conn-status-title > .icon,
+.conn-status-title > .spinner {
+  color: var(--conn-accent);
+}
+.conn-status .body-medium {
+  max-width: 40ch;
+  overflow-wrap: anywhere;
+}
+.conn-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.conn-error .body-medium {
+  color: var(--md-error);
+}
+
+/* What the connection goes through: a list button that opens the list of servers. */
+.conn-server {
+  width: 100%;
+  max-width: 480px;
+}
+.conn-ping {
+  flex: none;
+  color: var(--md-on-surface-variant);
+  font-variant-numeric: tabular-nums;
+}
+/* A country's code in an avatar, for a location. */
+.avatar.country {
+  font-size: 0.875rem;
+  font-weight: 500;
+  letter-spacing: 0.5px;
+}
+/* A location: its flag (or code), with the protocol's logo in a badge at the bottom right. */
+.place-avatar {
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 40px;
+}
+.avatar.flag {
+  display: block;
+  object-fit: cover;
+  background: none;
+  outline: 1px solid var(--md-outline-variant);
+  outline-offset: -1px;
+}
+.place-badge {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--md-surface-container-highest);
+  color: var(--md-on-surface);
+  /* A ring in the colour behind, setting it apart from the flag. */
+  box-shadow: 0 0 0 2px var(--place-ring, var(--md-surface-container-high));
+}
+@media (max-width: 599px) {
+  .sheet-compact .dialog {
+    --place-ring: var(--md-surface-container-low);
+  }
+}
+.picker-item.selected .place-badge {
+  --place-ring: var(--md-secondary-container);
+}
+.place-badge .icon.small {
+  width: 14px;
+  height: 14px;
+}
+/* Nothing to connect through (yet): what to do instead of the server picker. */
+.conn-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  max-width: 480px;
+  text-align: center;
+}
+.conn-empty .actions {
+  justify-content: center;
   gap: 8px;
 }
-.connect-ping {
-  min-height: 20px;
+
+/* Facts: label over value, one per row (see DetailList). */
+.detail-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+}
+.detail-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 56px;
+  padding: 8px 0;
+}
+.detail-row + .detail-row {
+  border-top: 1px solid var(--md-outline-variant);
+}
+.detail-row > .icon {
   color: var(--md-on-surface-variant);
 }
-.connect-button > .spinner circle {
-  stroke-width: 2;
+.detail-text {
+  flex: 1;
+  min-width: 0;
+}
+.detail-row dt {
+  margin: 0;
+}
+.detail-row dd {
+  margin: 0;
+  color: var(--md-on-surface);
+  overflow-wrap: anywhere;
+}
+.detail-row > .icon-btn {
+  margin-inline-end: -8px;
+}
+.detail-value-tags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.tag.error {
+  background: var(--md-error-container);
+  color: var(--md-on-error-container);
+}
+.tag.success {
+  background: var(--app-success-container);
+  color: var(--app-on-success-container);
+}
+.tag.warning {
+  background: var(--app-warning-container);
+  color: var(--app-on-warning-container);
 }
 
-/* ---- the speed test ---------------------------------------------------------------------- */
+/* The connection on other pages: a slim banner in the state's container color. */
+.conn-banner {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 64px;
+  padding: 8px 8px 8px 16px;
+  border-radius: var(--md-shape-lg);
+  background: var(--conn-container);
+  color: var(--conn-on-container);
+  transition: background-color var(--md-medium) var(--md-easing);
+}
+.conn-banner .list-text .body-medium {
+  color: inherit;
+  opacity: 0.8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conn-banner .spinner {
+  color: inherit;
+}
+.conn-banner .btn {
+  color: inherit;
+}
+
+/* The app starting, or failing to. */
+.splash {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  padding: 24px;
+}
+.splash-content {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+  max-width: 480px;
+  text-align: center;
+}
+
+/* ---- the speed test (its own page under Home) ---------------------------------------------- */
+
+.speed {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+/* The route, the main number (or what the test does, before the first one) and Start. */
+.speed-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+  padding: 24px 16px;
+  border-radius: var(--md-shape-xl);
+  background: var(--md-surface-container-low);
+  text-align: center;
+}
+@media (min-width: 600px) {
+  .speed-hero {
+    padding: 32px 24px;
+  }
+}
+/* Which way it measures: an assist-chip-like label, tonal while through the VPN. */
+.speed-route {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 0 16px 0 12px;
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-shape-sm);
+  color: var(--md-on-surface-variant);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.speed-route[data-vpn="true"] {
+  border-color: transparent;
+  background: var(--app-success-container);
+  color: var(--app-on-success-container);
+}
+.speed-readout {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-height: 92px;
+}
+.speed-readout-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--md-on-surface-variant);
+}
+.speed-readout-value {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--md-on-surface);
+}
+.speed-readout-value > .title-medium {
+  color: var(--md-on-surface-variant);
+}
+.speed-idle {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  min-height: 92px;
+}
+.speed-idle .empty-state-icon {
+  margin: 0;
+}
+.speed-idle .body-medium {
+  max-width: 40ch;
+}
 
 .speed-figures {
-  display: flex;
-  justify-content: space-around;
-  gap: 12px;
-  padding: 12px 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.speed-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
 }
 .speed-figure {
   display: flex;
@@ -1970,7 +2771,121 @@ button {
   align-items: center;
   gap: 2px;
   min-width: 0;
+  padding: 16px 8px 14px;
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-shape-lg);
+  color: var(--md-on-surface-variant);
+  transition:
+    background-color var(--md-medium) var(--md-easing),
+    border-color var(--md-medium) var(--md-easing),
+    color var(--md-medium) var(--md-easing);
+}
+/* The one measured now. */
+.speed-figure.active {
+  border-color: transparent;
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+}
+.speed-value {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--md-on-surface);
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .speed-unit {
   color: var(--md-on-surface-variant);
+}
+.speed-figure.active .speed-value,
+.speed-figure.active .speed-unit {
+  color: inherit;
+}
+.speed-figure .linear-progress {
+  align-self: stretch;
+  margin-top: 4px;
+}
+@media (max-width: 399px) {
+  .speed-value {
+    font-size: 1.375rem;
+    line-height: 1.75rem;
+  }
+}
+
+/* ---- the connection list (ConnectionPicker) ------------------------------------------------- */
+
+.picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0 -8px;
+  padding: 0;
+  list-style: none;
+}
+.picker-item {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  min-height: 72px;
+  padding: 8px 16px 8px 8px;
+  border: none;
+  border-radius: var(--md-shape-lg);
+  background: transparent;
+  color: var(--md-on-surface);
+  text-align: start;
+}
+.picker-item.selected {
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+}
+.picker-item.selected .body-medium,
+.picker-item.selected .conn-ping {
+  color: inherit;
+}
+.picker-item .list-text {
+  gap: 0;
+}
+
+/* ---- the IP address the internet sees (IpInfo) ---------------------------------------------- */
+
+.ip-details {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ip-checked {
+  color: var(--md-on-surface-variant);
+}
+.ip-services {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+}
+.ip-services ul {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ip-service {
+  min-height: 72px;
+  padding: 8px 0;
+}
+.ip-service + .ip-service {
+  border-top: 1px solid var(--md-outline-variant);
+}
+.ip-service .list-text {
+  gap: 0;
+}
+.ip-service .body-medium {
+  color: var(--md-on-surface-variant);
+  overflow-wrap: anywhere;
+}
+.ip-service .body-small {
+  color: var(--md-on-surface-variant);
+}
+.ip-service .ip-error {
+  color: var(--md-error);
 }

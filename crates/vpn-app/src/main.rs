@@ -7,5 +7,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some(vpn_app::HELPER_ARG) {
         std::process::exit(vpn_app::tunnel_helper(&args[2..]));
     }
+    #[cfg(windows)]
+    if vpn_app::install_pending_update() {
+        return;
+    }
     vpn_app::run();
 }

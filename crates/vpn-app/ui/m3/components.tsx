@@ -3,11 +3,15 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
+  useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type UIEventHandler,
 } from "react";
+import { createPortal } from "react-dom";
 import { Icons, type IconName } from "./icons";
 import { BackLevel, useBack } from "../back";
 import { useT } from "../i18n";
@@ -26,8 +30,14 @@ export function Divider() {
   return <hr className="divider" />;
 }
 
-function Tag({ children }: { children: ReactNode }) {
-  return <span className="tag label-medium">{children}</span>;
+/** A tag's color: secondary by default, or a status. */
+export type TagTone = "success" | "warning" | "error";
+
+/** A tag on a list item: its text, optionally in a status color. */
+export type TagItem = string | { text: string; tone: TagTone };
+
+function Tag({ children, tone }: { children: ReactNode; tone?: TagTone }) {
+  return <span className={cx("tag label-medium", tone)}>{children}</span>;
 }
 
 export function Hint({ children, className }: { children: ReactNode; className?: string }) {
@@ -38,20 +48,49 @@ export function SectionTitle({ children }: { children: ReactNode }) {
   return <h3 className="title-medium">{children}</h3>;
 }
 
-/** Icon and text shown when a list is empty. */
-export function EmptyState({ icon = "info", children }: { icon?: IconName; children: ReactNode }) {
+/**
+ * Shown where there is nothing yet: an icon, an optional title, what to do, and `actions`
+ * to do it. `inline` makes it one line, for inside a list or a card.
+ */
+export function EmptyState({
+  icon = "info",
+  title,
+  actions,
+  inline,
+  children,
+}: {
+  icon?: IconName;
+  title?: string;
+  actions?: ReactNode;
+  inline?: boolean;
+  children: ReactNode;
+}) {
+  if (inline) {
+    return (
+      <div className="empty-state inline">
+        <Icon name={icon} />
+        <p className="body-medium">{children}</p>
+      </div>
+    );
+  }
   return (
     <div className="empty-state">
-      <Icon name={icon} />
-      <p className="body-medium">{children}</p>
+      <span className="empty-state-icon">
+        <Icon name={icon} />
+      </span>
+      {title && <h2 className="title-medium">{title}</h2>}
+      <p className="body-medium pre-line">{children}</p>
+      {actions && <div className="actions">{actions}</div>}
     </div>
   );
 }
 
+/** An error in a form or a card: on the error container, with an icon (not color alone). */
 export function FormError({ children }: { children: ReactNode }) {
   return (
     <div className="form-error body-medium" role="alert">
-      {children}
+      <Icon name="error" small />
+      <span>{children}</span>
     </div>
   );
 }
@@ -157,31 +196,157 @@ export function ExtendedFab({
 /** Single-select segmented button; `selected` is -1 for none. */
 export function SegmentedButton({
   options,
+  icons,
   selected,
   onSelect,
   label,
 }: {
   options: string[];
+  /** An icon per option, replaced by a check mark while it is selected. */
+  icons?: IconName[];
   selected: number;
   onSelect: (i: number) => void;
   label: string;
 }) {
+  // A radio group: arrow keys move the choice, and only the chosen segment is a tab stop.
+  const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+    if (!step) return;
+    e.preventDefault();
+    const next = (Math.max(0, selected) + step + options.length) % options.length;
+    onSelect(next);
+    (e.currentTarget.children[next] as HTMLElement | undefined)?.focus();
+  };
   return (
-    <div className="segmented" role="radiogroup" aria-label={label}>
-      {options.map((option, i) => (
+    <div className="segmented" role="radiogroup" aria-label={label} onKeyDown={onKeyDown}>
+      {options.map((option, i) => {
+        const icon = i === selected ? "check" : icons?.[i];
+        return (
+          <button
+            key={option}
+            type="button"
+            role="radio"
+            aria-checked={i === selected}
+            tabIndex={i === Math.max(0, selected) ? 0 : -1}
+            className="segment state-layer"
+            onClick={() => onSelect(i)}
+          >
+            {icon && <Icon name={icon} small />}
+            <span>{option}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// ---- menus ----------------------------------------------------------------------------------
+
+export interface MenuItem {
+  label: string;
+  icon?: IconName;
+  destructive?: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+}
+
+/**
+ * A menu (https://m3.material.io/components/menus) under `anchor`, or over it when there is no
+ * room below. Arrow keys move through the items; Escape, a click elsewhere, back and choosing
+ * an item close it.
+ */
+function Menu({ anchor, items, onClose }: { anchor: HTMLElement; items: MenuItem[]; onClose: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [at, setAt] = useState<CSSProperties>({ visibility: "hidden" });
+  useBack(BackLevel.dialog, onClose);
+  useLayoutEffect(() => {
+    const menu = ref.current;
+    if (!menu) return;
+    const a = anchor.getBoundingClientRect();
+    const m = menu.getBoundingClientRect();
+    const below = a.bottom + m.height + 8 <= window.innerHeight;
+    const top = below ? a.bottom : Math.max(8, a.top - m.height);
+    // Its end lines up with the anchor's end (the anchor is usually a trailing button).
+    const left = Math.min(Math.max(8, a.right - m.width), window.innerWidth - m.width - 8);
+    setAt({ top, left });
+  }, [anchor]);
+  // Once placed (a hidden element can't take focus), the first item takes it.
+  const placed = at.visibility !== "hidden";
+  useEffect(() => {
+    if (placed) ref.current?.querySelector<HTMLElement>("button:not(:disabled)")?.focus();
+  }, [placed]);
+  useEffect(() => {
+    const away = (e: PointerEvent) => {
+      if (!ref.current?.contains(e.target as Node) && !anchor.contains(e.target as Node)) onClose();
+    };
+    const close = () => onClose();
+    window.addEventListener("pointerdown", away, true);
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("pointerdown", away, true);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [anchor, onClose]);
+  const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const buttons = [...(ref.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? [])];
+    const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const go = (j: number) => buttons[(j + buttons.length) % buttons.length]?.focus();
+    if (e.key === "ArrowDown") go(i + 1);
+    else if (e.key === "ArrowUp") go(i - 1);
+    else if (e.key === "Home") go(0);
+    else if (e.key === "End") go(buttons.length - 1);
+    else if (e.key === "Escape" || e.key === "Tab") {
+      onClose();
+      anchor.focus();
+    } else return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  return createPortal(
+    <div ref={ref} className="menu" role="menu" style={at} onKeyDown={onKeyDown}>
+      {items.map((item) => (
         <button
-          key={option}
+          key={item.label}
           type="button"
-          role="radio"
-          aria-checked={i === selected}
-          className="segment state-layer"
-          onClick={() => onSelect(i)}
+          role="menuitem"
+          className={cx("menu-item state-layer label-large", item.destructive && "destructive")}
+          disabled={item.disabled}
+          onClick={() => {
+            onClose();
+            item.onClick();
+          }}
         >
-          {i === selected && <Icon name="check" small />}
-          <span>{option}</span>
+          {item.icon && <Icon name={item.icon} />}
+          <span>{item.label}</span>
         </button>
       ))}
-    </div>
+    </div>,
+    document.body,
+  );
+}
+
+/** An icon button ("More options") that opens a menu of less used actions. */
+export function OverflowMenu({ items, label }: { items: MenuItem[]; label?: string }) {
+  const t = useT();
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const name = label ?? t("common.more");
+  return (
+    <>
+      <button
+        type="button"
+        className="icon-btn state-layer"
+        aria-label={name}
+        title={name}
+        aria-haspopup="menu"
+        aria-expanded={anchor !== null}
+        onClick={(e) => setAnchor(anchor ? null : e.currentTarget)}
+      >
+        <Icon name="moreVert" />
+      </button>
+      {anchor && <Menu anchor={anchor} items={items} onClose={() => setAnchor(null)} />}
+    </>
   );
 }
 
@@ -261,7 +426,7 @@ export function ListItem({
   avatar?: AvatarColor;
   headline: string;
   supporting?: string;
-  tags?: string[];
+  tags?: TagItem[];
   children?: ReactNode;
   onClick?: () => void;
   expanded?: boolean;
@@ -276,9 +441,15 @@ export function ListItem({
       <span className="list-text">
         <span className="list-headline">
           <span className="title-medium">{headline}</span>
-          {tags.map((t) => (
-            <Tag key={t}>{t}</Tag>
-          ))}
+          {tags.map((t) =>
+            typeof t === "string" ? (
+              <Tag key={t}>{t}</Tag>
+            ) : (
+              <Tag key={t.text} tone={t.tone}>
+                {t.text}
+              </Tag>
+            ),
+          )}
         </span>
         {supporting && <span className="body-medium list-supporting">{supporting}</span>}
       </span>
@@ -305,6 +476,88 @@ export function ListItem({
     );
   }
   return <div className="list-item">{content}</div>;
+}
+
+/**
+ * A list item that opens something (a sub-page, a picker): a whole-row button on its own
+ * surface, with a leading avatar, headline, supporting text, optional trailing text, and a
+ * chevron. `filled` puts it on a surface container instead of an outline.
+ */
+export function ListButton({
+  icon,
+  leading,
+  overline,
+  headline,
+  supporting,
+  trailing,
+  filled,
+  disabled,
+  label,
+  onClick,
+}: {
+  icon?: IconName;
+  /** Replaces the icon avatar (e.g. a country's code). */
+  leading?: ReactNode;
+  /** A small label over the headline. */
+  overline?: string;
+  headline: string;
+  supporting?: ReactNode;
+  trailing?: ReactNode;
+  filled?: boolean;
+  disabled?: boolean;
+  /** Accessible name, when the visible text alone doesn't say it. */
+  label?: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={cx("list-button state-layer", filled && "filled")}
+      disabled={disabled}
+      aria-label={label}
+      onClick={onClick}
+    >
+      {leading ??
+        (icon && (
+          <span className="avatar secondary" aria-hidden="true">
+            <Icon name={icon} />
+          </span>
+        ))}
+      <span className="list-text">
+        {overline && <span className="body-small">{overline}</span>}
+        <span className="title-medium">{headline}</span>
+        {supporting && <span className="body-medium">{supporting}</span>}
+      </span>
+      {trailing}
+      {!disabled && <Icon name="chevronRight" />}
+    </button>
+  );
+}
+
+export interface Detail {
+  icon: IconName;
+  label: string;
+  value: ReactNode;
+  /** An action at the row's end (an icon button). */
+  action?: ReactNode;
+}
+
+/** Facts as label over value, one per row with a leading icon (a description list). */
+export function DetailList({ rows, label }: { rows: Detail[]; label?: string }) {
+  return (
+    <dl className="detail-list" aria-label={label}>
+      {rows.map((r) => (
+        <div key={r.label} className="detail-row">
+          <Icon name={r.icon} />
+          <div className="detail-text">
+            <dt className="body-small">{r.label}</dt>
+            <dd className="body-large selectable">{r.value}</dd>
+          </div>
+          {r.action}
+        </div>
+      ))}
+    </dl>
+  );
 }
 
 // ---- fields ---------------------------------------------------------------------------------
@@ -591,6 +844,59 @@ export function Select<V extends string>({
   );
 }
 
+/**
+ * A field that looks like a Select but runs `onClick` (opens a dialog) instead of choosing
+ * from a native list: `value` is what it shows.
+ */
+export function PickerField({
+  label,
+  value,
+  onClick,
+  disabled,
+  leadingIcon,
+  hint,
+  error,
+}: {
+  label?: string;
+  value: string;
+  onClick?: () => void;
+  disabled?: boolean;
+  leadingIcon?: IconName;
+  hint?: ReactNode;
+  error?: string;
+}) {
+  const id = useId();
+  return (
+    <div className={fieldClass({ disabled, error, leading: !!leadingIcon, trailing: true, up: true })}>
+      <div className="field-box">
+        {leadingIcon && (
+          <span className="leading">
+            <Icon name={leadingIcon} />
+          </span>
+        )}
+        <button
+          type="button"
+          id={id}
+          className="field-picker"
+          disabled={disabled}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={hint || error ? `${id}-hint` : undefined}
+          onClick={onClick}
+        >
+          {value}
+        </button>
+        <span className="trailing">
+          <Icon name={error ? "error" : "expandMore"} />
+        </span>
+        <Outline label={label} />
+      </div>
+      <Supporting id={`${id}-hint`} error={error}>
+        {hint}
+      </Supporting>
+    </div>
+  );
+}
+
 // ---- selection controls ---------------------------------------------------------------------
 
 export function Switch({
@@ -667,37 +973,65 @@ export interface Destination<P extends string> {
   label: string;
   icon: IconName;
   activeIcon: IconName;
+  /** A dot on the icon: its color (a CSS color) and what it means, for screen readers. */
+  badge?: { color: string; label: string };
 }
 
-/** Navigation rail for medium and expanded windows, navigation bar for compact ones. */
+export type NavigationKind = "bar" | "rail" | "drawer";
+
+/**
+ * Navigation (https://m3.material.io/components/navigation-rail): a bar at the bottom of
+ * compact windows, a rail in medium and expanded ones, and the expanded rail (labels beside
+ * the icons) in large ones. `brand` tops the rail and the drawer.
+ */
 export function Navigation<P extends string>({
   destinations,
   current,
   onNavigate,
-  rail,
+  kind,
+  label,
+  brand,
 }: {
   destinations: Destination<P>[];
   current: P;
   onNavigate: (page: P) => void;
-  rail: boolean;
+  kind: NavigationKind;
+  label: string;
+  brand?: { icon: IconName; name: string };
 }) {
+  const className = kind === "bar" ? "nav-bar" : kind === "rail" ? "nav-rail" : "nav-drawer";
   return (
-    <nav className={rail ? "nav-rail" : "nav-bar"} role="tablist" aria-orientation={rail ? "vertical" : "horizontal"}>
+    <nav className={className} aria-label={label}>
+      {brand && kind !== "bar" && (
+        <div className="nav-brand" title={brand.name}>
+          <span className="nav-brand-mark" aria-hidden="true">
+            <Icon name={brand.icon} />
+          </span>
+          {kind === "drawer" && <span className="title-medium">{brand.name}</span>}
+        </div>
+      )}
       {destinations.map((d) => {
         const active = d.page === current;
         return (
           <button
             key={d.page}
             type="button"
-            role="tab"
             className="nav-item"
-            aria-selected={active}
+            aria-current={active ? "page" : undefined}
+            aria-label={d.badge ? `${d.label}, ${d.badge.label}` : undefined}
+            title={kind === "rail" ? d.label : undefined}
             onClick={() => onNavigate(d.page)}
           >
             <span className="nav-indicator">
               <Icon name={active ? d.activeIcon : d.icon} />
+              {d.badge && kind !== "drawer" && (
+                <span className="nav-badge" style={{ "--badge": d.badge.color } as CSSProperties} />
+              )}
             </span>
             <span className="label-medium">{d.label}</span>
+            {d.badge && kind === "drawer" && (
+              <span className="nav-badge" style={{ "--badge": d.badge.color } as CSSProperties} />
+            )}
           </button>
         );
       })}
@@ -718,6 +1052,8 @@ export function Page({
   onBack,
   backDisabled,
   fill,
+  wide,
+  actions,
   children,
 }: {
   title: string;
@@ -726,6 +1062,10 @@ export function Page({
   onBack?: () => void;
   backDisabled?: boolean;
   fill?: boolean;
+  /** Content may be wider, for a page laid out in two panes on large windows. */
+  wide?: boolean;
+  /** Trailing actions of the top app bar (icon buttons). */
+  actions?: ReactNode;
   children?: ReactNode;
 }) {
   const t = useT();
@@ -733,10 +1073,11 @@ export function Page({
   const onScroll: UIEventHandler<HTMLDivElement> = (e) =>
     setScrolled(e.currentTarget.scrollTop > 0);
   return (
-    <main className={cx("page", fab != null && "has-fab")} hidden={hidden} aria-label={title}>
+    <main className={cx("page", fab != null && "has-fab", wide && "wide")} hidden={hidden} aria-label={title}>
       <header className={cx("top-app-bar", scrolled && "scrolled")}>
         {onBack && <IconButton icon="arrowBack" label={t("common.back")} disabled={backDisabled} onClick={onBack} />}
         <h1 className="title-large">{title}</h1>
+        {actions && <div className="top-app-bar-actions">{actions}</div>}
       </header>
       {fill ? (
         <div className="page-fill">{children}</div>
@@ -807,11 +1148,60 @@ export function Snackbar({
   );
 }
 
+/** The dialogs open now, the last on top: only that one takes Escape and keeps the focus. */
+const openDialogs: symbol[] = [];
+
+const FOCUSABLE = 'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+/**
+ * Keyboard focus for a modal: moved into `ref` when it opens (unless something in it took it
+ * already, like an autofocused field), kept in it with Tab, and given back when it closes.
+ * Escape runs `onEscape` for the topmost one only.
+ */
+function useModalFocus(ref: { current: HTMLElement | null }, onEscape?: () => void) {
+  const escape = useRef(onEscape);
+  escape.current = onEscape;
+  useEffect(() => {
+    const me = Symbol();
+    openDialogs.push(me);
+    const before = document.activeElement as HTMLElement | null;
+    const el = ref.current;
+    if (el && !el.contains(document.activeElement)) el.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (openDialogs[openDialogs.length - 1] !== me || !ref.current) return;
+      if (e.key === "Escape" && escape.current) {
+        e.preventDefault();
+        escape.current();
+      } else if (e.key === "Tab") {
+        const all = [...ref.current.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((x) => x.offsetParent !== null);
+        const first = all[0];
+        const last = all[all.length - 1];
+        if (!first || !last) return;
+        const inside = ref.current.contains(document.activeElement);
+        if (e.shiftKey && (document.activeElement === first || !inside)) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && (document.activeElement === last || !inside)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      openDialogs.splice(openDialogs.indexOf(me), 1);
+      if (before?.isConnected) before.focus();
+    };
+  }, [ref]);
+}
+
 /**
  * A dialog over a scrim. With `fullScreenWhenCompact` it becomes a full-screen dialog on
- * phones: a top bar with close, title and the confirming action. Otherwise it is a basic
- * dialog: headline, scrolling content, then text-button actions. Empty `confirmText` /
- * `dismissText` hide that action.
+ * phones: a top bar with close, title and the confirming action. With `sheetWhenCompact` it
+ * becomes a modal bottom sheet there instead. Otherwise it is a basic dialog: headline,
+ * scrolling content, then text-button actions. Empty `confirmText` / `dismissText` hide that
+ * action. `destructive` colors the confirming action with the error role.
  */
 export function Dialog({
   title,
@@ -819,17 +1209,27 @@ export function Dialog({
   confirmText,
   dismissText: dismissProp,
   confirmDisabled,
+  destructive,
   fullScreenWhenCompact,
+  sheetWhenCompact,
+  wide,
   onConfirm,
   onDismiss,
+  headerAction,
   children,
 }: {
   title: string;
   icon?: IconName;
+  /** A control on the right of the title, such as an icon button. */
+  headerAction?: ReactNode;
+  /** Wider on large windows, for long monospace text such as configs. */
+  wide?: boolean;
   confirmText?: string;
   dismissText?: string;
   confirmDisabled?: boolean;
+  destructive?: boolean;
   fullScreenWhenCompact?: boolean;
+  sheetWhenCompact?: boolean;
   onConfirm?: () => void;
   onDismiss?: () => void;
   children: ReactNode;
@@ -838,16 +1238,17 @@ export function Dialog({
   const dismissText = dismissProp ?? t("common.cancel");
   const titleId = useId();
   const hasActions = !!confirmText || !!dismissText;
+  const ref = useRef<HTMLDivElement>(null);
   useBack(BackLevel.dialog, () => onDismiss?.());
-  useEffect(() => {
-    if (!onDismiss || !dismissText) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onDismiss();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onDismiss, dismissText]);
+  useModalFocus(ref, onDismiss && dismissText ? onDismiss : undefined);
   return (
-    <div className={cx("scrim", fullScreenWhenCompact && "fullscreen-compact")}>
-      <div className="dialog" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+    <div
+      className={cx("scrim", fullScreenWhenCompact && "fullscreen-compact", sheetWhenCompact && "sheet-compact")}
+      // A sheet closes with a tap beside it; a dialog that may hold typing doesn't.
+      onClick={sheetWhenCompact && onDismiss ? (e) => e.target === e.currentTarget && onDismiss() : undefined}
+    >
+      <div ref={ref} className={cx("dialog", wide && "wide")} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
+        {sheetWhenCompact && <div className="dialog-handle" aria-hidden="true" />}
         {fullScreenWhenCompact && (
           <div className="dialog-fs-header">
             <IconButton icon="close" label={t("common.close")} onClick={onDismiss} />
@@ -861,16 +1262,25 @@ export function Dialog({
         )}
         <div className={cx("dialog-header", icon && "centered")}>
           {icon && <Icon name={icon} />}
-          <h2 id={titleId} className="headline-small">
-            {title}
-          </h2>
+          {headerAction ? (
+            <div className="dialog-title-row">
+              <h2 id={titleId} className="headline-small">
+                {title}
+              </h2>
+              {headerAction}
+            </div>
+          ) : (
+            <h2 id={titleId} className="headline-small">
+              {title}
+            </h2>
+          )}
         </div>
         <div className="dialog-body">{children}</div>
         {hasActions && (
           <div className="dialog-actions">
             {dismissText && <Button onClick={onDismiss}>{dismissText}</Button>}
             {confirmText && (
-              <Button disabled={confirmDisabled} onClick={onConfirm}>
+              <Button disabled={confirmDisabled} destructive={destructive} onClick={onConfirm}>
                 {confirmText}
               </Button>
             )}
@@ -896,11 +1306,14 @@ function useMediaQuery(query: string): boolean {
 }
 
 /**
- * Window size classes (https://m3.material.io/foundations/layout/applying-layout): medium and
- * expanded windows get a navigation rail; below 480px labelled actions become icon buttons.
+ * Window size classes (https://m3.material.io/foundations/layout/applying-layout): compact
+ * windows get a navigation bar, medium and expanded ones a rail, large ones the expanded rail;
+ * below 480px labelled actions become icon buttons.
  */
 export function useLayout() {
   const wide = useMediaQuery("(min-width: 600px)");
+  const large = useMediaQuery("(min-width: 1200px)");
   const narrow = !useMediaQuery("(min-width: 480px)");
-  return { wide, narrow };
+  const navigation: NavigationKind = large ? "drawer" : wide ? "rail" : "bar";
+  return { wide, narrow, navigation };
 }

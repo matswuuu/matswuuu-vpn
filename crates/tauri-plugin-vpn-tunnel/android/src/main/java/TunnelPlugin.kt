@@ -3,8 +3,11 @@ package dev.matswuuu.vpn.tunnel
 import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.net.VpnService
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.result.ActivityResult
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
@@ -13,6 +16,7 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.io.File
 import java.lang.ref.WeakReference
 
 /** The tunnel to set up; the values here are the defaults for any field not given. */
@@ -30,6 +34,18 @@ class StartArgs {
   var routes: Array<String> = arrayOf()
   /** BCP 47 tag of the app's language; empty = the device's. */
   var locale: String = ""
+  /**
+   * Leave this app's own traffic (and its child processes') out of the VPN. Off: the core
+   * [TunnelPlugin.protect]s its sockets to the server instead.
+   */
+  var excludeSelf: Boolean = true
+}
+
+/** A socket to keep out of the VPN ([TunnelPlugin.protect]). */
+@InvokeArg
+class ProtectArgs {
+  /** The socket's file descriptor, in this process. */
+  var fd: Int = -1
 }
 
 /** What the home-screen widget shows ([VpnWidget.update]). */
@@ -41,6 +57,15 @@ class WidgetArgs {
   var state: String = "off"
   /** What is happening now, while connecting; empty for the default text. */
   var detail: String = ""
+  /** BCP 47 tag of the app's language; empty = the device's. */
+  var locale: String = ""
+}
+
+/** A new version of the app to install ([UpdateInstaller]). */
+@InvokeArg
+class InstallArgs {
+  /** The downloaded APK. */
+  var path: String = ""
   /** BCP 47 tag of the app's language; empty = the device's. */
   var locale: String = ""
 }
@@ -126,6 +151,17 @@ class TunnelPlugin(activity: Activity) : Plugin(activity) {
     invoke.resolve()
   }
 
+  /**
+   * Keep a socket out of the VPN (VpnService.protect): `protected` is false when there is no
+   * VPN running or the system refused.
+   */
+  @Command
+  fun protect(invoke: Invoke) {
+    val args = invoke.parseArgs(ProtectArgs::class.java)
+    val done = args.fd >= 0 && TunnelService.instance?.protect(args.fd) == true
+    invoke.resolve(JSObject().apply { put("protected", done) })
+  }
+
   @Command
   fun status(invoke: Invoke) {
     invoke.resolve(JSObject().apply {
@@ -138,6 +174,44 @@ class TunnelPlugin(activity: Activity) : Plugin(activity) {
     val args = invoke.parseArgs(WidgetArgs::class.java)
     VpnWidget.update(context, args.label, args.state, args.detail, args.locale)
     invoke.resolve()
+  }
+
+  /**
+   * Install a new version of the app: the system asks the user, then replaces the app. The first
+   * time, the user allows the app to install apps in the settings this opens first.
+   */
+  @Command
+  fun installApk(invoke: Invoke) {
+    if (context.packageManager.canRequestPackageInstalls()) {
+      installNow(invoke)
+    } else {
+      val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+      startActivityForResult(invoke, intent, "installPermission")
+    }
+  }
+
+  /** Back from the settings (they always report "canceled"): installs if now allowed. */
+  @ActivityCallback
+  fun installPermission(invoke: Invoke, @Suppress("UNUSED_PARAMETER") result: ActivityResult) {
+    if (context.packageManager.canRequestPackageInstalls()) {
+      installNow(invoke)
+    } else {
+      val args = invoke.parseArgs(InstallArgs::class.java)
+      invoke.reject(context.localizedFor(args.locale).getString(R.string.update_not_allowed))
+    }
+  }
+
+  private fun installNow(invoke: Invoke) {
+    val args = invoke.parseArgs(InstallArgs::class.java)
+    // Copying the APK into the session takes a while.
+    Thread {
+      try {
+        UpdateInstaller.install(context, File(args.path))
+        invoke.resolve()
+      } catch (e: Exception) {
+        invoke.reject(e.message ?: e.toString())
+      }
+    }.start()
   }
 
   /** Back to where the user came from, if the app is still in the foreground. */

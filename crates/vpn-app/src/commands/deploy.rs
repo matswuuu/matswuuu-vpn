@@ -59,11 +59,10 @@ pub(crate) async fn deploy(
             done
         }
         Err(e) => {
-            lock(&state.store).remotes.push(remote);
-            let save_error = state.save();
+            let save_error = state.keep_login(remote);
             let error = tr!(
-                "vpn-server was installed at {}, but logging in failed: {e}. The login is saved \
-                 on the Workspace page; open the port in the firewall and press Open.{}",
+                "vpn-server was installed at {}, but logging in failed: {e}. The login is saved: \
+                 open the port in the firewall and press Log in again on the Home page.{}",
                 deployed.url,
                 save_error.map_or_else(String::new, |e| tr!(" ({e})"))
             );
@@ -218,11 +217,10 @@ pub(crate) async fn deploy_cloud(
     let snapshot = match login {
         Ok(snapshot) => snapshot,
         Err(e) => {
-            lock(&state.store).remotes.push(remote);
-            let save_error = state.save();
+            let save_error = state.keep_login(remote);
             let error = tr!(
-                "vpn-server was installed at {}, but logging in failed: {e}. The login is saved \
-                 on the Workspace page; press Open to try again.{}",
+                "vpn-server was installed at {}, but logging in failed: {e}. The login is saved: \
+                 press Log in again on the Home page to try again.{}",
                 deployed.url,
                 save_error.map_or_else(String::new, |e| tr!(" ({e})"))
             );

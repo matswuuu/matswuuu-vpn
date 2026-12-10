@@ -20,10 +20,19 @@ import {
   type TunnelStatus,
   type UserItem,
 } from "./api";
-import { Ctx, type AppContext, type PageName, type RunOptions, type RunResult } from "./context";
+import { connectionPhase, type TunnelIntent } from "./connection";
+import {
+  Ctx,
+  type AppContext,
+  type HomeSubPage,
+  type PageName,
+  type RunOptions,
+  type RunResult,
+} from "./context";
 import { useTauriEvent } from "./hooks";
 import { useT, type MessageKey } from "./i18n";
-import { Navigation, Snackbar, Spinner, useLayout, type Destination } from "./m3/components";
+import { Button, EmptyState, Navigation, Snackbar, Spinner, useLayout, type Destination } from "./m3/components";
+import { UpdateSnackbar } from "./update";
 import { AccountEditor } from "./dialogs/AccountEditor";
 import {
   applyProgress,
@@ -39,23 +48,29 @@ import { DnsProviderEditor } from "./dialogs/DnsProviderEditor";
 import { ProviderEditor } from "./dialogs/ProviderEditor";
 import { ResultDialog } from "./dialogs/ResultDialog";
 import { AccountsPage } from "./pages/AccountsPage";
+import { HomePage } from "./pages/HomePage";
 import { NetworkPage } from "./pages/NetworkPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { SpeedTestPage } from "./pages/SpeedTest";
 import { SubscriptionsPage } from "./pages/SubscriptionsPage";
-import { WorkspacePage } from "./pages/WorkspacePage";
 
 const DESTINATIONS: Record<PageName, Omit<Destination<PageName>, "label"> & { label: MessageKey }> = {
-  workspace: { page: "workspace", label: "nav.workspace", icon: "cloud", activeIcon: "cloudFill" },
+  home: { page: "home", label: "nav.home", icon: "home", activeIcon: "homeFill" },
   network: { page: "network", label: "nav.network", icon: "hub", activeIcon: "hubFill" },
   accounts: { page: "accounts", label: "nav.accounts", icon: "group", activeIcon: "groupFill" },
   subscriptions: { page: "subscriptions", label: "nav.subscriptions", icon: "rss", activeIcon: "rssFill" },
+  speedtest: { page: "speedtest", label: "nav.speedtest", icon: "speed", activeIcon: "speed" },
   settings: { page: "settings", label: "nav.settings", icon: "settings", activeIcon: "settingsFill" },
 };
 
-/** Pages shown when logged out, to admins and to other accounts; the app's settings always last. */
+/**
+ * Pages shown when logged out, to admins and to other accounts: the connection and the server
+ * first, then what the open server manages, the speed test, and the app's settings last. At
+ * most five, as a navigation bar holds.
+ */
 function pagesFor(session: SessionView | null): PageName[] {
   const server: PageName[] = !session ? [] : session.admin ? ["network", "accounts"] : ["subscriptions"];
-  return ["workspace", ...server, "settings"];
+  return ["home", ...server, "speedtest", "settings"];
 }
 
 const shorten = (s: string, max = 300) => (s.length <= max ? s : s.slice(0, max) + "…");
@@ -82,13 +97,23 @@ export function App() {
   }, [locale]);
   if (fatal)
     return (
-      <p className="body-large" style={{ padding: 24 }}>
-        {t("app.couldNotStart", { error: fatal })}
-      </p>
+      <div className="splash" role="alert">
+        <EmptyState
+          icon="error"
+          title={t("app.couldNotStartTitle")}
+          actions={
+            <Button variant="filled" onClick={() => window.location.reload()}>
+              {t("common.retry")}
+            </Button>
+          }
+        >
+          {fatal}
+        </EmptyState>
+      </div>
     );
   if (!init)
     return (
-      <div style={{ display: "grid", placeItems: "center", height: "100%" }}>
+      <div className="splash" aria-busy="true">
         <Spinner />
       </div>
     );
@@ -97,9 +122,13 @@ export function App() {
 
 function Shell({ init }: { init: InitData }) {
   const t = useT();
-  const { wide } = useLayout();
+  const { wide, navigation } = useLayout();
   const [view, setView] = useState<AppView>(init.view);
-  const [page, setPage] = useState<PageName>("workspace");
+  const [page, setPage] = useState<PageName>("home");
+  const [homeSub, setHomeSub] = useState<HomeSubPage | null>(null);
+  // Where the connection's state shows: the Home page itself, not one under it.
+  const onHomeRef = useRef(true);
+  onHomeRef.current = page === "home" && homeSub === null;
   const [busy, setBusy] = useState<Busy | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
@@ -113,6 +142,10 @@ function Shell({ init }: { init: InitData }) {
   } | null>(null);
   const [dnsEditor, setDnsEditor] = useState<{ onSaved?: () => void } | null>(null);
   const [tunnel, setTunnel] = useState<TunnelStatus>(init.tunnel);
+  const [intent, setIntent] = useState<TunnelIntent>("none");
+  const [tunnelError, setTunnelError] = useState<string | null>(
+    init.tunnel.state === "off" ? init.tunnel.error : null,
+  );
   const toastTimer = useRef<number | undefined>(undefined);
 
   const say = useCallback((text: string, error: boolean) => {
@@ -123,10 +156,21 @@ function Shell({ init }: { init: InitData }) {
 
   const fail = useCallback((e: unknown) => say(errorText(e), true), [say]);
 
-  // The connection reports every change; one that ends by itself says why.
+  /** A connection failed or ended: the Home page shows why; elsewhere a snackbar says it. */
+  const tunnelFailed = useCallback(
+    (error: string) => {
+      setTunnelError(error);
+      if (!onHomeRef.current) say(error, true);
+    },
+    [say],
+  );
+
+  // The connection reports every change; one that ends by itself says why. Once it settles,
+  // what the app asked of it is done.
   useTauriEvent(onTunnel, (status) => {
     setTunnel(status);
-    if (status.state === "off" && status.error) say(status.error, true);
+    if (status.state !== "connecting") setIntent("none");
+    if (status.state === "off" && status.error) tunnelFailed(status.error);
   });
   // A change may have come before listening started.
   useEffect(() => void api.tunnelStatus().then(setTunnel), []);
@@ -146,14 +190,22 @@ function Shell({ init }: { init: InitData }) {
 
   const connect = useCallback(
     (user: UserItem) => {
-      const go = () =>
-        api.connect(user.id).then(
+      const go = () => {
+        setTunnelError(null);
+        // Connecting while connected replaces that connection: it reconnects.
+        setIntent(tunnel.state === "on" ? "switch" : "none");
+        return api.connect(user.id).then(
           (status) => {
             setTunnel(status);
+            if (status.state !== "connecting") setIntent("none");
             if (status.state === "on") say(t("app.connectedThrough", { label: status.label }), false);
           },
-          fail,
+          (e) => {
+            setIntent("none");
+            tunnelFailed(errorText(e));
+          },
         );
+      };
       if (tunnel.state === "on" && tunnel.user !== user.id) {
         setConfirm({
           title: t("app.switchTitle"),
@@ -165,27 +217,39 @@ function Shell({ init }: { init: InitData }) {
         void go();
       }
     },
-    [tunnel, say, fail, t],
+    [tunnel, say, tunnelFailed, t],
   );
 
   const disconnect = useCallback(() => {
+    setIntent("disconnect");
+    setTunnelError(null);
     api.disconnect().then(
       (status) => {
         setTunnel(status);
+        setIntent("none");
         say(t("app.disconnected"), false);
       },
-      fail,
+      (e) => {
+        setIntent("none");
+        fail(e);
+      },
     );
   }, [say, fail, t]);
+
+  const phase = connectionPhase(tunnel, intent, tunnelError);
+
+  const navigate = useCallback((to: PageName, sub?: HomeSubPage) => {
+    setPage(to);
+    if (to === "home") setHomeSub(sub ?? null);
+  }, []);
 
   // Long commands report their steps under the busy overlay.
   useTauriEvent(onProgress, (event) => setBusy((b) => (b === null ? b : applyProgress(b, event))));
 
   const pages = useMemo(() => pagesFor(view.session), [view.session]);
-  // Logging out or losing admin rights leaves pages that no longer exist: go to the first
-  // server page after the Workspace page, or to it when there is none.
+  // Logging out or losing admin rights leaves pages that no longer exist: go Home.
   useEffect(() => {
-    if (!pages.includes(page)) setPage(pages.find((p) => p !== "workspace" && p !== "settings") ?? "workspace");
+    if (!pages.includes(page)) setPage("home");
   }, [pages, page]);
 
   const run = useCallback(
@@ -203,8 +267,11 @@ function Shell({ init }: { init: InitData }) {
         setView(done.view);
         if (done.error) say(done.error, true);
         else if (done.info) say(done.info, false);
-        // The Workspace page, with the connect button, is the main screen after a login.
-        if (options.enter && done.view.session) setPage("workspace");
+        // The Home page, with the connect button, is the main screen after a login.
+        if (options.enter && done.view.session) {
+          setPage("home");
+          setHomeSub(null);
+        }
         return { ok: true, value: done.value };
       }
       const error = cmdError(result.failed);
@@ -266,18 +333,22 @@ function Shell({ init }: { init: InitData }) {
       tunnel,
       connect,
       disconnect,
+      phase,
+      tunnelError,
+      dismissTunnelError: () => setTunnelError(null),
+      navigate,
     }),
-    [init, view, isBusy, run, say, fail, tunnel, connect, disconnect, t],
+    [init, view, isBusy, run, say, fail, tunnel, connect, disconnect, t, phase, tunnelError, navigate],
   );
 
-  // Report a broken state file, and reopen the server used last.
+  // Report a broken state file, and open the saved server.
   const started = useRef(false);
   useEffect(() => {
     if (started.current) return;
     started.current = true;
     if (init.loadError) say(init.loadError, true);
-    const last = init.view.remotes.find((r) => r.id === init.last);
-    if (last) void run(t("app.loggingIn", { url: last.url }), () => api.openRemote(last.id), { enter: true });
+    const saved = init.view.remote;
+    if (saved) void run(t("app.loggingIn", { url: saved.url }), () => api.openServer(), { enter: true });
   }, [init, run, say, t]);
 
   const onTrusted = () => {
@@ -287,11 +358,37 @@ function Shell({ init }: { init: InitData }) {
     void run(t("app.trusting"), () => api.trust(error)).then((r) => (r.ok ? retry() : reject()));
   };
 
-  // Back leaves another tab for the Workspace page; while busy it does nothing.
-  useBack(BackLevel.tab, () => setPage("workspace"), page !== "workspace");
+  // Back leaves another tab for the Home page; while busy it does nothing.
+  useBack(BackLevel.tab, () => setPage("home"), page !== "home");
   useBack(BackLevel.busy, () => {}, isBusy);
 
-  const destinations = pages.map((p) => ({ ...DESTINATIONS[p], label: t(DESTINATIONS[p].label) }));
+  // Home's icon carries the connection's state where the page doesn't show: a working
+  // connection, or one that failed.
+  const homeBadge =
+    phase === "connected"
+      ? { color: "var(--app-success)", label: t("workspace.tunnel.connected") }
+      : phase === "error"
+        ? { color: "var(--md-error)", label: t("home.failed") }
+        : undefined;
+  const destinations = pages.map((p) => ({
+    ...DESTINATIONS[p],
+    label: t(DESTINATIONS[p].label),
+    badge: p === "home" ? homeBadge : undefined,
+  }));
+  const nav = (
+    <Navigation
+      kind={navigation}
+      label={t("nav.label")}
+      brand={{ icon: "shieldLock", name: t("app.name") }}
+      destinations={destinations}
+      current={page}
+      // Choosing Home again leaves the page under it for Home itself.
+      onNavigate={(p) => {
+        if (p === "home" && page === "home") setHomeSub(null);
+        setPage(p);
+      }}
+    />
+  );
   // Above the navigation bar, and above the FAB of the Network and Accounts pages.
   const fab = page === "network" || page === "accounts";
   const snackbarBottom = `calc(env(safe-area-inset-bottom) + ${(wide ? 0 : 80) + 16 + (fab ? 72 : 0)}px)`;
@@ -300,16 +397,19 @@ function Shell({ init }: { init: InitData }) {
     <Ctx.Provider value={ctx}>
       <div className="app">
         <div className="app-main">
-          {wide && <Navigation rail destinations={destinations} current={page} onNavigate={setPage} />}
-          <WorkspacePage hidden={page !== "workspace"} />
+          {wide && nav}
+          <HomePage hidden={page !== "home"} sub={homeSub} onSub={setHomeSub} />
           <NetworkPage hidden={page !== "network"} />
           <AccountsPage hidden={page !== "accounts"} />
           <SubscriptionsPage hidden={page !== "subscriptions"} />
+          <SpeedTestPage hidden={page !== "speedtest"} />
           <SettingsPage hidden={page !== "settings"} />
         </div>
-        {!wide && <Navigation rail={false} destinations={destinations} current={page} onNavigate={setPage} />}
+        {!wide && nav}
       </div>
 
+      {/* One snackbar at a time: what just happened goes first. */}
+      {!toast && <UpdateSnackbar bottom={snackbarBottom} />}
       {toast && (
         <Snackbar
           text={toast.text}

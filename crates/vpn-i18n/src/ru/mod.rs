@@ -4,6 +4,7 @@
 //! one entry.
 mod api;
 mod app;
+mod app_update;
 mod app_view;
 mod core;
 mod server;
@@ -15,5 +16,6 @@ pub(crate) static CATALOG: &[&[(&str, &str)]] = &[
     server::ENTRIES,
     server_cloud::ENTRIES,
     app::ENTRIES,
+    app_update::ENTRIES,
     app_view::ENTRIES,
 ];

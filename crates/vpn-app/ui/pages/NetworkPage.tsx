@@ -452,7 +452,7 @@ function NetworkMap({
   const { view: appView, confirmRun, busy } = useApp();
   const { narrow } = useLayout();
   const { nodes, connectors, routings } = session;
-  const server = appView.remotes.find((r) => r.active)?.id ?? session.name;
+  const server = (appView.remote?.active ? appView.remote.id : null) ?? session.name;
   const { positions: saved, move, save } = usePositions(server, nodes);
   const links = useMemo(() => [...connectors, ...routingLinks(routings)], [connectors, routings]);
   const positions = useMemo(() => placeAll(nodes, links, saved), [nodes, links, saved]);

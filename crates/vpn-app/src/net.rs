@@ -2,11 +2,14 @@
 //! the ping and speed test commands. When a VPN connection is up, the probe sends it through
 //! the VPN (a TUN on the desktop, the core's SOCKS inbound on Android).
 
+use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full};
-use hyper::body::Bytes;
+use hyper::body::{Bytes, Frame, SizeHint};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
@@ -29,7 +32,7 @@ async fn connect(probe: &Probe, host: &str, port: u16) -> Result<TcpStream, Stri
     match probe {
         Probe::Socks(socks) => crate::tunnel::check::socks_connect(socks, host, port).await,
         // Over a TUN everything goes through the VPN by itself; with no proxy to use, directly.
-        Probe::Direct | Probe::Checked => TcpStream::connect((host, port))
+        Probe::Direct => TcpStream::connect((host, port))
             .await
             .map_err(|e| format!("{host}:{port}: {e}")),
     }
@@ -86,6 +89,8 @@ pub struct Fetch<'a> {
     pub body: Bytes,
     /// Stop reading the answer after this long; what arrived by then counts.
     pub deadline: Duration,
+    /// Called with the running count of bytes as the answer is read, or the body sent.
+    pub progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
 /// What an exchange got: its status, how many answer bytes arrived, and how long they took.
@@ -94,10 +99,49 @@ pub struct Exchange {
     pub status: u16,
     pub bytes: u64,
     pub elapsed: Duration,
+    /// The whole answer arrived before the deadline.
+    pub complete: bool,
 }
 
 /// Send `f` over `probe` and read the answer, counting its bytes.
 pub async fn fetch(probe: &Probe, f: Fetch<'_>) -> Result<Exchange, String> {
+    fetch_keeping(probe, f, 0).await.map(|(x, _)| x)
+}
+
+/// A small answer to read whole: a GET of `path` on `host`, its status and (up to `limit`
+/// bytes of) its body, within `deadline` from sending it.
+pub async fn get(
+    probe: &Probe,
+    host: &str,
+    port: u16,
+    tls: bool,
+    path: &str,
+    deadline: Duration,
+    limit: usize,
+) -> Result<(u16, Vec<u8>), String> {
+    let f = Fetch {
+        host,
+        port,
+        tls,
+        method: Method::GET,
+        path,
+        body: Bytes::new(),
+        deadline,
+        progress: None,
+    };
+    let (x, body) = fetch_keeping(probe, f, limit).await?;
+    if !x.complete {
+        return Err(tr!("{host}: no answer in time", host = host_of(host)));
+    }
+    Ok((x.status, body))
+}
+
+/// `fetch`, keeping the first `keep` bytes of the answer.
+async fn fetch_keeping(
+    probe: &Probe,
+    f: Fetch<'_>,
+    keep: usize,
+) -> Result<(Exchange, Vec<u8>), String> {
     let request = Request::builder()
         .method(f.method)
         .uri(f.path)
@@ -105,16 +149,81 @@ pub async fn fetch(probe: &Probe, f: Fetch<'_>) -> Result<Exchange, String> {
         .header(hyper::header::USER_AGENT, "matswuuu-vpn")
         .header(hyper::header::ACCEPT, "*/*")
         .header(hyper::header::CONTENT_LENGTH, f.body.len())
-        .body(Full::new(f.body))
+        .body(UploadBody::new(f.body, f.progress.clone()))
         .map_err(|e| e.to_string())?;
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, connect(probe, f.host, f.port))
         .await
         .map_err(|_| tr!("{host}: no answer in time", host = host_of(f.host)))??;
     if f.tls {
         let tls = tls_connect(f.host, tcp).await?;
-        exchange(TokioIo::new(tls), request, f.deadline).await
+        exchange(TokioIo::new(tls), request, f.deadline, f.progress, keep).await
     } else {
-        exchange(TokioIo::new(tcp), request, f.deadline).await
+        exchange(TokioIo::new(tcp), request, f.deadline, f.progress, keep).await
+    }
+}
+
+/// The request body: plain, or reporting how much of it has been sent.
+enum UploadBody {
+    Plain(Full<Bytes>),
+    Watched {
+        body: Full<Bytes>,
+        sent: u64,
+        progress: Arc<dyn Fn(u64) + Send + Sync>,
+    },
+}
+
+impl UploadBody {
+    fn new(body: Bytes, progress: Option<Arc<dyn Fn(u64) + Send + Sync>>) -> Self {
+        match progress {
+            Some(progress) => Self::Watched {
+                body: Full::new(body),
+                sent: 0,
+                progress,
+            },
+            None => Self::Plain(Full::new(body)),
+        }
+    }
+}
+
+impl hyper::body::Body for UploadBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Plain(body) => Pin::new(body).poll_frame(cx),
+            Self::Watched {
+                body,
+                sent,
+                progress,
+            } => {
+                let polled = Pin::new(body).poll_frame(cx);
+                if let Poll::Ready(Some(Ok(frame))) = &polled {
+                    if let Some(data) = frame.data_ref() {
+                        *sent += data.len() as u64;
+                        progress(*sent);
+                    }
+                }
+                polled
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Plain(body) => body.is_end_stream(),
+            Self::Watched { body, .. } => body.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Plain(body) => body.size_hint(),
+            Self::Watched { body, .. } => body.size_hint(),
+        }
     }
 }
 
@@ -144,14 +253,19 @@ async fn tls_connect(
 }
 
 /// One HTTP/1.1 exchange on `io`: the request goes out, then the answer is read for at most
-/// `deadline`, counting the body bytes.
-async fn exchange<I>(
+/// `deadline`, counting the body bytes and reporting them to `progress`; its first `keep`
+/// bytes are kept.
+async fn exchange<I, B>(
     io: I,
-    request: Request<Full<Bytes>>,
+    request: Request<B>,
     deadline: Duration,
-) -> Result<Exchange, String>
+    progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    keep: usize,
+) -> Result<(Exchange, Vec<u8>), String>
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
@@ -168,23 +282,32 @@ where
     let status = response.status().as_u16();
     let mut body = response.into_body();
     let mut bytes = 0u64;
-    loop {
+    let mut kept = Vec::new();
+    let complete = loop {
         match tokio::time::timeout_at(at, body.frame()).await {
             Ok(Some(Ok(frame))) => {
                 if let Ok(data) = frame.into_data() {
                     bytes += data.len() as u64;
+                    let room = keep.saturating_sub(kept.len());
+                    kept.extend_from_slice(&data[..room.min(data.len())]);
+                    if let Some(progress) = &progress {
+                        progress(bytes);
+                    }
                 }
             }
             Ok(Some(Err(e))) => return Err(e.to_string()),
             // Done, or out of time: what arrived counts.
-            Ok(None) | Err(_) => break,
+            Ok(None) => break true,
+            Err(_) => break false,
         }
-    }
-    Ok(Exchange {
+    };
+    let x = Exchange {
         status,
         bytes,
         elapsed: started.elapsed(),
-    })
+        complete,
+    };
+    Ok((x, kept))
 }
 
 #[cfg(test)]
@@ -251,11 +374,59 @@ mod tests {
             path: "/",
             body: Bytes::new(),
             deadline: Duration::from_secs(2),
+            progress: None,
         };
         let x = fetch(&Probe::Direct, one).await.unwrap();
         assert_eq!(x.status, 200);
         assert_eq!(x.bytes, 10);
+        assert!(x.complete);
         assert!(x.elapsed < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn gets_the_answer_up_to_a_limit() {
+        let port = http_server(b"0123456789").await;
+        let get = |limit| {
+            get(
+                &Probe::Direct,
+                "127.0.0.1",
+                port,
+                false,
+                "/",
+                Duration::from_secs(2),
+                limit,
+            )
+        };
+        assert_eq!(get(64).await.unwrap(), (200, b"0123456789".to_vec()));
+        assert_eq!(get(4).await.unwrap(), (200, b"0123".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn reports_the_bytes_as_they_move() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let port = http_server(b"0123456789").await;
+        let read = Arc::new(AtomicU64::new(0));
+        let seen = read.clone();
+        let progress: Arc<dyn Fn(u64) + Send + Sync> = Arc::new(move |bytes| {
+            seen.fetch_max(bytes, Ordering::Relaxed);
+        });
+        let x = fetch(
+            &Probe::Direct,
+            Fetch {
+                host: "127.0.0.1",
+                port,
+                tls: false,
+                method: Method::GET,
+                path: "/",
+                body: Bytes::new(),
+                deadline: Duration::from_secs(2),
+                progress: Some(progress),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(x.bytes, 10);
+        assert_eq!(read.load(Ordering::Relaxed), 10);
     }
 
     /// The real speed test server, over TLS, when this machine has internet:
@@ -274,6 +445,7 @@ mod tests {
                 path: "/__down?bytes=100000",
                 body: Bytes::new(),
                 deadline: Duration::from_secs(20),
+                progress: None,
             },
         )
         .await
@@ -290,6 +462,7 @@ mod tests {
                 path: "/__up",
                 body: vec![0u8; 10_000].into(),
                 deadline: Duration::from_secs(20),
+                progress: None,
             },
         )
         .await

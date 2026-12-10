@@ -48,6 +48,9 @@ impl App {
                 )
             }
         };
+        if let Some(e) = &load_error {
+            crate::logs::error(e);
+        }
         if let Some(locale) = store.locale.as_deref().and_then(vpn_i18n::Locale::from_tag) {
             vpn_i18n::set_locale(locale);
         }
@@ -76,10 +79,17 @@ impl App {
         info: impl Into<Option<String>>,
         error: Option<String>,
     ) -> Done<T> {
+        let info = info.into();
+        if let Some(info) = &info {
+            crate::logs::info(info);
+        }
+        if let Some(error) = &error {
+            crate::logs::warn(error);
+        }
         Done {
             view: self.view(),
             value,
-            info: info.into(),
+            info,
             error,
         }
     }
@@ -112,12 +122,29 @@ impl App {
             .ok_or_else(|| tr!("that account is gone").into())
     }
 
-    /// A saved login.
+    /// The saved login, if it is still `id`.
     pub(crate) fn saved_remote(&self, id: &str) -> CmdResult<RemoteServer> {
         lock(&self.store)
             .remote(id)
             .cloned()
             .ok_or_else(|| tr!("that login is gone").into())
+    }
+
+    /// The saved login.
+    pub(crate) fn saved_login(&self) -> CmdResult<RemoteServer> {
+        lock(&self.store)
+            .remote
+            .clone()
+            .ok_or_else(|| tr!("no vpn-server login is saved").into())
+    }
+
+    /// Keep `remote` as the login without opening it (setting up its server succeeded, but
+    /// logging in did not): it replaces the login saved before, and closes that one's
+    /// session. Returns why saving failed, if it did.
+    pub(crate) fn keep_login(&self, remote: RemoteServer) -> Option<String> {
+        *lock(&self.session) = None;
+        lock(&self.store).set_remote(remote);
+        self.save()
     }
 
     /// A client for the open server, and the session's login id.
@@ -196,7 +223,8 @@ impl App {
         Ok(self.enter(remote, snapshot))
     }
 
-    /// Open `remote` with its first `snapshot`, and save the login.
+    /// Open `remote` with its first `snapshot`, and save the login in place of the one saved
+    /// before.
     pub(crate) fn enter(&self, mut remote: RemoteServer, snapshot: Snapshot) -> Done<()> {
         let account = &snapshot.me.account;
         remote.account_id = account.id.clone();
@@ -217,9 +245,8 @@ impl App {
         );
         let server = {
             let mut store = lock(&self.store);
-            let id = store.upsert_remote(remote);
-            store.workspace = Some(id.clone());
-            store.remote(&id).cloned().expect("just saved")
+            store.set_remote(remote);
+            store.remote.clone().expect("just saved")
         };
         let error = self.save();
         *lock(&self.session) = Some(Session { server, snapshot });
@@ -303,12 +330,14 @@ impl App {
         Ok(Some(last))
     }
 
-    pub(crate) fn log_out(&self) -> AppView {
+    /// Close the open vpn-server and forget its login, with its key. Nothing changes on the
+    /// server.
+    pub(crate) fn log_out(&self) -> Done<()> {
         *lock(&self.session) = None;
-        lock(&self.store).workspace = None;
-        // Nothing important is lost if this fails: the login itself is saved already.
-        let _ = self.save();
-        self.view()
+        let gone = lock(&self.store).forget_remote();
+        let error = self.save();
+        let info = gone.map(|r| tr!("logged out of {name}", name = r.name));
+        self.done((), info, error)
     }
 }
 
@@ -323,7 +352,7 @@ mod tests {
         (dir, app)
     }
 
-    /// Opening a server saves the login; logging out keeps it and empties the session.
+    /// Opening a server saves the login; logging out forgets it and empties the session.
     #[test]
     pub(crate) fn enter_and_log_out() {
         let (dir, app) = app();
@@ -344,21 +373,51 @@ mod tests {
         let session = done.view.session.unwrap();
         assert_eq!(session.name, "admin@203.0.113.10");
         assert!(session.admin);
-        assert!(done.view.remotes[0].active);
-        {
-            let store = lock(&app.store);
-            assert_eq!(store.workspace.as_deref(), Some("r1"));
-            assert_eq!(store.remotes[0].account_id, "a1");
-        }
+        assert!(done.view.remote.as_ref().unwrap().active);
+        assert_eq!(lock(&app.store).remote.as_ref().unwrap().account_id, "a1");
         assert_eq!(app.client().unwrap().1, "r1");
+        let saved = Store::load(&dir.path().join("state.json")).unwrap();
+        assert_eq!(saved.remote.unwrap().id, "r1");
 
-        let view = app.log_out();
-        assert!(view.session.is_none());
-        assert!(!view.remotes[0].active);
+        // Another server replaces it.
+        let other = RemoteServer {
+            id: "r2".into(),
+            url: "https://198.51.100.7:8443".into(),
+            ..lock(&app.store).remote.clone().unwrap()
+        };
+        let done = app.enter(other, view::tests::snapshot());
+        assert_eq!(done.view.remote.as_ref().unwrap().id, "r2");
+        assert_eq!(app.client().unwrap().1, "r2");
+
+        let done = app.log_out();
+        assert_eq!(
+            done.info.as_deref(),
+            Some("logged out of admin@203.0.113.10")
+        );
+        assert!(done.view.session.is_none());
+        assert!(done.view.remote.is_none());
         assert!(app.client().is_err());
         let saved = Store::load(&dir.path().join("state.json")).unwrap();
-        assert_eq!(saved.remotes.len(), 1);
-        assert_eq!(saved.workspace, None);
+        assert_eq!(saved.remote, None);
+    }
+
+    /// A login kept without opening it closes the open one.
+    #[test]
+    fn keep_login_closes_the_session() {
+        let (_dir, app) = app();
+        app.enter(
+            RemoteServer::new("a", "https://203.0.113.10:8443", "k"),
+            view::tests::snapshot(),
+        );
+        assert_eq!(
+            app.keep_login(RemoteServer::new("b", "https://198.51.100.7:8443", "k")),
+            None
+        );
+        let view = app.view();
+        assert!(view.session.is_none());
+        let remote = view.remote.unwrap();
+        assert_eq!(remote.name, "b");
+        assert!(!remote.active);
     }
 
     #[test]

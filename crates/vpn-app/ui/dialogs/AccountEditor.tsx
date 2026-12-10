@@ -13,6 +13,8 @@ export function AccountEditor({ account, onClose }: { account: AccountItem | nul
   const newSubscriptionUrl = useNewSubscriptionUrl();
   const nodes = view.session?.nodes ?? [];
   const isNew = account === null;
+  // Its subscriptions on the protocols carry its name: it can't change under them.
+  const nameLocked = account !== null && account.subscriptions > 0;
   const [name, setName] = useState(account?.name ?? "");
   const [admin, setAdmin] = useState(account?.admin ?? false);
   const [limit, setLimit] = useState(account?.limit ? String(Number((account.limit / 1024 ** 3).toFixed(3))) : "");
@@ -52,6 +54,8 @@ export function AccountEditor({ account, onClose }: { account: AccountItem | nul
         value={name}
         onChange={setName}
         placeholder="alice"
+        disabled={nameLocked}
+        hint={t(nameLocked ? "accounts.editor.nameLocked" : "accounts.editor.nameHint")}
         autoFocus={isNew}
       />
       <SwitchItem

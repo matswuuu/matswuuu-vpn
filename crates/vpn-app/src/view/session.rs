@@ -114,7 +114,7 @@ impl Session {
                     admin: a.admin,
                     me: a.id == me.id,
                     nodes: a.nodes.clone(),
-                    users: users_of(&|u| u.account.as_ref() == Some(&a.id)),
+                    subscriptions: users_of(&|u| u.account.as_ref() == Some(&a.id)),
                     limit: a.limit,
                     usage: a.usage,
                 })

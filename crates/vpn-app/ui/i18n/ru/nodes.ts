@@ -101,9 +101,9 @@ export const nodes: Messages<typeof en> = {
       "Забыть узел {name} на vpn-server? На самом узле ничего не изменится. Его {count} пользователя тоже будут забыты, но продолжат работать, пока их не удалят с узла.",
   },
   "nodes.menu.deletingNode": "Удаление узла {name}…",
-  "nodes.menu.checkLabel": "Проверить подключение",
-  "nodes.menu.checking": "Подключение к {name}…",
-  "nodes.menu.check": "Проверить",
+  "nodes.menu.online": "В сети",
+  "nodes.menu.offline": "Не в сети",
+  "nodes.menu.checking": "Проверка",
   "nodes.resetUsage": "Сбросить трафик",
   "nodes.resetUsageTitle": "Сбросить использованный трафик",
   "nodes.resetUsageText":

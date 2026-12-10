@@ -19,11 +19,12 @@ pub struct Me {
     pub server: ServerInfo,
 }
 
-/// A login of the server (not a VPN user: those are [`ProtocolUser`]s).
+/// An identity of the server: what logs in, and the user name of its subscriptions on the
+/// protocols ([`ProtocolUser`]s).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub id: String,
-    /// Letters, digits, `.`, `_`, `@` and `-`; also the default name of its protocol users.
+    /// Letters, digits, `.`, `_`, `@` and `-`; the user name of its protocol users.
     pub name: String,
     /// Admins manage nodes, protocols, every protocol user and the accounts.
     pub admin: bool,

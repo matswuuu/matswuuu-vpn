@@ -18,14 +18,6 @@ pub(crate) fn set_locale(app: AppHandle, state: State<'_, App>, locale: &str) ->
 
 #[tauri::command]
 pub(crate) fn init(state: State<'_, App>, tunnel: State<'_, Tunnel>) -> InitData {
-    let last = {
-        let store = lock(&state.store);
-        store
-            .workspace
-            .as_ref()
-            .and_then(|id| store.remote(id))
-            .map(|r| r.id.clone())
-    };
     InitData {
         templates: templates(),
         placeholders: vpn_api::placeholders::PLACEHOLDERS
@@ -33,7 +25,6 @@ pub(crate) fn init(state: State<'_, App>, tunnel: State<'_, Tunnel>) -> InitData
             .map(std::string::ToString::to_string)
             .collect(),
         view: state.view(),
-        last,
         load_error: lock(&state.load_error).take(),
         tunnel: tunnel.status(),
         tunnel_support: tunnel::support(),

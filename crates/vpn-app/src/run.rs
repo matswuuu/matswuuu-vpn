@@ -33,6 +33,8 @@ pub fn run() {
         .setup(|app| {
             use tauri::Manager;
             let dir = data_dir(app)?;
+            crate::logs::init(&dir);
+            app.manage(crate::app_update::Updater::new(&dir));
             app.manage(App::load(dir));
             app.manage(Tunnel::default());
             #[cfg(target_os = "android")]
@@ -43,9 +45,8 @@ pub fn run() {
             set_locale,
             init,
             login,
-            open_remote,
+            open_server,
             log_out,
-            remove_remote,
             server_releases,
             check_deploy,
             deploy,
@@ -71,7 +72,7 @@ pub fn run() {
             delete_node_dns,
             forget_host_key,
             reset_node_usage,
-            check_node,
+            node_online,
             delete_node,
             uninstall_protocol,
             protocol_config,
@@ -101,6 +102,13 @@ pub fn run() {
             disconnect,
             ping_connections,
             speed_test,
+            ip_check,
+            app_logs,
+            clear_app_logs,
+            app_update_status,
+            check_app_update,
+            download_app_update,
+            apply_app_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building matswuuu-vpn")
@@ -136,7 +144,7 @@ fn on_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
                 .map(|b| b.activity_id(activity_id))
                 .and_then(|b| b.build());
             if let Err(e) = built {
-                eprintln!("could not open the app's window again: {e}");
+                crate::logs::error(&format!("could not open the app's window again: {e}"));
             }
         }
         _ => {}

@@ -311,16 +311,25 @@ impl Api {
         .await
     }
 
-    /// `POST /users` with `key` for `request` on `protocol` of `node`.
+    /// `POST /users` with `key` for `request` on `protocol` of `node`, for `account`.
     async fn add_user(
         &self,
         key: &str,
+        account: &str,
         node: &str,
         protocol: &str,
         request: Value,
     ) -> (StatusCode, Value) {
-        let body = json!({ "node": node, "protocol": protocol, "request": request });
+        let body = json!({
+            "node": node, "protocol": protocol, "account": account, "request": request
+        });
         self.call("POST", "/users", Some(key), Some(body)).await
+    }
+
+    /// The admin account's id.
+    async fn admin_id(&self) -> String {
+        let (_, me) = self.admin("GET", "/me", None).await;
+        me["account"]["id"].as_str().unwrap().to_string()
     }
 }
 
@@ -470,6 +479,7 @@ async fn accounts_subscribe_to_their_nodes() {
     let (status, sub) = api
         .add_user(
             &alice_key,
+            &alice_id,
             &node,
             &protocol,
             json!({ "protocol": "xray", "user": "root" }),
@@ -481,10 +491,25 @@ async fn accounts_subscribe_to_their_nodes() {
     let config = std::fs::read_to_string(dir.path().join("203.0.113.10.json")).unwrap();
     assert!(config.contains("\"alice\""));
 
+    // A subscription always belongs to an account.
+    let (status, _) = api
+        .call(
+            "POST",
+            "/users",
+            Some(&alice_key),
+            Some(json!({
+                "node": node, "protocol": protocol,
+                "request": { "protocol": "xray", "user": "alice" }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
     // A sing-box request on an xray protocol is refused.
     let (status, _) = api
         .add_user(
             &alice_key,
+            &alice_id,
             &node,
             &protocol,
             json!({ "protocol": "singbox", "user": "" }),
@@ -530,12 +555,24 @@ async fn accounts_subscribe_to_their_nodes() {
         .await;
     assert_eq!(hers.as_array().unwrap().len(), 1);
 
-    // Bob has no access to the node.
+    // Bob has no access to the node, and Alice can't add subscriptions for him.
     let (_, bob) = api.create_account(json!({ "name": "bob" })).await;
     let bob_key = bob["key"].as_str().unwrap();
+    let bob_id = bob["account"]["id"].as_str().unwrap();
     let (status, _) = api
         .add_user(
             bob_key,
+            bob_id,
+            &node,
+            &protocol,
+            json!({ "protocol": "xray", "user": "bob" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = api
+        .add_user(
+            &alice_key,
+            bob_id,
             &node,
             &protocol,
             json!({ "protocol": "xray", "user": "bob" }),
@@ -592,21 +629,29 @@ async fn admins_manage_protocol_users() {
     let api = api(dir.path());
     let (node, protocol) = node_with_xray(&api, dir.path(), "203.0.113.10").await;
     let config = dir.path().join("203.0.113.10.json");
+    let (_, carol) = api
+        .create_account(json!({ "name": "carol", "nodes": [node] }))
+        .await;
+    let carol_id = carol["account"]["id"].as_str().unwrap().to_string();
 
     let (status, user) = api
         .add_user(
             &api.admin_key,
+            &carol_id,
             &node,
             &protocol,
-            json!({ "protocol": "xray", "user": "carol", "options": { "remark": "phone" } }),
+            json!({ "protocol": "xray", "user": "someone else", "options": { "remark": "phone" } }),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{user}");
-    assert!(user["account"].is_null());
+    // The account's name is the user name, whatever the request asked for.
+    assert_eq!(user["name"], "carol");
+    assert_eq!(user["account"], carol_id.as_str());
     assert_eq!(user["config"]["remark"], "phone");
     // Adding the same name again replaces the record, as on the node.
     api.add_user(
         &api.admin_key,
+        &carol_id,
         &node,
         &protocol,
         json!({ "protocol": "xray", "user": "carol" }),
@@ -614,6 +659,16 @@ async fn admins_manage_protocol_users() {
     .await;
     let (_, users) = api.admin("GET", &format!("/users?node={node}"), None).await;
     assert_eq!(users.as_array().unwrap().len(), 1);
+
+    // Its subscription carries its name, so it can't be renamed under it.
+    let (status, err) = api
+        .admin(
+            "PUT",
+            &format!("/accounts/{carol_id}"),
+            Some(json!({ "name": "carol2", "nodes": [node] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err}");
 
     let (status, _) = api
         .admin(
@@ -626,6 +681,17 @@ async fn admins_manage_protocol_users() {
     assert!(!std::fs::read_to_string(&config).unwrap().contains("carol"));
     let (_, users) = api.admin("GET", "/users", None).await;
     assert!(users.as_array().unwrap().is_empty());
+
+    // A user's name is its account's: no subscription, no rename problem.
+    let (status, renamed) = api
+        .admin(
+            "PUT",
+            &format!("/accounts/{carol_id}"),
+            Some(json!({ "name": "carol2", "nodes": [node] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["name"], "carol2");
 
     // Reinstalling the same backend keeps the protocol's id.
     let (_, again) = api.install(&node, xray_install(&config)).await;
@@ -728,11 +794,13 @@ async fn non_admins_get_defaults_and_no_node_details() {
         .create_account(json!({ "name": "alice", "nodes": [node] }))
         .await;
     let key = alice["key"].as_str().unwrap();
+    let alice_id = alice["account"]["id"].as_str().unwrap().to_string();
 
     // Options other than the remark are ignored: a missing inbound would fail otherwise.
     let (status, sub) = api
         .add_user(
             key,
+            &alice_id,
             &node,
             &protocol,
             json!({ "protocol": "xray", "user": "alice",
@@ -755,7 +823,6 @@ async fn non_admins_get_defaults_and_no_node_details() {
         .install(picky, xray_install(dir.path().join("picky.json")))
         .await;
     api.set_host_key(picky, None).await;
-    let alice_id = alice["account"]["id"].as_str().unwrap();
     api.admin(
         "PUT",
         &format!("/accounts/{alice_id}"),
@@ -765,6 +832,7 @@ async fn non_admins_get_defaults_and_no_node_details() {
     let (status, err) = api
         .add_user(
             key,
+            &alice_id,
             picky,
             sb["id"].as_str().unwrap(),
             json!({ "protocol": "xray", "user": "alice" }),
@@ -1082,9 +1150,11 @@ async fn uninstalling_a_protocol_forgets_it_with_its_users_and_connectors() {
     let api = api(dir.path());
     let (a, a_protocol) = node_with_xray(&api, dir.path(), "203.0.113.10").await;
     let (b, b_protocol) = node_with_xray(&api, dir.path(), "203.0.113.20").await;
+    let admin_id = api.admin_id().await;
     let (status, _) = api
         .add_user(
             &api.admin_key,
+            &admin_id,
             &b,
             &b_protocol,
             json!({ "protocol": "xray", "user": "carol" }),
@@ -1143,9 +1213,11 @@ async fn protocol_config_comes_from_the_node_with_secrets_hidden() {
     let dir = tempfile::tempdir().unwrap();
     let api = api(dir.path());
     let (node, protocol) = node_with_xray(&api, dir.path(), "203.0.113.10").await;
+    let admin_id = api.admin_id().await;
     let (status, user) = api
         .add_user(
             &api.admin_key,
+            &admin_id,
             &node,
             &protocol,
             json!({ "protocol": "xray", "user": "carol" }),
@@ -1180,7 +1252,7 @@ async fn protocol_config_comes_from_the_node_with_secrets_hidden() {
         assert!(!text.contains(secret), "{secret} in {text}");
     }
     assert!(
-        text.contains("\"carol\"") && text.contains("<hidden>"),
+        text.contains("\"admin\"") && text.contains("<hidden>"),
         "{text}"
     );
 
@@ -1803,9 +1875,11 @@ async fn dns_records_follow_nodes() {
     let (_, protocol) = api
         .install(&node, xray_install(dir.path().join("vps.json")))
         .await;
+    let admin_id = api.admin_id().await;
     let (status, user) = api
         .add_user(
             &api.admin_key,
+            &admin_id,
             &node,
             protocol["id"].as_str().unwrap(),
             json!({ "protocol": "xray", "user": "carol" }),
@@ -2085,9 +2159,11 @@ async fn the_server_moves_to_another_machine() {
         .create_account(json!({ "name": "alice", "nodes": [node] }))
         .await;
     let alice_key = alice["key"].as_str().unwrap().to_string();
+    let alice_id = alice["account"]["id"].as_str().unwrap().to_string();
     let (status, sub) = old
         .add_user(
             &alice_key,
+            &alice_id,
             &node,
             &protocol,
             json!({ "protocol": "xray", "user": "" }),
@@ -3012,6 +3088,7 @@ async fn traffic_limits_stop_new_users_and_subscriptions() {
     let (status, user) = api
         .add_user(
             &alice_key,
+            &alice_id,
             &node,
             &protocol,
             json!({ "protocol": "xray", "user": "" }),
@@ -3019,6 +3096,7 @@ async fn traffic_limits_stop_new_users_and_subscriptions() {
         .await;
     assert_eq!(status, StatusCode::OK, "{user}");
     let user_name = user["name"].as_str().unwrap().to_string();
+    assert_eq!(user_name, "alice");
 
     // The nodes' counters count for the user, its node and its account; only gains count.
     let count = |rx: u64, tx: u64| {
@@ -3058,6 +3136,7 @@ async fn traffic_limits_stop_new_users_and_subscriptions() {
     let (status, body) = api
         .add_user(
             &alice_key,
+            &alice_id,
             &node,
             &protocol,
             json!({ "protocol": "xray", "user": "" }),
@@ -3103,6 +3182,7 @@ async fn traffic_limits_stop_new_users_and_subscriptions() {
     let (status, body) = api
         .add_user(
             &alice_key,
+            &alice_id,
             &node,
             &protocol,
             json!({ "protocol": "xray", "user": "" }),

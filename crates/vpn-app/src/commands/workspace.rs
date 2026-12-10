@@ -2,13 +2,12 @@ use tauri::{AppHandle, State};
 use vpn_i18n::tr;
 
 use crate::forms::{DeployForm, DeployPlan};
-use crate::releases;
-use crate::remote::ServerUrl;
 use crate::store::RemoteServer;
-use crate::view::AppView;
 use crate::{lock, widget_changed, App, CmdResult, Done, TrustKind};
+use crate::{logs, releases};
 // ---- workspace ----------------------------------------------------------------------------
 
+/// Log in to a vpn-server, in place of the one logged in to before: one at a time.
 #[tauri::command]
 pub(crate) async fn login(state: State<'_, App>, url: String, key: String) -> CmdResult<Done<()>> {
     state
@@ -16,44 +15,40 @@ pub(crate) async fn login(state: State<'_, App>, url: String, key: String) -> Cm
         .await
 }
 
-/// Open a saved login (again: reload it).
+/// Open the saved login (again: reload it).
 #[tauri::command]
-pub(crate) async fn open_remote(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
-    let remote = state.saved_remote(&id)?;
+pub(crate) async fn open_server(state: State<'_, App>) -> CmdResult<Done<()>> {
+    let remote = state.saved_login()?;
     state.login(remote).await
 }
 
-/// Close the open vpn-server; its login stays saved.
+/// Close the open vpn-server and forget its login, with its key. Nothing changes on the
+/// server.
 #[tauri::command]
-pub(crate) fn log_out(state: State<'_, App>) -> AppView {
-    state.log_out()
-}
-
-/// Forget a saved login and its key. Nothing changes on the server.
-#[tauri::command]
-pub(crate) fn remove_remote(
-    app: AppHandle,
-    state: State<'_, App>,
-    id: String,
-) -> CmdResult<Done<()>> {
-    let remote = state.saved_remote(&id)?;
-    let active = lock(&state.session)
-        .as_ref()
-        .is_some_and(|s| s.server.id == id);
-    if active {
-        state.log_out();
-    }
-    let endpoint = ServerUrl::parse(&remote.url).ok().map(|u| u.endpoint());
-    lock(&state.store).remove_remote(&id, endpoint.as_deref());
-    let error = state.save();
+pub(crate) fn log_out(app: AppHandle, state: State<'_, App>) -> Done<()> {
+    let done = state.log_out();
+    // The widget's VPN may have been the login's.
     widget_changed(&app);
-    Ok(state.done((), tr!("login {:?} removed", remote.name), error))
+    done
 }
 
 /// The vpn-server versions "Create a new server" can install, newest first.
 #[tauri::command]
 pub(crate) async fn server_releases() -> CmdResult<Vec<releases::ServerRelease>> {
     Ok(releases::server_releases().await?)
+}
+
+/// The end of this app's own log, for the Settings page.
+#[tauri::command]
+pub(crate) fn app_logs() -> logs::AppLogs {
+    logs::read()
+}
+
+/// Empty this app's own log.
+#[tauri::command]
+pub(crate) fn clear_app_logs(state: State<'_, App>) -> CmdResult<Done<()>> {
+    logs::clear().map_err(|e| tr!("could not clear the log: {e}"))?;
+    Ok(state.done((), tr!("Log cleared"), None))
 }
 
 /// Check the deploy form and say what it will do.

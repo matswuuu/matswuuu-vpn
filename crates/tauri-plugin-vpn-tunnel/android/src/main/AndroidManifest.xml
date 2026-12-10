@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Installing new versions of the app it downloads (UpdateInstaller). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application>
         <service
@@ -29,5 +31,10 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/vpn_widget_info" />
         </receiver>
+
+        <!-- The outcome of installing a new version of the app (UpdateInstaller). -->
+        <receiver
+            android:name="dev.matswuuu.vpn.tunnel.InstallReceiver"
+            android:exported="false" />
     </application>
 </manifest>

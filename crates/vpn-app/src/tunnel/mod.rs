@@ -119,6 +119,18 @@ impl Tunnel {
     }
 
     fn set(&self, app: &AppHandle, status: TunnelStatus) {
+        match &status {
+            TunnelStatus::Connecting { label, step, .. } => {
+                crate::logs::info(&format!("VPN ({label}): {step}"));
+            }
+            TunnelStatus::On { label, detail, .. } => {
+                crate::logs::info(&format!("VPN connected through {label}: {detail}"));
+            }
+            TunnelStatus::Off { error: Some(e) } => {
+                crate::logs::error(&format!("VPN disconnected: {e}"));
+            }
+            TunnelStatus::Off { error: None } => crate::logs::info("VPN disconnected"),
+        }
         *lock(&self.status) = status.clone();
         let _ = app.emit(TUNNEL_EVENT, status);
         crate::widget_changed(app);
@@ -128,6 +140,7 @@ impl Tunnel {
     /// with the status, unless something else is going on already.
     #[cfg(target_os = "android")]
     pub fn failed(&self, app: &AppHandle, error: String) {
+        crate::logs::error(&format!("VPN: {error}"));
         if matches!(self.status(), TunnelStatus::Off { .. }) {
             self.set(app, TunnelStatus::Off { error: Some(error) });
         }
@@ -349,6 +362,7 @@ impl Tail {
     }
 
     pub fn push(&mut self, line: String) {
+        crate::logs::info(&format!("  | {line}"));
         self.lines.push_back(line);
         if self.lines.len() > self.cap {
             self.lines.pop_front();

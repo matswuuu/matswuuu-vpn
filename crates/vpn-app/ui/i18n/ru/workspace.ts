@@ -2,10 +2,18 @@ import type { workspace as en } from "../en/workspace";
 import type { Messages } from "../types";
 
 export const workspace: Messages<typeof en> = {
-  "workspace.title": "Главная",
-  "workspace.open": "Открыть",
   "workspace.reload": "Обновить",
   "workspace.logOut": "Выйти",
+  "workspace.logOutTitle": "Выход",
+  "workspace.logOutText":
+    "Выйти из {name}? Приложение забудет его ключ: чтобы войти снова, он понадобится. На сервере ничего не изменится.",
+  "workspace.logOutTextAdmin":
+    "Выйти из {name}? Приложение забудет его ключ: чтобы войти снова, он понадобится. Если сервер установило это приложение, ключ может храниться только здесь: сначала получите новый ключ своего аккаунта на странице «Аккаунты» и сохраните его в надёжном месте. На сервере ничего не изменится.",
+  "workspace.logOutBusy": "Выход…",
+  "workspace.logInAgain": "Войти снова",
+  "workspace.notOpen": "Не открыт",
+  "workspace.notOpenHint":
+    "Не удалось открыть сервер. Войдите снова, когда он станет доступен, или выйдите, чтобы использовать другой сервер.",
   "workspace.moveToAnother": "Перенести на другую машину",
   "workspace.cancelMove": "Отменить перенос",
   "workspace.openAtNew": "Открыть по новому адресу",
@@ -15,15 +23,9 @@ export const workspace: Messages<typeof en> = {
   "workspace.movingHint": "Этот сервер переносится на другую машину и пока ничего не меняет.",
   "workspace.movingHintAdmin":
     "Этот сервер переносится на другую машину и пока ничего не меняет. Если перенос не завершился, отмените его, чтобы снова управлять всем здесь.",
-  "workspace.removeTitle": "Удалить вход",
-  "workspace.removeText": "Удалить вход {name} ({url}) из приложения вместе с ключом? На сервере ничего не изменится.",
-  "workspace.removeBusy": "Удаление входа…",
   "workspace.cancelMoveText":
     "Снова передать управление всем этому серверу? Делайте это, только если никакой другой сервер не принял управление: два сервера, управляющие одними и теми же узлами, мешают друг другу.",
   "workspace.cancelMoveBusy": "Отмена переноса…",
-  "workspace.addTitle": "Добавить сервер",
-  "workspace.addHint":
-    "Войдите в уже работающий vpn-server или установите новый: на свою машину по SSH или на новый сервер в Oracle Cloud.",
   "workspace.logInToServer": "Войти на сервер",
   "workspace.createNew": "Создать новый сервер",
   "workspace.updateServer": "Обновить vpn-server",
@@ -128,8 +130,6 @@ export const workspace: Messages<typeof en> = {
   "workspace.version.busy": "Обновление vpn-server до {version}…",
   "workspace.version.available": "Доступно обновление",
   "workspace.version.auto": "Обновлять автоматически",
-  "workspace.version.autoSupporting":
-    "Проверять наличие нового релиза каждый час и сразу устанавливать его; сервер перезапускается на несколько секунд",
   "workspace.version.autoOn": "Включение автоматических обновлений…",
   "workspace.version.autoOff": "Отключение автоматических обновлений…",
   "workspace.version.check": "Проверить обновления",
@@ -154,17 +154,7 @@ export const workspace: Messages<typeof en> = {
   "workspace.tunnel.ping": "{ms} мс",
   "workspace.tunnel.noAnswer": "Нет ответа",
   "workspace.tunnel.pinging": "Измерение пинга…",
-  "workspace.tunnel.fastest": "Подключиться к самому быстрому",
-
-  "workspace.speed.title": "Тест скорости",
-  "workspace.speed.direct": "Измеряет скорость интернета этого устройства: через VPN, когда подключитесь.",
-  "workspace.speed.throughVpn": "Измеряет скорость через ваше VPN-подключение.",
-  "workspace.speed.ping": "Пинг",
-  "workspace.speed.download": "Загрузка",
-  "workspace.speed.upload": "Выгрузка",
-  "workspace.speed.run": "Запустить тест скорости",
-  "workspace.speed.running": "Тестирование…",
-  "workspace.speed.failed": "Тест скорости не удался: {error}",
+  "workspace.tunnel.measureAgain": "Измерить снова",
 
   "workspace.install.title": "Установка",
   "workspace.install.ok": "Установить",

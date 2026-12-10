@@ -1,6 +1,9 @@
 //! Messages of server.
 pub(crate) static ENTRIES: &[(&str, &str)] = &[
     (" on port {p}", " на порту {p}"),
+    ("--acme-email needs --acme-domain", "--acme-email требует --acme-domain"),
+    ("ACME needs at least one domain", "для ACME нужен хотя бы один домен"),
+    ("{domain:?} is not a domain a certificate can be issued for (no IP addresses or wildcards)", "{domain:?} — не домен, на который можно выпустить сертификат (IP-адреса и wildcard не подходят)"),
     ("DNS provider", "DNS-провайдер"),
     ("DNS record", "DNS-запись"),
     ("GitHub: HTTP {} {message}", "GitHub: HTTP {} {message}"),
@@ -17,6 +20,10 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("a NaiveProxy protocol can't be an exit", "протокол NaiveProxy не может быть выходным"),
     ("an AmneziaWG protocol can't be an exit", "протокол AmneziaWG не может быть выходным"),
     ("an account called {:?} exists", "аккаунт с именем {:?} уже существует"),
+    (
+        "its subscriptions are named after it: remove them before renaming it",
+        "его подписки названы его именем: удалите их, прежде чем переименовывать аккаунт",
+    ),
     ("both sides", "обе стороны"),
     ("certificate:  {fp}", "сертификат:  {fp}"),
     ("checking for a new version: {e}", "проверка новой версии: {e}"),

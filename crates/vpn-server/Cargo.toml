@@ -21,9 +21,11 @@ server = [
     "dep:axum",
     "dep:axum-server",
     "dep:clap",
+    "dep:instant-acme",
     "dep:rcgen",
     "dep:thiserror",
     "dep:uuid",
+    "dep:x509-parser",
 ]
 # Just the cloud providers' clients and the first-boot script (`cloud`, without its routes),
 # for clients that rent servers themselves, like the GUI setting up a new vpn-server.
@@ -72,6 +74,11 @@ ring = { version = "0.17", optional = true }
 russh = { workspace = true, optional = true }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
 webpki-roots = { version = "1", optional = true }
+# Certificates from Let's Encrypt (`tls: acme`): the ACME client (with `ring`, rcgen for the CSR,
+# and over the cloud providers' HTTPS client instead of its own) and the issued certificate's
+# expiry and names, to know when to renew.
+instant-acme = { version = "0.8", optional = true, default-features = false, features = ["ring", "rcgen"] }
+x509-parser = { version = "0.18", optional = true }
 
 [dev-dependencies]
 async-trait.workspace = true

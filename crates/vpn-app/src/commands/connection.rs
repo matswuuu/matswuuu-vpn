@@ -1,11 +1,14 @@
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use tokio::task::JoinSet;
 use vpn_i18n::tr;
 use vpn_server::api::NodeKind;
 
+use crate::ipcheck::{self, IpReport};
 use crate::net::{self, Fetch};
 use crate::remote::ServerUrl;
 use crate::tunnel::check::Probe;
@@ -24,6 +27,10 @@ const DOWNLOAD_BYTES: u64 = 20_000_000;
 const UPLOAD_BYTES: usize = 1_000_000;
 /// How long each half of the speed test may take.
 const SPEED_DEADLINE: Duration = Duration::from_secs(10);
+/// Event with the live readings of a running speed test.
+const SPEED_TEST_EVENT: &str = "speed_test";
+/// At most one live reading this often, in milliseconds.
+const SPEED_REPORT_MS: u64 = 120;
 
 // ---- pings ----------------------------------------------------------------------------------
 
@@ -121,14 +128,73 @@ pub struct SpeedTest {
     pub error: Option<String>,
 }
 
+/// A live reading of a running speed test: what is measured now, and what is known so far.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedReading {
+    /// What runs now: "ping", "download" or "upload".
+    pub phase: &'static str,
+    pub ping_ms: Option<u64>,
+    pub download_mbps: Option<f64>,
+    pub upload_mbps: Option<f64>,
+    /// Bytes moved so far in this phase.
+    pub bytes: u64,
+}
+
+fn report(
+    app: &AppHandle,
+    phase: &'static str,
+    ping_ms: Option<u64>,
+    download_mbps: Option<f64>,
+    upload_mbps: Option<f64>,
+    bytes: u64,
+) {
+    let _ = app.emit(
+        SPEED_TEST_EVENT,
+        SpeedReading {
+            phase,
+            ping_ms,
+            download_mbps,
+            upload_mbps,
+            bytes,
+        },
+    );
+}
+
+/// A `net::fetch` progress callback: the phase's running rate, reported every so often.
+/// `download_mbps` is the finished download's, for the upload phase to carry along.
+fn watcher(
+    app: &AppHandle,
+    phase: &'static str,
+    ping_ms: Option<u64>,
+    download_mbps: Option<f64>,
+) -> Arc<dyn Fn(u64) + Send + Sync> {
+    let app = app.clone();
+    let started = Instant::now();
+    let last = Arc::new(AtomicU64::new(0));
+    Arc::new(move |bytes| {
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if ms < last.load(Ordering::Relaxed) + SPEED_REPORT_MS {
+            return;
+        }
+        last.store(ms, Ordering::Relaxed);
+        let mbps = net::mbps(bytes, started.elapsed());
+        let (down, up) = if phase == "download" {
+            (Some(mbps), None)
+        } else {
+            (download_mbps, Some(mbps))
+        };
+        report(&app, phase, ping_ms, down, up, bytes);
+    })
+}
+
 /// Measure the route in use (through the VPN when one is up): ping, download and upload.
+/// Live readings go to the window as [`SPEED_TEST_EVENT`]s while it runs.
 #[tauri::command]
-pub(crate) async fn speed_test(tunnel: State<'_, Tunnel>) -> CmdResult<SpeedTest> {
+pub(crate) async fn speed_test(app: AppHandle, tunnel: State<'_, Tunnel>) -> CmdResult<SpeedTest> {
     let probe = tunnel.probe().await;
     let mut result = SpeedTest {
-        ping_ms: net::ping(&probe, SPEED_HOST, 443, PING_TRIES, PING_TIMEOUT)
-            .await
-            .ok(),
+        ping_ms: None,
         download_mbps: None,
         upload_mbps: None,
         download_bytes: 0,
@@ -136,7 +202,13 @@ pub(crate) async fn speed_test(tunnel: State<'_, Tunnel>) -> CmdResult<SpeedTest
         error: None,
     };
 
+    report(&app, "ping", None, None, None, 0);
+    result.ping_ms = net::ping(&probe, SPEED_HOST, 443, PING_TRIES, PING_TIMEOUT)
+        .await
+        .ok();
+
     // Download: streamed, keeping what arrives before the deadline.
+    report(&app, "download", result.ping_ms, None, None, 0);
     let path = format!("/__down?bytes={DOWNLOAD_BYTES}");
     let download = net::fetch(
         &probe,
@@ -148,6 +220,7 @@ pub(crate) async fn speed_test(tunnel: State<'_, Tunnel>) -> CmdResult<SpeedTest
             path: &path,
             body: hyper::body::Bytes::new(),
             deadline: SPEED_DEADLINE,
+            progress: Some(watcher(&app, "download", result.ping_ms, None)),
         },
     )
     .await;
@@ -155,12 +228,28 @@ pub(crate) async fn speed_test(tunnel: State<'_, Tunnel>) -> CmdResult<SpeedTest
         Ok(x) if x.bytes > 0 => {
             result.download_bytes = x.bytes;
             result.download_mbps = Some(net::mbps(x.bytes, x.elapsed));
+            report(
+                &app,
+                "download",
+                result.ping_ms,
+                result.download_mbps,
+                None,
+                x.bytes,
+            );
         }
         Ok(_) => result.error = Some(tr!("the speed test server sent nothing")),
         Err(e) => result.error = Some(e),
     }
 
     // Upload: the whole body, or nothing measured.
+    report(
+        &app,
+        "upload",
+        result.ping_ms,
+        result.download_mbps,
+        None,
+        0,
+    );
     let upload = net::fetch(
         &probe,
         Fetch {
@@ -171,6 +260,12 @@ pub(crate) async fn speed_test(tunnel: State<'_, Tunnel>) -> CmdResult<SpeedTest
             path: "/__up",
             body: vec![0u8; UPLOAD_BYTES].into(),
             deadline: SPEED_DEADLINE,
+            progress: Some(watcher(
+                &app,
+                "upload",
+                result.ping_ms,
+                result.download_mbps,
+            )),
         },
     )
     .await;
@@ -178,6 +273,14 @@ pub(crate) async fn speed_test(tunnel: State<'_, Tunnel>) -> CmdResult<SpeedTest
         Ok(x) => {
             result.upload_bytes = UPLOAD_BYTES as u64;
             result.upload_mbps = Some(net::mbps(UPLOAD_BYTES as u64, x.elapsed));
+            report(
+                &app,
+                "upload",
+                result.ping_ms,
+                result.download_mbps,
+                result.upload_mbps,
+                UPLOAD_BYTES as u64,
+            );
             if !(200..300).contains(&x.status) {
                 result
                     .error
@@ -191,9 +294,50 @@ pub(crate) async fn speed_test(tunnel: State<'_, Tunnel>) -> CmdResult<SpeedTest
     Ok(result)
 }
 
+// ---- IP check -------------------------------------------------------------------------------
+
+/// Event with every IP checking service's answer so far.
+const IP_CHECK_EVENT: &str = "ip_check";
+
+#[derive(Debug, Clone, Serialize)]
+struct IpCheckEvent<'a> {
+    /// The check the UI asked for, so it can tell an older one's answers apart.
+    run: u32,
+    reports: &'a [IpReport],
+}
+
+/// Which IP address popular services (in Russia and worldwide) see over the route in use, and
+/// what they tell about it. Each service's answer goes to the window as an [`IP_CHECK_EVENT`]
+/// as it comes; `run` is passed back in them.
+#[tauri::command]
+pub(crate) async fn ip_check(
+    app: AppHandle,
+    tunnel: State<'_, Tunnel>,
+    run: u32,
+) -> CmdResult<Vec<IpReport>> {
+    let probe = tunnel.probe().await;
+    let update = move |reports: &[IpReport]| {
+        let _ = app.emit(IP_CHECK_EVENT, IpCheckEvent { run, reports });
+    };
+    Ok(ipcheck::check(&probe, update).await?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ip_check_events_serialize_for_the_ui() {
+        let reports = ipcheck::pending();
+        let v = serde_json::to_value(IpCheckEvent {
+            run: 3,
+            reports: &reports,
+        })
+        .unwrap();
+        assert_eq!(v["run"], 3);
+        assert_eq!(v["reports"].as_array().unwrap().len(), reports.len());
+        assert_eq!(v["reports"][0]["done"], false);
+    }
 
     #[test]
     fn results_serialize_for_the_ui() {
@@ -218,5 +362,16 @@ mod tests {
         assert_eq!(v["pingMs"], 10);
         assert_eq!(v["downloadMbps"], 1.5);
         assert_eq!(v["uploadMbps"], serde_json::Value::Null);
+        let reading = SpeedReading {
+            phase: "upload",
+            ping_ms: Some(10),
+            download_mbps: Some(1.5),
+            upload_mbps: Some(0.4),
+            bytes: 300,
+        };
+        assert_eq!(
+            serde_json::to_value(&reading).unwrap(),
+            serde_json::json!({ "phase": "upload", "pingMs": 10, "downloadMbps": 1.5, "uploadMbps": 0.4, "bytes": 300 })
+        );
     }
 }

@@ -1,10 +1,18 @@
-// The Workspace page: opening, creating, moving and updating a vpn-server, this device's
-// connection, and installing a backend on a node.
+// The vpn-server (its card and the pages under Home): logging in to it, creating, moving and
+// updating it; this device's connection, and installing a backend on a node.
 export const workspace = {
-  "workspace.title": "Workspace",
-  "workspace.open": "Open",
   "workspace.reload": "Reload",
   "workspace.logOut": "Log out",
+  "workspace.logOutTitle": "Log out",
+  "workspace.logOutText":
+    "Log out of {name}? This app forgets its key: you need it to log in again. Nothing changes on the server.",
+  "workspace.logOutTextAdmin":
+    "Log out of {name}? This app forgets its key: you need it to log in again. If this app set up the server, it may be the only place the key is kept: get a new key for your account on the Accounts page first and keep it somewhere safe. Nothing changes on the server.",
+  "workspace.logOutBusy": "Logging out…",
+  "workspace.logInAgain": "Log in again",
+  "workspace.notOpen": "Not open",
+  "workspace.notOpenHint":
+    "The server couldn't be opened. Log in again once it can be reached, or log out to use another server.",
   "workspace.moveToAnother": "Move to another machine",
   "workspace.cancelMove": "Cancel the move",
   "workspace.openAtNew": "Open at new address",
@@ -14,15 +22,9 @@ export const workspace = {
   "workspace.movingHint": "This server is being moved to another machine and changes nothing meanwhile.",
   "workspace.movingHintAdmin":
     "This server is being moved to another machine and changes nothing meanwhile. If the move didn't finish, cancel it to manage everything here again.",
-  "workspace.removeTitle": "Remove login",
-  "workspace.removeText": "Remove the login {name} ({url}) from this app, with its key? Nothing changes on the server.",
-  "workspace.removeBusy": "Removing the login…",
   "workspace.cancelMoveText":
     "Let this server manage everything again? Do this only if no other server took it over: two servers managing the same nodes get in each other's way.",
   "workspace.cancelMoveBusy": "Cancelling the move…",
-  "workspace.addTitle": "Add a server",
-  "workspace.addHint":
-    "Log in to a vpn-server you already run, or set up a new one: on a machine you have, over SSH, or on a new Oracle Cloud server.",
   "workspace.logInToServer": "Log in to a server",
   "workspace.createNew": "Create a new server",
   "workspace.updateServer": "Update vpn-server",
@@ -131,8 +133,6 @@ export const workspace = {
   "workspace.version.busy": "Updating vpn-server to {version}…",
   "workspace.version.available": "Update available",
   "workspace.version.auto": "Update automatically",
-  "workspace.version.autoSupporting":
-    "Look for a new release every hour and install it right away; the server restarts for a few seconds",
   "workspace.version.autoOn": "Turning automatic updates on…",
   "workspace.version.autoOff": "Turning automatic updates off…",
   "workspace.version.check": "Check for updates",
@@ -159,18 +159,7 @@ export const workspace = {
   "workspace.tunnel.ping": "{ms} ms",
   "workspace.tunnel.noAnswer": "No answer",
   "workspace.tunnel.pinging": "Measuring ping…",
-  "workspace.tunnel.fastest": "Connect to the fastest",
-
-  // The speed test.
-  "workspace.speed.title": "Speed test",
-  "workspace.speed.direct": "Measures this device's internet: through the VPN once you connect.",
-  "workspace.speed.throughVpn": "Measures through your VPN connection.",
-  "workspace.speed.ping": "Ping",
-  "workspace.speed.download": "Download",
-  "workspace.speed.upload": "Upload",
-  "workspace.speed.run": "Run speed test",
-  "workspace.speed.running": "Testing…",
-  "workspace.speed.failed": "The speed test failed: {error}",
+  "workspace.tunnel.measureAgain": "Measure again",
 
   // Installing a backend.
   "workspace.install.title": "Install",

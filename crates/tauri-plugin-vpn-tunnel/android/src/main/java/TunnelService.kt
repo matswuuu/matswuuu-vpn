@@ -11,9 +11,11 @@ import android.net.VpnService
 import android.os.Build
 
 /**
- * Establishes the VPN's TUN: all traffic, IPv4 and IPv6 (or the routes given), except this
- * app's own (the core the app runs is a child process of it, so it reaches the server
- * directly). The fd is detached and handed over; whoever got it closes it, which ends the VPN.
+ * Establishes the VPN's TUN: all traffic, IPv4 and IPv6 (or the routes given). Unless
+ * [StartArgs.excludeSelf] is off, this app's own is left out (the core the app runs is a
+ * child process of it, so it reaches the server directly); otherwise the core's sockets to
+ * the server must be [protect]ed ([TunnelPlugin.protect]). The fd is detached and handed
+ * over; whoever got it closes it, which ends the VPN.
  */
 class TunnelService : VpnService() {
   companion object {
@@ -32,6 +34,12 @@ class TunnelService : VpnService() {
     private const val EXTRA_DNS = "dns"
     private const val EXTRA_ROUTES = "routes"
     private const val EXTRA_LOCALE = "locale"
+    private const val EXTRA_EXCLUDE_SELF = "excludeSelf"
+
+    /** The service while it runs: [protect] needs it. */
+    @Volatile
+    var instance: TunnelService? = null
+      private set
 
     /** Called once with the TUN's fd, or why there is none. */
     @Volatile
@@ -54,6 +62,7 @@ class TunnelService : VpnService() {
         .putExtra(EXTRA_DNS, args.dns)
         .putExtra(EXTRA_ROUTES, args.routes)
         .putExtra(EXTRA_LOCALE, args.locale)
+        .putExtra(EXTRA_EXCLUDE_SELF, args.excludeSelf)
 
     /** The [StartArgs] [startIntent] put in [intent], with StartArgs' defaults for missing ones. */
     private fun startArgs(intent: Intent) = StartArgs().apply {
@@ -66,6 +75,7 @@ class TunnelService : VpnService() {
       dns = intent.getStringExtra(EXTRA_DNS) ?: dns
       routes = intent.getStringArrayExtra(EXTRA_ROUTES) ?: routes
       locale = intent.getStringExtra(EXTRA_LOCALE) ?: locale
+      excludeSelf = intent.getBooleanExtra(EXTRA_EXCLUDE_SELF, excludeSelf)
     }
 
     /** `ip/prefix` (or a bare `ip`, a host route) as address and prefix length. */
@@ -83,6 +93,11 @@ class TunnelService : VpnService() {
         // Not running any more.
       }
     }
+  }
+
+  override fun onCreate() {
+    super.onCreate()
+    instance = this
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -104,8 +119,8 @@ class TunnelService : VpnService() {
       val builder = Builder()
         .setSession(args.session)
         .setMtu(args.mtu)
-        .addDisallowedApplication(packageName)
         .setBlocking(false)
+      if (args.excludeSelf) builder.addDisallowedApplication(packageName)
       if (args.address4.isNotBlank()) builder.addAddress(args.address4, args.prefix4)
       if (args.address6.isNotBlank()) builder.addAddress(args.address6, args.prefix6)
       if (args.routes.isEmpty()) {
@@ -142,6 +157,7 @@ class TunnelService : VpnService() {
 
   override fun onDestroy() {
     running = false
+    if (instance === this) instance = null
     super.onDestroy()
   }
 

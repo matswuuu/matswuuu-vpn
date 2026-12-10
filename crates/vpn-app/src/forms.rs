@@ -691,15 +691,15 @@ impl ConnectorForm {
     }
 }
 
-/// A protocol user on `protocol` of `node`, owned by `account`. Empty fields use the
-/// backend's defaults.
+/// An account's subscription on `protocol` of `node`. Empty fields use the backend's
+/// defaults; the user name is the account's.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AddUserForm {
     pub node: String,
     pub protocol: String,
+    /// The account it is for; `None` is the logged-in one.
     pub account: Option<String>,
-    pub user: String,
     pub inbound: String,
     pub flow: FlowChoice,
     pub address: String,
@@ -716,9 +716,9 @@ pub struct AddUserForm {
 }
 
 impl AddUserForm {
-    /// The request for a protocol of `protocol`'s backend.
-    pub fn request(&self, protocol: Protocol) -> Result<AddUserRequest, String> {
-        let user = self.user.trim().to_string();
+    /// The request for a protocol of `protocol`'s backend, for the account called `user`.
+    pub fn request(&self, protocol: Protocol, user: &str) -> Result<AddUserRequest, String> {
+        let user = user.trim().to_string();
         if let Some(fingerprint) = opt_fingerprint(&self.fingerprint) {
             vpn_api::validate_fingerprint(&fingerprint).map_err(|e| e.to_string())?;
         }
@@ -832,14 +832,15 @@ mod tests {
     #[test]
     fn add_user_form_maps_to_request() {
         let form = AddUserForm {
-            user: " alice ".into(),
             inbound: "main".into(),
             flow: FlowChoice::Vision,
             port: "8443".into(),
             level: "3".into(),
             ..Default::default()
         };
-        let AddUserRequest::Xray { user, options } = form.request(Protocol::Xray).unwrap() else {
+        let AddUserRequest::Xray { user, options } =
+            form.request(Protocol::Xray, " alice ").unwrap()
+        else {
             panic!("expected xray")
         };
         assert_eq!(user, "alice");
@@ -850,22 +851,19 @@ mod tests {
         assert_eq!(options.address, None);
 
         assert!(matches!(
-            form.request(Protocol::SingBox).unwrap(),
+            form.request(Protocol::SingBox, "alice").unwrap(),
             AddUserRequest::SingBox { .. }
         ));
         let bad = AddUserForm {
             port: "99999".into(),
             ..form
         };
-        assert!(bad.request(Protocol::Xray).is_err());
+        assert!(bad.request(Protocol::Xray, "alice").is_err());
     }
 
     #[test]
     fn add_user_form_rejects_insecure_or_unknown_fingerprints_and_preserves_browser_choices() {
-        let form = AddUserForm {
-            user: "alice".into(),
-            ..Default::default()
-        };
+        let form = AddUserForm::default();
         for fingerprint in [
             "go", "Go", "GO", "go ", "Go\t", "golang", "none", "off", "disable", "disabled",
             "unsafe", "native", "tls", "tls-go", "raw", " ", "Chrome", "unknown",
@@ -874,7 +872,7 @@ mod tests {
                 fingerprint: fingerprint.into(),
                 ..form.clone()
             };
-            let Err(err) = bad.request(Protocol::Xray) else {
+            let Err(err) = bad.request(Protocol::Xray, "alice") else {
                 panic!("{fingerprint:?} was accepted")
             };
             assert!(
@@ -887,7 +885,7 @@ mod tests {
                 fingerprint: fingerprint.into(),
                 ..form.clone()
             };
-            good.request(Protocol::Xray).unwrap();
+            good.request(Protocol::Xray, "alice").unwrap();
         }
     }
 
@@ -908,11 +906,11 @@ mod tests {
                 .unwrap();
         let (spec, label) = install.spec().unwrap();
         assert_eq!((spec.instance, label.as_str()), (None, "amneziawg"));
-        let form: AddUserForm = serde_json::from_str(
-            r#"{"user":"a","allowedIps":"10.0.0.0/8, 192.168.0.0/16","dns":" "}"#,
-        )
-        .unwrap();
-        let AddUserRequest::AmneziaWg { options, .. } = form.request(Protocol::AmneziaWg).unwrap()
+        let form: AddUserForm =
+            serde_json::from_str(r#"{"allowedIps":"10.0.0.0/8, 192.168.0.0/16","dns":" "}"#)
+                .unwrap();
+        let AddUserRequest::AmneziaWg { options, .. } =
+            form.request(Protocol::AmneziaWg, "alice").unwrap()
         else {
             panic!("expected amneziawg request");
         };

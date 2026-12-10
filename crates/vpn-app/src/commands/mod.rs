@@ -1,6 +1,7 @@
 //! The `#[tauri::command]`s the UI calls, by what they act on.
 
 mod accounts;
+mod app_update;
 mod cloud;
 mod connection;
 mod deploy;
@@ -16,6 +17,7 @@ mod users;
 mod workspace;
 
 pub(crate) use accounts::*;
+pub(crate) use app_update::*;
 pub(crate) use cloud::*;
 pub(crate) use connection::*;
 pub(crate) use deploy::*;

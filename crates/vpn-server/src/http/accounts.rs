@@ -35,6 +35,14 @@ fn check_account_spec(st: &State, id: Option<&str>, spec: &AccountSpec) -> ApiRe
             spec.name.trim(),
         )));
     }
+    // Its protocol users are named after it, so a rename would leave them under the old name.
+    if let Some(account) = id.and_then(|id| st.account(id)) {
+        if account.name != spec.name.trim() && st.users_of(&account.id).next().is_some() {
+            return Err(ApiErr::conflict(vpn_i18n::tr!(
+                "its subscriptions are named after it: remove them before renaming it",
+            )));
+        }
+    }
     if let Some(missing) = spec.nodes.iter().find(|n| st.node(n).is_none()) {
         return Err(ApiErr::bad_request(vpn_i18n::tr!(
             "no node with id {missing:?}"

@@ -11,6 +11,8 @@
 //! for clients such as the GUI. The `cloud` feature adds [`cloud`] without its routes: the
 //! providers' clients and the first-boot script, for clients that rent servers themselves.
 
+#[cfg(feature = "server")]
+pub mod acme;
 pub mod api;
 
 #[cfg(feature = "cloud")]

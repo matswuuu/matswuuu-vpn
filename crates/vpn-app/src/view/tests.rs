@@ -174,7 +174,7 @@ fn session_view_from_snapshot() {
         v.accounts[1].subtitle,
         "nodes: vps · 1 subscription(s) · 0 B used"
     );
-    assert_eq!(v.accounts[1].users, 1);
+    assert_eq!(v.accounts[1].subscriptions, 1);
 
     let u = &v.users[0];
     assert_eq!(u.label, "vps · xray");
@@ -307,19 +307,23 @@ fn dns_provider_in_the_view() {
 fn app_view_marks_the_open_login() {
     let s = session();
     let mut store = Store::default();
-    store.upsert_remote(s.server.clone());
-    store.upsert_remote(RemoteServer {
+    assert!(AppView::new(&store, None).remote.is_none());
+    store.set_remote(s.server.clone());
+    let v = AppView::new(&store, Some(&s));
+    assert!(v.remote.as_ref().unwrap().active);
+    assert!(v.session.is_some());
+    // The view never carries API keys.
+    assert!(!serde_json::to_string(&v).unwrap().contains("vpns_x"));
+    let closed = AppView::new(&store, None);
+    assert!(closed.session.is_none());
+    assert!(!closed.remote.unwrap().active);
+    // A session of a login replaced since is not the saved login's.
+    store.set_remote(RemoteServer {
         id: "r2".into(),
         account_id: "other".into(),
         ..s.server.clone()
     });
-    let v = AppView::new(&store, Some(&s));
-    assert_eq!(v.remotes.len(), 2);
-    assert!(v.remotes[0].active && !v.remotes[1].active);
-    assert!(v.session.is_some());
-    // The view never carries API keys.
-    assert!(!serde_json::to_string(&v).unwrap().contains("vpns_x"));
-    assert!(AppView::new(&store, None).session.is_none());
+    assert!(!AppView::new(&store, Some(&s)).remote.unwrap().active);
 }
 
 #[test]

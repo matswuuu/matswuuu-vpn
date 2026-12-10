@@ -44,6 +44,26 @@ Tags with a `-` (`v1.0.0-rc.1`) become pre-releases. Set the repository secrets
 signed with a throwaway key. `ci.yml` builds and tests every push and pull request, and
 type-checks and builds the app's frontend.
 
+#### The app updating itself
+
+The app looks for a new stable release 15 seconds after it starts and then every 6 hours.
+With **Settings → Updates → Update automatically** on (the default), it downloads what it
+finds, checks the file against the release's `SHA256SUMS.txt`, and installs it as far as the
+platform lets it:
+
+| Installed as | What happens |
+|---|---|
+| Linux AppImage | The new AppImage replaces the old one (`$APPIMAGE`); the new version runs from the next start, or *Restart* now |
+| Linux `.deb` | Downloaded; *Install* runs `apt-get install` through pkexec (asks for a password) and restarts |
+| macOS `.app` | The new bundle replaces the old one; runs from the next start, or *Restart* now. Not from a translocated copy: move it to Applications first |
+| Windows installer | Downloaded; *Install*, or the next start, runs the setup passively (`/P /R /UPDATE`), which restarts the app |
+| Windows `.zip` | The new programs replace the old ones (renamed to `.old` while they run); next start, or *Restart* now |
+| Android APK | Downloaded; *Install* hands it to the system installer, which asks to confirm (and, the first time, to allow installing apps). Only works when both APKs are signed with the same key |
+| Nix, builds from source, iOS, development builds | Only says that a new version is out |
+
+Turned off, the app only checks and shows what is out; *Check now* and *Update* on the same
+page still work. A connection is closed before the app restarts into the new version.
+
 ### Nix (Linux)
 
 ```sh
@@ -1451,12 +1471,12 @@ several people. It keeps:
   pinned), or the machine it runs on;
 - the **protocols** installed on each node through it: xray, named xray
   instances, sing-box;
-- the **protocol users** of each protocol (VPN users, with their client
-  configs);
-- its own **accounts**, which log in with an API key. Admins manage everything.
-  Other accounts can only use the nodes an admin gave them access to. On those
-  nodes they add their own **subscriptions**: protocol users that belong to the
-  account and are named after it.
+- its own **accounts**, which log in with an API key. An account is the same
+  identity as its **user** on the protocols: every subscription is named after
+  its account, and there is no separate user name to set. Admins manage
+  everything; other accounts can only use the nodes an admin gave them access
+  to, and add their own **subscriptions** there (protocol identities with their
+  client configs).
 
 Each account has a **subscription URL** (`/sub/<token>`) that v2rayNG, Hiddify,
 Nekobox, Streisand and similar apps import. It returns the links of all the
@@ -1465,7 +1485,7 @@ changes when they refresh it.
 
 ### Set it up
 
-The easiest way is the GUI: *Workspace → Create a new server* installs it on a
+The easiest way is the GUI: *Home → Create a new server* installs it on a
 machine over SSH (see [below](#gui-app-android-ios-windows-macos-linux)). By hand, on
 a Linux machine with systemd, as root:
 
@@ -1499,28 +1519,52 @@ WantedBy=multi-user.target
 
 `init` options: `--listen ADDR` (default `0.0.0.0:8443`), `--host NAME` (put
 in the certificate; repeatable), `--public-url URL`,
-`--subscription-listen ADDR`, `--json`. All
+`--subscription-listen ADDR`, `--acme-domain DOMAIN` (repeatable) and
+`--acme-email EMAIL` (see below), `--json`. All
 commands take `--data-dir DIR` (`VPN_SERVER_DATA_DIR`, default
 `/var/lib/vpn-server`). It holds:
 
 | File          | Contents |
 |---------------|----------|
 | `config.json` | `listen`, `tls`, `public_url`, `subscription_listen` |
-| `state.json`  | accounts (key hashes), nodes with their SSH credentials, protocols, protocol users, cloud provider accounts with their API keys and the servers rented from them, the DNS provider with its key and the nodes' DNS records, the nodes' countries and the split routings. Mode 0600. |
-| `tls/`        | the self-signed certificate and its key |
+| `state.json`  | accounts (key hashes), nodes with their SSH credentials, protocols, protocol users (each account's subscriptions, and the split routing's own), cloud provider accounts with their API keys and the servers rented from them, the DNS provider with its key and the nodes' DNS records, the nodes' countries and the split routings. Mode 0600. |
+| `tls/`        | the self-signed certificate and its key; with `acme`, `tls/acme/` holds the issued certificate, its key and the ACME account |
 
-`tls` is `{"mode": "self-signed"}` (the default), `{"mode": "files", "cert":
-"...", "key": "..."}` for a certificate from a CA, or `{"mode": "none"}` behind
-a TLS-terminating reverse proxy on the same machine. The app trusts a
-self-signed certificate like an SSH host key: on the first connection it shows
-the fingerprint and asks.
+`tls` is `{"mode": "self-signed"}` (the default), `{"mode": "acme", ...}` for
+a Let's Encrypt certificate the server gets and renews itself, `{"mode":
+"files", "cert": "...", "key": "..."}` for a certificate from a CA, or
+`{"mode": "none"}` behind a TLS-terminating reverse proxy on the same machine.
+The app trusts a self-signed certificate like an SSH host key: on the first
+connection it shows the fingerprint and asks. It accepts a CA's certificate as
+is.
+
+**Let's Encrypt.** `vpn-server init --acme-domain vpn.example.com
+--acme-email you@example.com` writes:
+
+```json
+{"mode": "acme", "domains": ["vpn.example.com"], "email": "you@example.com",
+ "challenge_listen": "0.0.0.0:80"}
+```
+
+The domain's A/AAAA records must point at the server and **TCP port 80 must
+reach it**: the CA checks the domain with an HTTP-01 challenge. The server
+listens on port 80 only while it gets a certificate. Until it has one it serves
+the self-signed certificate. It asks for a new one when a third of the
+certificate's lifetime is left (about 30 days for Let's Encrypt's 90-day
+certificates) or when the configured domains change, and switches to it
+without a restart. Failures are logged and retried after 15 minutes, then with
+growing gaps up to 6 hours. `directory` picks another ACME CA (for tests,
+Let's Encrypt staging: `https://acme-staging-v02.api.letsencrypt.org/directory`),
+and `root_cert` (a PEM file) trusts a private CA's own HTTPS certificate.
+Connect the app with the domain (`https://vpn.example.com:8443`), not the IP
+address: the certificate names only the domain.
 
 VPN apps refuse self-signed certificates when they fetch subscriptions. With
 the default TLS, set `subscription_listen` (e.g. `0.0.0.0:8080`) to serve
 `/sub/...`, and nothing else, over plain HTTP. Then set `public_url` to
 `http://<host>:8080` so the subscription URLs point there. Plain HTTP exposes
 the URL and links to anyone who can watch the traffic, so a CA certificate
-(`files`) is the better choice where you have a domain.
+(`acme` or `files`) is the better choice where you have a domain.
 
 Open the port in the firewall. The server runs as root because it also manages
 the machine it runs on. Changing `config.json` takes a restart. `init` may run
@@ -1538,12 +1582,14 @@ which also holds the request and response types. Some behaviour to know about:
   or why they couldn't be. `POST /connectors` puts the same after each step.
 - A node's first connection fails with `unknown_host_key`, which carries the
   fingerprint. Trust it with `PUT /nodes/{id}/host-key`, then retry.
-- `POST /users` adds a protocol user. Non-admins can only add their own, on
-  nodes they may use. The user is named after their account and gets the default
-  options (the first user inbound); only the remark is theirs to choose.
+- `POST /users` adds a subscription: `{"node", "protocol", "account", "request"}`.
+  Non-admins can only add their own, on nodes they may use. The user name is the
+  account's name, whatever the request asks for; non-admins get the default
+  options (the first user inbound) and only the remark is theirs to choose.
 - Node errors shown to non-admins don't include the node's address or host key.
 - If an account loses access to a node, or is deleted, its subscriptions are
-  removed from the node first.
+  removed from the node first. An account with subscriptions can't be renamed:
+  its users on the protocols carry its name.
 - Forgetting a node or a protocol does not change the node. Its users keep
   working until they are removed there.
 - `POST /nodes/{id}/protocols/{pid}/uninstall` removes the protocol from the
@@ -1587,7 +1633,7 @@ curl --cacert /var/lib/vpn-server/tls/cert.pem https://localhost:8443/api/v1/me 
 ### Moving the server to another machine
 
 Four admin endpoints move a vpn-server, with everything it keeps, to a vpn-server on another
-machine. The app does all of it in one step (see [Workspace](#workspace)):
+machine. The app does all of it in one step (see [Servers](#servers)):
 
 1. `POST /migration/export` on the old server freezes it, then returns everything in its
    `state.json`, secrets included (node credentials, provider keys, API key hashes, subscription
@@ -1666,7 +1712,7 @@ back to the previous version, run `mv /usr/local/bin/vpn-server.previous
 /usr/local/bin/vpn-server && systemctl restart vpn-server`.
 
 Servers older than this have no `/server/update`. The app updates them over SSH instead (*Update
-over SSH* on the Workspace page): it replaces the binary the `vpn-server` systemd service runs
+over SSH* on the *vpn-server* card on *Home*): it replaces the binary the `vpn-server` systemd service runs
 and restarts the service. The data directory, keys and certificate stay as they are. To do the
 same by hand, download a release archive, replace `/usr/local/bin/vpn-server` with the
 `vpn-server` binary in it, and run `systemctl restart vpn-server`.
@@ -1779,7 +1825,7 @@ Provisioning and deleting carry on when vpn-server restarts.
 itself with the same first-boot script, `ready` at once: `{"provider", "name", "size",
 "provider_data", "public_ip", "ssh_port", "user", "ssh_sources", "firewall", "host_key",
 "node"}`, with `provider_data` as the provider returned it. The app does this for the machine
-it sets up a vpn-server on (see [Workspace](#workspace)), so that machine's firewall can be
+it sets up a vpn-server on (see [Servers](#servers)), so that machine's firewall can be
 changed like any other's. vpn-server can't delete the machine it runs on (`409`):
 `?forget=true` stops managing it and keeps its node.
 
@@ -1842,7 +1888,7 @@ It is a client of
 [vpn-server](#vpn-server-several-people-one-place), and can also [connect this device](#connect-use-a-vpn-user-on-this-device)
 through any VPN user. It needs a vpn-server, and
 the server is the only place where nodes, protocols, VPN users and accounts are
-stored. The app keeps only its logins. Through the server it offers what the
+stored. The app keeps only its login. Through the server it offers what the
 CLI does: nodes, `install` (xray, sing-box or AmneziaWG, starting from any example in
 `configs/`, with optional [custom DNS servers](#custom-dns-servers-install---dns)), `add-user` (all options, with the share link, a QR code, the
 client `config.json` and the full JSON), `remove-user`, and `connector install`
@@ -1850,19 +1896,23 @@ between nodes. Everything that talks to the network (the vpn-server API with
 certificate pinning, SSH for setting up a server) runs in Rust; the web view
 only renders and calls the backend's commands.
 
-### Workspace
+### Servers
 
-Nothing works until a vpn-server is open. The *Workspace* page offers:
+Nothing works until a vpn-server is open. The app is logged in to one vpn-server at a time and
+opens it on start. With no login, *Home* offers:
 
 - **Log in to a server**: its URL (e.g. `https://203.0.113.10:8443`) and an API
   key. Admins get *Network* and *Accounts*.
   *Accounts* creates accounts, chooses which nodes each may use, issues keys,
-  and shows or replaces subscription URLs. On *Network* (*Cloud and DNS*), admins can add the server's DNS
+  and shows or replaces subscription URLs. Opening an account shows its nodes
+  with their protocols and its subscription on each (or a button to add one),
+  so an account and its user on the protocols are managed as one identity.
+  On *Network* (*Cloud and DNS*), admins can add the server's DNS
   provider (Cloudflare or Namecheap) and register a DNS name for a node when they add it,
   whether it is an existing machine or a new cloud server, or later with *DNS* in its menu
   (see [DNS names](#dns-names-for-nodes)). Other accounts get *Subscriptions*:
-  their subscription URL (with a QR code), and subscribing to or unsubscribing
-  from the protocols of their nodes.
+  their subscription URL (with a QR code), and their nodes with the protocols
+  they can subscribe to there.
 - **Create a new server**: sets up vpn-server on a Linux machine with systemd,
   over the app's own SSH client ([russh](https://crates.io/crates/russh), so no
   `ssh` binary is needed). You enter the host, port, user, and either a pasted
@@ -1891,7 +1941,11 @@ Nothing works until a vpn-server is open. The *Workspace* page offers:
   vpn-server and the machine is imported as its cloud server, so it can rent nodes and change
   this machine's firewall. If anything fails before vpn-server answers, the app deletes the
   server at OCI again.
-- **Move to another machine** (on the open server's card, for admins) moves the vpn-server and
+- **Server card**: once logged in, *Home* shows, under the connect button, the server's name, address and version. Its
+  menu has *Reload* and *Log out*. Logging out forgets the login with its key, and nothing
+  changes on the server; log out to use another server. If the server can't be reached on
+  start, the card offers *Log in again*.
+- **Move to another machine** (in the Server card's menu, for admins) moves the vpn-server and
   everything it keeps to another machine (see [Moving the server](#moving-the-server-to-another-machine)).
   You enter the new machine's SSH login and the vpn-server version, as for *Create a new
   server*. If the server manages its own machine as a node, you also choose what happens to
@@ -1900,18 +1954,18 @@ Nothing works until a vpn-server is open. The *Workspace* page offers:
   hands everything over, and records the new address on the old server. With *Remove vpn-server
   from the old machine* (the default) the old server then clears itself off its machine
   (`/migration/uninstall`). If you chose to forget its node, that machine's VPN protocols go
-  too. Then the app points its logins for the old server at the new address and opens it there.
+  too. Then the app points its login for the old server at the new address and opens it there.
   If the handover fails, the old server is unfrozen again. When the old server is kept, other
   people's apps show *This server has moved* when they open it, and *Open at new address* moves
   their login over with the same key. When it was removed, tell them the new address. *Cancel
   the move* unfreezes a server whose move didn't finish.
-- **vpn-server card** (for admins) shows the open server's version and whether a newer release
+- **Updates** (on the Server card, for admins): the card shows whether a newer release
   is out (see [Updating vpn-server](#updating-vpn-server)). *Update to vX* installs it, and the
   app waits until the server is back with the new version. *Check for updates* looks right away.
   *Update automatically* makes the server install each new stable release within the hour it
-  comes out. A server too old to update itself shows *Update over SSH* instead. That page asks
-  for the SSH login of the machine the server runs on, which is used once and not saved, and
-  for the version to install. The app then replaces the server's binary and restarts its
+  comes out. A server too old to update itself shows *Update over SSH* instead. That page, under
+  *Home*, asks for the SSH login of the machine the server runs on, which is used once and not
+  saved, and for the version to install. The app then replaces the server's binary and restarts its
   service, and the server keeps all its data. From then on the server updates itself.
 
 ### Network map
@@ -1946,12 +2000,20 @@ installing them again from the app adds them.
 
 ### Connect (use a VPN user on this device)
 
-Every VPN user in the app (on *Accounts* for admins, *Subscriptions* for others) has a power
-button: **Connect** sends all of this device's traffic through that user's server, as a
-full-system VPN (a TUN, IPv4 and IPv6, DNS included). One connection at a time; connecting
-through another user replaces it, after asking. The connection belongs to the device, not to
-the open server: logging out keeps it. A card at the top of the pages shows it and has
-*Disconnect*.
+The *Home* page, the main screen, is this device's connection: its state (not connected,
+connecting, reconnecting, connected with how long, disconnecting, or why it failed), the
+power button, and what it connects through. That opens the account's subscriptions sorted by
+ping (admins also see everyone else's). Under it, one *Server* card shows the vpn-server logged
+in to (with reloading, moving and logging out), where the connection goes (node and country), its
+address, protocol and ping, the account's traffic, and, while connected, the tunnel and since
+when; then the vpn-server's version and updates. *Speed test*, a destination of its own in the
+navigation, measures ping, download and upload over the route in use (through the VPN while
+connected); a running test keeps going while another page is open. Every subscription in the app (on *Accounts* for admins, *Subscriptions*
+for others) also has a power button: **Connect** sends all of this device's traffic through that
+user's server, as a full-system VPN (a TUN, IPv4 and IPv6, DNS included). One connection at a
+time; connecting through another user replaces it, after asking. The connection belongs to the
+device, not to the open server: logging out keeps it. A banner at the top of *Accounts* and
+*Subscriptions* shows it and has *Disconnect*.
 
 | Platform | xray users | sing-box users | AmneziaWG users |
 |----------|------------|----------------|-----------------|
@@ -2081,8 +2143,8 @@ npm run build           # just type-check and build the frontend (into dist/)
 
 The frontend lives in `ui/`: `app.tsx` (window, navigation, shared dialogs),
 `pages/`, `dialogs/`, `api.ts` (the backend's commands and their types) and
-`m3/` (the Material 3 theme and components; its colors are the M3 baseline
-scheme and follow the system's light or dark mode). Plain `cargo build -p
+`m3/` (the Material 3 tokens and components; the colors are the M3 baseline
+scheme, in light and dark, following the system or *Settings*). Plain `cargo build -p
 vpn-app` builds a debug binary that loads the UI from the dev server
 (`npm run dev`); release builds through the Tauri CLI embed it. The app icons
 in `icons/` are generated from `app-icon.svg` with `npm run tauri icon
@@ -2193,7 +2255,8 @@ Run the tests with `cargo test --workspace`.
 
 # Features
 - Traffic limits per node (shared by everyone using it) and per account (across all
-  nodes), with the usage of each user, node and account shown: admins see every account's.
-  The vpn-server counts usage from the nodes' own counters every few minutes (AmneziaWG
-  peers; Xray's stats API when its config enables it). Over a limit, no new users are
-  added and subscriptions hand out no links until an admin resets the usage.
+  nodes), with the usage of each subscription, node and account shown: admins see every
+  account's. The vpn-server counts usage from the nodes' own counters every few minutes
+  (AmneziaWG peers; Xray's stats API when its config enables it). Over a limit, no new
+  subscriptions are added and subscriptions hand out no links until an admin resets the
+  usage.

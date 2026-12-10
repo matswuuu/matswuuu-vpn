@@ -16,6 +16,7 @@ import { DnsRecordDialog } from "../dialogs/DnsRecordDialog";
 import { FirewallEditor } from "../dialogs/FirewallEditor";
 import { CopyArea } from "../dialogs/ResultDialog";
 import { RoutingEditor } from "../dialogs/RoutingEditor";
+import { protocolIcon } from "../m3/icons";
 import {
   Action,
   Actions,
@@ -28,6 +29,7 @@ import {
   LinearProgress,
   ListItem,
   SectionTitle,
+  type TagItem,
   useLayout,
 } from "../m3/components";
 import { InstallPanel, type useInstallState } from "./InstallPanel";
@@ -164,7 +166,7 @@ function ProtocolConfigDialog({ config, onClose }: { config: ProtocolConfig; onC
   const t = useT();
   const lines = config.text.split("\n").length;
   return (
-    <Dialog title={config.title} dismissText={t("common.close")} fullScreenWhenCompact onDismiss={onClose}>
+    <Dialog title={config.title} dismissText={t("common.close")} fullScreenWhenCompact wide onDismiss={onClose}>
       <Hint>{t("nodes.protocol.configHint")}</Hint>
       <CopyArea label={config.path} text={config.text} rows={Math.min(Math.max(lines, 8), 24)} />
     </Dialog>
@@ -337,6 +339,21 @@ export function NodeMenu({
   const [routing, setRouting] = useState<ProtocolItem | null>(null);
   const [config, setConfig] = useState<ProtocolConfig | null>(null);
   const node = session?.nodes.find((n) => n.id === nodeId) ?? null;
+  // Whether the vpn-server reaches it over SSH; null until known (or for non-admins, who can't ask).
+  const [online, setOnline] = useState<boolean | null>(null);
+  const admin = session?.admin ?? false;
+  useEffect(() => {
+    setOnline(null);
+    if (!admin) return;
+    let live = true;
+    api.nodeOnline(nodeId).then(
+      (up) => live && setOnline(up),
+      () => live && setOnline(false),
+    );
+    return () => {
+      live = false;
+    };
+  }, [nodeId, admin]);
 
   // Deleted (here or elsewhere): nothing left to show.
   useEffect(() => {
@@ -351,7 +368,16 @@ export function NodeMenu({
   }
 
   const server = session.cloud?.servers.find((s) => s.id === node.cloud) ?? null;
-  const tags = [
+  const tags: TagItem[] = [
+    ...(session.admin
+      ? [
+          online === null
+            ? { text: t("nodes.menu.checking"), tone: "warning" as const }
+            : online
+              ? { text: t("nodes.menu.online"), tone: "success" as const }
+              : { text: t("nodes.menu.offline"), tone: "error" as const },
+        ]
+      : []),
     ...(node.country ? [node.country] : []),
     ...(node.local ? [t("nodes.menu.thisServer")] : []),
     ...(server ? [server.providerKind] : []),
@@ -405,14 +431,6 @@ export function NodeMenu({
           />
         )}
         <Actions start>
-          <Action
-            narrow={narrow}
-            icon="networkCheck"
-            label={t("nodes.menu.checkLabel")}
-            onClick={() => void run(t("nodes.menu.checking", { name: node.name }), () => api.checkNode(node.id))}
-          >
-            {t("nodes.menu.check")}
-          </Action>
           <Action narrow={narrow} icon="sync" label={t("nodes.resetUsage")} onClick={resetUsage}>
             {t("nodes.resetUsage")}
           </Action>
@@ -441,7 +459,7 @@ export function NodeMenu({
             {node.protocols.map((p) => (
               <ListItem
                 key={p.id}
-                icon="vpnLock"
+                icon={protocolIcon(p)}
                 avatar="secondary"
                 headline={p.label}
                 supporting={routingOf(p)?.subtitle ?? protocolText(t, p)}

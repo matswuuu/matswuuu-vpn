@@ -41,9 +41,8 @@ pub struct InitData {
     pub templates: Templates,
     /// Placeholders server configs may use, one description each.
     pub placeholders: Vec<String>,
+    /// With a saved login (`view.remote`), which the UI opens on start.
     pub view: AppView,
-    /// The login that was open last: reopen it.
-    pub last: Option<String>,
     pub load_error: Option<String>,
     /// This device's VPN connection.
     pub tunnel: TunnelStatus,

@@ -17,14 +17,19 @@ export const common: Messages<typeof en> = {
   "common.hide": "Скрыть: {label}",
   "common.password": "пароль",
   "common.copyLabel": "Копировать: {label}",
+  "common.more": "Ещё",
 
-  "nav.workspace": "Главная",
+  "nav.label": "Основная навигация",
+  "nav.home": "Главная",
   "nav.network": "Сеть",
   "nav.accounts": "Аккаунты",
   "nav.subscriptions": "Подписки",
+  "nav.speedtest": "Скорость",
   "nav.settings": "Настройки",
 
+  "app.name": "matswuuu VPN",
   "app.couldNotStart": "Не удалось запустить: {error}",
+  "app.couldNotStartTitle": "Не удалось запустить приложение",
   "app.connectedThrough": "Подключено через {label}",
   "app.switchTitle": "Сменить подключение",
   "app.switchText":

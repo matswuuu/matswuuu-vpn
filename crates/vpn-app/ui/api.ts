@@ -5,11 +5,13 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 // ---- views ----------------------------------------------------------------------------------
 
 export interface AppView {
-  remotes: RemoteItem[];
-  /** The open vpn-server, if any. Without one only the Workspace page works. */
+  /** The vpn-server login: the app is logged in to one server at a time. */
+  remote: RemoteItem | null;
+  /** The open vpn-server, if any. Without one only Home and Settings work. */
   session: SessionView | null;
 }
 
+/** The saved login (never its key); `active` while its server is open. */
 export interface RemoteItem {
   id: string;
   name: string;
@@ -264,7 +266,8 @@ export interface AccountItem {
   admin: boolean;
   me: boolean;
   nodes: string[];
-  users: number;
+  /** Its protocol users (subscriptions). */
+  subscriptions: number;
   /** Total traffic it may use across all nodes; null is unlimited. */
   limit: number | null;
   /** Bytes counted for it so far. */
@@ -314,6 +317,51 @@ export interface SpeedTest {
   uploadBytes: number;
   /** What failed, if something did. */
   error: string | null;
+}
+
+/** A live reading of a running speed test (see `onSpeedTest`). */
+export interface SpeedReading {
+  /** What is measured now. */
+  phase: "ping" | "download" | "upload";
+  pingMs: number | null;
+  /** Megabits per second; the running rate of the phase measured now. */
+  downloadMbps: number | null;
+  uploadMbps: number | null;
+  /** Bytes moved so far in this phase. */
+  bytes: number;
+}
+
+/** One IP checking service's answer: the address it sees over this device's route, and what it tells about it. */
+export interface IpReport {
+  id: string;
+  /** `Яндекс`, `ipinfo.io`. */
+  name: string;
+  /** Where it is, `yandex.ru`. */
+  site: string;
+  /** In Russia, or anywhere: sites in Russia may be reached another way (split routing). */
+  group: "ru" | "world";
+  /** It answered or failed; false while it is still asked. */
+  done: boolean;
+  ip: string | null;
+  /** ISO 3166-1 alpha-2. */
+  country: string | null;
+  region: string | null;
+  city: string | null;
+  isp: string | null;
+  /** `AS13335`. */
+  asn: string | null;
+  timezone: string | null;
+  hostname: string | null;
+  /** How long it took to answer. */
+  ms: number | null;
+  error: string | null;
+}
+
+/** Every service's answer so far, in a running IP check (see `onIpCheck`). */
+export interface IpCheckEvent {
+  /** The `run` passed to `ipCheck`. */
+  run: number;
+  reports: IpReport[];
 }
 
 /** Which backends can connect on this device. */
@@ -414,8 +462,8 @@ export interface ConnectorTemplate extends Template {
 export interface InitData {
   templates: { xray: Template[]; singBox: Template[]; amneziawg: Template[]; connectors: ConnectorTemplate[] };
   placeholders: string[];
+  /** With the saved login, which is opened on start. */
   view: AppView;
-  last: string | null;
   loadError: string | null;
   tunnel: TunnelStatus;
   tunnelSupport: TunnelSupport;
@@ -450,6 +498,14 @@ export interface DeployForm {
   sha256: string;
   port: string;
   addNode: boolean;
+}
+
+/** The end of this app's own log. */
+export interface AppLogs {
+  /** Its last lines, oldest first. */
+  text: string;
+  /** The file it is kept in. */
+  path: string;
 }
 
 /** A GitHub release with a vpn-server build. */
@@ -649,7 +705,6 @@ export interface AddUserForm {
   node: string;
   protocol: string;
   account: string | null;
-  user: string;
   inbound?: string;
   flow?: Flow;
   address?: string;
@@ -679,18 +734,32 @@ export const api = {
   /** The language messages from the Rust side (and the server) are worded in; the view in it. */
   setLocale: (locale: string) => invoke<AppView>("set_locale", { locale }),
 
+  /** Log in to a vpn-server, in place of the saved login. */
   login: (url: string, key: string) => invoke<Done<null>>("login", { url, key }),
-  openRemote: (id: string) => invoke<Done<null>>("open_remote", { id }),
-  logOut: () => invoke<AppView>("log_out"),
-  removeRemote: (id: string) => invoke<Done<null>>("remove_remote", { id }),
+  /** Open the saved login (again: reload it). */
+  openServer: () => invoke<Done<null>>("open_server"),
+  /** Close the open server and forget its login, with its key. */
+  logOut: () => invoke<Done<null>>("log_out"),
   serverReleases: () => invoke<ServerRelease[]>("server_releases"),
+  /** The end of this app's own log. */
+  appLogs: () => invoke<AppLogs>("app_logs"),
+  /** Empty this app's own log. */
+  clearAppLogs: () => invoke<Done<null>>("clear_app_logs"),
+  /** What is known about new versions of this app. */
+  appUpdateStatus: () => invoke<AppUpdateStatus>("app_update_status"),
+  /** Look for a new version of this app. */
+  checkAppUpdate: () => invoke<AppUpdateStatus>("check_app_update"),
+  /** Look for a new version and download it (and put it in place where the app can); failures are in the status. */
+  downloadAppUpdate: () => invoke<AppUpdateStatus>("download_app_update"),
+  /** Install the downloaded version if it still needs that, and restart into it (the app exits). */
+  applyAppUpdate: () => invoke<null>("apply_app_update"),
   checkDeploy: (form: DeployForm) => invoke<DeployPlan>("check_deploy", { form }),
   deploy: (form: DeployForm) => invoke<Done<null>>("deploy", { form }),
   /** Rent a server from Oracle Cloud and set up vpn-server on it; shows its SSH key. */
   deployCloud: (form: CloudDeployForm) => invoke<Done<Shown>>("deploy_cloud", { form }),
   /** Move the open vpn-server to another machine; this login then opens it there. */
   migrate: (form: MigrateForm) => invoke<Done<null>>("migrate", { form }),
-  /** The open server moved: point its logins to the new address and open it there. */
+  /** The open server moved: point the login to the new address and open it there. */
   followMove: () => invoke<Done<null>>("follow_move"),
   /** Unfreeze the open server after a move that didn't finish. */
   cancelMigration: () => invoke<Done<null>>("cancel_migration"),
@@ -723,7 +792,8 @@ export const api = {
   /** Point a node's DNS record at it; a new name replaces the old record. */
   setNodeDns: (id: string, form: DnsRecordForm) => invoke<Done<null>>("set_node_dns", { id, form }),
   deleteNodeDns: (id: string) => invoke<Done<null>>("delete_node_dns", { id }),
-  checkNode: (id: string) => invoke<Done<null>>("check_node", { id }),
+  /** Whether the vpn-server reaches the node over SSH; quiet, admins only. */
+  nodeOnline: (id: string) => invoke<boolean>("node_online", { id }),
   deleteNode: (id: string) => invoke<Done<null>>("delete_node", { id }),
   /** Remove a protocol from its node; the value is what the node reports having done. */
   uninstallProtocol: (node: string, protocol: string) =>
@@ -775,11 +845,61 @@ export const api = {
   pingConnections: (ids: string[]) => invoke<ConnectionPing[]>("ping_connections", { ids }),
   /** Measure ping, download and upload over this device's route, through the VPN when connected. */
   speedTest: () => invoke<SpeedTest>("speed_test"),
+  /**
+   * Ask popular IP checking services (in Russia and worldwide) which address they see over
+   * this device's route; `run` comes back in the `onIpCheck` events, as each one answers.
+   */
+  ipCheck: (run: number) => invoke<IpReport[]>("ip_check", { run }),
 };
+
+/** What a downloaded update still needs: `restart` (it is installed) or `install` (by the system's installer). */
+export type UpdateApply = "restart" | "install";
+
+/** What this app's updater is doing (see src/app_update/mod.rs). */
+export type AppUpdatePhase =
+  | { state: "idle" }
+  | { state: "checking" }
+  | { state: "downloading"; tag: string; received: number; total: number | null }
+  | { state: "installing"; tag: string }
+  | { state: "ready"; tag: string; apply: UpdateApply };
+
+/** This app's version and what is known about newer ones. */
+export interface AppUpdateStatus {
+  /** The version that runs, like 0.1.0. */
+  version: string;
+  /** The newest stable release, like v0.2.0, as of the last check. */
+  latest: string | null;
+  /** `latest` is newer than what runs. */
+  available: boolean;
+  /** Unix time of the last check that worked. */
+  checked: number | null;
+  phase: AppUpdatePhase;
+  /** Why the last check, download or install failed. */
+  error: string | null;
+  /** Why this copy can't update itself (it still tells about new versions). */
+  unsupported: string | null;
+  /** Where new versions are, for those who update by hand. */
+  releasesUrl: string;
+}
+
+/** Every change of this app's updater. */
+export function onAppUpdate(handler: (status: AppUpdateStatus) => void): Promise<UnlistenFn> {
+  return listen<AppUpdateStatus>("app_update", (e) => handler(e.payload));
+}
 
 /** Every change of this device's VPN connection. */
 export function onTunnel(handler: (status: TunnelStatus) => void): Promise<UnlistenFn> {
   return listen<TunnelStatus>("tunnel", (e) => handler(e.payload));
+}
+
+/** The live readings of a running speed test, as they come. */
+export function onSpeedTest(handler: (reading: SpeedReading) => void): Promise<UnlistenFn> {
+  return listen<SpeedReading>("speed_test", (e) => handler(e.payload));
+}
+
+/** The answers of a running IP check, as they come. */
+export function onIpCheck(handler: (event: IpCheckEvent) => void): Promise<UnlistenFn> {
+  return listen<IpCheckEvent>("ip_check", (e) => handler(e.payload));
 }
 
 /** One report of a running command (see src/progress.rs). */

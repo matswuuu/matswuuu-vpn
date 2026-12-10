@@ -1,20 +1,9 @@
-// Pings of the VPN connections this account can use: how far each server is, and which is
-// the fastest to connect to.
+// Pings of the VPN connections this account can use: how far each server is, for the
+// connection list.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type ConnectionPing, type UserItem } from "./api";
 
 export type Pings = Record<string, ConnectionPing>;
-
-/** The user with the lowest ping, among those that answered. */
-export function fastestUser(users: UserItem[], pings: Pings): UserItem | null {
-  let best: UserItem | null = null;
-  for (const u of users) {
-    const ms = pings[u.id]?.ms;
-    if (ms == null) continue;
-    if (best === null || ms < (pings[best.id]?.ms ?? Infinity)) best = u;
-  }
-  return best;
-}
 
 /**
  * Ping `users` once per set of connections (the view reloads often, which changes nothing),
@@ -50,7 +39,7 @@ export function usePings(users: UserItem[]): {
     if (measured.current === ids) return;
     measured.current = ids;
     ping().catch(() => {
-      // The list shows no ping; "Fastest" tries again and says what failed.
+      // The list shows no ping; opening it pings again and says what failed.
     });
   }, [ids, ping]);
 

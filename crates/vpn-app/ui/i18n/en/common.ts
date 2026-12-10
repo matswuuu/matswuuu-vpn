@@ -16,16 +16,21 @@ export const common = {
   "common.hide": "Hide {label}",
   "common.password": "password",
   "common.copyLabel": "Copy {label}",
+  "common.more": "More options",
 
   // Navigation.
-  "nav.workspace": "Workspace",
+  "nav.label": "Main",
+  "nav.home": "Home",
   "nav.network": "Network",
   "nav.accounts": "Accounts",
   "nav.subscriptions": "Subscriptions",
+  "nav.speedtest": "Speed",
   "nav.settings": "Settings",
 
   // The window.
+  "app.name": "matswuuu VPN",
   "app.couldNotStart": "Could not start: {error}",
+  "app.couldNotStartTitle": "The app could not start",
   "app.connectedThrough": "Connected through {label}",
   "app.switchTitle": "Switch connection",
   "app.switchText":

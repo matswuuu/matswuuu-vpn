@@ -1,8 +1,9 @@
 //! The system VPN of Android and iOS, for the app's Rust side.
 //!
 //! - Android: [`VpnTunnel::prepare`] asks the user to allow the app's VPN (once), and
-//!   [`VpnTunnel::start`] establishes a `VpnService` TUN taking all traffic except the app's
-//!   own (so the core the app runs reaches the server directly), and hands its fd over.
+//!   [`VpnTunnel::start`] establishes a `VpnService` TUN taking all traffic, by default except
+//!   the app's own (so the core the app runs reaches the server directly), and hands its fd
+//!   over. Without that exclusion, [`VpnTunnel::protect`] keeps the core's sockets out.
 //! - iOS: [`VpnTunnel::start`] starts the app's Packet Tunnel extension, which runs xray
 //!   (LibXray) on the tunnel itself with the given config.
 //!
@@ -52,6 +53,15 @@ pub struct StartArgs {
     pub server: Option<String>,
     /// Android: BCP 47 tag of the app's language (`en-US`, `ru`); empty = the device's.
     pub locale: String,
+    /// Android: leave the app's own traffic (and its child processes') out of the VPN. When
+    /// not, the core's sockets to the server must be kept out with [`VpnTunnel::protect`].
+    pub exclude_self: bool,
+}
+
+/// Android: whether a socket was kept out of the VPN.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Protected {
+    pub protected: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

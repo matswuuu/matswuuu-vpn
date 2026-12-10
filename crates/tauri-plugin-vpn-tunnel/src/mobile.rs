@@ -3,7 +3,7 @@ use tauri::plugin::{PluginApi, PluginHandle};
 use tauri::{AppHandle, Manager, Runtime};
 
 #[cfg(target_os = "android")]
-use crate::WidgetArgs;
+use crate::{Protected, WidgetArgs};
 use crate::{Prepared, StartArgs, Started, Status};
 
 #[cfg(target_os = "android")]
@@ -55,10 +55,38 @@ impl<R: Runtime> VpnTunnel<R> {
         self.call("status", ()).await
     }
 
+    /// Android: keep the socket `fd` (of this process) out of the VPN, so it reaches the
+    /// internet directly. `Ok(false)`: no VPN is running, or the system refused.
+    #[cfg(target_os = "android")]
+    pub async fn protect(&self, fd: i32) -> Result<bool, String> {
+        #[derive(serde::Serialize)]
+        struct Args {
+            fd: i32,
+        }
+        self.call::<Protected>("protect", Args { fd })
+            .await
+            .map(|p| p.protected)
+    }
+
     /// Android: show `args` on the home-screen widget.
     #[cfg(target_os = "android")]
     pub async fn update_widget(&self, args: &WidgetArgs) -> Result<(), String> {
         self.call::<serde_json::Value>("updateWidget", args)
+            .await
+            .map(drop)
+    }
+
+    /// Android: install the APK at `path` (a new version of the app) through the system's
+    /// installer, which asks the user first. Resolves once the installer has it; installing
+    /// stops the app. `locale`: BCP 47 tag of the app's language, for the messages.
+    #[cfg(target_os = "android")]
+    pub async fn install_apk(&self, path: &str, locale: &str) -> Result<(), String> {
+        #[derive(serde::Serialize)]
+        struct Args<'a> {
+            path: &'a str,
+            locale: &'a str,
+        }
+        self.call::<serde_json::Value>("installApk", Args { path, locale })
             .await
             .map(drop)
     }

@@ -13,7 +13,6 @@ export const accounts: Messages<typeof en> = {
   "accounts.resetUsageText":
     "Начать считать трафик {name} заново с нуля? Использование на его узлах тоже уменьшится.",
   "accounts.resettingUsage": "Сброс трафика {name}…",
-  "accounts.unowned": "Пользователи без аккаунта",
   "accounts.deleteTitle": "Удалить аккаунт",
   "accounts.deleteText": "Удалить аккаунт {name}? Его ключ и ссылка подписки перестанут работать.",
   "accounts.deleteTextUsers": {
@@ -27,14 +26,12 @@ export const accounts: Messages<typeof en> = {
 
   "accounts.access": "Доступ",
   "accounts.noNodes": "Нет узлов.",
-  "accounts.users": "Пользователи",
-  "accounts.usersEmpty": "Пока нет. Пользователи, добавленные здесь, — подписки этого аккаунта.",
+  "accounts.protocol.noProtocols": "На этом узле не установлено ни одного протокола.",
+  "accounts.protocol.notSubscribed": "Здесь пока нет подписки.",
+  "accounts.protocol.add": "Подписаться на {label}",
 
-  "accounts.addUser.title": "Добавить пользователя",
-  "accounts.addUser.button": "Добавить",
-  "accounts.addUser.empty":
-    "На этом узле пока ничего не установлено: нажмите на узел на странице «Сеть», чтобы установить протокол.",
-  "accounts.addUser.userName": "Имя пользователя",
+  "accounts.addUser.title": "Добавить подписку",
+  "accounts.addUser.button": "Добавить подписку",
   "accounts.addUser.moreOptions": "Дополнительные параметры",
   "accounts.addUser.endpointAddress": "Адрес эндпоинта",
   "accounts.addUser.endpointPort": "Порт эндпоинта",
@@ -47,7 +44,7 @@ export const accounts: Messages<typeof en> = {
   "accounts.addUser.shortId": "Short id REALITY",
   "accounts.addUser.level": "Уровень пользователя (xray)",
   "accounts.addUser.remark": "Примечание",
-  "accounts.addUser.busy": "Добавление пользователя на {node}…",
+  "accounts.addUser.busy": "Добавление подписки на {node}…",
 
   "accounts.subs.title": "Подписки",
   "accounts.subs.yourUrl": "Ваша ссылка подписки",
@@ -59,17 +56,16 @@ export const accounts: Messages<typeof en> = {
   "accounts.subs.newUrlShort": "Ссылка",
   "accounts.subs.newKey": "Новый API-ключ",
   "accounts.subs.newKeyShort": "Ключ",
-  "accounts.subs.subscribe": "Подписаться",
   "accounts.subs.noAccess": "У вас пока нет доступа ни к одному узлу. Обратитесь к администратору этого сервера.",
-  "accounts.subs.nothingInstalled": "На этом узле пока ничего не установлено.",
-  "accounts.subs.yours": "Ваши подписки",
-  "accounts.subs.none": "Пока нет.",
+  "accounts.subs.access": "Ваш доступ",
   "accounts.subs.busy": "Подписка на {node} · {protocol}…",
 
   "accounts.editor.newTitle": "Новый аккаунт",
   "accounts.editor.editTitle": "Изменить аккаунт",
   "accounts.editor.create": "Создать",
   "accounts.editor.name": "Имя",
+  "accounts.editor.nameHint": "Его идентичность: подписки на протоколах используют её как имя пользователя",
+  "accounts.editor.nameLocked": "Нельзя изменить, пока есть подписки: их имена пользователей на протоколах — это его имя",
   "accounts.editor.admin": "Администратор",
   "accounts.editor.limit": "Лимит трафика (ГБ)",
   "accounts.editor.limitHint": "Все узлы вместе; пусто — без ограничения",
