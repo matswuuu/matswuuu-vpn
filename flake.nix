@@ -82,6 +82,41 @@
               };
             };
 
+          # The app's AmneziaWG program for the desktop (a userspace tunnel served as SOCKS5),
+          # from crates/tauri-plugin-vpn-tunnel/amneziawg, as scripts/fetch-cores.sh builds it.
+          matswuuu-vpn-amneziawg =
+            let
+              dir = ./crates/tauri-plugin-vpn-tunnel/amneziawg;
+            in
+            pkgs.buildGoModule {
+              pname = "matswuuu-vpn-amneziawg";
+              inherit version;
+              src = lib.fileset.toSource {
+                root = dir;
+                fileset = lib.fileset.unions [
+                  (dir + "/go.mod")
+                  (dir + "/go.sum")
+                  (lib.fileset.fileFilter (f: f.hasExt "go") dir)
+                ];
+              };
+              # Changes with go.sum: set lib.fakeHash, build, and take the hash nix reports.
+              vendorHash = "sha256-f0D2lWoSuBQVgHAwU32jJMZB9ZMUo3EwKHryfeFZtO4=";
+              env.CGO_ENABLED = 0;
+              ldflags = [
+                "-s"
+                "-w"
+              ];
+              postInstall = ''
+                mv $out/bin/amneziawg $out/bin/matswuuu-vpn-amneziawg
+              '';
+              meta = {
+                description = "AmneziaWG as a local SOCKS5 proxy, for matswuuu-vpn-app";
+                license = lib.licenses.mit;
+                mainProgram = "matswuuu-vpn-amneziawg";
+                platforms = lib.platforms.linux;
+              };
+            };
+
           matswuuu-vpn = pkgs.rustPlatform.buildRustPackage {
             pname = "matswuuu-vpn";
             inherit version;
@@ -157,17 +192,18 @@
                 ];
               };
               # Update with: nix run nixpkgs#prefetch-npm-deps crates/vpn-app/package-lock.json
-              hash = "sha256-31mYGdfeLPXCVk9emtCIO0tRfmZCrm4ttRQMuiwd6jo=";
+              hash = "sha256-WVlSYApZIud+qZ7C1HBavMuTMPxZ+06n/vm+IUDE204=";
             };
 
-            # "Connect" runs xray and sing-box, bundled next to the app's binary (Tauri
-            # sidecars named matswuuu-vpn-<core>-<target>); here, nixpkgs' xray and
-            # sing-box-extended's release build.
+            # "Connect" runs xray, sing-box and amneziawg, bundled next to the app's binary
+            # (Tauri sidecars named matswuuu-vpn-<core>-<target>); here, nixpkgs' xray,
+            # sing-box-extended's release build and the app's own amneziawg.
             preBuild = ''
               mkdir -p crates/vpn-app/binaries
               target=${pkgs.stdenv.hostPlatform.rust.rustcTarget}
               cp ${lib.getExe pkgs.xray} crates/vpn-app/binaries/matswuuu-vpn-xray-$target
               cp ${lib.getExe sing-box-extended} crates/vpn-app/binaries/matswuuu-vpn-sing-box-$target
+              cp ${lib.getExe matswuuu-vpn-amneziawg} crates/vpn-app/binaries/matswuuu-vpn-amneziawg-$target
               chmod 755 crates/vpn-app/binaries/*
             '';
 
@@ -191,7 +227,13 @@
           };
         in
         {
-          inherit matswuuu-vpn matswuuu-vpn-app vpn-server sing-box-extended;
+          inherit
+            matswuuu-vpn
+            matswuuu-vpn-app
+            vpn-server
+            sing-box-extended
+            matswuuu-vpn-amneziawg
+            ;
           default = pkgs.symlinkJoin {
             name = "matswuuu-vpn-${version}";
             paths = [
@@ -227,7 +269,7 @@
             # (Android builds still need it: scripts/build-apk.sh points it at liblzma).
             cargo-tauri
             nodejs
-            # AmneziaWG for the Android app (scripts/fetch-cores.sh --android).
+            # AmneziaWG for the app (scripts/fetch-cores.sh, also --android).
             go
           ];
           # GTK's settings schemas, which the web view's GTK window looks up.
