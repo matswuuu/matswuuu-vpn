@@ -129,7 +129,7 @@ impl<R: CommandRunner> NaiveProxyBackend<R> {
         let _guard = self.lock.lock().await;
 
         let existing = self.read_config_if_exists().await?;
-        let previous = existing.as_deref().map(users_in).unwrap_or_default();
+        let previous = existing.as_deref().map_or_default(users_in);
         let users = settings.resolve_users(&previous)?;
         users.iter().try_for_each(NaiveUser::validate)?;
         let caddyfile = settings.caddyfile(&users);
