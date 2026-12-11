@@ -90,7 +90,8 @@ function IpDialog({ ip, onClose }: { ip: IpCheck; onClose: () => void }) {
   return (
     <Dialog
       title={t("home.ip.dialogTitle")}
-      dismissText={t("common.close")}
+      // No close button: a swipe down, a tap beside it or Escape hides it.
+      dismissText=""
       sheetWhenCompact
       onDismiss={onClose}
       headerAction={<IconButton icon="sync" label={t("home.ip.checkAgain")} disabled={ip.running} onClick={ip.check} />}

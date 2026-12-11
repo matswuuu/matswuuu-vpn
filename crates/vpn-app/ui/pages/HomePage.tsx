@@ -1,5 +1,5 @@
-// The main screen: this device's VPN connection first (its state, the button, and what it
-// connects through), the IP address the internet sees, then the server under it: the vpn-server logged in to, the details of
+// The main screen: the IP address the internet sees first, then this device's VPN connection (its
+// state, the button, and what it connects through), then the server under it: the vpn-server logged in to, the details of
 // where this device connects, its version and updates, and logging out. Under Home: the pages
 // that log in to a server, set one up, move it, or update it over SSH.
 import { useEffect } from "react";
@@ -44,8 +44,11 @@ export function HomePage({
     <>
       <Page title={t("home.title")} hidden={hidden || open !== null}>
         <div className="home">
-          <ConnectionHero choice={choice} onSub={onSub} />
-          <IpCard ip={ip} />
+          {/* On a phone these fill the screen; the server is below the fold. */}
+          <div className="home-fold">
+            <IpCard ip={ip} />
+            <ConnectionHero choice={choice} onSub={onSub} />
+          </div>
           <ServerCard details={details} onSub={onSub} />
         </div>
       </Page>

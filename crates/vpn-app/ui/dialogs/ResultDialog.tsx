@@ -46,7 +46,8 @@ export function ResultDialog({ shown, onClose }: { shown: Shown; onClose: () => 
           />
         </div>
       )}
-      <CopyArea label={shown.linkLabel} text={shown.link} rows={3} />
+      {shown.server && <CopyArea label={t("result.server")} text={shown.server} rows={1} format="text" />}
+      <CopyArea label={shown.linkLabel} text={shown.link} rows={shown.server ? 1 : 3} />
       {shown.clientConfig && <CopyArea label={t("result.clientConfig")} text={shown.clientConfig} rows={10} />}
       {shown.json && <CopyArea label={t("result.everything")} text={shown.json} rows={10} />}
     </Dialog>

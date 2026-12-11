@@ -396,6 +396,8 @@ export interface Shown {
   qr: string | null;
   clientConfig: string | null;
   json: string | null;
+  /** The server address to log in at with an API key. */
+  server: string | null;
 }
 
 /** A protocol's config file as it is on its node, with its secrets replaced by `<hidden>`. */

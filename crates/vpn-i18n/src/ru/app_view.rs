@@ -11,7 +11,6 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("Deleting", "Удаление"),
     ("Failed", "Ошибка"),
     ("High", "Высокий"),
-    ("Log in with it at {url} (Workspace → Log in to a server). It is shown only once; the server keeps just a hash.", "Войдите с ним по адресу {url} (Workspace → Log in to a server). Он показывается только один раз; сервер хранит только хеш."),
     ("Log in with: ssh -i {file} -p {port} {user}@{host}", "Вход: ssh -i {file} -p {port} {user}@{host}"),
     ("Medium", "Средний"),
     ("Minimal", "Минимальный"),

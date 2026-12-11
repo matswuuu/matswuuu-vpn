@@ -342,6 +342,8 @@ fn shown_configs_and_subscriptions() {
     let key = Shown::key(&s.server.url, "alice", "vpns_new");
     assert_eq!(key.link, "vpns_new");
     assert!(key.qr.is_none());
+    assert!(key.hint.is_empty());
+    assert_eq!(key.server.as_deref(), Some(s.server.url.as_str()));
     assert_eq!(s.protocol_label("n1", "p2"), "sing-box");
     assert_eq!(s.protocol_label("n1", "nope"), "?");
 }

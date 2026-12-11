@@ -57,6 +57,7 @@ export const common: Messages<typeof en> = {
   "result.qrAlt": "QR-код: {label}",
   "result.clientConfig": "Клиентский config.json",
   "result.everything": "Всё (JSON)",
+  "result.server": "Адрес сервера",
 
   "issue.ok": "Выпустить",
   "issue.subscriptionTitle": "Новая ссылка подписки",

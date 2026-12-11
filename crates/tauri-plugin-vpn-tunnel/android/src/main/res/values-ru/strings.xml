@@ -10,6 +10,8 @@
   <string name="widget_off">Нажмите, чтобы подключиться</string>
   <string name="widget_connecting">Подключение…</string>
   <string name="widget_none">Сначала подключитесь в приложении</string>
+  <string name="tile_off">Отключено</string>
+  <string name="tile_none">Не настроено</string>
   <string name="update_not_allowed">установка приложений из matswuuu-vpn не разрешена: разрешите её и попробуйте снова</string>
   <string name="update_failed">Не удалось установить обновление: %1$s</string>
 </resources>

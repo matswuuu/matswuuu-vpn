@@ -32,6 +32,32 @@
                 android:resource="@xml/vpn_widget_info" />
         </receiver>
 
+        <!-- A tap on the widget: toggles silently while the app runs, else opens it. Shows
+             nothing, in a task of its own so the app's isn't brought up. -->
+        <activity
+            android:name="dev.matswuuu.vpn.tunnel.WidgetTapActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay" />
+
+        <!-- The Quick Settings tile: the same as the widget, in the panel at the top. A long
+             press opens the app (its activity handles QS_TILE_PREFERENCES). -->
+        <service
+            android:name="dev.matswuuu.vpn.tunnel.VpnTile"
+            android:exported="true"
+            android:icon="@drawable/vpn_tile_icon"
+            android:label="@string/widget_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
+
         <!-- The outcome of installing a new version of the app (UpdateInstaller). -->
         <receiver
             android:name="dev.matswuuu.vpn.tunnel.InstallReceiver"

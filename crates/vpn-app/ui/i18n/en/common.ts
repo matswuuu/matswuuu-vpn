@@ -61,6 +61,7 @@ export const common = {
   "result.qrAlt": "QR code of the {label}",
   "result.clientConfig": "Client config.json",
   "result.everything": "Everything (JSON)",
+  "result.server": "Server address",
 
   // Issuing new secrets.
   "issue.ok": "Issue",

@@ -1,21 +1,28 @@
 //! The app's own log: what it did (commands' steps and results, the VPN connection, what the
-//! cores print) and what went wrong, kept in `app.log` under its data folder so the Settings
-//! page can show it. Nothing is written before [`init`] (e.g. in tests or the VPN helper).
+//! cores print) and what went wrong, kept under its data folder so the Settings page can show it.
+//! Nothing is written before [`init`] (e.g. in tests or the VPN helper).
+//!
+//! Each run writes to its own file, `logs/YYYY-MM-DD-N.log`, `N` counting that day's files from 1.
+//! A new file (the next `N`) also starts when the day changes or the file grows past
+//! [`MAX_BYTES`]. Files from more than [`KEEP_DAYS`] days ago are removed. Panics are logged too.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
 use crate::lock;
 
-/// The log, until it grows past [`MAX_BYTES`]: then it becomes [`OLD_FILE`] and a new one starts.
-const FILE: &str = "app.log";
-const OLD_FILE: &str = "app.log.1";
+/// The folder, under the data folder, the logs are kept in.
+const DIR: &str = "logs";
+/// The single log files earlier versions kept, removed now.
+const LEGACY_FILES: [&str; 2] = ["app.log", "app.log.1"];
 const MAX_BYTES: u64 = 512 * 1024;
+/// Logs are kept for this many days, today included.
+const KEEP_DAYS: u64 = 7;
 /// At most this much of the log is shown, its end.
 const SHOW_BYTES: u64 = 256 * 1024;
 
@@ -36,21 +43,34 @@ impl Level {
     }
 }
 
+/// The file being written.
+struct Current {
+    file: File,
+    path: PathBuf,
+    /// Days since 1970-01-01 it was started on.
+    day: u64,
+}
+
 struct Log {
     dir: PathBuf,
-    file: Mutex<Option<File>>,
+    current: Mutex<Option<Current>>,
 }
 
 static LOG: OnceLock<Log> = OnceLock::new();
 
 /// Start logging to `dir`, the app's data folder.
 pub(crate) fn init(dir: &Path) {
-    let _ = std::fs::create_dir_all(dir);
+    for legacy in LEGACY_FILES {
+        let _ = std::fs::remove_file(dir.join(legacy));
+    }
+    let dir = dir.join(DIR);
+    let _ = std::fs::create_dir_all(&dir);
     let log = Log {
-        dir: dir.to_path_buf(),
-        file: Mutex::new(None),
+        dir,
+        current: Mutex::new(None),
     };
     if LOG.set(log).is_ok() {
+        log_panics();
         info(&format!(
             "matswuuu-vpn {} started ({} {})",
             env!("CARGO_PKG_VERSION"),
@@ -58,6 +78,42 @@ pub(crate) fn init(dir: &Path) {
             std::env::consts::ARCH
         ));
     }
+}
+
+/// Write each panic to the log (message, place, backtrace), then let the default hook print it.
+fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(log) = LOG.get() {
+            // Not `lock`: the panic may have happened while this thread was writing the log.
+            let current = match log.current.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            if let Some(mut current) = current {
+                append(log, &mut current, Level::Error, &crash_message(info));
+            }
+        }
+        default(info);
+    }));
+}
+
+/// `panicked at src/x.rs:1:2 (thread main): message`, then the backtrace.
+fn crash_message(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let payload = info.payload();
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("(no message)");
+    let place = info
+        .location()
+        .map_or_else(String::new, |l| format!(" at {}:{}:{}", l.file(), l.line(), l.column()));
+    let thread = std::thread::current();
+    let thread = thread.name().unwrap_or("unnamed");
+    let backtrace = std::backtrace::Backtrace::force_capture();
+    format!("panicked{place} (thread {thread}): {message}\n{backtrace}")
 }
 
 pub(crate) fn info(message: &str) {
@@ -77,29 +133,87 @@ pub(crate) fn write(level: Level, message: &str) {
         eprintln!("[{}] {message}", level.tag().trim_end());
     }
     let Some(log) = LOG.get() else { return };
-    let entry = format_entry(now(), level, message);
-    let mut file = lock(&log.file);
-    // Rotate once the log is too big.
-    let size = file.as_ref().and_then(|f| f.metadata().ok()).map_or_else(
-        || std::fs::metadata(log.dir.join(FILE)).map_or(0, |m| m.len()),
-        |m| m.len(),
-    );
-    if size >= MAX_BYTES {
-        *file = None;
-        let _ = std::fs::rename(log.dir.join(FILE), log.dir.join(OLD_FILE));
+    append(log, &mut lock(&log.current), level, message);
+}
+
+/// Write an entry to `current`, the held [`Log::current`].
+fn append(log: &Log, current: &mut Option<Current>, level: Level, message: &str) {
+    let secs = now();
+    let today = secs / 86_400;
+    let entry = format_entry(secs, level, message);
+    // A new file on a new day, or once this one is too big.
+    let stale = current.as_ref().is_none_or(|c| {
+        c.day != today || c.file.metadata().map_or(0, |m| m.len()) >= MAX_BYTES
+    });
+    if stale {
+        *current = start(&log.dir, today);
     }
-    if file.is_none() {
-        *file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log.dir.join(FILE))
-            .ok();
-    }
-    if let Some(f) = file.as_mut() {
-        if f.write_all(entry.as_bytes()).is_err() {
-            *file = None;
+    if let Some(c) = current.as_mut() {
+        if c.file.write_all(entry.as_bytes()).is_err() {
+            *current = None;
         }
     }
+}
+
+/// Start the next file of `day`, removing the ones too old to keep.
+fn start(dir: &Path, day: u64) -> Option<Current> {
+    let today = date(day);
+    let cutoff = date(day.saturating_sub(KEEP_DAYS - 1));
+    let mut last = 0;
+    for (path, file_date, n) in files(dir) {
+        if file_date < cutoff {
+            let _ = std::fs::remove_file(path);
+        } else if file_date == today {
+            last = last.max(n);
+        }
+    }
+    // `create_new`, so another instance's file isn't written into: try the next number then.
+    (last + 1..last + 100).find_map(|n| {
+        let path = dir.join(format!("{today}-{n}.log"));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()?;
+        Some(Current { file, path, day })
+    })
+}
+
+/// The log files in `dir` with their date and number, oldest first.
+fn files(dir: &Path) -> Vec<(PathBuf, String, u32)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let (date, n) = parse_name(&name)?;
+            Some((entry.path(), date.to_owned(), n))
+        })
+        .collect();
+    out.sort_by(|a, b| (&a.1, a.2).cmp(&(&b.1, b.2)));
+    out
+}
+
+/// `2026-12-11-3.log` → `("2026-12-11", 3)`.
+fn parse_name(name: &str) -> Option<(&str, u32)> {
+    let (date, n) = name.strip_suffix(".log")?.rsplit_once('-')?;
+    let valid_date = date.len() == 10
+        && date
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
+    if !valid_date || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((date, n.parse().ok()?))
+}
+
+/// `YYYY-MM-DD` of `day` days after 1970-01-01; sorts like the dates do.
+fn date(day: u64) -> String {
+    let (y, m, d) = civil(day);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// The log as the Settings page shows it.
@@ -112,7 +226,7 @@ pub struct AppLogs {
     pub path: String,
 }
 
-/// The end of the log, with the previous file's when the current one is short.
+/// The end of the log: the newest files' last lines, up to [`SHOW_BYTES`].
 pub(crate) fn read() -> AppLogs {
     let Some(log) = LOG.get() else {
         return AppLogs {
@@ -120,15 +234,17 @@ pub(crate) fn read() -> AppLogs {
             path: String::new(),
         };
     };
-    let _held = lock(&log.file);
-    let current = tail(&log.dir.join(FILE), SHOW_BYTES);
-    let rest = SHOW_BYTES.saturating_sub(current.len() as u64);
-    let mut bytes = if rest > 0 {
-        tail(&log.dir.join(OLD_FILE), rest)
-    } else {
-        Vec::new()
-    };
-    bytes.extend(current);
+    let current = lock(&log.current);
+    let mut bytes = Vec::new();
+    for (path, ..) in files(&log.dir).into_iter().rev() {
+        let rest = SHOW_BYTES.saturating_sub(bytes.len() as u64);
+        if rest == 0 {
+            break;
+        }
+        let mut older = tail(&path, rest);
+        older.extend(bytes);
+        bytes = older;
+    }
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     // Cut at a line start, when the start was cut off.
     if bytes.len() as u64 >= SHOW_BYTES {
@@ -136,21 +252,24 @@ pub(crate) fn read() -> AppLogs {
             text.drain(..=i);
         }
     }
+    let path = current
+        .as_ref()
+        .map_or_else(|| log.dir.clone(), |c| c.path.clone());
     AppLogs {
         text,
-        path: log.dir.join(FILE).display().to_string(),
+        path: path.display().to_string(),
     }
 }
 
-/// Empty the log.
+/// Remove the logs; the next entry starts a new file.
 pub(crate) fn clear() -> Result<(), String> {
     let Some(log) = LOG.get() else { return Ok(()) };
-    let mut file = lock(&log.file);
-    *file = None;
-    let _ = std::fs::remove_file(log.dir.join(OLD_FILE));
-    File::create(log.dir.join(FILE))
-        .map(drop)
-        .map_err(|e| e.to_string())
+    let mut current = lock(&log.current);
+    *current = None;
+    for (path, ..) in files(&log.dir) {
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// The last `max` bytes of `path`; nothing if it can't be read.
@@ -221,6 +340,46 @@ mod tests {
         assert_eq!(
             format_entry(1_765_355_400 + 61, Level::Warn, "first\nsecond\n"),
             "2025-12-10 08:31:01Z WARN  first\n    second\n"
+        );
+    }
+
+    #[test]
+    fn parses_names() {
+        assert_eq!(parse_name("2026-12-11-3.log"), Some(("2026-12-11", 3)));
+        assert_eq!(parse_name("2026-12-11-12.log"), Some(("2026-12-11", 12)));
+        assert_eq!(parse_name("2026-12-11.log"), None);
+        assert_eq!(parse_name("2026-12-11-.log"), None);
+        assert_eq!(parse_name("app.log"), None);
+        assert_eq!(parse_name("2026-12-11-1.txt"), None);
+    }
+
+    #[test]
+    fn numbers_files_and_drops_old_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = 20_433; // 2025-12-11
+        for name in ["2025-12-04-1.log", "2025-12-05-2.log", "2025-12-11-2.log", "notes.txt"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let first = start(dir.path(), day).unwrap();
+        assert!(first.path.ends_with("2025-12-11-3.log"));
+        let second = start(dir.path(), day).unwrap();
+        assert!(second.path.ends_with("2025-12-11-4.log"));
+        let next_day = start(dir.path(), day + 1).unwrap();
+        assert!(next_day.path.ends_with("2025-12-12-1.log"));
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "2025-12-11-2.log",
+                "2025-12-11-3.log",
+                "2025-12-11-4.log",
+                "2025-12-12-1.log",
+                "notes.txt"
+            ]
         );
     }
 

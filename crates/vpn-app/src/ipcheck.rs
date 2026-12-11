@@ -268,8 +268,94 @@ pub async fn check(
         }));
     }
     while set.join_next().await.is_some() {}
-    let all = lock(&reports).clone();
+    let mut all = lock(&reports).clone();
+    if place_unplaced(probe, &mut all).await {
+        update(&all);
+    }
     Ok(all)
+}
+
+/// Services to look an address up at when none of those asked placed it (the ones telling
+/// where the address is can all fail over a route, leaving only those that tell just the
+/// address): `{ip}` is replaced with it.
+const LOOKUPS: &[(&str, bool, &str, Parse)] = &[
+    ("ipwho.is", true, "/{ip}", ipwhois),
+    (
+        "ip-api.com",
+        false,
+        "/json/{ip}?fields=status,message,query,countryCode,regionName,city,isp,as,timezone",
+        ip_api,
+    ),
+];
+
+/// The addresses in `reports` that no service placed in a country, each looked up by itself;
+/// what is found fills in what the services seeing it left out. True if anything was found.
+async fn place_unplaced(probe: &Probe, reports: &mut [IpReport]) -> bool {
+    let mut unplaced: Vec<String> = Vec::new();
+    for r in reports.iter() {
+        if let Some(ip) = &r.found.ip {
+            let placed = reports
+                .iter()
+                .any(|o| o.found.ip.as_ref() == Some(ip) && o.found.country.is_some());
+            if !placed && !unplaced.contains(ip) {
+                unplaced.push(ip.clone());
+            }
+        }
+    }
+    let mut any = false;
+    for ip in unplaced {
+        let Some(found) = look_up(probe, &ip).await else {
+            continue;
+        };
+        for r in reports.iter_mut().filter(|r| r.found.ip.as_ref() == Some(&ip)) {
+            fill_in(&mut r.found, &found);
+        }
+        any = true;
+    }
+    any
+}
+
+/// Where `ip` is, from the first of [`LOOKUPS`] that places it: over `probe`, else directly.
+async fn look_up(probe: &Probe, ip: &str) -> Option<Found> {
+    let probes = [probe.clone(), Probe::Direct];
+    for (host, tls, path, parse) in LOOKUPS {
+        let path = path.replace("{ip}", ip);
+        let port = if *tls { 443 } else { 80 };
+        for p in &probes {
+            let Ok((status, body)) =
+                net::get(p, host, port, *tls, &path, DEADLINE, ANSWER_LIMIT).await
+            else {
+                continue;
+            };
+            if !(200..300).contains(&status) {
+                continue;
+            }
+            match parse(&String::from_utf8_lossy(&body)) {
+                // Only about the address asked: a service ignoring the path tells the asker's.
+                Ok(f) if f.ip.as_deref() == Some(ip) && f.country.is_some() => return Some(f),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// `from`'s details where `to` has none (the address stays).
+fn fill_in(to: &mut Found, from: &Found) {
+    let fields = [
+        (&mut to.country, &from.country),
+        (&mut to.region, &from.region),
+        (&mut to.city, &from.city),
+        (&mut to.isp, &from.isp),
+        (&mut to.asn, &from.asn),
+        (&mut to.timezone, &from.timezone),
+        (&mut to.hostname, &from.hostname),
+    ];
+    for (to, from) in fields {
+        if to.is_none() {
+            to.clone_from(from);
+        }
+    }
 }
 
 fn lock(reports: &Mutex<Vec<IpReport>>) -> std::sync::MutexGuard<'_, Vec<IpReport>> {
@@ -669,6 +755,28 @@ mod tests {
     }
 
     #[test]
+    fn fills_in_only_what_is_missing() {
+        let mut to = Found {
+            ip: Some("203.0.113.7".into()),
+            city: Some("Moscow".into()),
+            ..Found::default()
+        };
+        fill_in(
+            &mut to,
+            &Found {
+                ip: Some("198.51.100.1".into()),
+                country: Some("RU".into()),
+                city: Some("Elsewhere".into()),
+                ..Found::default()
+            },
+        );
+        assert_eq!(
+            (to.ip.as_deref(), to.country.as_deref(), to.city.as_deref()),
+            (Some("203.0.113.7"), Some("RU"), Some("Moscow"))
+        );
+    }
+
+    #[test]
     fn rejects_garbage() {
         assert!(ipinfo("<html>").is_err());
         let f = ipinfo(r#"{"ip":"not an ip","country":"Netherlands"}"#).unwrap();
@@ -705,5 +813,14 @@ mod tests {
         }
         assert!(all.iter().all(|r| r.done));
         assert!(all.iter().filter(|r| r.found.ip.is_some()).count() >= all.len() / 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs internet"]
+    async fn real_lookup() {
+        let f = look_up(&Probe::Direct, "1.1.1.1").await.unwrap();
+        println!("{f:?}");
+        assert_eq!(f.ip.as_deref(), Some("1.1.1.1"));
+        assert!(f.country.is_some());
     }
 }

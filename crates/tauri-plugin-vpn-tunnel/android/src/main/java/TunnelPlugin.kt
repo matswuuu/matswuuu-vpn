@@ -13,6 +13,7 @@ import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
@@ -59,6 +60,12 @@ class WidgetArgs {
   var detail: String = ""
   /** BCP 47 tag of the app's language; empty = the device's. */
   var locale: String = ""
+}
+
+/** Where taps on the widget go while the app runs ([VpnWidget.watch]). */
+@InvokeArg
+class WatchWidgetArgs {
+  lateinit var channel: Channel
 }
 
 /** A new version of the app to install ([UpdateInstaller]). */
@@ -173,6 +180,13 @@ class TunnelPlugin(activity: Activity) : Plugin(activity) {
   fun updateWidget(invoke: Invoke) {
     val args = invoke.parseArgs(WidgetArgs::class.java)
     VpnWidget.update(context, args.label, args.state, args.detail, args.locale)
+    invoke.resolve()
+  }
+
+  @Command
+  fun watchWidget(invoke: Invoke) {
+    val args = invoke.parseArgs(WatchWidgetArgs::class.java)
+    VpnWidget.watch(args.channel)
     invoke.resolve()
   }
 

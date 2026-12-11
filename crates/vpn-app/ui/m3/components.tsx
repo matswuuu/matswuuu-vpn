@@ -1040,9 +1040,10 @@ export function Navigation<P extends string>({
 }
 
 /**
- * A screen: top app bar over a scrolling, width-capped column, and an optional extended FAB
- * for the screen's main action. Without children it is just the bar (a page that needs a
- * server, while none is open). `onBack` adds a leading back button, for a page under another.
+ * A screen: a scrolling, width-capped column, and an optional extended FAB for the screen's
+ * main action, under a top app bar. `title` only labels the page for accessibility; it isn't
+ * shown, but the bar keeps its height so content sits where it did. `onBack` adds a leading
+ * back button, for a page under another.
  * With `fill` the children get all the room under the bar, unscrolled (e.g. a canvas).
  */
 export function Page({
@@ -1076,7 +1077,6 @@ export function Page({
     <main className={cx("page", fab != null && "has-fab", wide && "wide")} hidden={hidden} aria-label={title}>
       <header className={cx("top-app-bar", scrolled && "scrolled")}>
         {onBack && <IconButton icon="arrowBack" label={t("common.back")} disabled={backDisabled} onClick={onBack} />}
-        <h1 className="title-large">{title}</h1>
         {actions && <div className="top-app-bar-actions">{actions}</div>}
       </header>
       {fill ? (
@@ -1197,9 +1197,101 @@ function useModalFocus(ref: { current: HTMLElement | null }, onEscape?: () => vo
 }
 
 /**
+ * A bottom sheet follows a finger dragging it down and closes when let go far or fast enough;
+ * otherwise it springs back. The drag starts only when what is under the finger is scrolled to
+ * its top, so scrolling the content up still works.
+ */
+function useSwipeDown(ref: { current: HTMLElement | null }, onDismiss?: () => void) {
+  const dismiss = useRef(onDismiss);
+  dismiss.current = onDismiss;
+  const enabled = !!onDismiss;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !enabled) return;
+    let startX = 0;
+    let startY = 0;
+    let startT = 0;
+    let dy = 0;
+    let allowed = false;
+    let dragging = false;
+    let closing = false;
+
+    const scrolledAway = (target: EventTarget | null) => {
+      for (let n = target as HTMLElement | null; n && n !== el; n = n.parentElement) {
+        if (n.scrollTop > 0) return true;
+      }
+      return false;
+    };
+    const onStart = (e: TouchEvent) => {
+      if (closing || e.touches.length !== 1) return;
+      const p = e.touches[0]!;
+      startX = p.clientX;
+      startY = p.clientY;
+      startT = e.timeStamp;
+      dy = 0;
+      dragging = false;
+      allowed = !scrolledAway(e.target);
+    };
+    const onMove = (e: TouchEvent) => {
+      if (!allowed || closing) return;
+      const p = e.touches[0]!;
+      const dx = p.clientX - startX;
+      dy = p.clientY - startY;
+      if (!dragging) {
+        // Up first, or sideways: the content's scroll or a horizontal gesture, not ours.
+        if (dy < 0 || Math.abs(dx) > Math.abs(dy)) {
+          if (Math.abs(dy) > 8 || Math.abs(dx) > 8) allowed = false;
+          return;
+        }
+        if (dy < 8) return;
+        dragging = true;
+        startY = p.clientY;
+        startT = e.timeStamp;
+        dy = 0;
+        el.style.transition = "none";
+      }
+      if (e.cancelable) e.preventDefault();
+      el.style.transform = `translateY(${Math.max(0, dy)}px)`;
+    };
+    const onEnd = (e: TouchEvent) => {
+      if (!dragging) return;
+      dragging = false;
+      const velocity = dy / Math.max(1, e.timeStamp - startT); // px per ms
+      const far = dy > Math.min(160, el.offsetHeight * 0.3);
+      el.style.transition = "transform var(--md-medium) var(--md-easing-decelerate)";
+      if (far || (velocity > 0.5 && dy > 24)) {
+        closing = true;
+        el.style.transform = "translateY(100%)";
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          dismiss.current?.();
+        };
+        el.addEventListener("transitionend", finish, { once: true });
+        window.setTimeout(finish, 400);
+      } else {
+        el.style.transform = "";
+      }
+    };
+    el.addEventListener("touchstart", onStart, { passive: true });
+    el.addEventListener("touchmove", onMove, { passive: false });
+    el.addEventListener("touchend", onEnd);
+    el.addEventListener("touchcancel", onEnd);
+    return () => {
+      el.removeEventListener("touchstart", onStart);
+      el.removeEventListener("touchmove", onMove);
+      el.removeEventListener("touchend", onEnd);
+      el.removeEventListener("touchcancel", onEnd);
+    };
+  }, [ref, enabled]);
+}
+
+/**
  * A dialog over a scrim. With `fullScreenWhenCompact` it becomes a full-screen dialog on
  * phones: a top bar with close, title and the confirming action. With `sheetWhenCompact` it
- * becomes a modal bottom sheet there instead. Otherwise it is a basic dialog: headline,
+ * becomes a modal bottom sheet there instead, closed by a tap beside it, Escape or a swipe
+ * down. Otherwise it is a basic dialog: headline,
  * scrolling content, then text-button actions. Empty `confirmText` / `dismissText` hide that
  * action. `destructive` colors the confirming action with the error role.
  */
@@ -1240,7 +1332,9 @@ export function Dialog({
   const hasActions = !!confirmText || !!dismissText;
   const ref = useRef<HTMLDivElement>(null);
   useBack(BackLevel.dialog, () => onDismiss?.());
-  useModalFocus(ref, onDismiss && dismissText ? onDismiss : undefined);
+  // A sheet closes with Escape too, even without a dismissing button.
+  useModalFocus(ref, onDismiss && (dismissText || sheetWhenCompact) ? onDismiss : undefined);
+  useSwipeDown(ref, sheetWhenCompact ? onDismiss : undefined);
   return (
     <div
       className={cx("scrim", fullScreenWhenCompact && "fullscreen-compact", sheetWhenCompact && "sheet-compact")}

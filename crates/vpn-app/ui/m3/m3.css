@@ -340,7 +340,6 @@ button {
 /* One line, cut off with an ellipsis. */
 .list-headline .title-medium,
 .nav-item .label-medium,
-.top-app-bar .title-large,
 .dialog-fs-header .title-large {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1437,11 +1436,8 @@ button {
 .top-app-bar.scrolled {
   background: var(--md-surface-container);
 }
-.top-app-bar > h1 {
-  flex: 1;
-  min-width: 0;
-}
 .top-app-bar-actions {
+  margin-inline-start: auto;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -2374,20 +2370,58 @@ button {
   gap: 16px;
   min-width: 0;
 }
+/* The IP and the connection. On a phone they take the whole visible height (the scroller is
+   the size container), so the server card starts just below the fold. */
+.home-fold {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+@media (max-width: 599px) {
+  .page-scroll:has(> .page-content > .home) {
+    container-type: size;
+  }
+  .home-fold {
+    /* The viewport less the content's top padding and a bottom margin of the same gap as
+       between cards, so the next card begins right at the bottom edge. */
+    min-height: calc(100cqh - 8px - 16px);
+  }
+  .home-fold > .conn-hero {
+    flex: 1;
+  }
+  /* The button and status sit centered in the room left; what it connects through is pinned
+     to the bottom of the card. */
+  .home-fold .conn-toggle-wrap {
+    --conn-size: clamp(176px, min(76cqw, 42cqh), 320px);
+    width: var(--conn-size);
+    height: var(--conn-size);
+    margin-top: auto;
+  }
+  .home-fold .conn-toggle {
+    width: calc(var(--conn-size) * 0.82);
+    height: calc(var(--conn-size) * 0.82);
+  }
+  .home-fold .conn-toggle > .icon {
+    width: calc(var(--conn-size) * 0.32);
+    height: calc(var(--conn-size) * 0.32);
+  }
+  .home-fold .conn-status {
+    margin-bottom: auto;
+  }
+}
 
-/* The status, the button, and what it connects through. */
+/* The status, the button, and what it connects through: straight on the page, no card behind. */
 .conn-hero {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 24px;
-  padding: 32px 16px 16px;
-  border-radius: var(--md-shape-xl);
-  background: var(--md-surface-container-low);
+  padding: 16px 0 0;
 }
 @media (min-width: 600px) {
   .conn-hero {
-    padding: 40px 24px 24px;
+    padding: 24px 0 0;
   }
 }
 .conn-toggle-wrap {

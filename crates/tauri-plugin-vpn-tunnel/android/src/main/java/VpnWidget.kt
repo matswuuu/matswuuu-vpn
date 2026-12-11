@@ -7,13 +7,20 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.net.VpnService
 import android.widget.RemoteViews
+import app.tauri.plugin.Channel
+import app.tauri.plugin.JSObject
 import java.util.UUID
 
 /**
  * The home-screen widget: the VPN the app connected through last and whether it is on. A tap
- * opens the app with [TOGGLE_URL], and the app's Rust side connects through that VPN again
- * (or disconnects); it reports every change back through [update].
+ * connects through that VPN again (or disconnects), and the app's Rust side reports every
+ * change back through [update].
+ *
+ * While the app runs, the tap reaches the Rust side silently through the channel it
+ * [watch]es with ([WidgetTapActivity], which shows nothing). Otherwise it opens the app with
+ * [TOGGLE_URL], which goes back to the background once done.
  *
  * The app's activity is exported (it is the launcher's), so any app could send it the link:
  * [deepLink] lets it through only from a tap on the widget, which carries a secret token.
@@ -38,9 +45,38 @@ class VpnWidget : AppWidgetProvider() {
     @Volatile
     private var state = "off"
 
-    /** What is happening now, while connecting; empty for the default text. Not saved either. */
+    /**
+     * What is happening now, while connecting; why the last connection failed, while off;
+     * empty for the default text. Not saved either.
+     */
     @Volatile
     private var detail = ""
+
+    /** Where taps go while the app's Rust side runs ([watch]); gone with the process. */
+    @Volatile
+    private var taps: Channel? = null
+
+    /** From the app's Rust side, once set up: send taps to [channel] from now on. */
+    fun watch(channel: Channel) {
+      taps = channel
+    }
+
+    /**
+     * Hand a tap to the running app without showing it. False when it has to be opened
+     * instead: it isn't running, there is nothing to connect through yet (it is opened to
+     * choose), or the VPN needs the user's consent again (another VPN app took it over).
+     */
+    fun toggleSilently(context: Context): Boolean {
+      val channel = taps ?: return false
+      if (prefs(context).getString(KEY_LABEL, null).isNullOrEmpty()) return false
+      if (state == "off" && VpnService.prepare(context) != null) return false
+      return try {
+        channel.send(JSObject())
+        true
+      } catch (_: Exception) {
+        false
+      }
+    }
 
     /**
      * From the app's Rust side: the VPN's [label] (empty for none yet), its [state] and
@@ -51,6 +87,40 @@ class VpnWidget : AppWidgetProvider() {
       this.detail = detail
       prefs(context).edit().putString(KEY_LABEL, label).putString(KEY_LOCALE, locale).apply()
       render(context)
+      VpnTile.refresh(context)
+    }
+
+    /** What the widget (and [VpnTile]) shows now. */
+    class Current(val label: String, val state: String, val detail: String, val locale: String)
+
+    fun current(context: Context): Current {
+      val prefs = prefs(context)
+      return Current(
+        prefs.getString(KEY_LABEL, null).orEmpty(),
+        state,
+        detail,
+        prefs.getString(KEY_LOCALE, null).orEmpty(),
+      )
+    }
+
+    /** Opens the app's launcher activity with [ACTION_TOGGLE]: a tap that can't be silent. */
+    fun toggleIntent(context: Context): PendingIntent? {
+      val intent = toggleLaunch(context) ?: return null
+      return PendingIntent.getActivity(
+        context,
+        0,
+        intent,
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+      )
+    }
+
+    /** [toggleIntent]'s intent itself. */
+    fun toggleLaunch(context: Context): Intent? {
+      val launch = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return null
+      return Intent(ACTION_TOGGLE)
+        .setComponent(launch.component)
+        .putExtra(EXTRA_TOKEN, token(context))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
 
     /**
@@ -104,7 +174,7 @@ class VpnWidget : AppWidgetProvider() {
           state == "connecting" ->
             detail.ifEmpty { s.getString(R.string.widget_connecting) } to R.drawable.vpn_widget_button_busy
           label.isEmpty() -> s.getString(R.string.widget_none) to R.drawable.vpn_widget_button_off
-          else -> s.getString(R.string.widget_off) to R.drawable.vpn_widget_button_off
+          else -> detail.ifEmpty { s.getString(R.string.widget_off) } to R.drawable.vpn_widget_button_off
         }
       return RemoteViews(context.packageName, R.layout.vpn_widget).apply {
         setTextViewText(R.id.vpn_widget_label, label.ifEmpty { s.getString(R.string.widget_name) })
@@ -115,21 +185,14 @@ class VpnWidget : AppWidgetProvider() {
       }
     }
 
-    /** Opens the app's launcher activity with [ACTION_TOGGLE]. */
-    private fun tap(context: Context): PendingIntent? {
-      val launch = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return null
-      val intent =
-        Intent(ACTION_TOGGLE)
-          .setComponent(launch.component)
-          .putExtra(EXTRA_TOKEN, token(context))
-          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      return PendingIntent.getActivity(
+    /** Opens [WidgetTapActivity], which toggles silently or opens the app. */
+    private fun tap(context: Context): PendingIntent =
+      PendingIntent.getActivity(
         context,
-        0,
-        intent,
+        1,
+        Intent(context, WidgetTapActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
       )
-    }
   }
 
   override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {

@@ -389,6 +389,20 @@ function shown(title: string, link: string): Shown {
     qr: fakeQr(link),
     clientConfig: "[Interface]\nPrivateKey = mock\nAddress = 10.8.0.2/32\n\n[Peer]\nPublicKey = mock\nEndpoint = vpn.example.com:51820",
     json: JSON.stringify({ outbounds: [{ protocol: "vless", settings: { address: "vpn.example.com" } }] }, null, 2),
+    server: null,
+  };
+}
+
+function apiKey(title: string): Shown {
+  return {
+    title,
+    hint: "",
+    linkLabel: "API key",
+    link: `vpns_${id()}${id()}`,
+    qr: null,
+    clientConfig: null,
+    json: null,
+    server: "https://vpn.example.com:8443",
   };
 }
 
@@ -415,6 +429,7 @@ function sshKey(server: string): Shown {
     qr: null,
     clientConfig: null,
     json: null,
+    server: null,
   };
 }
 
@@ -794,14 +809,14 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "new_subscription_url":
       return done(shown("New subscription URL", `https://vpn.example.com:8443/sub/${a.account}-${id()}`));
     case "new_key":
-      return done(shown("New API key", `vpn_${id()}${id()}`));
+      return done(apiKey("New API key"));
     case "save_account": {
       const f = a.form;
       let acc = accounts.find((x) => x.id === a.id);
       const isNew = !acc;
       if (!acc) accounts.push((acc = { id: id(), name: "", subtitle: "", admin: false, me: false, nodes: [], subscriptions: 0, limit: null, usage: 0 }));
       Object.assign(acc, { name: f.name, admin: f.admin, nodes: f.nodes, limit: f.limit ? Number(f.limit) * 1024 ** 3 : null, subtitle: f.admin ? "Admin" : `${f.nodes.length} nodes` });
-      return done(isNew ? shown(`API key for ${acc.name}`, `vpn_${id()}${id()}`) : null);
+      return done(isNew ? apiKey(`API key for ${acc.name}`) : null);
     }
     case "delete_account":
       accounts.splice(accounts.findIndex((x) => x.id === a.id), 1);

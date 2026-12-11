@@ -7,8 +7,9 @@
 //! - iOS: [`VpnTunnel::start`] starts the app's Packet Tunnel extension, which runs xray
 //!   (LibXray) on the tunnel itself with the given config.
 //!
-//! - Android: a home-screen widget ([`VpnTunnel::update_widget`]), whose taps open the app
-//!   with the link `matswuuu-vpn://widget/toggle`.
+//! - Android: a home-screen widget and a Quick Settings tile ([`VpnTunnel::update_widget`]).
+//!   While the app runs, their taps reach it silently ([`VpnTunnel::watch_widget`]);
+//!   otherwise they open the app with the link `matswuuu-vpn://widget/toggle`.
 //!
 //! On desktop the plugin does nothing.
 
@@ -89,7 +90,8 @@ pub struct WidgetArgs {
     pub label: String,
     /// `off`, `connecting` or `on`.
     pub state: String,
-    /// What is happening now, while connecting; empty for the default text.
+    /// What is happening now, while connecting; why the last connection failed, while off;
+    /// empty for the default text.
     pub detail: String,
     /// BCP 47 tag of the app's language.
     pub locale: String,

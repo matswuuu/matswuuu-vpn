@@ -90,7 +90,7 @@ export function ConnectionPicker({
   return (
     <Dialog
       title={t("workspace.tunnel.through")}
-      dismissText={t("common.close")}
+      dismissText=""
       sheetWhenCompact
       onDismiss={onClose}
       headerAction={

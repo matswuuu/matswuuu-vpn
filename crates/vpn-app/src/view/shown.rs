@@ -19,6 +19,8 @@ pub struct Shown {
     pub qr: Option<String>,
     pub client_config: Option<String>,
     pub json: Option<String>,
+    /// The server address to log in at with an API key.
+    pub server: Option<String>,
 }
 
 impl Shown {
@@ -32,6 +34,7 @@ impl Shown {
             qr: if qr { qr::svg(text) } else { None },
             client_config: None,
             json: None,
+            server: None,
         }
     }
 
@@ -97,15 +100,9 @@ impl Shown {
     }
 
     pub fn key(url: &str, account: &str, key: &str) -> Self {
-        Self::text(
-            &tr!("API key of {account}"),
-            &tr!("API key"),
-            key,
-            &tr!(
-                "Log in with it at {url} (Workspace → Log in to a server). It is shown only \
-                 once; the server keeps just a hash."
-            ),
-            false,
-        )
+        Self {
+            server: Some(url.into()),
+            ..Self::text(&tr!("API key of {account}"), &tr!("API key"), key, "", false)
+        }
     }
 }

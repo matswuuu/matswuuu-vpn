@@ -4,8 +4,17 @@
 //! ([`LastTunnel`](crate::store::LastTunnel)), so it connects also before its vpn-server is
 //! opened, or when that can't be reached.
 //!
-//! A tap opens the app with [`TOGGLE_URL`] (as [`tauri::RunEvent::Opened`]). Once it is done
-//! the app goes back to the background, unless it failed: then it stays, saying why.
+//! The Quick Settings tile (`VpnTile`, in the panel pulled down from the top of the screen)
+//! shows the same and is tapped the same way: everything here serves both.
+//!
+//! While the app runs, a tap reaches it silently ([`VpnTunnel::watch_widget`]): it connects
+//! or disconnects in the background, and the widget shows why if that failed. Otherwise
+//! (the app's process is gone, there is nothing to connect through yet, or the VPN needs the
+//! user's consent again) the tap opens the app with [`TOGGLE_URL`] (as
+//! [`tauri::RunEvent::Opened`]). Once that is done the app goes back to the background,
+//! unless it failed: then it stays, saying why.
+//!
+//! [`VpnTunnel::watch_widget`]: tauri_plugin_vpn_tunnel::VpnTunnel::watch_widget
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -35,6 +44,16 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 pub fn init(app: &AppHandle) {
     app.manage(Widget::default());
     let handle = app.clone();
+    let taps = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = taps
+            .vpn_tunnel()
+            .watch_widget({
+                let app = taps.clone();
+                move || tap(&app, false)
+            })
+            .await;
+    });
     tauri::async_runtime::spawn(async move {
         let widget = handle.state::<Widget>();
         loop {
@@ -45,7 +64,7 @@ pub fn init(app: &AppHandle) {
         }
     });
     if PENDING.swap(false, Ordering::SeqCst) {
-        tap(app);
+        tap(app, true);
     }
 }
 
@@ -63,7 +82,7 @@ pub fn opened(app: &AppHandle, urls: &[Url]) {
     }
     // Both run on the main thread: setup either ran already, or will see this.
     if app.try_state::<Widget>().is_some() {
-        tap(app);
+        tap(app, true);
     } else {
         PENDING.store(true, Ordering::SeqCst);
     }
@@ -74,7 +93,8 @@ fn args(app: &AppHandle) -> WidgetArgs {
     let (state, label, detail) = match status {
         Some(TunnelStatus::On { label, .. }) => ("on", Some(label), String::new()),
         Some(TunnelStatus::Connecting { label, step, .. }) => ("connecting", Some(label), step),
-        _ => ("off", None, String::new()),
+        Some(TunnelStatus::Off { error }) => ("off", None, error.unwrap_or_default()),
+        None => ("off", None, String::new()),
     };
     let label = label
         .or_else(|| {
@@ -91,7 +111,9 @@ fn args(app: &AppHandle) -> WidgetArgs {
     }
 }
 
-fn tap(app: &AppHandle) {
+/// A tap on the widget: `opened` when it opened the app, which then goes back to the
+/// background once done.
+fn tap(app: &AppHandle, opened: bool) {
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -99,7 +121,7 @@ fn tap(app: &AppHandle) {
     tauri::async_runtime::spawn(vpn_i18n::scoped(async move {
         let done = toggle(&app).await;
         BUSY.store(false, Ordering::SeqCst);
-        if done {
+        if done && opened {
             let _ = app.vpn_tunnel().move_to_back().await;
         }
     }));

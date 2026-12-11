@@ -196,31 +196,38 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
     );
   }
 
+  // Not logged in to any server (and no tunnel left running): nothing to connect, so no button or state.
+  const loggedOut = !session && !view.remote && !on;
+
   return (
     <section className="conn-hero" data-phase={phase} aria-label={t("home.status")}>
-      <div className="conn-toggle-wrap">
-        <svg className="conn-ring" viewBox="0 0 100 100" aria-hidden="true">
-          <circle className="track" cx="50" cy="50" r="48" />
-          <circle className="arc" cx="50" cy="50" r="48" pathLength={300} />
-        </svg>
-        <button
-          type="button"
-          className="conn-toggle state-layer"
-          disabled={on ? phase === "disconnecting" : !user}
-          aria-label={toggleLabel}
-          title={toggleLabel}
-          onClick={press}
-        >
-          <Icon name="power" />
-        </button>
-      </div>
-      <div className="conn-status">
-        <h2 className="conn-status-title headline-small" aria-live="polite">
-          <PhaseIcon phase={phase} />
-          <span>{t(PHASE_TEXT[phase])}</span>
-        </h2>
-        {supporting}
-      </div>
+      {!loggedOut && (
+        <>
+          <div className="conn-toggle-wrap">
+            <svg className="conn-ring" viewBox="0 0 100 100" aria-hidden="true">
+              <circle className="track" cx="50" cy="50" r="48" />
+              <circle className="arc" cx="50" cy="50" r="48" pathLength={300} />
+            </svg>
+            <button
+              type="button"
+              className="conn-toggle state-layer"
+              disabled={on ? phase === "disconnecting" : !user}
+              aria-label={toggleLabel}
+              title={toggleLabel}
+              onClick={press}
+            >
+              <Icon name="power" />
+            </button>
+          </div>
+          <div className="conn-status">
+            <h2 className="conn-status-title headline-small" aria-live="polite">
+              <PhaseIcon phase={phase} />
+              <span>{t(PHASE_TEXT[phase])}</span>
+            </h2>
+            {supporting}
+          </div>
+        </>
+      )}
       {through}
       {picking && (
         <ConnectionPicker

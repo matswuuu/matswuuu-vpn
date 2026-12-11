@@ -64,9 +64,26 @@ fn sidecars(manifest: &Path) {
     }
 }
 
+/// Windows: an 8 MiB main-thread stack, as on Linux, in place of the 1 MiB default. Tauri runs
+/// the IPC handler on the main thread and moves each async command's future through tokio's
+/// spawn there; in the MSVC release build those frames add up to more than 1 MiB, so logging in
+/// overflowed the stack (STATUS_STACK_OVERFLOW, 0xc00000fd) and the app vanished.
+fn stack_size() {
+    const STACK: u32 = 8 * 1024 * 1024;
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/STACK:{STACK}");
+    } else {
+        println!("cargo:rustc-link-arg-bins=-Wl,--stack,{STACK}");
+    }
+}
+
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     sidecars(&manifest);
+    stack_size();
     let configs = manifest.join("../../configs");
     let mut out = String::new();
     embed(&mut out, "XRAY", &configs.join("xray"));

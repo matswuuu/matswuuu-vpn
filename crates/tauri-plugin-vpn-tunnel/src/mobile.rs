@@ -76,6 +76,27 @@ impl<R: Runtime> VpnTunnel<R> {
             .map(drop)
     }
 
+    /// Android: call `on_tap` for each tap on the widget (or the Quick Settings tile) made
+    /// while the app runs, in place of opening the app with the toggle link. Taps made
+    /// before this, or when the app's process is gone, still open the app with the link.
+    #[cfg(target_os = "android")]
+    pub async fn watch_widget(
+        &self,
+        on_tap: impl Fn() + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        #[derive(serde::Serialize)]
+        struct Args {
+            channel: tauri::ipc::Channel<serde_json::Value>,
+        }
+        let channel = tauri::ipc::Channel::new(move |_| {
+            on_tap();
+            Ok(())
+        });
+        self.call::<serde_json::Value>("watchWidget", Args { channel })
+            .await
+            .map(drop)
+    }
+
     /// Android: install the APK at `path` (a new version of the app) through the system's
     /// installer, which asks the user first. Resolves once the installer has it; installing
     /// stops the app. `locale`: BCP 47 tag of the app's language, for the messages.
