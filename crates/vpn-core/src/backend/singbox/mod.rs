@@ -191,16 +191,16 @@ impl<R: CommandRunner> SingBoxBackend<R> {
         self.apply_config(&root).await
     }
 
-    /// The exit outbounds (`exit-*`, without the groups) of the installed config; none when
+    /// The exit outbounds and endpoints (`exit-*`, without the groups) of the installed config; none when
     /// there is no config yet. Re-running split routing reuses their credentials.
     pub async fn exit_outbounds(&self) -> Result<Vec<Value>, BackendError> {
         let Some(config) = self.read_config_if_exists().await? else {
             return Ok(Vec::new());
         };
-        Ok(config
-            .get("outbounds")
-            .and_then(Value::as_array)
+        // AmneziaWG exits are `wireguard` endpoints.
+        Ok(["outbounds", "endpoints"]
             .into_iter()
+            .filter_map(|key| config.get(key).and_then(Value::as_array))
             .flatten()
             .filter(|o| {
                 o.get("tag")

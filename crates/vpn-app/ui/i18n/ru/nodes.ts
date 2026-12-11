@@ -175,7 +175,7 @@ export const nodes: Messages<typeof en> = {
     "Частные адреса и региональные сайты (региональные TLD, geosite и geoip списки региона) выходят из {name} напрямую. Остальное идёт на выходной узел в стране назначения (по TLD и geoip), иначе — на узел по умолчанию. На каждом выходном узле создаётся пользователь, от имени которого подключается этот sing-box; несколько выходных узлов в одной стране делят нагрузку по скорости.",
   "nodes.routing.failed": "Не удалось применить повторно: {error}",
   "nodes.routing.exits": "Выходные узлы",
-  "nodes.routing.noExits": "На других узлах пока нет протокола xray или sing-box: сначала установите его там.",
+  "nodes.routing.noExits": "На других узлах пока нет протокола xray, sing-box или AmneziaWG: сначала установите его там.",
   "nodes.routing.exitLabel": "{label} · {country}",
   "nodes.routing.countryUnknown": "страна неизвестна",
   "nodes.routing.noCountry":

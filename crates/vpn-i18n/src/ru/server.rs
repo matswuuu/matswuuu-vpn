@@ -18,7 +18,6 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("already initialized; pass --new-admin-key for a new admin key", "уже инициализировано; укажите --new-admin-key для нового ключа администратора"),
     ("amneziawg config path must be {}/<interface>.conf", "путь конфигурации amneziawg должен быть {}/<interface>.conf"),
     ("a NaiveProxy protocol can't be an exit", "протокол NaiveProxy не может быть выходным"),
-    ("an AmneziaWG protocol can't be an exit", "протокол AmneziaWG не может быть выходным"),
     ("an account called {:?} exists", "аккаунт с именем {:?} уже существует"),
     (
         "its subscriptions are named after it: remove them before renaming it",
@@ -137,7 +136,7 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("{} doesn't look like a data directory of its own: remove vpn-server by hand", "{} не похоже на собственный каталог данных: удалите vpn-server вручную"),
     ("{} has no country: it only serves as a default", "у {} нет страны: он может служить только вариантом по умолчанию"),
     ("{} not found: run `vpn-server init` first", "{} не найдено: сначала запустите `vpn-server init`"),
-    ("{} on {:?} can't be an exit: only xray and sing-box can", "{} на {:?} не может быть выходом: только xray и sing-box могут"),
+    ("{} on {:?} can't be an exit: only xray, sing-box and AmneziaWG can", "{} на {:?} не может быть выходом: только xray, sing-box и AmneziaWG могут"),
     ("{} on {} ({})", "{} на {} ({})"),
     ("{}: {e}", "{}: {e}"),
     ("{}: {l}", "{}: {l}"),

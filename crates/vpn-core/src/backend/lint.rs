@@ -1,5 +1,5 @@
-//! Opt-in checks of xray and sing-box configs against what today's DPI cuts (see the README,
-//! "Recommended setup"): VLESS + REALITY + XHTTP is the recommended shape; REALITY over raw
+//! Opt-in checks of xray and sing-box configs against what today's DPI cuts (see
+//! docs/recommended-setup.md): VLESS + REALITY + XHTTP is the recommended shape; REALITY over raw
 //! TCP (with or without `xtls-rprx-vision`) is legacy, stalled after the first ~16 KB on the
 //! networks that matter.
 //!
@@ -128,7 +128,7 @@ pub fn check(findings: &[LintFinding]) -> Result<(), BackendError> {
     )))
 }
 
-/// Where a template stands (see the README's template table).
+/// Where a template stands (see the template tables in docs/).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TemplateKind {
@@ -1070,45 +1070,44 @@ mod tests {
             .collect()
     }
 
-    /// The README's example table rows for `dir`'s templates: the part of the README
-    /// between `## <section>` and the next `## `.
-    fn readme_rows(section: &str) -> Vec<String> {
-        let readme = include_str!("../../../../README.md");
-        let start = readme
-            .find(&format!("\n## {section}\n"))
-            .unwrap_or_else(|| panic!("README has no ## {section}"));
-        let rest = &readme[start + 1..];
-        let end = rest[3..].find("\n## ").map_or(rest.len(), |e| e + 3);
-        rest[..end]
-            .lines()
+    /// The example table rows for templates in a doc under `docs/`.
+    fn doc_rows(doc: &str) -> Vec<String> {
+        doc.lines()
             .filter(|l| l.starts_with("| `") && l.contains(".json`"))
             .map(str::to_string)
             .collect()
     }
 
-    /// Shipped templates are classified as the README's tables say: XHTTP + REALITY ones
+    /// Shipped templates are classified as the docs' tables say: XHTTP + REALITY ones
     /// recommended, raw-TCP ones legacy; the legacy ones still install as they are.
     #[test]
-    fn shipped_templates_are_classified_like_the_readme() {
-        for (dir, section, classify, lint) in [
+    fn shipped_templates_are_classified_like_the_docs() {
+        for (dir, doc_name, doc, classify, lint) in [
             (
                 "xray",
-                "Server settings file",
+                "docs/server-settings.md",
+                include_str!("../../../../docs/server-settings.md"),
                 classify_xray as fn(&Value) -> TemplateKind,
                 lint_xray as fn(&Value, &LintOptions) -> Vec<LintFinding>,
             ),
-            ("sing-box", "sing-box", classify_singbox, lint_singbox),
+            (
+                "sing-box",
+                "docs/sing-box.md",
+                include_str!("../../../../docs/sing-box.md"),
+                classify_singbox,
+                lint_singbox,
+            ),
         ] {
-            let rows = readme_rows(section);
+            let rows = doc_rows(doc);
             for (name, config) in shipped(dir) {
                 let kind = classify(&config);
                 let row = rows
                     .iter()
                     .find(|r| r.starts_with(&format!("| `{name}`")))
-                    .unwrap_or_else(|| panic!("README ({section}) has no row for {dir}/{name}"));
+                    .unwrap_or_else(|| panic!("{doc_name} has no row for {dir}/{name}"));
                 assert!(
                     row.contains(&format!("**{}**", kind.as_str())),
-                    "{dir}/{name} is {kind:?}; README row: {row}"
+                    "{dir}/{name} is {kind:?}; {doc_name} row: {row}"
                 );
                 // With raw TCP allowed, every shipped template passes the other checks.
                 let allowed = LintOptions {

@@ -8,7 +8,8 @@
 //! removes, only what it generates, so running it again with the same plan changes nothing and
 //! running it with another plan leaves no trace of the old one:
 //!
-//! - outbounds tagged `exit-*`: one per exit, `exit-country-<cc>` urltest groups for countries
+//! - outbounds tagged `exit-*` (and endpoints: an AmneziaWG exit is a `wireguard` endpoint
+//!   with sing-box-extended's `amnezia` options): one per exit, `exit-country-<cc>` urltest groups for countries
 //!   with several exits and the `exit-auto` urltest over all exits. A connector used as an exit
 //!   gets a one-member selector `exit-<name>` in front of its `connector-<id>-out`, so that
 //!   every generated reference starts with `exit-` and can be found again (sing-box rejects
@@ -684,32 +685,42 @@ fn merge(root: &mut Map<String, Value>, plan: &RoutingPlan) -> Result<(), Backen
     }
     let targets = targets(plan);
 
-    // Outbounds: the exits, then their groups, after the config's own.
-    let outbounds = array_mut(root, "outbounds")?;
-    if !outbounds.iter().any(|o| has_str(o, "tag", DIRECT)) {
+    // Outbounds: the exits, then their groups, after the config's own. Exits of an endpoint
+    // type (an AmneziaWG/WireGuard exit) go to `endpoints`; rules and groups name them like
+    // outbounds.
+    if !array_mut(root, "outbounds")?
+        .iter()
+        .any(|o| has_str(o, "tag", DIRECT))
+    {
         // Rule sets download through it and Region traffic leaves through it.
-        outbounds.push(json!({ "type": "direct", "tag": DIRECT }));
+        array_mut(root, "outbounds")?.push(json!({ "type": "direct", "tag": DIRECT }));
     }
     for exit in &plan.exits {
-        let outbound = match &exit.outbound {
+        match &exit.outbound {
             ExitOutbound::Outbound(o) => {
                 let mut o = o.clone();
                 o["tag"] = json!(exit.tag);
-                o
+                let section = if is_endpoint(&o) {
+                    "endpoints"
+                } else {
+                    "outbounds"
+                };
+                array_mut(root, section)?.push(o);
             }
             ExitOutbound::Existing(tag) => {
-                if !outbounds.iter().any(|o| has_str(o, "tag", tag)) {
+                if !has_target(root, tag) {
                     return Err(config_err(tr!(
                         "exit {:?} goes through outbound {tag:?}, which the config doesn't \
                          have; install that connector first",
                         exit.tag
                     )));
                 }
-                json!({ "type": "selector", "tag": exit.tag, "outbounds": [tag] })
+                array_mut(root, "outbounds")?
+                    .push(json!({ "type": "selector", "tag": exit.tag, "outbounds": [tag] }));
             }
-        };
-        outbounds.push(outbound);
+        }
     }
+    let outbounds = array_mut(root, "outbounds")?;
     for (tag, members) in &targets.groups {
         outbounds.push(json!({ "type": "urltest", "tag": tag, "outbounds": members }));
     }
@@ -739,12 +750,12 @@ fn merge(root: &mut Map<String, Value>, plan: &RoutingPlan) -> Result<(), Backen
             "blocked-in-region target {blocked_target:?} would not go to a foreign exit"
         )));
     }
-    if !outbounds.iter().any(|o| has_str(o, "tag", blocked_target)) {
+    if !has_target(root, blocked_target) {
         return Err(config_err(tr!(
             "blocked-in-region target {blocked_target:?}, which the config doesn't have"
         )));
     }
-    if !outbounds.iter().any(|o| has_str(o, "tag", region_target)) {
+    if !has_target(root, region_target) {
         return Err(config_err(tr!(
             "Region target {region_target:?}, which the config doesn't have; install it first"
         )));
@@ -1015,14 +1026,41 @@ fn is_generated_check(rule: &Value, allowed_matchers: &[&str]) -> bool {
     matcher_keys_only(&inner[0], allowed_matchers)
 }
 
+/// sing-box types that live in `endpoints` rather than `outbounds`.
+fn is_endpoint(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("wireguard" | "tailscale")
+    )
+}
+
+/// Whether the config has an outbound or endpoint tagged `tag` (rules and groups name both).
+fn has_target(root: &Map<String, Value>, tag: &str) -> bool {
+    ["outbounds", "endpoints"].iter().any(|key| {
+        root.get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().any(|o| has_str(o, "tag", tag)))
+    })
+}
+
 /// Remove what an earlier [`apply`] generated.
 fn strip(root: &mut Map<String, Value>) -> Result<(), BackendError> {
-    if let Some(outbounds) = root.get_mut("outbounds").and_then(Value::as_array_mut) {
-        outbounds.retain(|o| {
-            !o.get("tag")
-                .and_then(Value::as_str)
-                .is_some_and(is_generated_tag)
-        });
+    for key in ["outbounds", "endpoints"] {
+        if let Some(items) = root.get_mut(key).and_then(Value::as_array_mut) {
+            items.retain(|o| {
+                !o.get("tag")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_generated_tag)
+            });
+        }
+    }
+    // Leave no empty `endpoints` behind where the settings file had none.
+    if root
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        root.remove("endpoints");
     }
     if let Some(route) = root.get_mut("route").and_then(Value::as_object_mut) {
         if let Some(rules) = route.get_mut("rules").and_then(Value::as_array_mut) {
@@ -1362,6 +1400,81 @@ mod tests {
         let text = config["route"]["rules"].to_string();
         assert!(!text.contains("resolve"));
         assert_eq!(text.matches(REGION_GEOIP).count(), 1);
+    }
+
+    #[test]
+    fn amneziawg_exits_are_endpoints() {
+        let awg = RoutingExit {
+            tag: exit_tag("awg"),
+            country: Some("FI".into()),
+            outbound: ExitOutbound::Outbound(json!({
+                "type": "wireguard",
+                "tag": "x",
+                "address": ["10.8.0.2/32"],
+                "private_key": "k",
+                "peers": [{ "address": "203.0.113.20", "port": 51820, "public_key": "p",
+                            "allowed_ips": ["0.0.0.0/0"] }],
+                "amnezia": { "jc": 4 },
+            })),
+        };
+        let mut p = plan();
+        p.exits.push(awg.clone());
+        let config = applied(&p);
+        assert_eq!(tags(&config["endpoints"]), ["exit-awg"]);
+        assert!(!tags(&config["outbounds"]).contains(&"exit-awg".to_string()));
+        // Groups and rules name it like any exit.
+        let auto = config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == AUTO_TAG)
+            .unwrap();
+        assert!(auto["outbounds"].to_string().contains("exit-awg"));
+        assert!(config["route"]["rules"]
+            .to_string()
+            .contains("\"outbound\":\"exit-awg\""));
+
+        // As the only exit it is the default, which the target checks find in `endpoints`.
+        let only = RoutingPlan {
+            exits: vec![awg],
+            blocked_in_region: BlockedInRegion {
+                domain_suffix: vec!["example.org".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let config = applied(&only);
+        assert_eq!(config["route"]["final"], "exit-awg");
+
+        // Running again with other exits leaves no endpoint behind, nor an empty list.
+        let config = {
+            let mut c = config;
+            apply(&mut c, &plan()).unwrap();
+            c
+        };
+        assert!(config.get("endpoints").is_none());
+        // And a user's own endpoint stays.
+        let mut own = base();
+        own["endpoints"] = json!([{ "type": "wireguard", "tag": "mine" }]);
+        apply(&mut own, &only).unwrap();
+        apply(&mut own, &RoutingPlan::default()).unwrap();
+        assert_eq!(tags(&own["endpoints"]), ["mine"]);
+    }
+
+    #[test]
+    fn existing_exit_can_be_an_endpoint() {
+        let mut config = base();
+        config["endpoints"] = json!([{ "type": "wireguard", "tag": "connector-warp-out" }]);
+        let p = RoutingPlan {
+            exits: vec![RoutingExit {
+                tag: exit_tag("warp"),
+                country: None,
+                outbound: ExitOutbound::Existing("connector-warp-out".into()),
+            }],
+            ..Default::default()
+        };
+        apply(&mut config, &p).unwrap();
+        assert_eq!(config["route"]["final"], "exit-warp");
     }
 
     #[test]

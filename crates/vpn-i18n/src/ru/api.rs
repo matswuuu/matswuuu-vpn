@@ -5,7 +5,6 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("DNS servers are not set on naiveproxy: Caddy resolves with the system's", "DNS-серверы для naiveproxy не задаются: Caddy разрешает имена через системный DNS"),
     ("a naive user can't be a sing-box exit: the entry's sing-box has no naive outbound; use another inbound of the exit", "пользователь naive не может быть выходом sing-box: у sing-box на входе нет исходящего naive; используйте другой inbound выхода"),
     ("a naive user can't be a sing-box exit; use an xray or sing-box protocol", "пользователь naive не может быть выходом sing-box; используйте протокол xray или sing-box"),
-    ("an AmneziaWG user can't be a sing-box exit; use an xray or sing-box protocol", "пользователь AmneziaWG не может быть выходом sing-box; используйте протокол xray или sing-box"),
     ("an amneziawg connector ends at sing-box or xray (B), not {b}", "коннектор amneziawg заканчивается на sing-box или xray (B), а не на {b}"),
     ("an amneziawg connector needs A and B on the same server: the clients' packets are routed into a tun there", "коннектору amneziawg нужны A и B на одном сервере: пакеты клиентов направляются туда в tun"),
     ("an amneziawg connector starts at AmneziaWG (A), not {a}", "коннектор amneziawg начинается на AmneziaWG (A), а не на {a}"),

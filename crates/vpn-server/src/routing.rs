@@ -17,6 +17,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use vpn_api::amneziawg::AmneziaWgClientOptions;
 use vpn_api::routing::{
     exit_outbound, exit_tag, exit_user_name, final_tag, normalize_country, reality_server_names,
     slug, DefaultExit, ExitOutbound, RoutingExit as PlanExit, RoutingPlan,
@@ -166,9 +167,12 @@ fn involved_nodes(st: &State, id: &str, pid: &str, spec: &RoutingSpec) -> ApiRes
                         n.name
                     ))
                 })?;
-                if !matches!(p.protocol, Protocol::Xray | Protocol::SingBox) {
+                if !matches!(
+                    p.protocol,
+                    Protocol::Xray | Protocol::SingBox | Protocol::AmneziaWg
+                ) {
                     return Err(ApiErr::bad_request(vpn_i18n::tr!(
-                        "{} on {:?} can't be an exit: only xray and sing-box can",
+                        "{} on {:?} can't be an exit: only xray, sing-box and AmneziaWG can",
                         p.label(),
                         n.name
                     )));
@@ -221,11 +225,12 @@ fn exit_user_request(
                 ..Default::default()
             },
         },
-        Protocol::AmneziaWg => {
-            return Err(ApiErr::bad_request(vpn_i18n::tr!(
-                "an AmneziaWG protocol can't be an exit",
-            )));
-        }
+        // The entry connects as a full-tunnel peer (a sing-box-extended `wireguard` endpoint);
+        // `inbound` doesn't apply, an AmneziaWG protocol is one interface.
+        Protocol::AmneziaWg => AddUserRequest::AmneziaWg {
+            user: user.to_string(),
+            options: AmneziaWgClientOptions::default(),
+        },
         // Its client is not a sing-box outbound.
         Protocol::NaiveProxy => {
             return Err(ApiErr::bad_request(vpn_i18n::tr!(

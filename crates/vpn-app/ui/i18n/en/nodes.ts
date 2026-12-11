@@ -159,7 +159,7 @@ export const nodes = {
     "Private addresses and region sites (region TLDs, region rule sets shipped in the settings file) leave {name} directly. The rest goes to the exit in the destination's country (its TLD and geoip), else to the default. Each exit node gets a user that this sing-box connects as; several exits in one country share the load by speed.",
   "nodes.routing.failed": "Applying it again failed: {error}",
   "nodes.routing.exits": "Exits",
-  "nodes.routing.noExits": "No xray or sing-box protocol on another node yet: install one there first.",
+  "nodes.routing.noExits": "No xray, sing-box or AmneziaWG protocol on another node yet: install one there first.",
   "nodes.routing.exitLabel": "{label} · {country}",
   "nodes.routing.countryUnknown": "country unknown",
   "nodes.routing.noCountry":

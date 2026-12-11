@@ -443,7 +443,7 @@ fn json(s: &str) -> Result<Value, String> {
 
 fn ipinfo(s: &str) -> Result<Found, String> {
     let v = json(s)?;
-    let (asn, isp) = v["org"].as_str().map(as_and_name).unwrap_or_default();
+    let (asn, isp) = v["org"].as_str().map_or_default(as_and_name);
     Ok(Found {
         ip: v["ip"].as_str().and_then(ip),
         country: v["country"].as_str().and_then(country),
@@ -461,7 +461,7 @@ fn ip_api(s: &str) -> Result<Found, String> {
     if v["status"].as_str() == Some("fail") {
         return Err(field(&v["message"]).unwrap_or_else(|| tr!("the service failed")));
     }
-    let (asn, as_name) = v["as"].as_str().map(as_and_name).unwrap_or_default();
+    let (asn, as_name) = v["as"].as_str().map_or_default(as_and_name);
     Ok(Found {
         ip: v["query"].as_str().and_then(ip),
         country: v["countryCode"].as_str().and_then(country),

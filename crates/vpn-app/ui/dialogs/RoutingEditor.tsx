@@ -1,6 +1,6 @@
 // Split routing of a sing-box entry: private addresses and Region sites go out directly, the
-// rest through exits (other nodes' xray or sing-box protocols, or connectors from this entry)
-// picked by the destination's country. The vpn-server builds the exits' outbounds itself.
+// rest through exits (other nodes' xray, sing-box or AmneziaWG protocols, or connectors from
+// this entry) picked by the destination's country. The vpn-server builds the exits' outbounds itself.
 import { useState } from "react";
 import { api, type NodeItem, type ProtocolItem, type RoutingExitForm, type RoutingForm } from "../api";
 import { q, useApp } from "../context";
@@ -72,11 +72,11 @@ export function RoutingEditor({
     const n = nodeOf(end.node);
     return `${n?.name ?? "?"} · ${n?.protocols.find((p) => p.id === end.protocol)?.label ?? "?"}`;
   };
-  // xray and sing-box protocols of other nodes (not this entry), and connectors leaving it.
+  // xray, sing-box and AmneziaWG protocols of other nodes (not this entry), and connectors leaving it.
   const candidates: Candidate[] = [
     ...session.nodes.flatMap((n) =>
       n.protocols
-        .filter((p) => (p.xray || p.singbox) && !(n.id === node.id && p.id === protocol.id))
+        .filter((p) => (p.xray || p.singbox || p.amneziawg) && !(n.id === node.id && p.id === protocol.id))
         .map((p) => ({
           key: `node:${n.id}/${p.id}`,
           label: `${n.name} · ${p.label}`,

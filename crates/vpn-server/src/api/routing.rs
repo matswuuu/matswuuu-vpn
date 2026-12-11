@@ -35,14 +35,16 @@ pub struct RoutingSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum RoutingExitSpec {
-    /// An xray or sing-box protocol of another node. It gets a protocol user, named
+    /// An xray, sing-box or AmneziaWG protocol of another node (AmneziaWG: the entry connects
+    /// natively, as a sing-box-extended `wireguard` endpoint with `amnezia` options). It gets
+    /// a protocol user, named
     /// `exit-<entry node>` and owned by no account, that the entry connects as; it is kept
     /// while the exit is, so its secrets stay the same. Its country is the node's.
     Node {
         node: String,
         protocol: String,
         /// Inbound of the exit to add the user to; the first user inbound by default. It must
-        /// be one sing-box(-extended) can reach (not mKCP).
+        /// be one sing-box(-extended) can reach (not mKCP). Ignored for AmneziaWG.
         #[serde(default)]
         inbound: Option<String>,
     },

@@ -48,8 +48,7 @@ async fn in_callers_language(
         .headers()
         .get(header::ACCEPT_LANGUAGE)
         .and_then(|v| v.to_str().ok())
-        .map(vpn_i18n::Locale::from_accept_language)
-        .unwrap_or_default();
+        .map_or_default(vpn_i18n::Locale::from_accept_language);
     vpn_i18n::scope(locale, next.run(request)).await
 }
 

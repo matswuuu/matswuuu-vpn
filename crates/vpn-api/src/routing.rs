@@ -17,8 +17,9 @@ use crate::{AddUserResponse, ApiError, BackendError};
 
 /// The sing-box outbound an entry uses to connect to an exit as the protocol user `config`,
 /// tagged `tag`. xray users are converted (XHTTP ones need the entry to run
-/// sing-box-extended, which the installer puts there); AmneziaWG users have no sing-box
-/// outbound, and naive users need a sing-box built with cronet, which the entry's isn't.
+/// sing-box-extended, which the installer puts there); AmneziaWG users become a `wireguard`
+/// endpoint with sing-box-extended's `amnezia` options (which [`RoutingPlan`] puts in
+/// `endpoints`); naive users need a sing-box built with cronet, which the entry's isn't.
 pub fn exit_outbound(config: &AddUserResponse, tag: &str) -> Result<Value, ApiError> {
     Ok(match config {
         AddUserResponse::SingBox(c) if c.credentials.needs_naive_outbound() => {
@@ -30,12 +31,7 @@ pub fn exit_outbound(config: &AddUserResponse, tag: &str) -> Result<Value, ApiEr
         }
         AddUserResponse::SingBox(c) => c.outbound(tag),
         AddUserResponse::Xray(c) => SingBoxClientConfig::from_xray(c)?.outbound(tag),
-        AddUserResponse::AmneziaWg(_) => {
-            return Err(BackendError::Unsupported(tr!(
-                "an AmneziaWG user can't be a sing-box exit; use an xray or sing-box protocol"
-            ))
-            .into());
-        }
+        AddUserResponse::AmneziaWg(c) => c.singbox_endpoint(tag)?,
         AddUserResponse::NaiveProxy(_) => {
             return Err(BackendError::Unsupported(tr!(
                 "a naive user can't be a sing-box exit; use an xray or sing-box protocol"
@@ -76,13 +72,17 @@ pub fn exit_user_name(entry: &str) -> String {
 
 /// The outbound in `existing` (the entry's current exits) to keep for `tag`: same tag and the
 /// same server, so the user it connects as is presumably still there. Re-running split
-/// routing then keeps the exit's secrets instead of issuing new ones.
+/// routing then keeps the exit's secrets instead of issuing new ones. A `wireguard` endpoint
+/// (an AmneziaWG exit) names its server in its peer.
 pub fn reusable_outbound(existing: &[Value], tag: &str, server: &str) -> Option<Value> {
     existing
         .iter()
         .find(|o| {
-            o.get("tag").and_then(Value::as_str) == Some(tag)
-                && o.get("server").and_then(Value::as_str) == Some(server)
+            let address = o
+                .get("server")
+                .or_else(|| o.pointer("/peers/0/address"))
+                .and_then(Value::as_str);
+            o.get("tag").and_then(Value::as_str) == Some(tag) && address == Some(server)
         })
         .cloned()
 }
@@ -130,6 +130,12 @@ mod tests {
         assert!(reusable_outbound(&existing, "exit-b", "b.example.com").is_some());
         assert!(reusable_outbound(&existing, "exit-b", "c.example.com").is_none());
         assert!(reusable_outbound(&existing, "exit-c", "b.example.com").is_none());
+        let endpoint = [json!({
+            "type": "wireguard", "tag": "exit-b",
+            "peers": [{ "address": "b.example.com", "port": 51820 }]
+        })];
+        assert!(reusable_outbound(&endpoint, "exit-b", "b.example.com").is_some());
+        assert!(reusable_outbound(&endpoint, "exit-b", "c.example.com").is_none());
     }
 
     #[test]

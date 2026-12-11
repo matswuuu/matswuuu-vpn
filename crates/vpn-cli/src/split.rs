@@ -1,19 +1,21 @@
 //! `sing-box install-split`: split routing on an entry node through several exits, whose
 //! outbounds are made from protocol users added on them (or from connectors already on the
-//! entry) instead of written into the config by hand.
+//! entry) instead of written into the config by hand. An AmneziaWG exit becomes a
+//! sing-box-extended `wireguard` endpoint with its `amnezia` options.
 
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::Args;
+use vpn_api::amneziawg::{interface_config_path, AmneziaWgClientOptions};
 use vpn_api::routing::{
     exit_outbound, exit_tag, exit_user_name, normalize_country, reusable_outbound, DefaultExit,
     DnsSettings, ExitOutbound, RoutingExit, RoutingPlan, ServiceRule,
 };
 use vpn_api::singbox::{SingBoxClientOptions, SingBoxServerSettings};
 use vpn_api::{
-    AddUserRequest, ManagerConfig, Protocol, RemoveUserRequest, SingBoxConfig, SshTarget, Target,
-    VpnManager, XrayClientOptions, XrayConfig,
+    AddUserRequest, AmneziaWgConfig, ManagerConfig, Protocol, RemoveUserRequest, SingBoxConfig,
+    SshTarget, Target, VpnManager, XrayClientOptions, XrayConfig,
 };
 
 use crate::CliResult;
@@ -24,9 +26,10 @@ pub struct InstallSplitArgs {
     /// it, the routing is applied to the installed config.
     #[arg(long, value_name = "FILE")]
     settings: Option<PathBuf>,
-    /// An exit: `NAME=SSH_DESTINATION[,protocol=xray|sing-box][,instance=NAME][,inbound=TAG]
-    /// [,host=ADDRESS][,country=CC]`, or `NAME=connector:ID[,country=CC]` for a connector
-    /// already on the entry. Repeat for each exit. The outbound is tagged `exit-NAME`.
+    /// An exit: `NAME=SSH_DESTINATION[,protocol=xray|sing-box|amneziawg][,instance=NAME]
+    /// [,inbound=TAG][,interface=NAME][,host=ADDRESS][,country=CC]`, or
+    /// `NAME=connector:ID[,country=CC]` for a connector already on the entry. Repeat for each
+    /// exit. The outbound (an AmneziaWG exit: a `wireguard` endpoint) is tagged `exit-NAME`.
     #[arg(long = "exit", value_name = "SPEC", required = true)]
     exits: Vec<ExitSpec>,
     /// Where traffic no rule picks an exit for goes: an exit NAME, `country:CC`, or `auto`
@@ -107,6 +110,8 @@ enum ExitSource {
         protocol: Protocol,
         instance: Option<String>,
         inbound: Option<String>,
+        /// AmneziaWG interface (`awg0` by default).
+        interface: Option<String>,
         host: Option<String>,
     },
     Connector(String),
@@ -125,8 +130,8 @@ impl FromStr for ExitSpec {
             return Err(format!("exit {name:?} has no destination"));
         }
         let mut country = None;
-        let (mut protocol, mut instance, mut inbound, mut host) =
-            (Protocol::Xray, None, None, None);
+        let (mut protocol, mut instance, mut inbound, mut interface, mut host) =
+            (Protocol::Xray, None, None, None, None);
         for part in parts {
             let (key, value) = part
                 .split_once('=')
@@ -138,15 +143,17 @@ impl FromStr for ExitSpec {
                     protocol = match value.as_str() {
                         "xray" => Protocol::Xray,
                         "sing-box" => Protocol::SingBox,
+                        "amneziawg" => Protocol::AmneziaWg,
                         other => {
                             return Err(format!(
-                                "exit protocol must be xray or sing-box, not {other:?}"
+                                "exit protocol must be xray, sing-box or amneziawg, not {other:?}"
                             ))
                         }
                     }
                 }
                 "instance" => instance = Some(value),
                 "inbound" => inbound = Some(value),
+                "interface" => interface = Some(value),
                 "host" => host = Some(value),
                 other => return Err(format!("unknown exit option {other:?}")),
             }
@@ -154,6 +161,7 @@ impl FromStr for ExitSpec {
         let source = if let Some(id) = target.strip_prefix("connector:") {
             if instance.is_some()
                 || inbound.is_some()
+                || interface.is_some()
                 || host.is_some()
                 || protocol != Protocol::Xray
             {
@@ -164,11 +172,18 @@ impl FromStr for ExitSpec {
             if instance.is_some() && protocol != Protocol::Xray {
                 return Err("instance= only applies to xray".into());
             }
+            if interface.is_some() && protocol != Protocol::AmneziaWg {
+                return Err("interface= only applies to amneziawg".into());
+            }
+            if inbound.is_some() && protocol == Protocol::AmneziaWg {
+                return Err("inbound= doesn't apply to amneziawg; use interface=".into());
+            }
             ExitSource::Server {
                 destination: target.to_string(),
                 protocol,
                 instance,
                 inbound,
+                interface,
                 host,
             }
         };
@@ -246,7 +261,7 @@ async fn exit(
     sudo: bool,
 ) -> CliResult<RoutingExit> {
     let tag = exit_tag(&spec.name);
-    let (destination, protocol, instance, inbound, host) = match &spec.source {
+    let (destination, protocol, instance, inbound, interface, host) = match &spec.source {
         ExitSource::Connector(id) => {
             return Ok(RoutingExit {
                 tag,
@@ -259,8 +274,9 @@ async fn exit(
             protocol,
             instance,
             inbound,
+            interface,
             host,
-        } => (destination, *protocol, instance, inbound, host),
+        } => (destination, *protocol, instance, inbound, interface, host),
     };
     let ssh = SshTarget {
         sudo,
@@ -286,6 +302,13 @@ async fn exit(
             server_host: Some(server.clone()),
             ..Default::default()
         },
+        amneziawg: AmneziaWgConfig {
+            config_path: interface.as_deref().map_or_else(
+                || AmneziaWgConfig::default().config_path,
+                interface_config_path,
+            ),
+            server_host: Some(server.clone()),
+        },
         ..Default::default()
     })?;
     let outbound = if let Some(outbound) = reusable_outbound(existing, &tag, &server) {
@@ -300,6 +323,11 @@ async fn exit(
                     inbound_tag: inbound.clone(),
                     ..Default::default()
                 },
+            },
+            // A full-tunnel peer, which the entry's sing-box-extended connects as natively.
+            Protocol::AmneziaWg => AddUserRequest::AmneziaWg {
+                user: user.clone(),
+                options: AmneziaWgClientOptions::default(),
             },
             _ => AddUserRequest::Xray {
                 user: user.clone(),
@@ -422,6 +450,7 @@ mod tests {
                 protocol: Protocol::Xray,
                 instance: None,
                 inbound: None,
+                interface: None,
                 host: None,
             }
         );
@@ -443,6 +472,20 @@ mod tests {
         assert_eq!(host.as_deref(), Some("c.example.com"));
         assert_eq!(inbound.as_deref(), Some("vless-reality"));
 
+        let spec: ExitSpec = "fi=root@203.0.113.30,protocol=amneziawg,interface=awg1"
+            .parse()
+            .unwrap();
+        let ExitSource::Server {
+            protocol,
+            interface,
+            ..
+        } = spec.source
+        else {
+            panic!("expected a server");
+        };
+        assert_eq!(protocol, Protocol::AmneziaWg);
+        assert_eq!(interface.as_deref(), Some("awg1"));
+
         let spec: ExitSpec = "relay=connector:relay,country=US".parse().unwrap();
         assert_eq!(spec.source, ExitSource::Connector("relay".into()));
 
@@ -453,6 +496,8 @@ mod tests {
             "b=host,protocol=awg",
             "b=host,colour=red",
             "b=host,protocol=sing-box,instance=relay",
+            "b=host,interface=awg0",
+            "b=host,protocol=amneziawg,inbound=x",
             "r=connector:x,host=h",
         ] {
             assert!(bad.parse::<ExitSpec>().is_err(), "{bad}");

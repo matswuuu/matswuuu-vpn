@@ -72,7 +72,7 @@
 //! have `/server/update` are updated by replacing their binary over SSH.
 //!
 //! Split routing: a sing-box protocol (the entry, usually in region) sends Region destinations
-//! out directly and the rest through exits, other nodes' xray or sing-box protocols, chosen by
+//! out directly and the rest through exits, other nodes' xray, sing-box or AmneziaWG protocols, chosen by
 //! the destination's country (see [`RoutingSpec`]). Each exit gets a protocol user the entry
 //! connects as. The server keeps the routing and applies it again whenever an exit is
 //! forgotten, reinstalled or changes country, and when the entry is reinstalled.

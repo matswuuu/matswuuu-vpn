@@ -1554,7 +1554,7 @@ mod tests {
         );
     }
 
-    /// The chain from the README: xray-in -> sing-box -> xray@relay on A -> xray on B.
+    /// The chain from docs/connectors.md: xray-in -> sing-box -> xray@relay on A -> xray on B.
     #[test]
     fn connector_chain_with_instances() {
         let a = "root@203.0.113.10";
