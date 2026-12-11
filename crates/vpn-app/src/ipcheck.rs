@@ -307,7 +307,10 @@ async fn place_unplaced(probe: &Probe, reports: &mut [IpReport]) -> bool {
         let Some(found) = look_up(probe, &ip).await else {
             continue;
         };
-        for r in reports.iter_mut().filter(|r| r.found.ip.as_ref() == Some(&ip)) {
+        for r in reports
+            .iter_mut()
+            .filter(|r| r.found.ip.as_ref() == Some(&ip))
+        {
             fill_in(&mut r.found, &found);
         }
         any = true;

@@ -454,10 +454,9 @@ mod android {
                 };
                 let protected = match request {
                     Request::Closed => return,
-                    Request::Socket(fd) => matches!(
-                        app.vpn_tunnel().protect(fd.as_raw_fd()).await,
-                        Ok(true)
-                    ),
+                    Request::Socket(fd) => {
+                        matches!(app.vpn_tunnel().protect(fd.as_raw_fd()).await, Ok(true))
+                    }
                     Request::NoSocket => false,
                 };
                 // Its socket was protected, not this copy, which goes now.

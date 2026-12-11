@@ -107,9 +107,9 @@ fn crash_message(info: &std::panic::PanicHookInfo<'_>) -> String {
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("(no message)");
-    let place = info
-        .location()
-        .map_or_else(String::new, |l| format!(" at {}:{}:{}", l.file(), l.line(), l.column()));
+    let place = info.location().map_or_else(String::new, |l| {
+        format!(" at {}:{}:{}", l.file(), l.line(), l.column())
+    });
     let thread = std::thread::current();
     let thread = thread.name().unwrap_or("unnamed");
     let backtrace = std::backtrace::Backtrace::force_capture();
@@ -142,9 +142,9 @@ fn append(log: &Log, current: &mut Option<Current>, level: Level, message: &str)
     let today = secs / 86_400;
     let entry = format_entry(secs, level, message);
     // A new file on a new day, or once this one is too big.
-    let stale = current.as_ref().is_none_or(|c| {
-        c.day != today || c.file.metadata().map_or(0, |m| m.len()) >= MAX_BYTES
-    });
+    let stale = current
+        .as_ref()
+        .is_none_or(|c| c.day != today || c.file.metadata().map_or(0, |m| m.len()) >= MAX_BYTES);
     if stale {
         *current = start(&log.dir, today);
     }
@@ -200,10 +200,13 @@ fn files(dir: &Path) -> Vec<(PathBuf, String, u32)> {
 fn parse_name(name: &str) -> Option<(&str, u32)> {
     let (date, n) = name.strip_suffix(".log")?.rsplit_once('-')?;
     let valid_date = date.len() == 10
-        && date
-            .bytes()
-            .enumerate()
-            .all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
+        && date.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        });
     if !valid_date || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -357,7 +360,12 @@ mod tests {
     fn numbers_files_and_drops_old_ones() {
         let dir = tempfile::tempdir().unwrap();
         let day = 20_433; // 2025-12-11
-        for name in ["2025-12-04-1.log", "2025-12-05-2.log", "2025-12-11-2.log", "notes.txt"] {
+        for name in [
+            "2025-12-04-1.log",
+            "2025-12-05-2.log",
+            "2025-12-11-2.log",
+            "notes.txt",
+        ] {
             std::fs::write(dir.path().join(name), b"x").unwrap();
         }
         let first = start(dir.path(), day).unwrap();

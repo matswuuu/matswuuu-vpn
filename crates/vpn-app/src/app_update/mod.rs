@@ -229,10 +229,13 @@ impl Updater {
             ],
         )
         .await?;
-        let release: GhRelease = serde_json::from_slice(&json)
-            .map_err(|e| tr!("unexpected answer from GitHub: {e}"))?;
+        let release: GhRelease =
+            serde_json::from_slice(&json).map_err(|e| tr!("unexpected answer from GitHub: {e}"))?;
         if !is_valid_tag(&release.tag_name) {
-            return Err(tr!("unexpected answer from GitHub: {e}", e = release.tag_name));
+            return Err(tr!(
+                "unexpected answer from GitHub: {e}",
+                e = release.tag_name
+            ));
         }
         Ok(Release {
             tag: release.tag_name,

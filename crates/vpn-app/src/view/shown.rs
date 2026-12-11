@@ -102,7 +102,13 @@ impl Shown {
     pub fn key(url: &str, account: &str, key: &str) -> Self {
         Self {
             server: Some(url.into()),
-            ..Self::text(&tr!("API key of {account}"), &tr!("API key"), key, "", false)
+            ..Self::text(
+                &tr!("API key of {account}"),
+                &tr!("API key"),
+                key,
+                "",
+                false,
+            )
         }
     }
 }

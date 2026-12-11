@@ -2,9 +2,9 @@ use serde::de::DeserializeOwned;
 use tauri::plugin::{PluginApi, PluginHandle};
 use tauri::{AppHandle, Manager, Runtime};
 
+use crate::{Prepared, StartArgs, Started, Status};
 #[cfg(target_os = "android")]
 use crate::{Protected, WidgetArgs};
-use crate::{Prepared, StartArgs, Started, Status};
 
 #[cfg(target_os = "android")]
 const PLUGIN_IDENTIFIER: &str = "dev.matswuuu.vpn.tunnel";

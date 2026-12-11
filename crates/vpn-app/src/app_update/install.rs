@@ -99,7 +99,9 @@ fn running_exe() -> Result<PathBuf, String> {
 /// How this copy was installed, or why it can't update itself.
 pub fn detect() -> Result<Method, String> {
     if cfg!(debug_assertions) {
-        return Err(tr!("this is a development build: it does not update itself"));
+        return Err(tr!(
+            "this is a development build: it does not update itself"
+        ));
     }
     detect_platform()
 }
@@ -145,7 +147,9 @@ fn detect_platform() -> Result<Method, String> {
         .filter(|d| d.ends_with("Contents/MacOS"))
         .and_then(|d| d.parent()?.parent())
         .filter(|b| b.extension().is_some_and(|e| e == "app"))
-        .ok_or_else(|| tr!("this copy does not run from an .app bundle: update it the way it was installed"))?;
+        .ok_or_else(|| {
+            tr!("this copy does not run from an .app bundle: update it the way it was installed")
+        })?;
     if bundle.to_string_lossy().contains("/AppTranslocation/") {
         return Err(tr!(
             "macOS runs this copy from a temporary place: move it to the Applications folder to \
@@ -246,7 +250,15 @@ fn replace_bundle(bundle: &Path, zip: &Path) -> Result<(), String> {
     let result = (|| {
         std::fs::create_dir_all(&work)
             .map_err(|e| tr!("writing next to {}: {e}", bundle.display()))?;
-        run("ditto", &["-x".as_ref(), "-k".as_ref(), zip.as_os_str(), work.as_os_str()])?;
+        run(
+            "ditto",
+            &[
+                "-x".as_ref(),
+                "-k".as_ref(),
+                zip.as_os_str(),
+                work.as_os_str(),
+            ],
+        )?;
         let new = std::fs::read_dir(&work)
             .map_err(|e| tr!("reading {}: {e}", work.display()))?
             .flatten()
@@ -275,10 +287,18 @@ fn replace_programs(dir: &Path, zip: &Path) -> Result<(), String> {
         // tar.exe is part of Windows 10 and 11, and unpacks zips.
         run(
             "tar",
-            &["-xf".as_ref(), zip.as_os_str(), "-C".as_ref(), work.as_os_str()],
+            &[
+                "-xf".as_ref(),
+                zip.as_os_str(),
+                "-C".as_ref(),
+                work.as_os_str(),
+            ],
         )?;
         if !work.join(WINDOWS_PROGRAMS[0]).is_file() {
-            return Err(tr!("the release's zip has no {} in it", WINDOWS_PROGRAMS[0]));
+            return Err(tr!(
+                "the release's zip has no {} in it",
+                WINDOWS_PROGRAMS[0]
+            ));
         }
         for name in WINDOWS_PROGRAMS {
             let new = work.join(name);
@@ -420,7 +440,10 @@ mod tests {
             "matswuuu-vpn-app-v1.2.3-android.apk"
         );
         assert_eq!(Method::Deb(PathBuf::new()).apply(), Apply::Install);
-        assert_eq!(Method::WindowsPortable(PathBuf::new()).apply(), Apply::Restart);
+        assert_eq!(
+            Method::WindowsPortable(PathBuf::new()).apply(),
+            Apply::Restart
+        );
     }
 
     #[test]

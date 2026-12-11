@@ -31,9 +31,6 @@ pub(crate) async fn download_app_update(
 
 /// Install the downloaded version if it still needs that, and restart into it.
 #[tauri::command]
-pub(crate) async fn apply_app_update(
-    app: AppHandle,
-    updater: State<'_, Updater>,
-) -> CmdResult<()> {
+pub(crate) async fn apply_app_update(app: AppHandle, updater: State<'_, Updater>) -> CmdResult<()> {
     updater.apply(&app).await.map_err(Into::into)
 }
