@@ -239,9 +239,10 @@ pub fn xray_from_singbox(c: &SingBoxClientConfig) -> Result<XrayClientConfig, St
 /// MTU of an AmneziaWG TUN whose config sets none (wg-quick's for a 1500 network).
 pub const AWG_DEFAULT_MTU: u16 = 1420;
 
-/// The TUN Android sets up for an AmneziaWG user: the user's own tunnel addresses (the server
-/// only takes packets from them), MTU, DNS servers and routes (its `AllowedIPs`).
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// The tunnel of an AmneziaWG user (Android's TUN, the desktop program's netstack): the
+/// user's own tunnel addresses (the server only takes packets from them), MTU, DNS servers
+/// and routes (its `AllowedIPs`).
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AwgTun {
     pub address4: Option<(String, u8)>,
@@ -251,7 +252,7 @@ pub struct AwgTun {
     pub routes: Vec<String>,
 }
 
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 pub fn awg_tun(c: &AmneziaWgClientConfig) -> Result<AwgTun, String> {
     let mut tun = AwgTun {
         address4: None,
@@ -362,7 +363,7 @@ fn key_hex(key: &str, what: &str) -> Result<String, String> {
 
 /// The settings amneziawg-go's device takes (the UAPI `set` format, without `set=1` and the
 /// closing blank line) for connecting through `c`, whose server address is already an IP.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 pub fn awg_uapi(c: &AmneziaWgClientConfig) -> Result<String, String> {
     let mut out = String::new();
     let mut put = |key: &str, value: &str| -> Result<(), String> {
@@ -417,6 +418,56 @@ pub fn awg_uapi(c: &AmneziaWgClientConfig) -> Result<String, String> {
         put("allowed_ip", &format!("{ip}/{prefix}"))?;
     }
     Ok(out)
+}
+
+/// The desktop AmneziaWG program's own settings (the block before [`awg_uapi`]'s): where to
+/// serve `socks`, and the tunnel's addresses, DNS servers and MTU.
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn awg_local(c: &AmneziaWgClientConfig, socks: &LocalSocks) -> Result<String, String> {
+    use std::fmt::Write;
+    let tun = awg_tun(c)?;
+    let mut out = format!(
+        "socks=127.0.0.1:{}\nusername={}\npassword={}\n",
+        socks.port, socks.user, socks.pass
+    );
+    for (ip, _) in [&tun.address4, &tun.address6].into_iter().flatten() {
+        let _ = writeln!(out, "address={ip}");
+    }
+    let mut dns: Vec<String> = tun
+        .dns
+        .iter()
+        .filter_map(|d| d.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_string())
+        .collect();
+    if dns.is_empty() {
+        dns.push(TUN_DNS.into());
+    }
+    for ip in dns {
+        let _ = writeln!(out, "dns={ip}");
+    }
+    let _ = writeln!(out, "mtu={}", tun.mtu);
+    Ok(out)
+}
+
+/// An AmneziaWG user whose `AllowedIPs` don't take everything: what they leave out goes
+/// around the tunnel (as it would with awg-quick), and so does DNS, whose server may be
+/// among it.
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn awg_split(singbox: &mut Value, c: &AmneziaWgClientConfig) -> Result<(), String> {
+    let routes = awg_tun(c)?.routes;
+    let everything = ["0.0.0.0/0", "::/0"]
+        .iter()
+        .all(|all| routes.iter().any(|r| r == all));
+    // No AllowedIPs at all: a broken config, nothing to route around.
+    if everything || routes.is_empty() {
+        return Ok(());
+    }
+    let rule = json!({ "ip_cidr": routes, "invert": true, "outbound": "direct" });
+    if let Some(rules) = singbox["route"]["rules"].as_array_mut() {
+        rules.push(rule);
+    }
+    singbox["dns"]["final"] = json!("local");
+    Ok(())
 }
 
 // ---- sing-box -------------------------------------------------------------------------------
@@ -703,6 +754,38 @@ allowed_ip=::/0
         assert!(awg_tun(&c).is_err());
     }
 
+    #[test]
+    fn awg_local_has_the_socks_and_the_tunnel() {
+        let mut c = awg_user();
+        c.tunnel_address = "10.8.0.2/32, fd00::2/128".into();
+        c.dns = vec!["9.9.9.9".into(), "dns.example".into()];
+        assert_eq!(
+            awg_local(&c, &socks()).unwrap(),
+            "socks=127.0.0.1:10808\nusername=u\npassword=p\naddress=10.8.0.2\n\
+             address=fd00::2\ndns=9.9.9.9\nmtu=1380\n"
+        );
+        c.dns = vec!["dns.example".into()];
+        assert!(awg_local(&c, &socks()).unwrap().contains("\ndns=1.1.1.1\n"));
+    }
+
+    #[test]
+    fn awg_split_routes_the_rest_around_the_tunnel() {
+        let tun = || singbox_tun(socks_outbound(&socks()), &[], None);
+        let mut full = tun();
+        awg_split(&mut full, &awg_user()).unwrap();
+        assert_eq!(full, tun());
+
+        let mut c = awg_user();
+        c.allowed_ips = vec!["10.0.0.0/8".into(), "192.0.2.1".into()];
+        let mut split = tun();
+        awg_split(&mut split, &c).unwrap();
+        assert_eq!(
+            split["route"]["rules"].as_array().unwrap().last().unwrap(),
+            &json!({ "ip_cidr": ["10.0.0.0/8", "192.0.2.1/32"], "invert": true, "outbound": "direct" })
+        );
+        assert_eq!(split["dns"]["final"], "local");
+    }
+
     fn socks() -> LocalSocks {
         LocalSocks {
             port: 10808,
@@ -876,6 +959,13 @@ allowed_ip=::/0
         let singbox = &["sing-box", "check", "-c"];
         check("xray-socks.json", &xray_socks(&xray_user(), &socks()), xray);
         check("xray-tun.json", &xray_tun(&xray_user()), xray);
+        // AmneziaWG on the desktop: sing-box's TUN to the amneziawg program's SOCKS port,
+        // with the AllowedIPs it leaves out around the tunnel.
+        let mut awg = awg_user();
+        awg.allowed_ips = vec!["10.0.0.0/8".into()];
+        let mut tun = singbox_tun(socks_outbound(&socks()), &[], Some("mvpn0"));
+        awg_split(&mut tun, &awg).unwrap();
+        check("sb-tun-awg-split.json", &tun, singbox);
         let users = [
             Credentials::Vless {
                 uuid: "11111111-2222-3333-4444-555555555555".into(),

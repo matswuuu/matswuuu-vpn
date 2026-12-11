@@ -26,8 +26,9 @@ fn embed(out: &mut String, constant: &str, dir: &Path) {
     writeln!(out, "];").unwrap();
 }
 
-/// Desktop builds bundle the xray and sing-box cores as Tauri sidecars (`externalBin` in
-/// `tauri.{linux,macos,windows}.conf.json`), fetched by `scripts/fetch-cores.sh`. Without them,
+/// Desktop builds bundle the xray, sing-box and amneziawg cores as Tauri sidecars
+/// (`externalBin` in `tauri.{linux,macos,windows}.conf.json`), fetched (amneziawg: built with
+/// Go) by `scripts/fetch-cores.sh`. Without them,
 /// debug builds (and release builds with `MATSWUUU_VPN_NO_CORES=1`) get empty placeholders, so
 /// they still build: connecting then uses the cores in `PATH` (debug) or says they're missing.
 fn sidecars(manifest: &Path) {
@@ -40,7 +41,7 @@ fn sidecars(manifest: &Path) {
     let exe = if os == "windows" { ".exe" } else { "" };
     let release = std::env::var("PROFILE").as_deref() == Ok("release")
         && std::env::var_os("MATSWUUU_VPN_NO_CORES").is_none();
-    for core in ["xray", "sing-box"] {
+    for core in ["xray", "sing-box", "amneziawg"] {
         let path = manifest
             .join("binaries")
             .join(format!("matswuuu-vpn-{core}-{target}{exe}"));

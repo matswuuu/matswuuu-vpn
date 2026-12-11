@@ -112,8 +112,16 @@ jobs:
           cache-dependency-path: crates/vpn-app/package-lock.json
       - run: npm ci
         working-directory: crates/vpn-app
-      # The xray and sing-box cores "Connect" runs, bundled with the app.
+      # Builds the bundled AmneziaWG program (scripts/fetch-cores.sh).
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: crates/tauri-plugin-vpn-tunnel/amneziawg/go.mod
+          cache-dependency-path: crates/tauri-plugin-vpn-tunnel/amneziawg/go.sum
+      # The xray, sing-box and amneziawg cores "Connect" runs, bundled with the app.
       - run: scripts/fetch-cores.sh
+        # A release without AmneziaWG would only fail when someone connects.
+        env:
+          REQUIRE_AMNEZIAWG: "1"
       - run: npx tauri build --bundles deb,appimage
         working-directory: crates/vpn-app
       - name: Package
@@ -145,8 +153,16 @@ jobs:
           cache-dependency-path: crates/vpn-app/package-lock.json
       - run: npm ci
         working-directory: crates/vpn-app
+      # Builds the bundled AmneziaWG program (scripts/fetch-cores.sh).
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: crates/tauri-plugin-vpn-tunnel/amneziawg/go.mod
+          cache-dependency-path: crates/tauri-plugin-vpn-tunnel/amneziawg/go.sum
       - run: scripts/fetch-cores.sh --target x86_64-pc-windows-msvc
         shell: bash
+        # A release without AmneziaWG would only fail when someone connects.
+        env:
+          REQUIRE_AMNEZIAWG: "1"
       - run: npx tauri build --bundles nsis
         working-directory: crates/vpn-app
       - name: Package
@@ -157,7 +173,7 @@ jobs:
           Copy-Item $setup "dist/matswuuu-vpn-app-$env:TAG-x86_64-windows-setup.exe"
           # The bare program, for those who don't want an installer (needs WebView2, part of Windows 10/11).
           Compress-Archive -Path target/release/matswuuu-vpn-app.exe, target/release/matswuuu-vpn-xray.exe, `
-            target/release/matswuuu-vpn-sing-box.exe, README.md `
+            target/release/matswuuu-vpn-sing-box.exe, target/release/matswuuu-vpn-amneziawg.exe, README.md `
             -DestinationPath "dist/matswuuu-vpn-app-$env:TAG-x86_64-windows.zip"
       - uses: actions/upload-artifact@v4
         with:
@@ -184,7 +200,15 @@ jobs:
           cache-dependency-path: crates/vpn-app/package-lock.json
       - run: npm ci
         working-directory: crates/vpn-app
+      # Builds the bundled AmneziaWG program (scripts/fetch-cores.sh).
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: crates/tauri-plugin-vpn-tunnel/amneziawg/go.mod
+          cache-dependency-path: crates/tauri-plugin-vpn-tunnel/amneziawg/go.sum
       - run: scripts/fetch-cores.sh --target universal-apple-darwin
+        # A release without AmneziaWG would only fail when someone connects.
+        env:
+          REQUIRE_AMNEZIAWG: "1"
       - name: Build (unsigned, ad-hoc signature)
         working-directory: crates/vpn-app
         # "-": ad-hoc signature, required to launch on Apple silicon.

@@ -6,12 +6,14 @@
 //!
 //! The request is checked here rather than trusted: the helper builds the core configs itself
 //! from the user's client config (data only, no paths or commands) and only runs the cores
-//! bundled next to it, or `awg-quick` / `amneziawg.exe` from system directories.
+//! bundled next to it (xray, sing-box, and amneziawg, built from
+//! `crates/tauri-plugin-vpn-tunnel/amneziawg`).
 
 use std::ffi::OsString;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,7 +22,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
 use vpn_api::{AddUserResponse, Protocol};
 use vpn_i18n::tr;
@@ -50,6 +52,7 @@ pub struct HelperRequest {
 pub struct DevCores {
     pub xray: Option<PathBuf>,
     pub sing_box: Option<PathBuf>,
+    pub amneziawg: Option<PathBuf>,
 }
 
 /// App → helper, one JSON object per line.
@@ -86,9 +89,15 @@ pub enum FromHelper {
     Stopped,
 }
 
-/// Name of the TUN (Linux, Windows) and of the AmneziaWG interface.
+/// Name of the TUN (Linux, Windows).
 const TUN_NAME: &str = "matswuuu-vpn";
-const AWG_NAME: &str = "awg-mvpn";
+
+/// The bundled AmneziaWG program (`matswuuu-vpn-amneziawg`).
+const AWG_CORE: &str = "amneziawg";
+/// What it prints once the server has answered the handshake.
+const AWG_HANDSHAKE: &str = "handshake";
+/// How long the AmneziaWG server has to answer the handshake.
+const AWG_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Where tools of the system live: never the user's `PATH`, which root shouldn't trust.
 #[cfg(unix)]
@@ -110,21 +119,6 @@ pub fn find_system(name: &str) -> Option<PathBuf> {
         .iter()
         .map(|d| Path::new(d).join(name))
         .find(|p| p.is_file())
-}
-
-/// The AmneziaWG tool connecting uses: `awg-quick`, or on Windows the AmneziaWG app.
-pub fn amneziawg_tool() -> Option<PathBuf> {
-    #[cfg(unix)]
-    {
-        find_system("awg-quick")
-    }
-    #[cfg(windows)]
-    {
-        let base = std::env::var_os("ProgramFiles")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        Some(base.join("AmneziaWG").join("amneziawg.exe")).filter(|p| p.is_file())
-    }
 }
 
 /// Run the helper; returns the exit code.
@@ -282,6 +276,10 @@ struct Proc {
     name: &'static str,
     child: Child,
     tail: Arc<Mutex<Tail>>,
+    /// Its stdin, when it reads one: kept open while it runs (it quits when it closes).
+    stdin: Option<ChildStdin>,
+    /// Whether it has printed the line [`spawn`] was told to watch for.
+    said: Arc<AtomicBool>,
 }
 
 impl Proc {
@@ -307,17 +305,21 @@ fn is_warning(line: &str) -> bool {
         .any(|w| l.contains(w))
 }
 
+/// Start core `name`. `stdin`: give it a stdin (in [`Proc::stdin`]); `watch`: a line to note
+/// (in [`Proc::said`]) once it prints it.
 fn spawn(
     name: &'static str,
     program: &Path,
     args: &[OsString],
     dir: &Path,
     log: &mpsc::UnboundedSender<String>,
+    stdin: bool,
+    watch: Option<&'static str>,
 ) -> Result<Proc, String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(dir)
-        .stdin(Stdio::null())
+        .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -327,17 +329,22 @@ fn spawn(
         .spawn()
         .map_err(|e| tr!("could not start {name} ({}): {e}", program.display()))?;
     let tail = Arc::new(Mutex::new(Tail::new(20)));
+    let said = Arc::new(AtomicBool::new(false));
     let pipes: [Option<Box<dyn AsyncRead + Unpin + Send>>; 2] = [
         child.stdout.take().map(|s| Box::new(s) as _),
         child.stderr.take().map(|s| Box::new(s) as _),
     ];
     for pipe in pipes.into_iter().flatten() {
         let tail = tail.clone();
+        let said = said.clone();
         let log = log.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(pipe).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let line = config::strip_ansi(&line);
+                if watch == Some(line.trim()) {
+                    said.store(true, Ordering::SeqCst);
+                }
                 if is_warning(&line) {
                     let _ = log.send(format!("{name}: {line}"));
                 }
@@ -345,7 +352,13 @@ fn spawn(
             }
         });
     }
-    Ok(Proc { name, child, tail })
+    Ok(Proc {
+        name,
+        stdin: child.stdin.take(),
+        child,
+        tail,
+        said,
+    })
 }
 
 #[cfg(windows)]
@@ -380,68 +393,10 @@ fn core(name: &str, dev: Option<&PathBuf>) -> Result<PathBuf, String> {
     ))
 }
 
-/// AmneziaWG brought up through the system's tool; brought down on stop.
-struct Awg {
-    tool: PathBuf,
-    conf: PathBuf,
-}
-
-impl Awg {
-    fn command(&self, up: bool) -> Command {
-        let mut cmd = Command::new(&self.tool);
-        #[cfg(unix)]
-        {
-            cmd.arg(if up { "up" } else { "down" }).arg(&self.conf);
-            // awg-quick runs awg, ip, resolvconf, (on macOS) bash 4 and amneziawg-go.
-            let mut path = vec![self.tool.parent().unwrap_or(Path::new("/")).to_path_buf()];
-            path.extend(SYSTEM_DIRS.iter().map(PathBuf::from));
-            if let Ok(p) = std::env::join_paths(path) {
-                cmd.env("PATH", p);
-            }
-        }
-        #[cfg(windows)]
-        {
-            if up {
-                cmd.arg("/installtunnelservice").arg(&self.conf);
-            } else {
-                cmd.arg("/uninstalltunnelservice").arg(AWG_NAME);
-            }
-            cmd.creation_flags(windows_flags::CREATE_NO_WINDOW);
-        }
-        cmd.stdin(Stdio::null());
-        cmd
-    }
-
-    async fn run(&self, up: bool) -> Result<String, String> {
-        let out = self
-            .command(up)
-            .output()
-            .await
-            .map_err(|e| tr!("could not run {}: {e}", self.tool.display()))?;
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if out.status.success() {
-            Ok(text)
-        } else {
-            Err(tr!(
-                "{} {} failed ({}):\n{}",
-                self.tool.display(),
-                if up { "up" } else { "down" },
-                out.status,
-                text.trim()
-            ))
-        }
-    }
-}
-
 /// What the helper runs for one connection.
 struct Cores {
     /// Stopped in reverse order.
     procs: Vec<Proc>,
-    awg: Option<Awg>,
     detail: String,
     /// Configs; removed last, after the cores are stopped.
     dir: PrivateDir,
@@ -456,7 +411,6 @@ impl Cores {
         check_strings(&serde_json::to_value(&request.config).map_err(|e| e.to_string())?)?;
         let mut cores = Self {
             procs: Vec::new(),
-            awg: None,
             detail: String::new(),
             dir: PrivateDir::new()?,
         };
@@ -494,7 +448,8 @@ impl Cores {
                     })
                     .await;
                 let args = ["run".into(), "-c".into(), path.into_os_string()];
-                self.procs.push(spawn(name, &xray, &args, dir, log)?);
+                self.procs
+                    .push(spawn(name, &xray, &args, dir, log, false, None)?);
                 let quit = || self.procs.last_mut().and_then(Proc::quit);
                 super::wait_for_port(&tr!("the core"), socks.port, quit).await?;
                 self.detail = tr!("sing-box TUN → xray");
@@ -504,7 +459,18 @@ impl Cores {
                 self.detail = tr!("sing-box TUN");
                 config::singbox_tun(config::singbox_outbound(c), &request.exclude, interface)
             }
-            AddUserResponse::AmneziaWg(c) => return self.awg_up(c, dir, out, log).await,
+            AddUserResponse::AmneziaWg(c) => {
+                let socks = LocalSocks::new(super::free_port()?);
+                self.awg_up(c, &socks, request, dir, out, log).await?;
+                self.detail = tr!("sing-box TUN → AmneziaWG");
+                let mut tun = config::singbox_tun(
+                    config::socks_outbound(&socks),
+                    &request.exclude,
+                    interface,
+                );
+                config::awg_split(&mut tun, c)?;
+                tun
+            }
             AddUserResponse::NaiveProxy(_) => {
                 return Err(config::singbox_unsupported_naive());
             }
@@ -518,7 +484,8 @@ impl Cores {
             })
             .await;
         let args = ["run".into(), "-c".into(), path.into_os_string()];
-        self.procs.push(spawn(name, &singbox, &args, dir, log)?);
+        self.procs
+            .push(spawn(name, &singbox, &args, dir, log, false, None)?);
         // sing-box prints nothing when it's fine: give it time to fail.
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -529,51 +496,73 @@ impl Cores {
         Ok(())
     }
 
+    /// The bundled AmneziaWG program, serving the tunnel as `socks` once the server has
+    /// answered its handshake. Its settings go through stdin, never a file or the command
+    /// line.
     async fn awg_up(
         &mut self,
         c: &vpn_api::amneziawg::AmneziaWgClientConfig,
+        socks: &LocalSocks,
+        request: &HelperRequest,
         dir: &Path,
         out: &mut Out,
         log: &mpsc::UnboundedSender<String>,
     ) -> Result<(), String> {
-        let tool = amneziawg_tool().ok_or_else(|| {
-            if cfg!(windows) {
-                tr!("AmneziaWG isn't installed: install the AmneziaWG app for Windows")
-            } else {
-                tr!(
-                    "awg-quick isn't installed: install amneziawg-tools (and the amneziawg kernel module \
-                     or amneziawg-go)"
-                )
-            }
-        })?;
-        #[allow(unused_mut)]
-        let mut c = c.clone();
-        #[cfg(target_os = "linux")]
-        if !c.dns.is_empty() && find_system("resolvconf").is_none() {
-            c.dns.clear();
-            let _ = log.send(tr!(
-                "awg-quick: DNS servers of the config not set: resolvconf is not installed"
-            ));
-        }
-        let _ = log;
-        let conf = write_private(dir, &format!("{AWG_NAME}.conf"), c.conf().as_bytes())?;
+        let program = core(AWG_CORE, request.dev_cores.amneziawg.as_ref())?;
+        let settings = format!(
+            "{}\n{}\n",
+            config::awg_local(c, socks)?,
+            config::awg_uapi(c)?
+        );
         let _ = out
             .send(&FromHelper::Progress {
-                step: tr!("Bringing up {AWG_NAME}…"),
+                step: tr!("Starting AmneziaWG…"),
             })
             .await;
-        let awg = Awg { tool, conf };
-        awg.run(true).await?;
-        self.detail = if cfg!(windows) {
-            tr!("AmneziaWG tunnel service {AWG_NAME}")
-        } else {
-            tr!("awg-quick, interface {AWG_NAME}")
-        };
-        self.awg = Some(awg);
-        Ok(())
+        let mut proc = spawn(AWG_CORE, &program, &[], dir, log, true, Some(AWG_HANDSHAKE))?;
+        let stdin = proc
+            .stdin
+            .as_mut()
+            .ok_or_else(|| tr!("no stdin for AmneziaWG"))?;
+        let written = async {
+            stdin.write_all(settings.as_bytes()).await?;
+            stdin.flush().await
+        }
+        .await;
+        let said = proc.said.clone();
+        self.procs.push(proc);
+        let mut quit = || self.procs.last_mut().and_then(Proc::quit);
+        if let Err(e) = written {
+            let why = quit().unwrap_or_default();
+            return Err(tr!("could not configure AmneziaWG ({e}): {why}"));
+        }
+        super::wait_for_port("AmneziaWG", socks.port, &mut quit).await?;
+
+        let _ = out
+            .send(&FromHelper::Progress {
+                step: tr!("Waiting for the server to answer…"),
+            })
+            .await;
+        let deadline = tokio::time::Instant::now() + AWG_HANDSHAKE_TIMEOUT;
+        loop {
+            if let Some(why) = quit() {
+                return Err(why);
+            }
+            if said.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(tr!(
+                    "the server didn't answer the AmneziaWG handshake in {} s (is it reachable, and \
+                     are the keys and obfuscation parameters still the server's?)",
+                    AWG_HANDSHAKE_TIMEOUT.as_secs()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
-    /// Why a core quit, once one has. Never, for AmneziaWG.
+    /// Why a core quit, once one has.
     async fn exited(&mut self) -> String {
         loop {
             if let Some(why) = self.procs.iter_mut().find_map(Proc::quit) {
@@ -586,9 +575,6 @@ impl Cores {
     async fn stop(&mut self) {
         while let Some(mut p) = self.procs.pop() {
             p.stop().await;
-        }
-        if let Some(awg) = self.awg.take() {
-            let _ = awg.run(false).await;
         }
     }
 }
@@ -641,6 +627,7 @@ mod tests {
             dev_cores: DevCores {
                 xray: which("xray"),
                 sing_box: which("sing-box"),
+                amneziawg: None,
             },
         };
         let start = ToHelper::Start {

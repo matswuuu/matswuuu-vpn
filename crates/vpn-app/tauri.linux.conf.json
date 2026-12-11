@@ -1,6 +1,10 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "bundle": {
-    "externalBin": ["binaries/matswuuu-vpn-xray", "binaries/matswuuu-vpn-sing-box"]
+    "externalBin": [
+      "binaries/matswuuu-vpn-xray",
+      "binaries/matswuuu-vpn-sing-box",
+      "binaries/matswuuu-vpn-amneziawg"
+    ]
   }
 }

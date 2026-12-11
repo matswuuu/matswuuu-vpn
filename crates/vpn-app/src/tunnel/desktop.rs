@@ -16,7 +16,7 @@ use vpn_i18n::tr;
 
 use super::config::random_hex;
 use super::helper::{
-    amneziawg_tool, read_msg, write_msg, DevCores, FromHelper, HelperRequest, ToHelper, HELPER_ARG,
+    read_msg, write_msg, DevCores, FromHelper, HelperRequest, ToHelper, HELPER_ARG,
 };
 use super::{OnEnd, Tail, TunnelSupport, Watch};
 
@@ -25,25 +25,13 @@ const PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long the helper may take to connect once it runs.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Every backend: their cores are bundled with the app.
 pub fn support() -> TunnelSupport {
-    let amneziawg = amneziawg_tool().is_some();
     TunnelSupport {
         xray: true,
         sing_box: true,
-        amneziawg,
-        note: (!amneziawg).then(|| {
-            if cfg!(windows) {
-                tr!(
-                    "AmneziaWG users connect through the AmneziaWG app for Windows; install it to \
-                     connect them here."
-                )
-            } else {
-                tr!(
-                    "AmneziaWG users connect through awg-quick; install amneziawg-tools to connect \
-                     them here."
-                )
-            }
-        }),
+        amneziawg: true,
+        note: None,
     }
 }
 
@@ -193,6 +181,8 @@ fn dev_cores() -> DevCores {
     DevCores {
         xray: which("xray"),
         sing_box: which("sing-box"),
+        // Built by scripts/fetch-cores.sh, or `go build` in crates/tauri-plugin-vpn-tunnel/amneziawg.
+        amneziawg: which("matswuuu-vpn-amneziawg"),
     }
 }
 

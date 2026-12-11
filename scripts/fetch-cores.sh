@@ -4,8 +4,11 @@
 # sing-box-extended, https://github.com/shtorm-7/sing-box-extended, a fork with more protocols
 # and transports).
 #
-#   desktop    crates/vpn-app/binaries/matswuuu-vpn-{xray,sing-box}-<target>[.exe]
-#              (Tauri sidecars, installed next to the app's binary)
+#   desktop    crates/vpn-app/binaries/matswuuu-vpn-{xray,sing-box,amneziawg}-<target>[.exe]
+#              (Tauri sidecars, installed next to the app's binary); amneziawg is built here
+#              from crates/tauri-plugin-vpn-tunnel/amneziawg with Go 1.25+ (no cgo, so for any
+#              target). Without Go it is left out (AmneziaWG users then can't connect, and a
+#              release build of the app refuses to build), unless REQUIRE_AMNEZIAWG=1.
 #   --android  crates/tauri-plugin-vpn-tunnel/android/src/main/jniLibs/<abi>/lib{xray,singbox}.so
 #              (executables packaged as native libraries, the only place Android runs them from),
 #              and libamneziawg.so, built here from crates/tauri-plugin-vpn-tunnel/amneziawg
@@ -160,23 +163,46 @@ singbox_core() {
   install_from "$(singbox_asset "$1.$ext")" "sing-box-$SINGBOX_VERSION-$1/sing-box$exe" "$2"
 }
 
+# amneziawg_desktop GOOS/GOARCH DEST: the desktop AmneziaWG program (a userspace tunnel
+# served as SOCKS5), a static binary; left out without Go.
+amneziawg_desktop() {
+  local platform="$1" dest="$2" src="$root/crates/tauri-plugin-vpn-tunnel/amneziawg"
+  if ! command -v go >/dev/null; then
+    [[ -z "${REQUIRE_AMNEZIAWG:-}" ]] || die "building AmneziaWG needs Go 1.25+"
+    echo "warning: no Go 1.25+: $dest left out, AmneziaWG users won't connect" >&2
+    rm -f "$dest"
+    return
+  fi
+  mkdir -p "$(dirname "$dest")"
+  (cd "$src" && CGO_ENABLED=0 GOOS="${platform%/*}" GOARCH="${platform#*/}" \
+    go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$dest.part" .) \
+    || die "building AmneziaWG for $platform failed"
+  mv "$dest.part" "$dest"
+  echo "  $dest" >&2
+}
+
 desktop() {
-  local target="$1" bin="$root/crates/vpn-app/binaries" xray singbox exe=""
+  local target="$1" bin="$root/crates/vpn-app/binaries" xray singbox go exe=""
   case "$target" in
-    x86_64-unknown-linux-*) xray=Xray-linux-64.zip singbox=linux-amd64 ;;
-    aarch64-unknown-linux-*) xray=Xray-linux-arm64-v8a.zip singbox=linux-arm64 ;;
-    x86_64-apple-darwin) xray=Xray-macos-64.zip singbox=darwin-amd64 ;;
-    aarch64-apple-darwin) xray=Xray-macos-arm64-v8a.zip singbox=darwin-arm64 ;;
-    x86_64-pc-windows-*) xray=Xray-windows-64.zip singbox=windows-amd64 exe=.exe ;;
-    aarch64-pc-windows-*) xray=Xray-windows-arm64-v8a.zip singbox=windows-arm64 exe=.exe ;;
+    x86_64-unknown-linux-*) xray=Xray-linux-64.zip singbox=linux-amd64 go=linux/amd64 ;;
+    aarch64-unknown-linux-*) xray=Xray-linux-arm64-v8a.zip singbox=linux-arm64 go=linux/arm64 ;;
+    x86_64-apple-darwin) xray=Xray-macos-64.zip singbox=darwin-amd64 go=darwin/amd64 ;;
+    aarch64-apple-darwin) xray=Xray-macos-arm64-v8a.zip singbox=darwin-arm64 go=darwin/arm64 ;;
+    x86_64-pc-windows-*) xray=Xray-windows-64.zip singbox=windows-amd64 go=windows/amd64 exe=.exe ;;
+    aarch64-pc-windows-*) xray=Xray-windows-arm64-v8a.zip singbox=windows-arm64 go=windows/arm64 exe=.exe ;;
     universal-apple-darwin)
       command -v lipo >/dev/null || die "universal-apple-darwin needs lipo (macOS)"
       desktop x86_64-apple-darwin
       desktop aarch64-apple-darwin
-      for core in xray sing-box; do
-        lipo -create -output "$bin/matswuuu-vpn-$core-universal-apple-darwin" \
-          "$bin/matswuuu-vpn-$core-x86_64-apple-darwin" "$bin/matswuuu-vpn-$core-aarch64-apple-darwin"
-        echo "  $bin/matswuuu-vpn-$core-universal-apple-darwin" >&2
+      for core in xray sing-box amneziawg; do
+        local out="$bin/matswuuu-vpn-$core-universal-apple-darwin"
+        local x86="$bin/matswuuu-vpn-$core-x86_64-apple-darwin" arm="$bin/matswuuu-vpn-$core-aarch64-apple-darwin"
+        if [[ ! -f "$x86" || ! -f "$arm" ]]; then
+          rm -f "$out" # amneziawg without Go
+          continue
+        fi
+        lipo -create -output "$out" "$x86" "$arm"
+        echo "  $out" >&2
       done
       return ;;
     *) die "no cores for target $target" ;;
@@ -184,6 +210,7 @@ desktop() {
   echo "desktop cores for $target:" >&2
   xray_core "$xray" "$bin/matswuuu-vpn-xray-$target$exe" "$exe"
   singbox_core "$singbox" "$bin/matswuuu-vpn-sing-box-$target$exe"
+  amneziawg_desktop "$go" "$bin/matswuuu-vpn-amneziawg-$target$exe"
 }
 
 # (bash < 4.4 calls an empty "${targets[@]}" unbound under set -u)

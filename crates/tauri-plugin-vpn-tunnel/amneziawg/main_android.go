@@ -23,7 +23,6 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -32,11 +31,6 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"golang.org/x/sys/unix"
 )
-
-func fail(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "error: "+format+"\n", args...)
-	os.Exit(1)
-}
 
 func main() {
 	if len(os.Args) != 3 {
@@ -53,29 +47,11 @@ func main() {
 	unix.CloseOnExec(protectFd)
 
 	stdin := bufio.NewReader(os.Stdin)
-	var settings strings.Builder
-	for {
-		line, err := stdin.ReadString('\n')
-		line = strings.TrimRight(line, "\r\n")
-		if line == "" {
-			break
-		}
-		settings.WriteString(line)
-		settings.WriteByte('\n')
-		if err != nil {
-			break
-		}
-	}
-	if settings.Len() == 0 {
+	settings := readBlock(stdin)
+	if settings == "" {
 		fail("no settings on stdin")
 	}
 
-	logger := &device.Logger{
-		Verbosef: device.DiscardLogf,
-		Errorf: func(format string, args ...any) {
-			fmt.Fprintf(os.Stderr, "error: "+format+"\n", args...)
-		},
-	}
 	tunDev, _, err := tun.CreateUnmonitoredTUNFromFD(fd)
 	if err != nil {
 		unix.Close(fd)
@@ -86,7 +62,7 @@ func main() {
 		app:        protectFd,
 	}
 	dev := device.NewDevice(tunDev, bind, logger)
-	if err := dev.IpcSet(settings.String()); err != nil {
+	if err := dev.IpcSet(settings); err != nil {
 		dev.Close()
 		fail("the settings: %v", err)
 	}
@@ -186,18 +162,4 @@ func (b *protectedBind) protect(fd int) error {
 		return fmt.Errorf("the app couldn't protect the UDP socket from the VPN")
 	}
 	return nil
-}
-
-// Whether a handshake with the peer has completed.
-func handshook(dev *device.Device) bool {
-	state, err := dev.IpcGet()
-	if err != nil {
-		return false
-	}
-	for _, line := range strings.Split(state, "\n") {
-		if v, ok := strings.CutPrefix(line, "last_handshake_time_sec="); ok && v != "0" {
-			return true
-		}
-	}
-	return false
 }

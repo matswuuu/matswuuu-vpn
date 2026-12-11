@@ -66,8 +66,8 @@ jobs:
       # Type-checks and builds the React UI.
       - run: npm run build
 
-  amneziawg-android:
-    name: AmneziaWG for Android (Go)
+  amneziawg:
+    name: AmneziaWG for Android and the desktop (Go)
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -79,7 +79,13 @@ jobs:
           go-version-file: crates/tauri-plugin-vpn-tunnel/amneziawg/go.mod
           cache-dependency-path: crates/tauri-plugin-vpn-tunnel/amneziawg/go.sum
       - run: test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
-      - run: go vet ./...
+      - run: |
+          for os in linux windows darwin; do GOOS=$os CGO_ENABLED=0 go vet ./...; done
+      # The desktop program, bundled with the app (scripts/fetch-cores.sh).
+      - run: |
+          for platform in linux/amd64 linux/arm64 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64; do
+            GOOS=${platform%/*} GOARCH=${platform#*/} CGO_ENABLED=0 go build -trimpath -o /dev/null .
+          done
       # The release links it with the NDK (scripts/fetch-cores.sh --android); arm64 links
       # without, which is enough to catch build errors.
       - run: GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o /dev/null .

@@ -2017,8 +2017,8 @@ device, not to the open server: logging out keeps it. A banner at the top of *Ac
 
 | Platform | xray users | sing-box users | AmneziaWG users |
 |----------|------------|----------------|-----------------|
-| Linux, macOS | bundled xray behind a sing-box TUN | bundled sing-box TUN | `awg-quick`, if installed (amneziawg-tools; on macOS also amneziawg-go) |
-| Windows | as above (sing-box brings Wintun) | as above | the AmneziaWG app for Windows (`amneziawg.exe /installtunnelservice`), if installed |
+| Linux, macOS | bundled xray behind a sing-box TUN | bundled sing-box TUN | bundled amneziawg-go (AmneziaWG up to 3.1) behind a sing-box TUN |
+| Windows | as above (sing-box brings Wintun) | as above | as above; nothing to install |
 | Android | bundled xray, in the system VPN (VpnService) | bundled sing-box, likewise | bundled amneziawg-go (AmneziaWG up to 3.1), likewise |
 | iOS | xray (LibXray) in a Packet Tunnel extension | VLESS, VMess and Trojan users, converted to xray | not yet |
 
@@ -2029,10 +2029,17 @@ How it works:
   password), an administrator prompt (macOS) or UAC (Windows). The helper connects back to
   the app over loopback, proves itself with a one-time token, and runs the cores: for xray
   users, xray serves a password-protected SOCKS port on `127.0.0.1` and sing-box owns the TUN
-  and sends everything there; sing-box users need only sing-box. The server's address is
-  resolved before connecting and routed around the TUN. The helper builds the core configs
-  itself from the user's client config and runs only the cores bundled next to it (or
-  `awg-quick` from a system directory), and it stops everything when the app closes or quits.
+  and sends everything there; sing-box users need only sing-box. AmneziaWG users are the
+  same as xray users, with the app's own AmneziaWG program in xray's place
+  (`matswuuu-vpn-amneziawg`, built from `crates/tauri-plugin-vpn-tunnel/amneziawg`):
+  amneziawg-go with the tunnel in userspace (gVisor's netstack, with the user's tunnel
+  address), served as a password-protected SOCKS port (TCP and UDP), so no kernel module,
+  awg-quick or AmneziaWG app is needed. It gets its settings over stdin and counts as
+  connected once the server answers the handshake; `AllowedIPs` that don't take everything
+  send the rest (and DNS) around the tunnel. The server's address is resolved before
+  connecting and routed around the TUN. The helper builds the core configs itself from the
+  user's client config and runs only the cores bundled next to it, and it stops everything
+  when the app closes or quits.
 - **Android**: the app asks once to be allowed to set up a VPN. The core runs as a child
   process with a password-protected SOCKS port on loopback, the VpnService's TUN takes all
   traffic except the app's own, and [tun2proxy](https://crates.io/crates/tun2proxy) turns its
@@ -2050,7 +2057,9 @@ How it works:
 
 The cores are pinned (xray 26.11.9, [sing-box-extended](https://github.com/shtorm-7/sing-box-extended)
 1.14.6-extended-2.7.4, LibXray 26.11.9) and checked against SHA-256 sums by
-`scripts/fetch-cores.sh`, which downloads them from their GitHub releases:
+`scripts/fetch-cores.sh`, which downloads them from their GitHub releases and builds the
+AmneziaWG program from source (amneziawg-go v3.1, pinned in that program's `go.sum`) with Go
+1.25+:
 
 ```sh
 scripts/fetch-cores.sh                       # desktop cores for this machine, into crates/vpn-app/binaries
@@ -2060,15 +2069,16 @@ scripts/fetch-cores.sh --ios                 # LibXray.xcframework (scripts/ios-
 ```
 
 Release builds refuse to build without the desktop cores (`MATSWUUU_VPN_NO_CORES=1` builds
-without them; connecting then says they're missing). Debug builds get empty placeholders and
-fall back to the `xray` and `sing-box` in `PATH`. The Nix package bundles nixpkgs' xray and
-sing-box-extended's release build. On Android the cores are packaged as `libxray.so` / `libsingbox.so` (Android only
+without them; connecting then says they're missing). Without Go, `fetch-cores.sh` warns and
+leaves the AmneziaWG program out (`REQUIRE_AMNEZIAWG=1` makes that an error, as in the release
+workflow). Debug builds get empty placeholders and fall back to the `xray`, `sing-box` and
+`matswuuu-vpn-amneziawg` in `PATH`. The Nix package bundles nixpkgs' xray,
+sing-box-extended's release build and the AmneziaWG program (`.#matswuuu-vpn-amneziawg`). On Android the cores are packaged as `libxray.so` / `libsingbox.so` (Android only
 runs executables from the native library directory), which makes the APK about 55 MB bigger
 per ABI (sing-box-extended alone is about 34 MB compressed); they are packaged for arm64-v8a and x86_64. `fetch-cores.sh --android` also builds
-`libamneziawg.so` from source (amneziawg-go v3.1, pinned in that program's `go.sum`) with Go
-1.25+ and the NDK's clang (`NDK_HOME`); without Go it warns and leaves it out, so AmneziaWG
-users can't connect from that build (`REQUIRE_AMNEZIAWG=1` makes that an error, as in the
-release workflow).
+`libamneziawg.so` from the same source with the NDK's clang (`NDK_HOME`); without Go it warns
+and leaves it out, so AmneziaWG users can't connect from that build (`REQUIRE_AMNEZIAWG=1`
+makes that an error).
 
 Some combinations can't connect: xray users whose inbound sing-box can't reach are fine (xray
 does the connecting), but on iOS sing-box users with Shadowsocks, Hysteria2 or TUIC can't, as

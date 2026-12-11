@@ -1,8 +1,8 @@
 //! "Connect": send all of this device's traffic through one protocol user, as a full-system
 //! VPN (a TUN), with the protocol's own core.
 //!
-//! - Desktop ([`desktop`]): the bundled xray / sing-box cores, or `awg-quick` (AmneziaWG), run
-//!   in a privileged helper: this app's own binary in [`helper`] mode, started through pkexec
+//! - Desktop ([`desktop`]): the bundled xray / sing-box / amneziawg cores, run in a privileged
+//!   helper: this app's own binary in [`helper`] mode, started through pkexec
 //!   (Linux), an administrator prompt (macOS) or UAC (Windows).
 //! - Android and iOS ([`mobile`]): the system's VPN API, through the `vpn-tunnel` plugin.
 //!
