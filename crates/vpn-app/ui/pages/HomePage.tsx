@@ -1,7 +1,9 @@
 // The main screen: the IP address the internet sees first, then this device's VPN connection (its
 // state, the button, and what it connects through), then the server under it: the vpn-server logged in to, the details of
 // where this device connects, its version and updates, and logging out. Under Home: the pages
-// that log in to a server, set one up, move it, or update it over SSH.
+// that log in to a server, set one up, move it, or update it over SSH. Logged in, a globe with
+// the servers this account may use, and how they link, is the page's background: it shows in
+// the room between the address and the connection.
 import { useEffect } from "react";
 import { BackLevel, useBack } from "../back";
 import { useApp, type HomeSubPage } from "../context";
@@ -10,6 +12,7 @@ import { Page } from "../m3/components";
 import { useIpCheck } from "../ip";
 import { ConnectionHero, useConnectionChoice, useServerDetails } from "./Connection";
 import { IpCard } from "./IpInfo";
+import { GlobeCanvas, GlobeWindow, useNodeGlobe } from "./NodeGlobe";
 import { CreateServer, LoginForm, MoveServer, ServerCard, subPageAllowed, UpdateOverSsh } from "./ServerPages";
 
 export function HomePage({
@@ -29,6 +32,8 @@ export function HomePage({
   // Checked while Home is hidden too: it stays mounted, so the address is fresh on return.
   const ip = useIpCheck();
   const back = () => onSub(null);
+  const globe = useNodeGlobe({ active: !hidden && sub === null, user: choice.user });
+  const onGlobe = view.session !== null;
   // Going back does nothing while a login, setup or move runs (the busy overlay is up).
   useBack(BackLevel.subPage, back, sub !== null && !hidden);
 
@@ -42,11 +47,17 @@ export function HomePage({
   const shows = (page: HomeSubPage) => !hidden && open === page;
   return (
     <>
-      <Page title={t("home.title")} hidden={hidden || open !== null}>
-        <div className="home">
-          {/* On a phone these fill the screen; the server is below the fold. */}
+      <Page
+        title={t("home.title")}
+        hidden={hidden || open !== null}
+        backdrop={onGlobe ? <GlobeCanvas globe={globe} /> : undefined}
+      >
+        <div className={onGlobe ? "home on-globe" : "home"}>
+          {/* On a phone these fill the screen; the server is below the fold. Over the globe
+              they do everywhere, with the globe's room between them. */}
           <div className="home-fold">
             <IpCard ip={ip} />
+            {onGlobe && <GlobeWindow globe={globe} />}
             <ConnectionHero choice={choice} onSub={onSub} />
           </div>
           <ServerCard details={details} onSub={onSub} />

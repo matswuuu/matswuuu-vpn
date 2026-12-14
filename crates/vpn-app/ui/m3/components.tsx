@@ -1055,6 +1055,7 @@ export function Page({
   fill,
   wide,
   actions,
+  backdrop,
   children,
 }: {
   title: string;
@@ -1067,6 +1068,11 @@ export function Page({
   wide?: boolean;
   /** Trailing actions of the top app bar (icon buttons). */
   actions?: ReactNode;
+  /**
+   * What fills the whole page behind the bar and the content. The content then lets the
+   * pointer through to it, except on what it has there (cards, buttons, text).
+   */
+  backdrop?: ReactNode;
   children?: ReactNode;
 }) {
   const t = useT();
@@ -1074,7 +1080,12 @@ export function Page({
   const onScroll: UIEventHandler<HTMLDivElement> = (e) =>
     setScrolled(e.currentTarget.scrollTop > 0);
   return (
-    <main className={cx("page", fab != null && "has-fab", wide && "wide")} hidden={hidden} aria-label={title}>
+    <main
+      className={cx("page", fab != null && "has-fab", wide && "wide", backdrop != null && "has-backdrop")}
+      hidden={hidden}
+      aria-label={title}
+    >
+      {backdrop != null && <div className="page-backdrop">{backdrop}</div>}
       <header className={cx("top-app-bar", scrolled && "scrolled")}>
         {onBack && <IconButton icon="arrowBack" label={t("common.back")} disabled={backDisabled} onClick={onBack} />}
         {actions && <div className="top-app-bar-actions">{actions}</div>}
@@ -1387,7 +1398,7 @@ export function Dialog({
 
 // ---- hooks ----------------------------------------------------------------------------------
 
-function useMediaQuery(query: string): boolean {
+export function useMediaQuery(query: string): boolean {
   const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
   useEffect(() => {
     const mq = window.matchMedia(query);

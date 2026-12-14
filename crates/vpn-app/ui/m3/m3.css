@@ -2411,6 +2411,168 @@ button {
   }
 }
 
+/* ---- Home over the globe ------------------------------------------------------------------ */
+
+/* A page with something filling it behind the bar and the content. */
+.page-backdrop {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  overflow: hidden;
+}
+.page.has-backdrop > .top-app-bar,
+.page.has-backdrop > .page-scroll {
+  position: relative;
+}
+/* The bar and the content let the pointer through to it, except on what they have there. */
+.page.has-backdrop > .top-app-bar,
+.page.has-backdrop > .page-scroll {
+  pointer-events: none;
+}
+.page.has-backdrop > .top-app-bar > *,
+.page.has-backdrop .page-content > :not(.home),
+.home.on-globe > :not(.home-fold),
+.home.on-globe > .home-fold > :not(.conn-hero):not(.globe-window),
+.home.on-globe .conn-hero > * {
+  pointer-events: auto;
+}
+.page.has-backdrop > .top-app-bar {
+  background: transparent;
+}
+.page.has-backdrop > .top-app-bar.scrolled {
+  background: color-mix(in srgb, var(--md-surface-container) 82%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+/* The globe: the whole page, a dotted Earth turning when dragged. A soft glow behind it;
+   green while connected. */
+.globe-canvas {
+  display: block;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  cursor: grab;
+  /* Dragging turns the globe instead of scrolling the page. */
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  background: radial-gradient(
+    ellipse at 50% 40%,
+    color-mix(in srgb, var(--md-primary) 8%, transparent),
+    transparent 65%
+  );
+  transition: background var(--md-long) var(--md-easing);
+}
+.globe-canvas[data-connected] {
+  background: radial-gradient(
+    ellipse at 50% 40%,
+    color-mix(in srgb, var(--app-success) 10%, transparent),
+    transparent 65%
+  );
+}
+.globe-canvas:active {
+  cursor: grabbing;
+}
+.globe-canvas:focus-visible {
+  outline: 2px solid var(--md-secondary);
+  outline-offset: -4px;
+}
+
+/* The name of the country under the pointer, with its flag. */
+.globe-tip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 240px;
+  padding: 6px 12px 6px 8px;
+  border-radius: var(--md-shape-sm);
+  background: var(--md-inverse-surface);
+  color: var(--md-inverse-on-surface);
+  box-shadow: 0 2px 6px var(--md-shadow);
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 1;
+}
+.globe-tip[hidden] {
+  display: none;
+}
+.globe-tip-flag {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  object-fit: cover;
+}
+.globe-tip-flag[hidden] {
+  display: none;
+}
+.globe-tip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* What is over the globe fills the screen, pinned to its top and bottom, with the globe's room
+   between; the server's card is below the fold. */
+.page-scroll:has(> .page-content > .home.on-globe) {
+  container-type: size;
+}
+.home.on-globe > .home-fold {
+  min-height: calc(100cqh - 8px - 16px);
+}
+.globe-window {
+  position: relative;
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-height: 220px;
+}
+.home.on-globe .conn-hero {
+  flex: none;
+  gap: 16px;
+  padding: 0;
+}
+.home.on-globe .conn-toggle-wrap {
+  --conn-size: clamp(104px, min(30cqw, 16cqh), 152px);
+  width: var(--conn-size);
+  height: var(--conn-size);
+  margin: 0;
+}
+.home.on-globe .conn-toggle {
+  width: calc(var(--conn-size) * 0.82);
+  height: calc(var(--conn-size) * 0.82);
+}
+.home.on-globe .conn-toggle > .icon {
+  width: calc(var(--conn-size) * 0.32);
+  height: calc(var(--conn-size) * 0.32);
+}
+.home.on-globe .conn-status {
+  margin: 0;
+}
+/* Text straight on the globe reads over its dots. */
+.home.on-globe .conn-status,
+.home.on-globe .conn-empty {
+  text-shadow:
+    0 0 4px var(--md-surface),
+    0 0 10px var(--md-surface),
+    0 0 18px var(--md-surface);
+}
+/* Cards see the globe through them, blurred. */
+.home.on-globe .list-button,
+.home.on-globe .card {
+  background: color-mix(in srgb, var(--md-surface) 80%, transparent);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+.home.on-globe .list-button.filled {
+  background: color-mix(in srgb, var(--md-surface-container-high) 84%, transparent);
+}
+
 /* The status, the button, and what it connects through: straight on the page, no card behind. */
 .conn-hero {
   display: flex;

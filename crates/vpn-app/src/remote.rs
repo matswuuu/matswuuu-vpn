@@ -5,8 +5,9 @@
 //! only that certificate is accepted. Certificates from a public CA are accepted as is.
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -287,6 +288,44 @@ fn other(context: &str, e: impl std::fmt::Display) -> RemoteError {
     RemoteError::Other(format!("{context}: {e}"))
 }
 
+/// [`other`] for an error whose causes say what happened (hyper's "connection error" says
+/// little without the I/O error under it).
+fn failed(context: &str, e: &(dyn std::error::Error + 'static)) -> RemoteError {
+    other(context, causes(e))
+}
+
+/// `e` and the errors that caused it, `outer: inner: innermost`; a cause its error already
+/// says is left out.
+fn causes(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        let text = s.to_string();
+        if !out.contains(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        source = s.source();
+    }
+    out
+}
+
+/// `endpoint` with where its host name led, `vpn.example.com:8443 (203.0.113.10)`: a wrong
+/// DNS record, or one a VPN's DNS answered, shows. Just `endpoint` for an IP address.
+fn located(endpoint: &str, host: &str, addrs: &[SocketAddr]) -> String {
+    if host.parse::<IpAddr>().is_ok() || addrs.is_empty() {
+        return endpoint.to_string();
+    }
+    let mut ips: Vec<String> = Vec::new();
+    for a in addrs {
+        let ip = a.ip().to_string();
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    format!("{endpoint} ({})", ips.join(", "))
+}
+
 impl Client {
     /// Client for `url` with API `key`, trusting the certificate stored for its endpoint in
     /// `known_certs`.
@@ -349,23 +388,36 @@ impl Client {
     ) -> Result<(StatusCode, Bytes), RemoteError> {
         let endpoint = self.url.endpoint();
         let host = vpn_api::bare_host(&self.url.host).to_string();
-        let tcp = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            tokio::net::TcpStream::connect((host.as_str(), self.url.port)),
+        // Looking the name up and connecting share the time; looked up apart, a name that
+        // doesn't resolve isn't mistaken for a server that is down.
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let addrs: Vec<SocketAddr> = tokio::time::timeout_at(
+            deadline,
+            tokio::net::lookup_host((host.as_str(), self.url.port)),
         )
         .await
         .map_err(|_| RemoteError::TimedOut {
             endpoint: endpoint.clone(),
         })?
-        .map_err(|e| other(&endpoint, e))?;
+        .map_err(|e| {
+            RemoteError::Other(tr!("{endpoint}: could not find the address of {host}: {e}"))
+        })?
+        .collect();
+        let at = located(&endpoint, &host, &addrs);
+        let tcp = tokio::time::timeout_at(deadline, tokio::net::TcpStream::connect(&addrs[..]))
+            .await
+            .map_err(|_| RemoteError::TimedOut {
+                endpoint: at.clone(),
+            })?
+            .map_err(|e| failed(&at, &e))?;
         if !self.url.https {
-            return send(TokioIo::new(tcp), request, &endpoint).await;
+            return send(TokioIo::new(tcp), request, &at).await;
         }
         let seen = Arc::new(Mutex::new(None));
         let connector = tokio_rustls::TlsConnector::from(Arc::new(self.tls_config(seen.clone())?));
-        let name = ServerName::try_from(host).map_err(|e| other(&endpoint, e))?;
+        let name = ServerName::try_from(host).map_err(|e| failed(&endpoint, &e))?;
         match connector.connect(name, tcp).await {
-            Ok(tls) => send(TokioIo::new(tls), request, &endpoint).await,
+            Ok(tls) => send(TokioIo::new(tls), request, &at).await,
             Err(e) => {
                 let seen = seen.lock().unwrap().clone();
                 Err(match (seen, self.pin.clone()) {
@@ -380,7 +432,7 @@ impl Client {
                             actual,
                         }
                     }
-                    _ => other(&endpoint, e),
+                    _ => failed(&tr!("TLS with {at}"), &e),
                 })
             }
         }
@@ -397,6 +449,8 @@ impl Client {
             Some(b) => serde_json::to_vec(b).map_err(|e| other(&tr!("encoding the request"), e))?,
             None => Vec::new(),
         };
+        // For the log: `GET https://host:8443/api/me`.
+        let what = format!("{method} {}{API_PREFIX}{path}", self.url.base());
         let request = Request::builder()
             .method(method)
             .uri(uri)
@@ -408,9 +462,17 @@ impl Client {
             .header(hyper::header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| other(&tr!("building the request"), e))?;
-        let (status, bytes) = tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(request))
+        let started = Instant::now();
+        let exchanged = tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(request))
             .await
-            .map_err(|_| RemoteError::Other(tr!("the server did not answer in time")))??;
+            .map_err(|_| RemoteError::Other(tr!("the server did not answer in time")))
+            .and_then(|r| r);
+        // The request that failed and when: also failures retried or never shown (waiting for
+        // a server to start), which the error the user sees, if any, doesn't say.
+        let (status, bytes) = exchanged.inspect_err(|e| {
+            let ms = crate::net::millis(started.elapsed());
+            crate::logs::warn(&format!("{what} failed after {ms} ms: {e}"));
+        })?;
         if !status.is_success() {
             let body = serde_json::from_slice::<ErrorBody>(&bytes).unwrap_or_else(|_| ErrorBody {
                 error: String::new(),
@@ -914,7 +976,7 @@ where
 {
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
-        .map_err(|e| other(endpoint, e))?;
+        .map_err(|e| failed(endpoint, &e))?;
     // Drives the connection; ends when the response is read and the sender dropped.
     tokio::spawn(async move {
         let _ = conn.await;
@@ -922,13 +984,13 @@ where
     let response = sender
         .send_request(request)
         .await
-        .map_err(|e| other(endpoint, e))?;
+        .map_err(|e| failed(endpoint, &e))?;
     let status = response.status();
     let body = response
         .into_body()
         .collect()
         .await
-        .map_err(|e| other(endpoint, e))?
+        .map_err(|e| failed(endpoint, &e))?
         .to_bytes();
     Ok((status, body))
 }
@@ -956,6 +1018,64 @@ mod tests {
         );
         let gone = missing_endpoint(api("protocol not found"), "show protocol configs");
         assert_eq!(gone.to_string(), api("protocol not found").to_string());
+    }
+
+    #[test]
+    fn says_where_a_name_led() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let addrs = [
+            a("203.0.113.10:8443"),
+            a("203.0.113.10:8443"),
+            a("[2001:db8::1]:8443"),
+        ];
+        assert_eq!(
+            located("vpn.example.com:8443", "vpn.example.com", &addrs),
+            "vpn.example.com:8443 (203.0.113.10, 2001:db8::1)"
+        );
+        assert_eq!(
+            located("203.0.113.10:8443", "203.0.113.10", &addrs[..1]),
+            "203.0.113.10:8443"
+        );
+        assert_eq!(located("h:1", "h", &[]), "h:1");
+    }
+
+    #[test]
+    fn names_the_causes() {
+        #[derive(Debug)]
+        struct Outer(std::io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("connection error")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let io = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset by peer");
+        assert_eq!(causes(&Outer(io)), "connection error: reset by peer");
+        let plain = std::io::Error::other("refused");
+        assert_eq!(causes(&plain), "refused");
+    }
+
+    /// A port nobody listens on: the error names the address it tried.
+    #[tokio::test]
+    async fn a_refused_connection_names_the_address() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("https://localhost:{port}");
+        let err = Client::new(&url, "vpns_x", &BTreeMap::new())
+            .unwrap()
+            .me()
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.starts_with(&format!("localhost:{port} (")), "{text}");
+        assert!(text.contains("127.0.0.1") || text.contains("::1"), "{text}");
     }
 
     #[test]

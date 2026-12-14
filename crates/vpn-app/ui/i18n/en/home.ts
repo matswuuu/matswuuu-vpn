@@ -22,6 +22,10 @@ export const home = {
   "home.traffic": "Your traffic",
   "home.protocol": "Protocol",
 
+  // The globe with the servers.
+  "home.map.label": "A globe with your servers and the links between them",
+  "home.map.drag": "Drag to turn the globe",
+
   // The IP address the internet sees.
   "home.ip.title": "Your IP address",
   "home.ip.dialogTitle": "IP address",

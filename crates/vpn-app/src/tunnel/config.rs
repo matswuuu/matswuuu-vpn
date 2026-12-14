@@ -470,6 +470,33 @@ pub fn awg_split(singbox: &mut Value, c: &AmneziaWgClientConfig) -> Result<(), S
     Ok(())
 }
 
+/// An AmneziaWG user without an IPv6 tunnel address whose `AllowedIPs` still send IPv6 into
+/// the tunnel: the amneziawg program can't send IPv6 (it has no address to send it from), so
+/// such connections would be accepted by the TUN and then closed at once. Browsers take
+/// that as the site failing and don't retry over IPv4, so Cloudflare-hosted sites and others
+/// with AAAA records fail instantly. Instead DNS answers IPv4 only, and IPv6 for the tunnel
+/// is refused before the handshake (TUN rules with `reject` are matched on the first packet),
+/// which makes clients fall back to IPv4. Call after [`awg_split`], so IPv6 it routes around
+/// the tunnel still goes there.
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn awg_ipv4_only(singbox: &mut Value, c: &AmneziaWgClientConfig) -> Result<(), String> {
+    let tun = awg_tun(c)?;
+    let ipv6_into_tunnel = tun.routes.iter().any(|r| {
+        r.split('/')
+            .next()
+            .and_then(|ip| ip.parse::<IpAddr>().ok())
+            .is_some_and(|ip| ip.is_ipv6())
+    });
+    if tun.address6.is_some() || !ipv6_into_tunnel {
+        return Ok(());
+    }
+    singbox["dns"]["strategy"] = json!("ipv4_only");
+    if let Some(rules) = singbox["route"]["rules"].as_array_mut() {
+        rules.push(json!({ "ip_version": 6, "action": "reject" }));
+    }
+    Ok(())
+}
+
 // ---- sing-box -------------------------------------------------------------------------------
 
 /// Why a naive user can't connect from this app on any platform: naive needs a sing-box
@@ -786,6 +813,49 @@ allowed_ip=::/0
         assert_eq!(split["dns"]["final"], "local");
     }
 
+    #[test]
+    fn awg_without_ipv6_refuses_ipv6_instead_of_breaking_it() {
+        let tun = || singbox_tun(socks_outbound(&socks()), &[], None);
+        let v6_reject = json!({ "ip_version": 6, "action": "reject" });
+
+        // IPv4 address only, ::/0 into the tunnel: IPv4-only DNS, IPv6 refused.
+        let mut v4_only = tun();
+        awg_ipv4_only(&mut v4_only, &awg_user()).unwrap();
+        assert_eq!(v4_only["dns"]["strategy"], "ipv4_only");
+        let rules = v4_only["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules.last().unwrap(), &v6_reject);
+        // DNS is still hijacked first, and private addresses still go direct.
+        assert_eq!(rules[1]["action"], "hijack-dns");
+        assert_eq!(rules[2]["ip_is_private"], true);
+
+        // An IPv6 tunnel address: IPv6 works through the tunnel, nothing changes.
+        let mut c = awg_user();
+        c.tunnel_address = "10.8.0.2/32, fd00::2/128".into();
+        let mut dual = tun();
+        awg_ipv4_only(&mut dual, &c).unwrap();
+        assert_eq!(dual, tun());
+
+        // No IPv6 into the tunnel: awg_split sends it around, nothing to refuse.
+        let mut c = awg_user();
+        c.allowed_ips = vec!["0.0.0.0/0".into()];
+        let mut around = tun();
+        awg_split(&mut around, &c).unwrap();
+        let split_only = around.clone();
+        awg_ipv4_only(&mut around, &c).unwrap();
+        assert_eq!(around, split_only);
+
+        // Split with some IPv6 into the tunnel: the split rule stays before the refusal,
+        // so IPv6 outside AllowedIPs still goes direct.
+        let mut c = awg_user();
+        c.allowed_ips = vec!["10.0.0.0/8".into(), "2001:db8::/32".into()];
+        let mut split = tun();
+        awg_split(&mut split, &c).unwrap();
+        awg_ipv4_only(&mut split, &c).unwrap();
+        let rules = split["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[rules.len() - 2]["invert"], true);
+        assert_eq!(rules[rules.len() - 1], v6_reject);
+    }
+
     fn socks() -> LocalSocks {
         LocalSocks {
             port: 10808,
@@ -966,6 +1036,11 @@ allowed_ip=::/0
         let mut tun = singbox_tun(socks_outbound(&socks()), &[], Some("mvpn0"));
         awg_split(&mut tun, &awg).unwrap();
         check("sb-tun-awg-split.json", &tun, singbox);
+        // An IPv4-only AmneziaWG tunnel taking everything: IPv6 refused.
+        let mut tun = singbox_tun(socks_outbound(&socks()), &[], Some("mvpn0"));
+        awg_split(&mut tun, &awg_user()).unwrap();
+        awg_ipv4_only(&mut tun, &awg_user()).unwrap();
+        check("sb-tun-awg-ipv4-only.json", &tun, singbox);
         let users = [
             Credentials::Vless {
                 uuid: "11111111-2222-3333-4444-555555555555".into(),

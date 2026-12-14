@@ -63,6 +63,7 @@ pub(crate) fn init(dir: &Path) {
     for legacy in LEGACY_FILES {
         let _ = std::fs::remove_file(dir.join(legacy));
     }
+    let data = dir.display().to_string();
     let dir = dir.join(DIR);
     let _ = std::fs::create_dir_all(&dir);
     let log = Log {
@@ -72,12 +73,40 @@ pub(crate) fn init(dir: &Path) {
     if LOG.set(log).is_ok() {
         log_panics();
         info(&format!(
-            "matswuuu-vpn {} started ({} {})",
+            "matswuuu-vpn {} started ({}, pid {}), data in {data}",
             env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH
+            system(),
+            std::process::id(),
         ));
     }
+}
+
+/// `linux x86_64, Arch Linux`: the OS, the CPU, and on Linux the distribution.
+fn system() -> String {
+    let mut out = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+    if let Some(name) = distribution() {
+        out.push_str(", ");
+        out.push_str(&name);
+    }
+    out
+}
+
+/// The Linux distribution, as `/etc/os-release` names it.
+fn distribution() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let text = std::fs::read_to_string("/etc/os-release").ok()?;
+    pretty_name(&text)
+}
+
+/// `PRETTY_NAME` of an `os-release` file, unquoted.
+fn pretty_name(os_release: &str) -> Option<String> {
+    let value = os_release
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("PRETTY_NAME="))?;
+    let value = value.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// Write each panic to the log (message, place, backtrace), then let the default hook print it.
@@ -344,6 +373,18 @@ mod tests {
             format_entry(1_765_355_400 + 61, Level::Warn, "first\nsecond\n"),
             "2025-12-10 08:31:01Z WARN  first\n    second\n"
         );
+    }
+
+    #[test]
+    fn reads_the_distribution() {
+        let text = "NAME=\"Arch Linux\"\nPRETTY_NAME=\"Arch Linux\"\nID=arch\n";
+        assert_eq!(pretty_name(text).as_deref(), Some("Arch Linux"));
+        assert_eq!(
+            pretty_name("PRETTY_NAME=Debian\n").as_deref(),
+            Some("Debian")
+        );
+        assert_eq!(pretty_name("PRETTY_NAME=\"\"\n"), None);
+        assert_eq!(pretty_name("ID=arch\n"), None);
     }
 
     #[test]

@@ -23,7 +23,7 @@ const FLAGS = import.meta.glob<string>("../../node_modules/flag-icons/flags/1x1/
 });
 
 /** `country`'s flag, if there is one for that code. */
-function flagUrl(country: string): string | undefined {
+export function flagUrl(country: string): string | undefined {
   return FLAGS[`../../node_modules/flag-icons/flags/1x1/${country.toLowerCase()}.svg`];
 }
 

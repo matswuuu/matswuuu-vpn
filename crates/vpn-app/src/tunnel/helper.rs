@@ -469,6 +469,7 @@ impl Cores {
                     interface,
                 );
                 config::awg_split(&mut tun, c)?;
+                config::awg_ipv4_only(&mut tun, c)?;
                 tun
             }
             AddUserResponse::NaiveProxy(_) => {

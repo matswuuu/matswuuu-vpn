@@ -25,6 +25,9 @@ export const home: Messages<typeof en> = {
   "home.traffic": "Ваш трафик",
   "home.protocol": "Протокол",
 
+  "home.map.label": "Глобус с вашими серверами и связями между ними",
+  "home.map.drag": "Перетащите, чтобы повернуть глобус",
+
   "home.ip.title": "Ваш IP-адрес",
   "home.ip.dialogTitle": "IP-адрес",
   "home.ip.checking": "Проверка…",
