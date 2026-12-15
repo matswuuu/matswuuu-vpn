@@ -19,10 +19,13 @@ pub mod api;
 pub mod cloud;
 #[cfg(feature = "server")]
 pub mod config;
+pub mod cores;
 #[cfg(feature = "server")]
 pub mod daemon;
 #[cfg(feature = "server")]
 pub mod http;
+#[cfg(feature = "server")]
+pub mod maintenance;
 #[cfg(feature = "server")]
 pub mod migration;
 #[cfg(feature = "server")]

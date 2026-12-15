@@ -19,6 +19,24 @@ enable_deb_src() {
   fi
 }
 
+# The kernel headers DKMS needs: the running kernel's, to build the module now, and the
+# metapackage of each installed linux-image-<flavour> metapackage (linux-headers-cloud-amd64 for
+# linux-image-cloud-amd64, ...). Those follow kernel upgrades, so DKMS builds the module for each
+# new kernel as it is installed; with only the running kernel's headers, the next reboot into an
+# upgraded kernel leaves AmneziaWG without its module. Needs `apt-get update` first.
+kernel_headers() {
+  local pkgs flavour
+  pkgs="linux-headers-$(uname -r)"
+  for flavour in $(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'linux-image-*' 2>/dev/null |
+    awk '$1 == "ii" { print $2 }' | sed -n 's/^linux-image-\([a-z][a-z0-9.+-]*\)$/\1/p' |
+    grep -v -E '^(unsigned|extra|uc)-'); do
+    if apt-cache show "linux-headers-$flavour" >/dev/null 2>&1; then
+      pkgs="$pkgs linux-headers-$flavour"
+    fi
+  done
+  echo "$pkgs"
+}
+
 # amneziawg-tools release built when APT can't install the package.
 TOOLS_VERSION=v3.1.20260812
 
@@ -48,7 +66,8 @@ install_apt_packages() {
 
 install_ubuntu() {
   apt-get update -qq
-  apt-get install -y -qq software-properties-common python3-launchpadlib gnupg2 "linux-headers-$(uname -r)"
+  # shellcheck disable=SC2046 # one word per package
+  apt-get install -y -qq software-properties-common python3-launchpadlib gnupg2 $(kernel_headers)
   add-apt-repository -y ppa:amnezia/ppa
   enable_deb_src
   apt-get update -qq
@@ -57,7 +76,8 @@ install_ubuntu() {
 
 install_debian() {
   apt-get update -qq
-  apt-get install -y -qq curl ca-certificates gnupg2 "linux-headers-$(uname -r)"
+  # shellcheck disable=SC2046 # one word per package
+  apt-get install -y -qq curl ca-certificates gnupg2 $(kernel_headers)
   install -d -m 0755 /etc/apt/keyrings
   curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$PPA_KEY" \
     | gpg --dearmor --yes -o /etc/apt/keyrings/amnezia.gpg
@@ -77,6 +97,8 @@ install_debian() {
 install_fedora() {
   dnf install -y -q dnf-plugins-core
   dnf install -y -q "kernel-devel-$(uname -r)" || echo "kernel-devel-$(uname -r) not found; DKMS may fail" >&2
+  # Follows kernel upgrades, so DKMS builds the module for each new kernel.
+  dnf install -y -q kernel-devel || true
   dnf copr enable -y amneziavpn/amneziawg
   dnf install -y -q amneziawg-dkms amneziawg-tools iptables
 }

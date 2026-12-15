@@ -227,8 +227,11 @@ automatically* switch use this):
 - `GET /server/update` returns the running `version`, the `auto` setting, and what the last check
   found: `latest` (the newest stable release with a build for this machine), `available`,
   `checked`, `error`, and `updating`. On machines it can't update itself on (not Linux, or no
-  release build for the architecture) it also returns `unsupported`.
-- `POST /server/update/check` looks for a new release right away.
+  release build for the architecture) it also returns `unsupported`. `cores` lists the cores
+  ("protocols") the server installs on nodes, each with its pinned `current` version, the
+  `latest` release of its GitHub project and `available`; `cores_error` says why looking them
+  up failed, if it did. The app shows them on Home under the vpn-server version.
+- `POST /server/update/check` looks for a new release, and new core versions, right away.
 - `PUT /server/update` with `{"auto": true}` turns automatic updates on. The setting is kept in
   `state.json`.
 - `POST /server/update` with `{}` installs the newest stable release, if it is newer. With
@@ -252,6 +255,35 @@ over SSH* on the *vpn-server* card on *Home*): it replaces the binary the `vpn-s
 and restarts the service. The data directory, keys and certificate stay as they are. To do the
 same by hand, download a release archive, replace `/usr/local/bin/vpn-server` with the
 `vpn-server` binary in it, and run `systemctl restart vpn-server`.
+
+### Keeping the nodes up to date
+
+The same hourly round then looks after every node, all nodes at once and one operation at a
+time on each (installs and user changes on a node wait for it). A round that installed a new
+vpn-server release stops there: the new version does the nodes a minute after it starts, with
+the core versions it pins.
+
+| Step | When | What |
+|------|------|------|
+| OS packages | `auto` on | `apt-get upgrade --with-new-pkgs` (or `dnf upgrade`): security fixes, new kernels with their headers, Amnezia's packages. Changed config files are kept, nothing is removed, and the node is never rebooted; the report says when it wants a reboot. |
+| amneziawg module | nodes with AmneziaWG, always | The kernel headers that follow kernel upgrades (`linux-headers-cloud-amd64` next to `linux-image-cloud-amd64`, ...), a DKMS build for every installed kernel that has none, the module loaded, and enabled `awg-quick@` interfaces that are down started again. It also installs the `matswuuu-vpn-awg-module` unit, which does the same at boot before any `awg-quick@` interface comes up. |
+| Cores | `auto` on | xray, sing-box-extended and NaiveProxy, where installed, brought to the versions this vpn-server pins (`cores` above), and their running units restarted. AmneziaWG's packages come with the OS packages. |
+
+The module step runs whether `auto` is on or not, since it only puts back what is installed. It
+exists because of what happens without it: a kernel upgrade installs no headers for the new
+kernel, DKMS can't build the module for it, and after the next reboot `awg-quick@` fails with
+`Unknown device type`. That takes AmneziaWG down on the node, and with it every connector and
+split-routing exit that goes through it.
+
+- `GET /server/update` also returns `nodes`: one report per node, with `name`, `checked`, `done`
+  (what it changed, one line each; empty when everything was current) and `error`.
+  `maintaining` is `true` while a round runs.
+- `POST /server/maintenance` starts a full round now (OS packages and cores included, whatever
+  `auto` says) and answers `202 {"nodes": N}`. The reports come in `GET /server/update`. A
+  round that is already running answers `409`.
+
+One node's upkeep may take up to 45 minutes; one taking longer is reported and tried again in
+the next round.
 
 ## Cloud providers: renting new servers
 

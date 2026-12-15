@@ -223,6 +223,15 @@ impl Updater for FakeUpdater {
         Ok(self.latest.lock().unwrap().clone())
     }
 
+    /// A newer Xray; every other core is up to date, but NaiveProxy can't be looked up.
+    async fn latest_core(&self, core: &vpn_server::cores::Core) -> Result<String, String> {
+        match core.name {
+            "Xray" => Ok("v99.1.0".into()),
+            "NaiveProxy" => Err("HTTP 403 rate limit exceeded".into()),
+            _ => Ok(core.version.into()),
+        }
+    }
+
     async fn install(&self, tag: &str) -> Result<(), String> {
         if *self.fail_install.lock().unwrap() {
             return Err("SHA-256 mismatch".into());
@@ -2456,6 +2465,11 @@ async fn the_server_updates_itself() {
     assert_eq!(update["auto"], false);
     assert_eq!(update["available"], false);
     assert!(update.get("latest").is_none(), "nothing checked yet");
+    let cores = update["cores"].as_array().unwrap();
+    assert_eq!(cores.len(), vpn_server::cores::SERVER_CORES.len());
+    assert!(cores
+        .iter()
+        .all(|c| c.get("latest").is_none() && c["available"] == false));
 
     let (_, alice) = api
         .create_account(json!({ "name": "alice", "admin": false }))
@@ -2476,6 +2490,23 @@ async fn the_server_updates_itself() {
     assert_eq!(checked["latest"], format!("v{own}"));
     assert_eq!(checked["available"], false);
     assert!(checked["checked"].as_u64().is_some());
+    let core = |name: &str| {
+        checked["cores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(core("Xray")["latest"], "v99.1.0");
+    assert_eq!(core("Xray")["available"], true);
+    assert_eq!(core("sing-box-extended")["available"], false);
+    assert!(core("NaiveProxy").get("latest").is_none());
+    assert!(checked["cores_error"]
+        .as_str()
+        .unwrap()
+        .contains("NaiveProxy: HTTP 403"));
     let (status, body) = api.admin("POST", "/server/update", None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
@@ -2537,6 +2568,45 @@ async fn the_server_updates_itself() {
     assert!(read_json(dir.path().join("data/state.json"))
         .get("auto_update")
         .is_none());
+}
+
+#[tokio::test]
+async fn the_nodes_are_looked_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(dir.path());
+    let (node, _) = node_with_xray(&api, dir.path(), "203.0.113.10").await;
+
+    let (_, update) = api.admin("GET", "/server/update", None).await;
+    assert!(update.get("nodes").is_none(), "no round yet: {update}");
+
+    let (_, alice) = api
+        .create_account(json!({ "name": "alice", "admin": false }))
+        .await;
+    let (status, _) = api
+        .call("POST", "/server/maintenance", alice["key"].as_str(), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, started) = api.admin("POST", "/server/maintenance", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    assert_eq!(started, json!({ "nodes": 1 }));
+
+    // The fake node is current: the round finds nothing to do, and says when it looked.
+    let mut update = Value::Null;
+    for _ in 0..100 {
+        update = api.admin("GET", "/server/update", None).await.1;
+        if update.get("maintaining").is_none() && update.get("nodes").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let nodes = update["nodes"].as_array().expect("the round's report");
+    assert_eq!(nodes.len(), 1, "{update}");
+    assert_eq!(nodes[0]["node"], node.as_str());
+    assert_eq!(nodes[0]["name"], "vps");
+    assert!(nodes[0]["checked"].as_u64().is_some());
+    assert!(nodes[0].get("error").is_none(), "{update}");
+    assert!(nodes[0].get("done").is_none(), "{update}");
 }
 
 // ---- split routing --------------------------------------------------------------------------

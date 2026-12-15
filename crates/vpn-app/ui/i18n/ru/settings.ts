@@ -46,4 +46,11 @@ export const settings: Messages<typeof en> = {
   "update.readyInstall": "matswuuu-vpn {tag} готова к установке",
   "update.restart": "Перезапустить",
   "update.install": "Установить",
+  "settings.protocols": "Протоколы",
+  "settings.protocolsSupporting": "Ядра, через которые подключается приложение, и их новейшие версии (проверяются вместе с обновлениями приложения)",
+  "cores.label": "Версии протоколов",
+  "cores.serverLabel": "Протоколы, которые устанавливает этот сервер",
+  "cores.latest": "{current} · последняя",
+  "cores.newer": "{current} · вышла {latest}",
+  "cores.notChecked": "{current} · ещё не проверялось",
 };

@@ -16,6 +16,7 @@ import type {
   CloudView,
   ConnectorItem,
   ConnectorKind,
+  CoreVersion,
   DnsItem,
   DnsView,
   Done,
@@ -42,9 +43,26 @@ const failAll = params.has("fail");
 let movedTo: string | null = params.has("moved") ? "https://198.51.100.7:8443" : null;
 /** The open server's version, and how it updates itself (`null`: too old to). */
 let serverVersion = params.has("old") ? "0.0.9" : "0.1.0";
+/** What the server installs on nodes: an Xray newer than its pin is out, NaiveProxy not checked. */
+const SERVER_CORES: CoreVersion[] = [
+  { name: "Xray", current: "v26.11.9", latest: "v26.12.1", available: true },
+  { name: "sing-box-extended", current: "v1.14.6-extended-2.7.4", latest: "v1.14.6-extended-2.7.4", available: false },
+  { name: "amneziawg-tools", current: "v3.1.20260812", latest: "v3.1.20260812", available: false },
+  { name: "NaiveProxy", current: "v2.11.7-naive2", available: false },
+];
 let update: UpdateView | null = params.has("old")
   ? null
-  : { auto: false, latest: "v0.2.0", available: true, checked: Math.floor(Date.now() / 1000) - 600, error: null, updating: null, unsupported: null };
+  : {
+      auto: false,
+      latest: "v0.2.0",
+      available: true,
+      checked: Math.floor(Date.now() / 1000) - 600,
+      error: null,
+      updating: null,
+      unsupported: null,
+      cores: SERVER_CORES,
+      coresError: null,
+    };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const id = () => Math.random().toString(36).slice(2, 10);
@@ -474,6 +492,12 @@ let appUpdate: AppUpdateStatus = {
   error: null,
   unsupported: null,
   releasesUrl: "https://github.com/matswuuu/matswuuu-vpn/releases/latest",
+  cores: [
+    { name: "Xray", current: "v26.11.9", available: false },
+    { name: "sing-box-extended", current: "v1.14.6-extended-2.7.4", available: false },
+    { name: "AmneziaWG", current: "v3.1.20261116", available: false },
+  ],
+  coresError: null,
 };
 
 async function setAppUpdate(patch: Partial<AppUpdateStatus>) {
@@ -542,7 +566,17 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "check_app_update":
       await setAppUpdate({ phase: { state: "checking" } });
       await sleep(800);
-      return setAppUpdate({ phase: { state: "idle" }, latest: "v0.1.0", available: true, checked: Date.now() / 1000 });
+      return setAppUpdate({
+        phase: { state: "idle" },
+        latest: "v0.1.0",
+        available: true,
+        checked: Date.now() / 1000,
+        cores: [
+          { name: "Xray", current: "v26.11.9", latest: "v26.11.9", available: false },
+          { name: "sing-box-extended", current: "v1.14.6-extended-2.7.4", latest: "v1.14.9-extended-2.7.5", available: true },
+          { name: "AmneziaWG", current: "v3.1.20261116", latest: "v3.1.20261116", available: false },
+        ],
+      });
     case "download_app_update": {
       if (appUpdate.phase.state === "ready") return appUpdate;
       const total = 48 << 20;
@@ -616,7 +650,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       const from = serverVersion;
       await progress(`Connecting to ${a.form.host}:22 over SSH`, `Downloading vpn-server ${a.form.version} (x86_64)`, "Restarting the vpn-server service", "Waiting for the server to answer");
       serverVersion = a.form.version.replace(/^v/, "");
-      update = { auto: false, latest: a.form.version, available: false, checked: Math.floor(Date.now() / 1000), error: null, updating: null, unsupported: null };
+      update = { auto: false, latest: a.form.version, available: false, checked: Math.floor(Date.now() / 1000), error: null, updating: null, unsupported: null, cores: SERVER_CORES, coresError: null };
       login();
       return done(null, `vpn-server was updated from ${from} to ${serverVersion}; from now on it can update itself`);
     }

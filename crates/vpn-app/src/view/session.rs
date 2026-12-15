@@ -143,6 +143,8 @@ impl Session {
                 error: u.error.clone(),
                 updating: u.updating.clone(),
                 unsupported: u.unsupported.clone(),
+                cores: u.cores.clone(),
+                cores_error: u.cores_error.clone(),
             }),
         }
     }

@@ -44,4 +44,11 @@ export const settings = {
   "update.readyInstall": "matswuuu-vpn {tag} is ready to install",
   "update.restart": "Restart",
   "update.install": "Install",
+  "settings.protocols": "Protocols",
+  "settings.protocolsSupporting": "The cores this app connects with, and the newest versions out (checked with app updates)",
+  "cores.label": "Protocol versions",
+  "cores.serverLabel": "Protocols this server installs",
+  "cores.latest": "{current} · latest",
+  "cores.newer": "{current} · {latest} is out",
+  "cores.notChecked": "{current} · not checked yet",
 } as const;

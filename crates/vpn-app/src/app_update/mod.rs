@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use vpn_i18n::tr;
 use vpn_server::api::version_newer;
+use vpn_server::cores::{Core, CoreVersion};
 use vpn_server::release::{download_url, is_valid_tag, REPO};
 
 pub use install::Apply;
@@ -78,6 +79,10 @@ pub struct AppUpdateStatus {
     pub unsupported: Option<String>,
     /// Where new versions are, for those who update by hand.
     pub releases_url: String,
+    /// The cores ("protocols") this app connects with: their versions and the newest ones out.
+    pub cores: Vec<CoreVersion>,
+    /// Why the last look for new core versions failed (in part).
+    pub cores_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +103,9 @@ struct Inner {
     checked: Option<u64>,
     phase: Phase,
     error: Option<String>,
+    /// The newest version of each of the app's cores found, by name.
+    core_latest: std::collections::BTreeMap<&'static str, String>,
+    cores_error: Option<String>,
 }
 
 /// The app's updater (managed state).
@@ -174,6 +182,8 @@ impl Updater {
                     apply: Apply::Install,
                 }),
                 error: None,
+                core_latest: std::collections::BTreeMap::new(),
+                cores_error: None,
             }),
             busy: tokio::sync::Mutex::new(()),
         }
@@ -193,6 +203,11 @@ impl Updater {
             error: inner.error.clone(),
             unsupported: self.method.as_ref().err().cloned(),
             releases_url: format!("https://github.com/{REPO}/releases/latest"),
+            cores: crate::cores::app_cores()
+                .iter()
+                .map(|c| c.version(inner.core_latest.get(c.name).map(String::as_str)))
+                .collect(),
+            cores_error: inner.cores_error.clone(),
         }
     }
 
@@ -243,6 +258,39 @@ impl Updater {
         })
     }
 
+    /// The newest version of `core`.
+    async fn latest_core(core: Core) -> Result<String, String> {
+        let json = download::fetch(
+            &format!("https://api.github.com{}", core.latest_path()),
+            &[
+                ("accept", "application/vnd.github+json"),
+                ("x-github-api-version", "2022-11-28"),
+            ],
+        )
+        .await?;
+        core.parse_latest(&json)
+    }
+
+    /// The newest version of each of the app's cores that could be looked up, and what failed.
+    async fn latest_cores() -> (Vec<(&'static str, String)>, Vec<String>) {
+        let mut lookups = tokio::task::JoinSet::new();
+        for &core in crate::cores::app_cores() {
+            lookups.spawn(vpn_i18n::scoped(async move {
+                (core.name, Self::latest_core(core).await)
+            }));
+        }
+        let (mut found, mut failed) = (Vec::new(), Vec::new());
+        while let Some(done) = lookups.join_next().await {
+            match done {
+                Ok((name, Ok(tag))) => found.push((name, tag)),
+                Ok((name, Err(e))) => failed.push(format!("{name}: {e}")),
+                Err(e) => failed.push(e.to_string()),
+            }
+        }
+        failed.sort();
+        (found, failed)
+    }
+
     /// Look for a new version; what was found is in the status.
     pub async fn check(&self, app: &AppHandle) -> AppUpdateStatus {
         let Ok(_busy) = self.busy.try_lock() else {
@@ -257,7 +305,20 @@ impl Updater {
         if before == Phase::Idle {
             self.change(app, |i| i.phase = Phase::Checking);
         }
-        let found = Self::latest().await;
+        let (found, (cores, failed)) = tokio::join!(Self::latest(), Self::latest_cores());
+        let cores_error = (!failed.is_empty()).then(|| {
+            tr!(
+                "checking for new core versions: {failed}",
+                failed = failed.join("; ")
+            )
+        });
+        if let Some(e) = &cores_error {
+            crate::logs::warn(e);
+        }
+        self.change(app, |i| {
+            i.core_latest.extend(cores);
+            i.cores_error = cores_error;
+        });
         let restore = |i: &mut Inner| {
             if i.phase == Phase::Checking {
                 i.phase = Phase::Idle;

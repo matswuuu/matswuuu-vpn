@@ -11,6 +11,7 @@ mod app;
 mod app_update;
 mod cloud;
 mod commands;
+mod cores;
 mod forms;
 mod ipcheck;
 mod logs;

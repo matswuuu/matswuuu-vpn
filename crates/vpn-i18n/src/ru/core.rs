@@ -303,4 +303,7 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("invalid {what} {s:?}: expected an existing outbound tag", "неверный {what} {s:?}: ожидается существующий тег outbound"),
     ("region_gateway can't be block", "region_gateway не может быть block"),
     ("region_gateway {gateway:?} can't be a generated foreign exit-*", "region_gateway {gateway:?} не может быть generated foreign exit-*"),
+    ("installing the boot check of the amneziawg module failed: {e}", "не удалось установить проверку модуля amneziawg при загрузке: {e}"),
+    ("upgraded {name}", "{name} обновлён"),
+    ("upgraded {name} to {version}", "{name} обновлён до {version}"),
 ];

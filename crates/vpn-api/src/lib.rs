@@ -85,6 +85,9 @@ pub use vpn_core::backend::firewall;
 /// [`InstallRequest::lint`] and [`VpnManager::lint`]).
 pub use vpn_core::backend::lint;
 pub use vpn_core::backend::lint::{LintFinding, LintOptions, LintRule, TemplateKind};
+/// Keeping a server's software current: OS packages, the amneziawg kernel module, the cores at
+/// their pinned versions.
+pub use vpn_core::backend::maintenance;
 /// Hiding the secrets of server configs, for [`VpnManager::server_config`].
 pub use vpn_core::backend::redact;
 /// Self-steal REALITY: the inbound borrows its handshake from the server's own site on its own

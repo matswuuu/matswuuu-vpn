@@ -43,10 +43,15 @@ pub const DEFAULT_CONFIG_PATH: &str = "/usr/local/etc/xray/config.json";
 const CONFIG_DIR: &str = "/usr/local/etc/xray";
 /// Backend name, also the name of the binary and of the default systemd unit.
 const NAME: &str = Protocol::Xray.name();
-const PACKAGE: Package = Package {
+pub(crate) const PACKAGE: Package = Package {
     name: NAME,
     check: "command -v xray",
     install_check: None,
+    // `xray version`: `Xray 26.11.9 (Xray, Penetrates Everything.) ...`; the version is
+    // install.sh's `VERSION` (a test checks).
+    pinned_check: Some("xray version 2>/dev/null | head -n 1 | grep -qF 'Xray 26.11.9 '"),
+    // The official installer restarts `xray`, but not the `xray@` instances.
+    restart_units: &["xray.service", "xray@*.service"],
     // Installs curl if a fresh server lacks it, then runs the official XTLS installer.
     install_script: include_str!("../../../resources/xray/install.sh"),
     // Stops this instance and deletes its config and its amneziawg connector drop-ins; xray

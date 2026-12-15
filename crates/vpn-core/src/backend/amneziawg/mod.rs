@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use crate::backend::connector::{AwgPolicyRoute, LinuxInterface};
 use crate::backend::firewall::{self, PortRange, Proto};
 use crate::backend::service::{self, Package};
-use crate::backend::{awg_route, backend_new, backend_with_runner, redact};
+use crate::backend::{awg_route, backend_new, backend_with_runner, maintenance, redact};
 use crate::backend::{
     check_running, keys, validate_user, Bound, Connector, ConnectorSide, Protocol, VpnBackend,
 };
@@ -43,10 +43,14 @@ const NAME: &str = Protocol::AmneziaWg.name();
 const META_NAME: &str = "Name";
 const HEADER: &str =
     "Managed by matswuuu-vpn: install, add-user and remove-user rewrite this file.";
-const PACKAGE: Package = Package {
+pub(crate) const PACKAGE: Package = Package {
     name: NAME,
     check: "command -v awg >/dev/null && command -v awg-quick >/dev/null",
     install_check: None,
+    // The module and the tools come from Amnezia's package repository: the OS's package
+    // upgrades keep them current (see `maintenance`).
+    pinned_check: None,
+    restart_units: &[],
     install_script: include_str!("../../../resources/amneziawg/install.sh"),
     // Stops the interface and deletes its config and its amneziawg connectors (routing, route
     // scripts, drop-ins); AmneziaWG goes once no interface is left.
@@ -276,6 +280,14 @@ impl<R: CommandRunner + 'static> VpnBackend for AmneziaWgBackend<R> {
         settings.validate()?;
         let interface = self.interface()?;
         PACKAGE.install(&self.runner).await?;
+        // A reboot into a kernel the module wasn't built for builds it before the interface
+        // comes up. Not worth failing the install over: the hourly maintenance retries it.
+        let mut notes = Vec::new();
+        if let Err(e) = maintenance::install_module_guard(&self.runner).await {
+            notes.push(tr!(
+                "installing the boot check of the amneziawg module failed: {e}"
+            ));
+        }
         let _guard = self.lock.lock().await;
 
         let existing = self.read_conf_if_exists().await?;
@@ -283,7 +295,8 @@ impl<R: CommandRunner + 'static> VpnBackend for AmneziaWgBackend<R> {
         service::systemctl(&self.runner, "enable", &Self::service(&interface)).await?;
         self.apply(&conf, existing.as_ref().map(|(b, _)| b.as_slice()), true)
             .await?;
-        Ok(firewall::open_and_report(&self.runner, &public_ports(&conf)).await)
+        notes.extend(firewall::open_and_report(&self.runner, &public_ports(&conf)).await);
+        Ok(notes)
     }
 
     /// Add a peer with the first free address of the server's subnet. A user with the same
@@ -522,7 +535,9 @@ mod tests {
     async fn install_writes_config_and_restarts() {
         let firewall = CommandOutput::ok("iptables\nip6tables\n");
         let ok = || CommandOutput::ok("");
-        let runner = FakeRunner::new(vec![ok(), ok(), ok(), ok(), firewall]);
+        // The package check, the boot check of the module, enable, restart, the running check,
+        // the firewall.
+        let runner = FakeRunner::new(vec![ok(), ok(), ok(), ok(), ok(), firewall]);
         let handle = runner.clone();
         let (_d, path) = temp_path();
         let notes = backend(runner, &path)
@@ -563,7 +578,7 @@ mod tests {
     async fn install_survives_a_firewall_failure() {
         let ok = || CommandOutput::ok("");
         let denied = CommandOutput::fail(1, "iptables: accepting 51820/udp failed");
-        let runner = FakeRunner::new(vec![ok(), ok(), ok(), ok(), denied]);
+        let runner = FakeRunner::new(vec![ok(), ok(), ok(), ok(), ok(), denied]);
         let (_d, path) = temp_path();
         let notes = backend(runner, &path)
             .install(&AmneziaWgServerSettings::default())

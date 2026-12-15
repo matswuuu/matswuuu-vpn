@@ -26,6 +26,48 @@ pub struct UpdateStatus {
     /// Why this server can't update itself (e.g. no build for its architecture), if it can't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported: Option<String>,
+    /// The cores ("protocols") it installs on nodes: their versions and the newest ones out.
+    /// Empty from servers older than this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cores: Vec<crate::cores::CoreVersion>,
+    /// Why the last look for new core versions failed, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores_error: Option<String>,
+    /// What the last upkeep of each node did (see [`NodeMaintenance`]), by node name. Empty
+    /// until the first round, and from servers older than this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<NodeMaintenance>,
+    /// A round of node upkeep is running right now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maintaining: bool,
+}
+
+/// The last upkeep of a node, which runs every hour: the amneziawg kernel module kept built for
+/// every installed kernel and the interfaces up, and with `auto` on the OS's packages upgraded
+/// and the cores brought to the versions this vpn-server pins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeMaintenance {
+    /// The node's id.
+    pub node: String,
+    /// The node's name, as of the upkeep.
+    pub name: String,
+    /// Unix time the upkeep finished.
+    pub checked: u64,
+    /// What it did, one line each (`upgraded 12 packages`, `upgraded xray to v26.11.9`,
+    /// `built the amneziawg module for kernel ...`); empty when everything was current.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done: Vec<String>,
+    /// What failed, if anything did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `POST /server/maintenance`: a round of node upkeep started in the background, everything
+/// included whatever `auto` says; its results come in [`UpdateStatus::nodes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceStarted {
+    /// Nodes the round goes through.
+    pub nodes: usize,
 }
 
 /// `PUT /server/update`.

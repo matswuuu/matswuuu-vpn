@@ -20,6 +20,13 @@ pub(crate) struct Package {
     /// in, if that is more than [`Self::check`]: otherwise `install` runs the installer, which
     /// replaces it.
     pub install_check: Option<&'static str>,
+    /// `sh` script that succeeds when the installed package is the version this build pins
+    /// (what `install_script` puts in). [`Self::upgrade`] runs the installer when it fails;
+    /// `None`: the package isn't pinned here (it comes from the OS's package manager).
+    pub pinned_check: Option<&'static str>,
+    /// systemd units (patterns) to restart once [`Self::upgrade`] replaced the package, if
+    /// they run; empty when the installer restarts them itself.
+    pub restart_units: &'static [&'static str],
     /// `bash` script installing the package.
     pub install_script: &'static str,
     /// `bash` script removing one instance, and the package once nothing else uses it. It
@@ -62,6 +69,52 @@ impl Package {
         Ok(())
     }
 
+    /// Bring an installed package to the version this build pins: run the installer when
+    /// [`Self::pinned_check`] fails, then restart [`Self::restart_units`] that run. Returns
+    /// whether it upgraded; a package that isn't installed (or isn't pinned) is left alone.
+    pub async fn upgrade<R: CommandRunner + ?Sized>(
+        &self,
+        runner: &R,
+    ) -> Result<bool, BackendError> {
+        let Some(pinned) = self.pinned_check else {
+            return Ok(false);
+        };
+        if !self.is_installed(runner).await? {
+            return Ok(false);
+        }
+        let check = ["-c", pinned].map(str::to_string);
+        if runner.run("sh", &check).await?.success() {
+            return Ok(false);
+        }
+        let args = ["-c", self.install_script].map(str::to_string);
+        runner
+            .run("bash", &args)
+            .await?
+            .check(format!("{}-upgrade", self.name))?;
+        if !self.restart_units.is_empty() {
+            let mut args = vec![
+                "-c".to_string(),
+                RESTART_ACTIVE_SCRIPT.to_string(),
+                "sh".into(),
+            ];
+            args.extend(self.restart_units.iter().map(|u| (*u).to_string()));
+            runner
+                .run("sh", &args)
+                .await?
+                .check(format!("{}-restart", self.name))?;
+        }
+        Ok(true)
+    }
+
+    /// The version [`Self::install_script`] installs: its `VERSION=` (or `TOOLS_VERSION=`) line.
+    pub fn pinned_version(&self) -> Option<&'static str> {
+        self.install_script.lines().find_map(|line| {
+            line.strip_prefix("VERSION=")
+                .or_else(|| line.strip_prefix("TOOLS_VERSION="))
+                .map(str::trim)
+        })
+    }
+
     /// Run the uninstall script with `args`; returns what it reports having done.
     pub async fn uninstall<R: CommandRunner + ?Sized>(
         &self,
@@ -81,6 +134,14 @@ impl Package {
         Ok(out.stdout.trim().to_string())
     }
 }
+
+/// Restarts the running systemd units matching the patterns `$@`.
+pub(crate) const RESTART_ACTIVE_SCRIPT: &str = r#"units=$(systemctl list-units --plain --no-legend --state=active,activating,reloading -- "$@" 2>/dev/null | awk '{ print $1 }')
+status=0
+for unit in $units; do
+  systemctl restart -- "$unit" || status=1
+done
+exit $status"#;
 
 /// `systemctl <action> <service>`.
 pub(crate) async fn systemctl<R: CommandRunner + ?Sized>(

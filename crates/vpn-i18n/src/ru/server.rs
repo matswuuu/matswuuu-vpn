@@ -26,6 +26,7 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("both sides", "обе стороны"),
     ("certificate:  {fp}", "сертификат:  {fp}"),
     ("checking for a new version: {e}", "проверка новой версии: {e}"),
+    ("checking for new core versions: {failed}", "проверка новых версий ядер: {failed}"),
     ("cloud server {:?} is still being set up or deleted: move the server once it is done", "облачный сервер {:?} ещё настраивается или удаляется: переместите сервер, когда это завершится"),
     ("config path must be absolute", "путь конфигурации должен быть абсолютным"),
     ("connector", "коннектор"),
@@ -145,4 +146,9 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("{}: {} still sends its traffic here, which now goes nowhere; reinstall it", "{}: {} всё ещё отправляет сюда свой трафик, который теперь никуда не идёт; переустановите его"),
     ("node {:?} reached its traffic limit", "узел {:?} достиг своего лимита трафика"),
     ("account {:?} reached its traffic limit", "аккаунт {:?} достиг своего лимита трафика"),
+    ("AmneziaWG: {e}", "AmneziaWG: {e}"),
+    ("the nodes are being looked after already", "обслуживание узлов уже идёт"),
+    ("took longer than {} minutes; trying again in the next round", "заняло больше {} минут; повтор в следующем цикле"),
+    ("upgrading the OS packages: {e}", "обновление пакетов ОС: {e}"),
+    ("upgrading {}: {e}", "обновление {}: {e}"),
 ];

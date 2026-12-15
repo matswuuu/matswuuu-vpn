@@ -73,5 +73,11 @@ rm -f /usr/lib/systemd/system/awg-quick@.service /usr/lib/systemd/system/awg-qui
   /usr/share/man/man8/awg.8 /usr/share/man/man8/awg-quick.8 \
   /usr/share/bash-completion/completions/awg /usr/share/bash-completion/completions/awg-quick
 rm -rf /etc/amnezia
+# The boot check of the kernel module (see amneziawg/module-guard.sh).
+systemctl disable matswuuu-vpn-awg-module.service >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/matswuuu-vpn-awg-module.service \
+  /etc/systemd/system/awg-quick@.service.d/matswuuu-vpn-awg-module.conf \
+  /usr/local/lib/matswuuu-vpn/awg-ensure-module.sh
+rmdir /etc/systemd/system/awg-quick@.service.d 2>/dev/null || true
 systemctl daemon-reload >/dev/null 2>&1 || true
 echo "removed AmneziaWG: no other interface used it"

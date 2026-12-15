@@ -42,6 +42,7 @@ import {
   type Detail,
   type MenuItem,
 } from "../m3/components";
+import { CoreVersions } from "./CoreVersions";
 
 const DEPLOY_DEFAULTS: DeployForm = {
   host: "",
@@ -626,6 +627,7 @@ function ServerVersion({ session, onUpdateOverSsh }: { session: SessionView; onU
         tags={u.available ? [t("workspace.version.available")] : []}
       />
       {u.updating && <LinearProgress label={t("workspace.version.installingLabel", { version: u.updating })} />}
+      <CoreVersions cores={u.cores ?? []} error={u.coresError} label={t("cores.serverLabel")} />
       {u.unsupported ? (
         <Hint>{u.unsupported}</Hint>
       ) : (

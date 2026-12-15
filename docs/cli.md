@@ -27,7 +27,7 @@ it sets up the site and then installs like `xray install`.
 `install` does the following on the server:
 
 1. Installs curl if it is missing (apt, dnf or yum).
-2. Installs xray with the official
+2. Installs xray at the pinned version (`VERSION` in `install.sh`) with the official
    [XTLS installer](https://github.com/XTLS/Xray-install).
 3. Replaces the placeholders in the settings file with generated values, such as
    the REALITY private key and short id.

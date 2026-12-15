@@ -23,6 +23,7 @@ use axum::{Json, Router};
 use crate::api::{
     codes, version_newer, UpdateRequest, UpdateSettings, UpdateStarted, UpdateStatus,
 };
+use crate::cores::{Core, SERVER_CORES};
 use crate::http::{ApiErr, ApiResult, Caller, Server, Shared};
 use crate::release;
 use crate::util::now;
@@ -38,6 +39,7 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/server/update", get(status).put(settings).post(update))
         .route("/server/update/check", post(check))
+        .route("/server/maintenance", post(crate::maintenance::start))
 }
 
 /// Where releases come from and how they are put in place (tests use a fake).
@@ -47,6 +49,8 @@ pub trait Updater: Send + Sync + 'static {
     fn unsupported(&self) -> Option<String>;
     /// The newest stable release with a build for this machine.
     async fn latest(&self) -> Result<String, String>;
+    /// The newest version of `core` (see [`crate::cores`]).
+    async fn latest_core(&self, core: &Core) -> Result<String, String>;
     /// Download release `tag`, check it, and move it over the running binary.
     async fn install(&self, tag: &str) -> Result<(), String>;
     /// Replace the running process with the installed binary. Doesn't return when it works.
@@ -63,11 +67,19 @@ pub struct Runtime {
     updating: Option<String>,
     /// The new binary is in place: changes are refused until the restart.
     restarting: bool,
+    /// The newest version of each of [`SERVER_CORES`] found, by name.
+    core_latest: std::collections::BTreeMap<&'static str, String>,
+    /// Why the last look for new core versions failed (in part).
+    cores_error: Option<vpn_i18n::Text>,
+    /// The last upkeep of each node, by node id (see [`crate::maintenance`]).
+    pub(crate) maintenance: std::collections::BTreeMap<String, crate::api::NodeMaintenance>,
+    /// A round of node upkeep runs.
+    pub(crate) maintaining: bool,
 }
 
 const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn runtime(s: &Server) -> std::sync::MutexGuard<'_, Runtime> {
+pub(crate) fn runtime(s: &Server) -> std::sync::MutexGuard<'_, Runtime> {
     s.update
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -89,6 +101,17 @@ async fn current_status(s: &Server) -> ApiResult<UpdateStatus> {
         error: rt.error.as_ref().map(vpn_i18n::Text::render),
         updating: rt.updating.clone(),
         unsupported,
+        cores: SERVER_CORES
+            .iter()
+            .map(|c| c.version(rt.core_latest.get(c.name).map(String::as_str)))
+            .collect(),
+        cores_error: rt.cores_error.as_ref().map(vpn_i18n::Text::render),
+        nodes: {
+            let mut nodes: Vec<_> = rt.maintenance.values().cloned().collect();
+            nodes.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.node.cmp(&b.node)));
+            nodes
+        },
+        maintaining: rt.maintaining,
     })
 }
 
@@ -108,6 +131,37 @@ async fn refresh(s: &Server) -> Result<String, String> {
         Err(e) => rt.error = Some(vpn_i18n::text!("checking for a new version: {e}")),
     }
     found
+}
+
+/// Look for the newest version of every core, and remember what was found. A core whose
+/// lookup fails keeps what was found before.
+async fn refresh_cores(s: &Server) {
+    let mut lookups = tokio::task::JoinSet::new();
+    for core in SERVER_CORES {
+        let updater = s.updater.clone();
+        lookups.spawn(vpn_i18n::scoped(async move {
+            (core.name, updater.latest_core(&core).await)
+        }));
+    }
+    let mut found = Vec::new();
+    let mut failed = Vec::new();
+    while let Some(done) = lookups.join_next().await {
+        match done {
+            Ok((name, Ok(tag))) => found.push((name, tag)),
+            Ok((name, Err(e))) => failed.push(format!("{name}: {e}")),
+            Err(e) => failed.push(e.to_string()),
+        }
+    }
+    failed.sort();
+    let mut rt = runtime(s);
+    rt.core_latest.extend(found);
+    rt.cores_error = if failed.is_empty() {
+        None
+    } else {
+        let failed = failed.join("; ");
+        eprintln!("vpn-server: checking for new core versions: {failed}");
+        Some(vpn_i18n::text!("checking for new core versions: {failed}"))
+    };
 }
 
 async fn status(AxState(s): AxState<Shared>, caller: Caller) -> ApiResult<Json<UpdateStatus>> {
@@ -136,7 +190,8 @@ async fn settings(
 
 async fn check(AxState(s): AxState<Shared>, caller: Caller) -> ApiResult<Json<UpdateStatus>> {
     caller.admin()?;
-    // A failure is in the status.
+    // Failures are in the status.
+    refresh_cores(&s).await;
     let _ = refresh(&s).await;
     Ok(Json(current_status(&s).await?))
 }
@@ -260,20 +315,34 @@ pub async fn refuse_changes_while_restarting(
 }
 
 /// One round of the background work: look for a new release and, with auto-update on, install
-/// it. A server that moved away runs no background work.
+/// it; then look after the nodes (see [`crate::maintenance`]). A server that is about to restart
+/// into a new release leaves the nodes to the new one, so they get the cores it pins. A server
+/// that moved away runs no background work.
 async fn auto_step(s: &Shared) {
     let Ok((auto, moving)) = s.read(|st| (st.auto_update, st.migration.is_some())).await else {
         return;
     };
-    if moving || s.updater.unsupported().is_some() || runtime(s).updating.is_some() {
+    if moving {
         return;
     }
-    let Ok(latest) = refresh(s).await else {
-        return;
-    };
-    if auto && version_newer(&latest, OWN_VERSION) {
-        let _ = install_and_restart(s, &latest).await;
+    refresh_cores(s).await;
+    if s.updater.unsupported().is_none() && runtime(s).updating.is_none() {
+        if let Ok(latest) = refresh(s).await {
+            if auto
+                && version_newer(&latest, OWN_VERSION)
+                && install_and_restart(s, &latest).await.is_ok()
+            {
+                return;
+            }
+        }
     }
+    {
+        let rt = runtime(s);
+        if rt.updating.is_some() || rt.restarting {
+            return;
+        }
+    }
+    crate::maintenance::run(s, auto).await;
 }
 
 /// Look for a new release a minute after starting and then every [`CHECK_INTERVAL`].
@@ -413,6 +482,31 @@ impl Updater for GithubUpdater {
         release::newest_stable(&releases, arch)
             .map(|r| r.tag.clone())
             .ok_or_else(|| vpn_i18n::tr!("no stable release has a vpn-server build for {arch} yet"))
+    }
+
+    async fn latest_core(&self, core: &Core) -> Result<String, String> {
+        let response = crate::cloud::https::send(
+            hyper::Method::GET,
+            "api.github.com",
+            &core.latest_path(),
+            &[
+                ("user-agent", "matswuuu-vpn-server".into()),
+                ("accept", "application/vnd.github+json".into()),
+                ("x-github-api-version", "2022-11-28".into()),
+            ],
+            Vec::new(),
+        )
+        .await?;
+        if !response.success() {
+            let message = serde_json::from_slice::<serde_json::Value>(&response.body)
+                .ok()
+                .and_then(|v| v["message"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            return Err(vpn_i18n::tr!("GitHub: HTTP {} {message}", response.status)
+                .trim_end()
+                .to_string());
+        }
+        core.parse_latest(&response.body)
     }
 
     async fn install(&self, tag: &str) -> Result<(), String> {

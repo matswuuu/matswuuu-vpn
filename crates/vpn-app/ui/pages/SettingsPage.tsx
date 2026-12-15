@@ -27,6 +27,7 @@ import {
 import type { IconName } from "../m3/icons";
 import { LOCALES, useSettings, type LanguageSetting, type ThemeSetting } from "../settings";
 import { useAppUpdate, useApplyUpdate } from "../update";
+import { CoreVersions } from "./CoreVersions";
 
 const THEMES: { value: ThemeSetting; icon: IconName }[] = [
   { value: "system", icon: "brightnessAuto" },
@@ -106,6 +107,11 @@ export function SettingsPage({ hidden }: { hidden: boolean }) {
             />
             {appUpdate && <UpdateRow status={appUpdate} />}
           </FormSection>
+          {appUpdate && appUpdate.cores.length > 0 && (
+            <FormSection title={t("settings.protocols")} supporting={t("settings.protocolsSupporting")}>
+              <CoreVersions cores={appUpdate.cores} error={appUpdate.coresError} label={t("cores.label")} />
+            </FormSection>
+          )}
           <FormSection title={t("settings.about")}>
             <ListItem headline={t("app.name")} supporting={versionText} />
             <ListButton

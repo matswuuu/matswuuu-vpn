@@ -95,6 +95,11 @@ pub struct UpdateView {
     pub updating: Option<String>,
     /// Why it can't update itself, if it can't.
     pub unsupported: Option<String>,
+    /// The cores ("protocols") it installs on nodes: their versions and the newest ones out
+    /// (empty from servers too old to tell).
+    pub cores: Vec<vpn_server::cores::CoreVersion>,
+    /// Why its last look for new core versions failed (in part).
+    pub cores_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -65,11 +65,16 @@
 //! | `PUT`    | `/server/update` ([`UpdateSettings`]) → [`UpdateStatus`] | admin      |
 //! | `POST`   | `/server/update/check` → [`UpdateStatus`]   | admin                   |
 //! | `POST`   | `/server/update` ([`UpdateRequest`]) → [`UpdateStarted`] | admin      |
+//! | `POST`   | `/server/maintenance` → [`MaintenanceStarted`] | admin                |
 //!
 //! Updating: the server installs a vpn-server release from GitHub in place of its own binary
 //! and restarts into it (`202`; it answers again a few seconds later). It checks for a new
 //! stable release every hour, and with `auto` on installs it right away. Servers too old to
 //! have `/server/update` are updated by replacing their binary over SSH.
+//!
+//! Node upkeep runs in the same hourly round (see [`NodeMaintenance`]): the amneziawg kernel
+//! module is kept built and loaded and the interfaces up, and with `auto` on the nodes' OS
+//! packages are upgraded and the cores brought to the versions this server pins.
 //!
 //! Split routing: a sing-box protocol (the entry, usually in region) sends Region destinations
 //! out directly and the rest through exits, other nodes' xray, sing-box or AmneziaWG protocols, chosen by

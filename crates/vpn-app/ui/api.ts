@@ -67,6 +67,22 @@ export interface UpdateView {
   updating: string | null;
   /** Why it can't update itself, if it can't. */
   unsupported: string | null;
+  /** The cores ("protocols") it installs on nodes; empty from servers too old to tell. */
+  cores: CoreVersion[];
+  /** Why its last look for new core versions failed (in part). */
+  coresError: string | null;
+}
+
+/** A core ("protocol", like Xray) at the version used, and the newest one out. */
+export interface CoreVersion {
+  /** Like `Xray`. */
+  name: string;
+  /** The version used, like v26.11.9. */
+  current: string;
+  /** The newest version out, as of the last check that got an answer. */
+  latest?: string | null;
+  /** Whether `latest` is newer than `current`. */
+  available: boolean;
 }
 
 export interface DnsView {
@@ -882,6 +898,10 @@ export interface AppUpdateStatus {
   unsupported: string | null;
   /** Where new versions are, for those who update by hand. */
   releasesUrl: string;
+  /** The cores ("protocols") this app connects with. */
+  cores: CoreVersion[];
+  /** Why the last look for new core versions failed (in part). */
+  coresError: string | null;
 }
 
 /** Every change of this app's updater. */

@@ -34,11 +34,13 @@ const SERVICE: &str = "naiveproxy";
 /// its own sites).
 const BINARY: &str = "caddy-naive";
 
-const PACKAGE: Package = Package {
+pub(crate) const PACKAGE: Package = Package {
     name: NAME,
     check: "command -v caddy-naive",
     // The release this project pins (klzgrad/forwardproxy's prebuilt Caddy).
     install_check: Some("caddy-naive version 2>/dev/null | grep -q '^v2.11.7 '"),
+    pinned_check: Some("caddy-naive version 2>/dev/null | grep -q '^v2.11.7 '"),
+    restart_units: &["naiveproxy.service"],
     install_script: include_str!("../../../resources/naiveproxy/install.sh"),
     uninstall_script: include_str!("../../../resources/naiveproxy/uninstall.sh"),
 };

@@ -22,9 +22,22 @@ Launchpad PPA on Ubuntu and Debian, Copr on Fedora/RHEL; the kernel module is
 built with DKMS, so the running kernel's headers must be available and APT
 source repositories get enabled), plus iptables. If APT can't install
 `amneziawg-tools` (Ubuntu 26.04's PPA doesn't publish it for the `amd64v3`
-variant, for example), the tools are built from the upstream release instead. Then it writes the interface
-config, and enables and restarts `awg-quick@NAME`. The settings file is JSON,
-and every field is optional, so `{}` works:
+variant, for example), the tools are built from the upstream release instead.
+
+The kernel headers it installs are the running kernel's and also the metapackage
+that follows kernel upgrades (`linux-headers-cloud-amd64` next to
+`linux-image-cloud-amd64`, `kernel-devel` on Fedora). That way DKMS builds the
+module for every new kernel as it is installed. With only the running kernel's
+headers, the first reboot into an upgraded kernel leaves the interface down with
+`Unknown device type`. `install` also sets up the `matswuuu-vpn-awg-module` unit.
+It runs `/usr/local/lib/matswuuu-vpn/awg-ensure-module.sh --boot` before every
+`awg-quick@` interface comes up, which installs missing headers, builds the
+module for the running kernel if needed, and loads it. vpn-server does the same
+on its nodes every hour (see [Keeping the nodes up to date](vpn-server.md#keeping-the-nodes-up-to-date)),
+and also starts enabled interfaces that are down.
+
+Then it writes the interface config, and enables and restarts `awg-quick@NAME`.
+The settings file is JSON, and every field is optional, so `{}` works:
 
 | Field          | Default             | |
 |----------------|---------------------|-|
@@ -90,7 +103,7 @@ parameters, so existing client configs keep working.
 rules) and deletes the interface's config with its peers. Once no other
 interface is configured, up or enabled, AmneziaWG itself goes too: the kernel
 module, the packages and the repository `install` added (or the tools it built
-from source), and `/etc/amnezia`. The source repositories `install` enabled for
+from source), the `matswuuu-vpn-awg-module` unit, and `/etc/amnezia`. The source repositories `install` enabled for
 the DKMS build and iptables stay.
 
 `add-user` adds a `[Peer]` named by a `# Name = USER` comment, with the next
