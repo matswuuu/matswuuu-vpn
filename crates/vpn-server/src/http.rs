@@ -5,6 +5,7 @@ mod auth;
 mod connectors;
 mod error;
 mod helpers;
+mod local_connectors;
 mod nodes;
 mod protocols;
 mod routes;

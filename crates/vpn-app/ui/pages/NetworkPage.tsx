@@ -18,6 +18,8 @@ import type {
   CloudServerItem,
   ConnectorEnd,
   ConnectorItem,
+  LocalConnectorItem,
+  LocalExitItem,
   NodeItem,
   ProtocolItem,
   RoutingExitItem,
@@ -27,6 +29,12 @@ import type {
 import { api } from "../api";
 import { q, useApp, useSession } from "../context";
 import { ConnectorDialog, type ConnectorDraft } from "../dialogs/ConnectorDialog";
+import {
+  DeviceDialog,
+  LocalConnectorDialog,
+  LocalConnectorPanel,
+  type LocalConnectorDraft,
+} from "../dialogs/LocalConnectorDialog";
 import { RoutingEditor } from "../dialogs/RoutingEditor";
 import { Actions, Button, EmptyState, ExtendedFab, Icon, IconButton, Page, useLayout } from "../m3/components";
 import { useT } from "../i18n";
@@ -47,6 +55,10 @@ const MAX_ZOOM = 2;
 const FIT_MIN_ZOOM = 0.6;
 /** Pointer travel (screen px) before a press becomes a drag. */
 const SLOP = 4;
+/** The "This device" card, where local connectors start: its id among the places, and size. */
+const DEVICE = "@device";
+const DEVICE_W = 200;
+const DEVICE_H = 56;
 
 interface Point {
   x: number;
@@ -76,6 +88,10 @@ const nodeHeight = (n: NodeItem) => HEAD_H + Math.max(1, n.protocols.length) * R
 
 /** Where a port is on the map, if its node and protocol still exist. */
 function portPoint(nodes: NodeItem[], positions: Positions, port: Port): Point | null {
+  if (port.node === DEVICE) {
+    const at = positions[DEVICE];
+    return at ? { x: at.x + DEVICE_W, y: at.y + DEVICE_H / 2 } : null;
+  }
   const node = nodes.find((n) => n.id === port.node);
   const at = positions[port.node];
   const row = node?.protocols.findIndex((p) => p.id === port.protocol) ?? -1;
@@ -155,6 +171,8 @@ function bounds(nodes: NodeItem[], positions: Positions) {
     const p = positions[n.id];
     return p ? [{ x0: p.x, y0: p.y, x1: p.x + NODE_W, y1: p.y + nodeHeight(n) }] : [];
   });
+  const device = positions[DEVICE];
+  if (device) boxes.push({ x0: device.x, y0: device.y, x1: device.x + DEVICE_W, y1: device.y + DEVICE_H });
   if (boxes.length === 0) return null;
   return {
     x0: Math.min(...boxes.map((b) => b.x0)),
@@ -255,7 +273,80 @@ function routeEdgesOf(nodes: NodeItem[], positions: Positions, routings: Routing
   );
 }
 
+/** A local connector's arrow from the device to one of its subscriptions. */
+interface LocalEdge {
+  key: string;
+  connector: LocalConnectorItem;
+  exit: LocalExitItem;
+  d: string;
+  mid: Point;
+  end: Point;
+}
+
+function localEdgesOf(nodes: NodeItem[], positions: Positions, locals: LocalConnectorItem[]): LocalEdge[] {
+  const a = portPoint(nodes, positions, { node: DEVICE, protocol: DEVICE, side: "out" });
+  if (!a) return [];
+  const ends = locals.flatMap((c) => c.exits.filter((e) => e.node).map((exit) => ({ c, exit })));
+  // Arrows into the same protocol fan out.
+  const target = (e: LocalExitItem) => `${e.node}/${e.protocol}`;
+  const count = new Map<string, number>();
+  for (const { exit } of ends) count.set(target(exit), (count.get(target(exit)) ?? 0) + 1);
+  const seen = new Map<string, number>();
+  return ends.flatMap(({ c, exit }) => {
+    const b = portPoint(nodes, positions, { node: exit.node, protocol: exit.protocol, side: "in" });
+    const n = nodes.find((x) => x.id === exit.node);
+    if (!b || !n) return [];
+    const index = seen.get(target(exit)) ?? 0;
+    seen.set(target(exit), index + 1);
+    const offset = (index - ((count.get(target(exit)) ?? 1) - 1) / 2) * 24;
+    const below = Math.max(positions[DEVICE]!.y + DEVICE_H, positions[n.id]!.y + nodeHeight(n));
+    const { d, mid } = route(a, b, offset, below);
+    return [{ key: `${c.id}>${exit.user}`, connector: c, exit, d, mid, end: b }];
+  });
+}
+
+/** Where the device goes until it is moved: left of everything, level with what it connects to. */
+function autoDevice(nodes: NodeItem[], positions: Positions, locals: LocalConnectorItem[]): Point {
+  const box = bounds(nodes, positions) ?? { x0: 0, y0: 0, x1: 0, y1: 0 };
+  const ys = locals.flatMap((c) =>
+    c.exits.flatMap((e) => portPoint(nodes, positions, { node: e.node, protocol: e.protocol, side: "in" })?.y ?? []),
+  );
+  const y = ys.length ? ys.reduce((s, v) => s + v, 0) / ys.length : (box.y0 + box.y1) / 2;
+  return { x: box.x0 - DEVICE_W - COL_GAP, y: Math.round(y - DEVICE_H / 2) };
+}
+
 // ---- saved places ---------------------------------------------------------------------------
+
+// The device's place is this device's own, so it is kept here rather than on the server.
+const deviceKey = (server: string) => `network-map-device:${server}`;
+
+/** Where the device card is, kept on this device per server; `null`: placed automatically. */
+function useDevicePosition(server: string): [Point | null, (p: Point | null) => void, (p: Point | null) => void] {
+  const load = (): Point | null => {
+    try {
+      const v: unknown = JSON.parse(localStorage.getItem(deviceKey(server)) ?? "null");
+      return v && typeof v === "object" && "x" in v && "y" in v ? (v as Point) : null;
+    } catch {
+      return null;
+    }
+  };
+  const [state, setState] = useState<{ server: string; at: Point | null }>(() => ({ server, at: load() }));
+  if (state.server !== server) setState({ server, at: load() });
+  const move = useCallback((at: Point | null) => setState({ server, at }), [server]);
+  const save = useCallback(
+    (at: Point | null) => {
+      setState({ server, at });
+      try {
+        if (at) localStorage.setItem(deviceKey(server), JSON.stringify(at));
+        else localStorage.removeItem(deviceKey(server));
+      } catch {
+        // Storage full or off: the place lasts until the app closes.
+      }
+    },
+    [server],
+  );
+  return [state.server === server ? state.at : null, move, save];
+}
 
 // Places kept on this device: by older apps, and now only for vpn-servers too old to keep them.
 const storageKey = (server: string) => `network-map:${server}`;
@@ -364,11 +455,17 @@ function portOf(el: Element | null | undefined): Port | null {
   return node && protocol && (side === "in" || side === "out") ? { node, protocol, side } : null;
 }
 
-/** `a` and `b` as a connector's ends, if they are an output and an input. */
+/** `a` and `b` as a connector's ends, if they are an output and an input (of nodes). */
 function ends(a: Port, b: Port): ConnectorDraft | null {
-  if (a.side === b.side) return null;
+  if (a.side === b.side || a.node === DEVICE || b.node === DEVICE) return null;
   const [out, inp] = a.side === "out" ? [a, b] : [b, a];
   return { a: { node: out.node, protocol: out.protocol }, b: { node: inp.node, protocol: inp.protocol } };
+}
+
+/** The input `a` and `b` link the device to, if one is the device's output and the other an input. */
+function deviceInput(a: Port, b: Port): Port | null {
+  const [device, other] = a.node === DEVICE ? [a, b] : [b, a];
+  return device.node === DEVICE && other.node !== DEVICE && other.side === "in" ? other : null;
 }
 
 export function NetworkPage({ hidden }: { hidden: boolean }) {
@@ -449,15 +546,41 @@ function NetworkMap({
   onProviders?: () => void;
 }) {
   const t = useT();
-  const { view: appView, confirmRun, busy } = useApp();
+  const { view: appView, confirmRun, busy, tunnel } = useApp();
   const { narrow } = useLayout();
   const { nodes, connectors, routings } = session;
+  // No device on servers too old to keep local connectors.
+  const locals = session.localConnectors;
   const server = (appView.remote?.active ? appView.remote.id : null) ?? session.name;
   const { positions: saved, move, save } = usePositions(server, nodes);
+  const [devicePlace, moveDevice, saveDevice] = useDevicePosition(server);
   const links = useMemo(() => [...connectors, ...routingLinks(routings)], [connectors, routings]);
-  const positions = useMemo(() => placeAll(nodes, links, saved), [nodes, links, saved]);
+  const nodePositions = useMemo(() => placeAll(nodes, links, saved), [nodes, links, saved]);
+  // The nodes' places and the device's.
+  const positions: Positions = useMemo(
+    () =>
+      locals
+        ? { ...nodePositions, [DEVICE]: devicePlace ?? autoDevice(nodes, nodePositions, locals) }
+        : nodePositions,
+    [nodes, nodePositions, locals, devicePlace],
+  );
   const edges = useMemo(() => edgesOf(nodes, positions, connectors), [nodes, positions, connectors]);
   const routeEdges = useMemo(() => routeEdgesOf(nodes, positions, routings), [nodes, positions, routings]);
+  const localEdges = useMemo(() => localEdgesOf(nodes, positions, locals ?? []), [nodes, positions, locals]);
+  // The device's menu, a local connector being edited, and the one whose panel is open.
+  const [deviceMenu, setDeviceMenu] = useState(false);
+  const [localDraft, setLocalDraft] = useState<LocalConnectorDraft | null>(null);
+  const [selectedLocal, setSelectedLocal] = useState<string | null>(null);
+  const selectedConnector = locals?.find((c) => c.id === selectedLocal) ?? null;
+  /** The account's subscription on `protocol` of `node`, which the device can connect through. */
+  const ownUser = (node: string, protocol: string) =>
+    session.users.find((u) => u.account === session.accountId && u.node === node && u.protocol === protocol);
+  /** What `a` and `b` would link: a connector between nodes, or the device to a subscription. */
+  const linkable = (a: Port, b: Port): boolean => {
+    if (ends(a, b)) return true;
+    const input = deviceInput(a, b);
+    return !!input && !!ownUser(input.node, input.protocol);
+  };
   // The split routing being edited, from its arrow's label.
   const [routing, setRouting] = useState<{ node: NodeItem; protocol: ProtocolItem } | null>(null);
   const editRouting = (r: RoutingItem) => {
@@ -477,8 +600,8 @@ function NetworkMap({
   const canvas = useRef<HTMLDivElement>(null);
   const drag = useRef<Drag | null>(null);
   const pointers = useRef(new Map<number, Point>());
-  const latest = useRef({ viewport, positions });
-  latest.current = { viewport, positions };
+  const latest = useRef({ viewport, positions, nodePositions });
+  latest.current = { viewport, positions, nodePositions };
 
   const selectedEdge = edges.find((e) => e.connector.id === selected) ?? null;
   useEffect(() => {
@@ -534,6 +657,7 @@ function NetworkMap({
 
   const arrange = () => {
     fitNext.current = true;
+    saveDevice(null);
     save({});
   };
 
@@ -559,6 +683,7 @@ function NetworkMap({
       if (e.key !== "Escape") return;
       setPending(null);
       setSelected(null);
+      setSelectedLocal(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -566,8 +691,17 @@ function NetworkMap({
 
   // ---- connecting ----
 
-  /** Connect `a` and `b` if they are an output and an input; says whether they were. */
+  /**
+   * Connect `a` and `b` if they are an output and an input: a connector between nodes, or the
+   * device to a subscription of the account (a local connector). Says whether they were.
+   */
   const connect = (a: Port, b: Port): boolean => {
+    const input = deviceInput(a, b);
+    const user = input && ownUser(input.node, input.protocol);
+    if (user) {
+      setLocalDraft({ connector: null, add: user.id });
+      return true;
+    }
     const d = ends(a, b);
     if (d) setDraft(d);
     return !!d;
@@ -609,7 +743,8 @@ function NetworkMap({
     const p = id ? latest.current.positions[id] : undefined;
     if (id && p) {
       const m = toMap(at);
-      drag.current = { kind: "node", id, grab: { x: m.x - p.x, y: m.y - p.y }, start: at, base: latest.current.positions, moved: false };
+      const base = latest.current.nodePositions;
+      drag.current = { kind: "node", id, grab: { x: m.x - p.x, y: m.y - p.y }, start: at, base, moved: false };
       return;
     }
     const edge = target.closest<SVGElement>("[data-edge]")?.dataset.edge ?? null;
@@ -637,11 +772,13 @@ function NetworkMap({
       setViewport((v) => ({ ...v, x: d.origin.x + at.x - d.start.x, y: d.origin.y + at.y - d.start.y }));
     } else if (d.kind === "node") {
       const m = toMap(at);
-      d.last = { ...d.base, [d.id]: { x: Math.round(m.x - d.grab.x), y: Math.round(m.y - d.grab.y) } };
-      move(d.last);
+      const place = { x: Math.round(m.x - d.grab.x), y: Math.round(m.y - d.grab.y) };
+      d.last = { ...d.base, [d.id]: place };
+      if (d.id === DEVICE) moveDevice(place);
+      else move(d.last);
     } else {
       const over = portOf(document.elementFromPoint(e.clientX, e.clientY));
-      d.over = over && ends(d.from, over) ? over : null;
+      d.over = over && linkable(d.from, over) ? over : null;
       setLink({ from: d.from, to: toMap(at), over: d.over });
     }
   };
@@ -659,7 +796,8 @@ function NetworkMap({
     setLink(null);
     if (d?.kind === "node" && d.last) {
       // Keep where it was dropped.
-      save(d.last);
+      if (d.id === DEVICE) saveDevice(d.last[DEVICE] ?? null);
+      else save(d.last);
       return;
     }
     if (!d || cancelled) return;
@@ -673,9 +811,11 @@ function NetworkMap({
       // A click: on a node opens its menu, on an arrow selects it, anywhere else lets go of
       // the selection.
       setSelected(d.kind === "pan" ? d.edge : null);
+      setSelectedLocal(null);
       if (d.kind === "node") {
         setPending(null);
-        onOpenNode(d.id);
+        if (d.id === DEVICE) setDeviceMenu(true);
+        else onOpenNode(d.id);
       } else if (!d.edge) setPending(null);
     }
   };
@@ -695,7 +835,10 @@ function NetworkMap({
     connectors.some((c) => {
       const end = port.side === "out" ? c.a : c.b;
       return end.node === port.node && end.protocol === port.protocol;
-    });
+    }) ||
+    (port.side === "in" && localEdges.some((e) => e.exit.node === port.node && e.exit.protocol === port.protocol));
+  /** The local connector this device is connected (or connecting) through, if it is one. */
+  const activeLocal = tunnel.state !== "off" ? (locals?.find((c) => c.id === tunnel.user) ?? null) : null;
   const source = link?.from ?? pending;
   const linkPath = (() => {
     if (!link) return null;
@@ -728,7 +871,9 @@ function NetworkMap({
     return `${node?.name ?? "?"} · ${node?.protocols.find((p) => p.id === port.protocol)?.label ?? "?"}`;
   };
   const hint = pending
-    ? t(pending.side === "out" ? "network.hintChooseInput" : "network.hintChooseOutput", { place: place(pending) })
+    ? pending.node === DEVICE
+      ? t("network.device.hintChoose")
+      : t(pending.side === "out" ? "network.hintChooseInput" : "network.hintChooseOutput", { place: place(pending) })
     : narrow
       ? t("network.hintNarrow")
       : t("network.hintWide");
@@ -762,6 +907,23 @@ function NetworkMap({
           {routeEdges.map((e) => (
             <g key={e.key} className={cx("graph-edge", "kind-routing", e.isDefault && "default")}>
               <path className="line" d={e.d} />
+              <path className="arrow" d={arrowHead(e.end)} />
+            </g>
+          ))}
+          {localEdges.map((e) => (
+            <g
+              key={e.key}
+              className={cx(
+                "graph-edge",
+                "kind-local",
+                e.connector.mode === "split" && "split",
+                e.exit.default && "default",
+                e.connector.id === selectedLocal && "selected",
+              )}
+            >
+              <path className="line" d={e.d} />
+              {/* Dashes flow only along the connection in use. */}
+              {e.connector.id === activeLocal?.id && <path className="flow" d={e.d} />}
               <path className="arrow" d={arrowHead(e.end)} />
             </g>
           ))}
@@ -805,7 +967,7 @@ function NetworkMap({
                 const users = usersOn(n.id, p.id);
                 const port = (side: Side) => {
                   const me: Port = { node: n.id, protocol: p.id, side };
-                  const target = !!source && !!ends(source, me);
+                  const target = !!source && linkable(source, me);
                   return (
                     <button
                       type="button"
@@ -845,6 +1007,80 @@ function NetworkMap({
           );
         })}
 
+        {locals && positions[DEVICE] && (
+          <section
+            className={cx("graph-node", "graph-device", activeLocal && "active")}
+            style={{ left: positions[DEVICE].x, top: positions[DEVICE].y, width: DEVICE_W }}
+            aria-label={t("network.device.title")}
+          >
+            <div
+              className="graph-node-head"
+              data-node-head={DEVICE}
+              title={t("network.device.headTitle")}
+              role="button"
+              tabIndex={0}
+              aria-label={t("network.device.manage")}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter" && e.key !== " ") return;
+                e.preventDefault();
+                setDeviceMenu(true);
+              }}
+            >
+              <span className="graph-node-icon">
+                <Icon name="devices" small />
+              </span>
+              <span className="graph-node-title">
+                <span className="title-small">{t("network.device.title")}</span>
+                <span className="label-medium">
+                  {activeLocal ? activeLocal.name : t("network.device.connections", { count: locals.length })}
+                </span>
+              </span>
+            </div>
+            {(() => {
+              const me: Port = { node: DEVICE, protocol: DEVICE, side: "out" };
+              return (
+                <button
+                  type="button"
+                  className={cx(
+                    "graph-port",
+                    "out",
+                    localEdges.length > 0 && "connected",
+                    samePort(source, me) && "source",
+                    !!source && linkable(source, me) && "target",
+                    samePort(link?.over ?? null, me) && "over",
+                  )}
+                  data-port="out"
+                  data-node={DEVICE}
+                  data-protocol={DEVICE}
+                  aria-label={t("network.device.outputLabel")}
+                  title={t("network.device.outputTitle")}
+                  disabled={busy}
+                  onClick={onPortClick}
+                />
+              );
+            })()}
+          </section>
+        )}
+
+        {localEdges.map((e) => (
+          <button
+            key={e.key}
+            type="button"
+            className={cx("graph-edge-label", "kind-local", e.connector.id === selectedLocal && "selected")}
+            style={{ left: e.mid.x, top: e.mid.y }}
+            title={`${e.connector.name}: ${e.exit.label}`}
+            onClick={() => {
+              setPending(null);
+              setSelected(null);
+              setSelectedLocal(e.connector.id === selectedLocal ? null : e.connector.id);
+            }}
+          >
+            {e.connector.mode === "split"
+              ? `${e.connector.name} · ${e.exit.country ?? "?"}`
+              : e.connector.name}
+          </button>
+        ))}
+
         {edges.map(({ connector: c, mid }) => (
           <button
             key={c.id}
@@ -854,6 +1090,7 @@ function NetworkMap({
             title={c.subtitle}
             onClick={() => {
               setPending(null);
+              setSelectedLocal(null);
               setSelected(c.id === selected ? null : c.id);
             }}
           >
@@ -886,9 +1123,16 @@ function NetworkMap({
         {onProviders && <IconButton icon="cloud" label={t("network.providers")} onClick={onProviders} />}
       </div>
 
-      {(selectedEdge || pendingServers.length > 0) && (
+      {(selectedEdge || selectedConnector || pendingServers.length > 0) && (
       <div className="graph-side">
       {pendingServers}
+      {selectedConnector && (
+        <LocalConnectorPanel
+          connector={selectedConnector}
+          onEdit={() => setLocalDraft({ connector: selectedConnector })}
+          onClose={() => setSelectedLocal(null)}
+        />
+      )}
       {selectedEdge && (
         <div className="graph-panel" role="region" aria-label={t("network.connector")}>
           <div className="graph-panel-text">
@@ -918,7 +1162,7 @@ function NetworkMap({
       )}
       </div>
       )}
-      {!selectedEdge && (
+      {!selectedEdge && !selectedConnector && (
         <p className={cx("graph-hint body-small", pending && "active")} aria-live="polite">
           {hint}
         </p>
@@ -926,6 +1170,25 @@ function NetworkMap({
     </div>
     {/* Outside the map, so its pointer handling leaves the dialog alone. */}
     {routing && <RoutingEditor node={routing.node} protocol={routing.protocol} onClose={() => setRouting(null)} />}
+    {deviceMenu && locals && (
+      <DeviceDialog
+        connectors={locals}
+        onEdit={(connector) => {
+          setDeviceMenu(false);
+          setLocalDraft({ connector });
+        }}
+        onClose={() => setDeviceMenu(false)}
+      />
+    )}
+    {localDraft && (
+      <LocalConnectorDialog
+        draft={localDraft}
+        onClose={() => {
+          setLocalDraft(null);
+          setPending(null);
+        }}
+      />
+    )}
     {draft && (
       <ConnectorDialog
         draft={draft}

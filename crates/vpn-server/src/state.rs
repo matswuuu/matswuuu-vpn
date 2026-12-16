@@ -291,6 +291,9 @@ pub struct State {
     /// Last byte counters read per protocol user (see [`TrafficRecord`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traffic: Vec<TrafficRecord>,
+    /// How the accounts' devices connect, for the app (see [`api::LocalConnector`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_connectors: Vec<api::LocalConnector>,
 }
 
 impl State {
@@ -641,6 +644,43 @@ impl State {
                 r.spec.default = api::RoutingDefault::Auto;
             }
         }
+    }
+
+    /// The local connectors of `account`, oldest first.
+    pub fn local_connectors_of<'a>(
+        &'a self,
+        account: &'a str,
+    ) -> impl Iterator<Item = &'a api::LocalConnector> {
+        self.local_connectors
+            .iter()
+            .filter(move |c| c.account == account)
+    }
+
+    /// Drop from the local connectors what they refer to that is gone: connectors of deleted
+    /// accounts, and protocol users that are gone or no longer their account's. A simple
+    /// connector goes with its user; a split one loses the exit (a default naming it falls back
+    /// to the fastest exit) and goes when no exit is left.
+    pub fn prune_local_connectors(&mut self) {
+        let (accounts, users) = (&self.accounts, &self.users);
+        let owned =
+            |account: &str, id: &str| users.iter().any(|u| u.id == id && u.owned_by(account));
+        self.local_connectors.retain_mut(|c| {
+            if !accounts.iter().any(|a| a.id == c.account) {
+                return false;
+            }
+            match &mut c.mode {
+                api::LocalConnectorMode::Simple { user } => owned(&c.account, user),
+                api::LocalConnectorMode::Split(split) => {
+                    split.exits.retain(|e| owned(&c.account, e));
+                    if let api::LocalSplitDefault::User(id) = &split.default {
+                        if !split.exits.contains(id) {
+                            split.default = api::LocalSplitDefault::Auto;
+                        }
+                    }
+                    !split.exits.is_empty()
+                }
+            }
+        });
     }
 
     /// What connectors with one end on `protocol` of `node` left on their other end, which

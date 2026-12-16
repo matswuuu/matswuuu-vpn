@@ -5,9 +5,9 @@
 //! app is killed).
 //!
 //! The request is checked here rather than trusted: the helper builds the core configs itself
-//! from the user's client config (data only, no paths or commands) and only runs the cores
-//! bundled next to it (xray, sing-box, and amneziawg, built from
-//! `crates/tauri-plugin-vpn-tunnel/amneziawg`).
+//! from the user's client config (for split routing, every exit's, and the routing settings;
+//! data only, no paths or commands) and only runs the cores bundled next to it (xray,
+//! sing-box, and amneziawg, built from `crates/tauri-plugin-vpn-tunnel/amneziawg`).
 
 use std::ffi::OsString;
 use std::net::IpAddr;
@@ -28,7 +28,7 @@ use vpn_api::{AddUserResponse, Protocol};
 use vpn_i18n::tr;
 
 use super::config::{self, LocalSocks};
-use super::Tail;
+use super::{Tail, TunnelConfig};
 use crate::lock;
 
 /// The first argument that makes the binary the helper.
@@ -38,9 +38,10 @@ pub const HELPER_ARG: &str = "--tunnel-helper";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HelperRequest {
-    /// The protocol user's client config, its server address already resolved.
-    pub config: AddUserResponse,
-    /// The server's addresses, kept out of the TUN.
+    /// The protocol user's client config (or, for split routing, every exit's), server
+    /// addresses already resolved.
+    pub config: TunnelConfig,
+    /// The servers' addresses, kept out of the TUN.
     pub exclude: Vec<IpAddr>,
     /// Debug builds only: cores from the user's `PATH`, for when none are bundled.
     #[serde(default)]
@@ -432,7 +433,18 @@ impl Cores {
         log: &mpsc::UnboundedSender<String>,
     ) -> Result<(), String> {
         let interface = (!cfg!(target_os = "macos")).then_some(TUN_NAME);
-        let singbox_config = match &request.config {
+        let config = match &request.config {
+            TunnelConfig::Single(c) => c,
+            TunnelConfig::Split(split) => {
+                self.detail = tr!(
+                    "sing-box TUN, split routing through {n} exits",
+                    n = split.exits.len()
+                );
+                let tun = super::split::singbox_split_tun(split, &request.exclude, interface)?;
+                return self.singbox(&tun, request, dir, out, log).await;
+            }
+        };
+        let singbox_config = match config {
             AddUserResponse::Xray(c) => {
                 let name = Protocol::Xray.name();
                 let xray = core(name, request.dev_cores.xray.as_ref())?;
@@ -476,9 +488,21 @@ impl Cores {
                 return Err(config::singbox_unsupported_naive());
             }
         };
+        self.singbox(&singbox_config, request, dir, out, log).await
+    }
+
+    /// sing-box with `singbox_config`, owning the TUN.
+    async fn singbox(
+        &mut self,
+        singbox_config: &Value,
+        request: &HelperRequest,
+        dir: &Path,
+        out: &mut Out,
+        log: &mpsc::UnboundedSender<String>,
+    ) -> Result<(), String> {
         let name = Protocol::SingBox.name();
         let singbox = core(name, request.dev_cores.sing_box.as_ref())?;
-        let path = write_private(dir, "sing-box.json", &json_bytes(&singbox_config)?)?;
+        let path = write_private(dir, "sing-box.json", &json_bytes(singbox_config)?)?;
         let _ = out
             .send(&FromHelper::Progress {
                 step: tr!("Starting the TUN (sing-box)…"),
@@ -623,7 +647,7 @@ mod tests {
         assert!(matches!(hello, FromHelper::Hello { token } if token == "secret"));
 
         let request = HelperRequest {
-            config: AddUserResponse::Xray(config::tests::xray_user()),
+            config: TunnelConfig::Single(AddUserResponse::Xray(config::tests::xray_user())),
             exclude: vec!["203.0.113.10".parse().unwrap()],
             dev_cores: DevCores {
                 xray: which("xray"),

@@ -3,7 +3,7 @@ use vpn_api::Protocol;
 use vpn_server::api::{MapPosition, ServerSize};
 
 use crate::cloud::DnsProviderForm;
-use crate::forms::RoutingForm;
+use crate::forms::{LocalConnectorForm, RoutingForm};
 use crate::store::Store;
 
 use super::session::Session;
@@ -65,6 +65,9 @@ pub struct SessionView {
     pub connectors: Vec<ConnectorItem>,
     /// Split routings of sing-box entries; empty for non-admins.
     pub routings: Vec<RoutingItem>,
+    /// The account's local connectors: how its devices connect. `None` when the server is
+    /// too old to keep them.
+    pub local_connectors: Option<Vec<LocalConnectorItem>>,
     /// DNS records; admins of servers that make them only.
     pub dns: Option<DnsView>,
     /// The server is being moved to another machine, or has moved: it changes nothing.
@@ -167,6 +170,41 @@ pub struct RoutingExitItem {
     pub node: Option<String>,
     pub protocol: Option<String>,
     pub connector: Option<String>,
+}
+
+/// A local connector: how the account's devices connect, through one protocol user or with
+/// split routing through several.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalConnectorItem {
+    pub id: String,
+    pub name: String,
+    /// `simple` or `split`.
+    pub mode: String,
+    /// `node · protocol`, or `Region direct · NL, DE · default: fastest`.
+    pub subtitle: String,
+    /// Where it goes: the one protocol user of a simple connector, the exits of a split one.
+    pub exits: Vec<LocalExitItem>,
+    /// The core that connects a simple one (a split one needs sing-box).
+    pub backend: Option<Protocol>,
+    /// What the editor starts from.
+    pub form: LocalConnectorForm,
+}
+
+/// Where a local connector sends traffic: one of the account's protocol users.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalExitItem {
+    /// The protocol user.
+    pub user: String,
+    pub node: String,
+    pub protocol: String,
+    pub country: Option<String>,
+    /// `node · protocol`.
+    pub label: String,
+    /// The default exit of a split connector, where what no rule picks goes (`auto` and
+    /// country defaults have none).
+    pub default: bool,
 }
 
 /// A connector between two protocols: traffic leaving `a` goes on to `b`.

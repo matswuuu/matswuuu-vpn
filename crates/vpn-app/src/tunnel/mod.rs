@@ -1,5 +1,6 @@
 //! "Connect": send all of this device's traffic through one protocol user, as a full-system
-//! VPN (a TUN), with the protocol's own core.
+//! VPN (a TUN), with the protocol's own core; or through several, with split routing in
+//! sing-box ([`split`]).
 //!
 //! - Desktop ([`desktop`]): the bundled xray / sing-box / amneziawg cores, run in a privileged
 //!   helper: this app's own binary in [`helper`] mode, started through pkexec
@@ -16,6 +17,9 @@ mod desktop;
 pub mod helper;
 #[cfg(mobile)]
 mod mobile;
+pub mod split;
+
+pub use split::{SplitConfig, SplitExit, TunnelConfig};
 
 #[cfg(any(desktop, target_os = "android"))]
 use std::collections::VecDeque;
@@ -51,7 +55,7 @@ pub enum TunnelStatus {
     /// Not connected; `error` says why the last connection failed or ended.
     Off { error: Option<String> },
     Connecting {
-        /// The protocol user's id.
+        /// What it connects through: a protocol user's or a local connector's id.
         user: String,
         label: String,
         /// What is happening now.
@@ -74,6 +78,8 @@ pub struct TunnelSupport {
     pub xray: bool,
     pub sing_box: bool,
     pub amneziawg: bool,
+    /// Split routing through several exits ([`TunnelConfig::Split`]): needs sing-box.
+    pub split: bool,
     /// Why some can't, for the UI.
     pub note: Option<String>,
 }
@@ -84,11 +90,11 @@ pub fn support() -> TunnelSupport {
 
 /// What to connect through.
 pub struct Target {
-    /// The protocol user's id.
+    /// What was connected through: a protocol user's or a local connector's id.
     pub user: String,
-    /// `user · node · protocol`, for showing.
+    /// `user · node · protocol` (or the local connector's name), for showing.
     pub label: String,
-    pub config: AddUserResponse,
+    pub config: TunnelConfig,
 }
 
 /// Reports, once, that a running connection ended by itself, with why.
@@ -150,15 +156,16 @@ impl Tunnel {
     /// status, or why connecting failed.
     pub async fn connect(&self, app: &AppHandle, target: Target) -> Result<TunnelStatus, String> {
         match &target.config {
-            AddUserResponse::SingBox(c) => {
-                if let Some(why) = config::singbox_unsupported(c) {
-                    return Err(why);
+            TunnelConfig::Single(c) => unsupported(c)?,
+            TunnelConfig::Split(split) => {
+                if split.exits.is_empty() {
+                    return Err(tr!("split routing needs at least one exit"));
+                }
+                for exit in &split.exits {
+                    unsupported(&exit.config)
+                        .map_err(|e| tr!("exit {label}: {e}", label = exit.label))?;
                 }
             }
-            AddUserResponse::NaiveProxy(_) => {
-                return Err(config::singbox_unsupported_naive());
-            }
-            _ => {}
         }
         let mut running = self.running.lock().await;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -173,7 +180,7 @@ impl Tunnel {
         }
         self.set(app, step(tr!("Looking up the server…")));
         let mut config = target.config.clone();
-        let result = match resolve_server(&mut config).await {
+        let result = match resolve(&mut config).await {
             Ok(server) => {
                 let progress = |s: &str| self.set(app, step(s.into()));
                 let on_end = ended(app.clone(), generation);
@@ -267,6 +274,33 @@ fn ended(app: AppHandle, generation: u64) -> OnEnd {
             tunnel.set(&app, TunnelStatus::Off { error });
         }));
     })
+}
+
+/// Why this app can't connect through `config` on any platform, if it can't.
+fn unsupported(config: &AddUserResponse) -> Result<(), String> {
+    match config {
+        AddUserResponse::SingBox(c) => config::singbox_unsupported(c).map_or(Ok(()), Err),
+        AddUserResponse::NaiveProxy(_) => Err(config::singbox_unsupported_naive()),
+        AddUserResponse::Xray(_) | AddUserResponse::AmneziaWg(_) => Ok(()),
+    }
+}
+
+/// [`resolve_server`] for every server `config` connects to; returns all their addresses.
+async fn resolve(config: &mut TunnelConfig) -> Result<Vec<IpAddr>, String> {
+    match config {
+        TunnelConfig::Single(c) => resolve_server(c).await,
+        TunnelConfig::Split(split) => {
+            let mut all = Vec::new();
+            for exit in &mut split.exits {
+                for ip in resolve_server(&mut exit.config).await? {
+                    if !all.contains(&ip) {
+                        all.push(ip);
+                    }
+                }
+            }
+            Ok(all)
+        }
+    }
 }
 
 /// Resolve the server's name now, before the tunnel is up, and connect to the address: so the
@@ -487,5 +521,50 @@ mod tests {
             ["203.0.113.10".parse::<IpAddr>().unwrap()]
         );
         assert!(free_port().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn every_exit_is_resolved_and_kept_out() {
+        let mut split = split::tests::split();
+        if let AddUserResponse::SingBox(c) = &mut split.exits[1].config {
+            c.address = "localhost".into();
+            c.transport = vpn_api::singbox::Transport::WebSocket {
+                path: "/ws".into(),
+                host: None,
+            };
+        }
+        if let AddUserResponse::SingBox(c) = &mut split.exits[2].config {
+            c.address = "203.0.113.20".into();
+        }
+        let mut config = TunnelConfig::Split(split);
+        let ips = resolve(&mut config).await.unwrap();
+        let TunnelConfig::Split(split) = &config else {
+            unreachable!()
+        };
+        // 203.0.113.20 (two exits share it), localhost, .10, .30: each once.
+        assert_eq!(ips.len(), 4, "{ips:?}");
+        assert!(ips.iter().any(IpAddr::is_loopback));
+        let AddUserResponse::SingBox(c) = &split.exits[1].config else {
+            unreachable!()
+        };
+        assert!(c.address.parse::<IpAddr>().unwrap().is_loopback());
+        assert!(matches!(
+            &c.transport,
+            vpn_api::singbox::Transport::WebSocket { host: Some(h), .. } if h == "localhost"
+        ));
+    }
+
+    #[test]
+    fn naive_exits_are_refused_by_name() {
+        let naive = AddUserResponse::SingBox(config::tests::singbox_user(
+            vpn_api::singbox::Credentials::Naive {
+                username: "bob".into(),
+                password: "pw".into(),
+                quic: false,
+                congestion_control: None,
+            },
+        ));
+        assert!(unsupported(&naive).is_err());
+        assert!(unsupported(&AddUserResponse::Xray(config::tests::xray_user())).is_ok());
     }
 }

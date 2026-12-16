@@ -1,11 +1,19 @@
 // This device's VPN connection: the Home page's status and button with what it connects
 // through, the details of where it connects, and a slim banner for the other pages.
 import { useState, type ReactNode } from "react";
-import { canConnect, type SessionView, type TunnelStatus, type UserItem } from "../api";
+import {
+  canConnect,
+  canConnectLocal,
+  type LocalConnectorItem,
+  type LocalExitItem,
+  type SessionView,
+  type TunnelStatus,
+  type UserItem,
+} from "../api";
 import { isTransient, PHASE_ICON, PHASE_TEXT, duration, type ConnectionPhase } from "../connection";
 import { q, useApp, type HomeSubPage } from "../context";
 import { useElapsed } from "../dialogs/common";
-import { ConnectionPicker, PlaceAvatar, pingText } from "../dialogs/ConnectionPicker";
+import { ConnectionPicker, LocalConnectionPicker, PlaceAvatar, pingText } from "../dialogs/ConnectionPicker";
 import { useT } from "../i18n";
 import { usePings, type Pings } from "../ping";
 import { Button, Icon, ListButton, Spinner, type Detail } from "../m3/components";
@@ -42,13 +50,29 @@ function PhaseIcon({ phase }: { phase: ConnectionPhase }) {
 
 /** The connections this device can use, the one chosen, and how far each one's server is. */
 export interface ConnectionChoice {
+  /**
+   * The account's local connectors this device can use. When there are any, they are what Home
+   * connects through and lists; else its subscriptions are.
+   */
+  locals: LocalConnectorItem[];
+  /** The local connector in use or chosen, when there are any. */
+  local: LocalConnectorItem | undefined;
   candidates: UserItem[];
-  /** In use while connected (if this account may see it); else the one chosen last, or the first. */
+  /**
+   * In use while connected (if this account may see it); else the one chosen last, or the first.
+   * With local connectors: the chosen one's subscription (a split one's default exit, or its first).
+   */
   user: UserItem | undefined;
+  /** Choose a subscription, or a local connector. */
   choose(id: string): void;
   pings: Pings;
   pinging: boolean;
   ping(): Promise<Pings>;
+}
+
+/** The subscription that stands for local connector `c`: its one, its default exit, or its first. */
+function mainExit(c: LocalConnectorItem): LocalExitItem | undefined {
+  return c.exits.find((e) => e.default && e.node) ?? c.exits.find((e) => e.node);
 }
 
 /** What the Home page connects through, shared by its parts. */
@@ -60,16 +84,25 @@ export function useConnectionChoice(): ConnectionChoice {
   const candidates: UserItem[] = (session?.users ?? []).filter(
     (u) => u.account === session?.accountId && canConnect(init.tunnelSupport, u.backend),
   );
+  const locals = (session?.localConnectors ?? []).filter((c) => canConnectLocal(init.tunnelSupport, c));
   const { pings, pinging, ping } = usePings(candidates);
   const active = tunnel.state !== "off" ? tunnel.user : null;
-  const user = active
-    ? candidates.find((u) => u.id === active)
-    : (candidates.find((u) => u.id === chosen) ?? candidates[0]);
+  const local =
+    locals.length === 0
+      ? undefined
+      : active
+        ? locals.find((c) => c.id === active)
+        : (locals.find((c) => c.id === chosen) ?? locals[0]);
+  const user = local
+    ? candidates.find((u) => u.id === mainExit(local)?.user)
+    : active
+      ? candidates.find((u) => u.id === active)
+      : (candidates.find((u) => u.id === chosen) ?? candidates[0]);
   const choose = (id: string) => {
     setChosen(id);
     localStorage.setItem(LAST_USER, id);
   };
-  return { candidates, user, choose, pings, pinging, ping };
+  return { locals, local, candidates, user, choose, pings, pinging, ping };
 }
 
 /**
@@ -78,19 +111,34 @@ export function useConnectionChoice(): ConnectionChoice {
  */
 export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; onSub: (sub: HomeSubPage) => void }) {
   const t = useT();
-  const { view, tunnel, connect, disconnect, init, attempt, phase, tunnelError, dismissTunnelError, navigate, busy } =
-    useApp();
+  const {
+    view,
+    tunnel,
+    connect,
+    connectLocal,
+    disconnect,
+    init,
+    attempt,
+    phase,
+    tunnelError,
+    dismissTunnelError,
+    navigate,
+    busy,
+  } = useApp();
   const session = view.session;
   const [picking, setPicking] = useState(false);
   const connectedFor = useConnectedFor(tunnel);
-  const { candidates, user, choose, pings, pinging, ping } = choice;
+  const { locals, local, candidates, user, choose, pings, pinging, ping } = choice;
   const active = tunnel.state !== "off" ? tunnel.user : null;
 
   const on = tunnel.state !== "off";
   const transient = isTransient(phase);
   const press = () => {
     if (on) disconnect();
-    else if (user) {
+    else if (local) {
+      choose(local.id);
+      connectLocal(local);
+    } else if (user) {
       choose(user.id);
       connect(user);
     }
@@ -106,6 +154,11 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
     choose(u.id);
     // The same connection again changes nothing; another one connects (or switches to it).
     if (!(on && u.id === active)) connect(u);
+  };
+  const pickLocal = (c: LocalConnectorItem) => {
+    setPicking(false);
+    choose(c.id);
+    if (!(on && c.id === active)) connectLocal(c);
   };
 
   const toggleLabel = !on
@@ -140,7 +193,35 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
 
   // What it connects through; when nothing can, what to do about it.
   let through: ReactNode;
-  if (user || on) {
+  if (local) {
+    const exit = mainExit(local);
+    const node = session?.nodes.find((n) => n.id === exit?.node);
+    const protocol = local.mode === "simple" ? node?.protocols.find((p) => p.id === exit?.protocol) : null;
+    const ms = user ? pingText(t, pings, pinging, user) : "";
+    const canPick = !transient && !busy;
+    const overline = on ? t("home.connectedThrough") : t("workspace.tunnel.through");
+    through = (
+      <div className="conn-server">
+        <ListButton
+          filled
+          leading={
+            local.mode === "split" ? (
+              <PlaceAvatar country={null} icon="altRoute" />
+            ) : (
+              <PlaceAvatar country={exit?.country ?? null} protocol={protocol} />
+            )
+          }
+          overline={overline}
+          headline={local.name}
+          supporting={local.subtitle}
+          trailing={ms ? <span className="conn-ping label-large">{ms}</span> : undefined}
+          disabled={!canPick}
+          label={`${overline}: ${[local.name, local.subtitle, ms].filter(Boolean).join(", ")}`}
+          onClick={openPicker}
+        />
+      </div>
+    );
+  } else if (user || on) {
     const place = user ? placeOf(session, user) : { node: tunnel.state !== "off" ? tunnel.label : "", country: null, protocol: null };
     const secondary = user ? [place.protocol?.label, user.name].filter(Boolean).join(" · ") : "";
     const ms = user ? pingText(t, pings, pinging, user) : "";
@@ -211,7 +292,7 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
             <button
               type="button"
               className="conn-toggle state-layer"
-              disabled={on ? phase === "disconnecting" : !user}
+              disabled={on ? phase === "disconnecting" : !local && !user}
               aria-label={toggleLabel}
               title={toggleLabel}
               onClick={press}
@@ -229,7 +310,20 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
         </>
       )}
       {through}
-      {picking && (
+      {picking && locals.length > 0 && (
+        <LocalConnectionPicker
+          connectors={locals}
+          users={candidates}
+          pings={pings}
+          pinging={pinging}
+          current={local?.id ?? null}
+          onPick={pickLocal}
+          onEdit={session?.admin ? () => navigate("network") : undefined}
+          onRefresh={() => void attempt(ping)}
+          onClose={() => setPicking(false)}
+        />
+      )}
+      {picking && locals.length === 0 && (
         <ConnectionPicker
           users={candidates}
           pings={pings}
@@ -266,7 +360,11 @@ export function useServerDetails(choice: ConnectionChoice): Detail[] {
       value: node ? [node.name, country].filter(Boolean).join(" · ") : tunnel.state !== "off" ? tunnel.label : "",
     },
     host ? { icon: "dns", label: t("home.address"), value: host } : null,
-    protocol ? { icon: protocolIcon(protocol), label: t("home.protocol"), value: protocol.label } : null,
+    choice.local?.mode === "split"
+      ? { icon: "altRoute", label: t("network.device.split"), value: choice.local.subtitle }
+      : protocol
+        ? { icon: protocolIcon(protocol), label: t("home.protocol"), value: protocol.label }
+        : null,
     {
       icon: "swapVert",
       label: t("home.traffic"),

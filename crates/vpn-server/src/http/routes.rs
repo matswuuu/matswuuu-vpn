@@ -15,6 +15,7 @@ pub fn router(server: Shared) -> Router {
         .merge(super::users::routes())
         .merge(super::accounts::routes())
         .merge(super::connectors::routes())
+        .merge(super::local_connectors::routes())
         .merge(super::traffic::routes())
         .merge(crate::routing::routes())
         .merge(crate::cloud::routes::routes())

@@ -3265,3 +3265,166 @@ async fn traffic_limits_stop_new_users_and_subscriptions() {
     assert_eq!(status, StatusCode::OK, "{node_view}");
     assert_eq!(node_view["usage"], 0);
 }
+
+#[tokio::test]
+async fn accounts_keep_their_own_local_connectors() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(dir.path());
+    let (n1, p1) = node_with_xray(&api, dir.path(), "203.0.113.10").await;
+    let (n2, p2) = node_with_xray(&api, dir.path(), "203.0.113.11").await;
+    let (_, alice) = api
+        .create_account(json!({ "name": "alice", "nodes": [n1, n2] }))
+        .await;
+    let alice_key = alice["key"].as_str().unwrap().to_string();
+    let alice_id = alice["account"]["id"].as_str().unwrap().to_string();
+    let (_, bob) = api
+        .create_account(json!({ "name": "bob", "nodes": [n1] }))
+        .await;
+    let bob_key = bob["key"].as_str().unwrap().to_string();
+    let bob_id = bob["account"]["id"].as_str().unwrap().to_string();
+    let xray = json!({ "protocol": "xray", "user": "" });
+    let mut ids = Vec::new();
+    for (key, account, node, protocol) in [
+        (&alice_key, &alice_id, &n1, &p1),
+        (&alice_key, &alice_id, &n2, &p2),
+        (&bob_key, &bob_id, &n1, &p1),
+    ] {
+        let (status, user) = api
+            .add_user(key, account, node, protocol, xray.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{user}");
+        ids.push(user["id"].as_str().unwrap().to_string());
+    }
+    let [a1, a2, b1] = <[String; 3]>::try_from(ids).unwrap();
+    let state_file = dir.path().join("data/state.json");
+    let stored = || read_json(&state_file)["local_connectors"].clone();
+
+    // A non-admin manages its own: through one of its users, or split over several.
+    let (status, phone) = api
+        .call(
+            "POST",
+            "/local-connectors",
+            Some(&alice_key),
+            Some(json!({ "name": " Phone ", "mode": { "kind": "simple", "user": a1 } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{phone}");
+    assert_eq!(phone["name"], "Phone");
+    assert_eq!(phone["account"], alice_id.as_str());
+    let phone_id = phone["id"].as_str().unwrap().to_string();
+    let (status, split) = api
+        .call(
+            "POST",
+            "/local-connectors",
+            Some(&alice_key),
+            Some(json!({ "name": "Split", "mode": {
+                "kind": "split", "exits": [a1, a2], "default": { "user": a2 },
+                "services": [{ "geosite": ["openai"], "countries": ["us"] }]
+            } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{split}");
+    assert_eq!(split["mode"]["services"][0]["countries"], json!(["US"]));
+    let split_id = split["id"].as_str().unwrap().to_string();
+
+    // Someone else's user is unknown, and so is a user that can't be a sing-box exit.
+    for mode in [
+        json!({ "kind": "simple", "user": b1 }),
+        json!({ "kind": "split", "exits": [a1, b1] }),
+        json!({ "kind": "split", "exits": [] }),
+        json!({ "kind": "split", "exits": [a1], "default": { "user": a2 } }),
+    ] {
+        let (status, err) = api
+            .call(
+                "POST",
+                "/local-connectors",
+                Some(&alice_key),
+                Some(json!({ "name": "x", "mode": mode })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{mode}: {err}");
+    }
+
+    // Each account sees its own only, admins too.
+    let (_, mine) = api
+        .call("GET", "/local-connectors", Some(&alice_key), None)
+        .await;
+    assert_eq!(mine.as_array().unwrap().len(), 2, "{mine}");
+    let (_, theirs) = api
+        .call("GET", "/local-connectors", Some(&bob_key), None)
+        .await;
+    assert_eq!(theirs, json!([]));
+    let (_, admins) = api.admin("GET", "/local-connectors", None).await;
+    assert_eq!(admins, json!([]));
+
+    // Nobody else can change or delete them, an admin neither: they are not found.
+    let path = format!("/local-connectors/{phone_id}");
+    let change = json!({ "name": "Mine", "mode": { "kind": "simple", "user": b1 } });
+    for key in [&bob_key, &api.admin_key] {
+        let (status, _) = api
+            .call("PUT", &path, Some(key), Some(change.clone()))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = api.call("DELETE", &path, Some(key), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    let (status, laptop) = api
+        .call(
+            "PUT",
+            &path,
+            Some(&alice_key),
+            Some(json!({ "name": "Laptop", "mode": { "kind": "simple", "user": a2 } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{laptop}");
+    assert_eq!(laptop["id"], phone_id.as_str());
+    assert_eq!(laptop["mode"]["user"], a2.as_str());
+    let (status, bobs) = api
+        .call(
+            "POST",
+            "/local-connectors",
+            Some(&bob_key),
+            Some(json!({ "name": "Bob", "mode": { "kind": "simple", "user": b1 } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{bobs}");
+
+    // A user that is removed leaves the connectors: a simple one goes, a split one loses the
+    // exit and its default falls back to the fastest exit.
+    let (status, _) = api
+        .call("DELETE", &format!("/users/{a2}"), Some(&alice_key), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, mine) = api
+        .call("GET", "/local-connectors", Some(&alice_key), None)
+        .await;
+    assert_eq!(mine.as_array().unwrap().len(), 1, "{mine}");
+    assert_eq!(mine[0]["id"], split_id.as_str());
+    assert_eq!(mine[0]["mode"]["exits"], json!([a1]));
+    assert_eq!(mine[0]["mode"]["default"], "auto");
+
+    // A deleted account's go with it.
+    let (status, _) = api
+        .admin("DELETE", &format!("/accounts/{bob_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(stored().as_array().unwrap().len(), 1);
+
+    // So does a split connector whose last exit's node is forgotten.
+    let (status, _) = api.admin("DELETE", &format!("/nodes/{n1}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, mine) = api
+        .call("GET", "/local-connectors", Some(&alice_key), None)
+        .await;
+    assert_eq!(mine, json!([]));
+    assert!(stored().is_null());
+    let (status, _) = api
+        .call(
+            "DELETE",
+            &format!("/local-connectors/{split_id}"),
+            Some(&alice_key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

@@ -23,11 +23,12 @@ use serde::Serialize;
 use vpn_server::api::{
     codes, Account, AccountSpec, CheckResult, CloudServer, CloudServerImport, CloudServerSpec,
     ConnectorResult, ConnectorSpec, DnsConfig, DnsProvider, DnsRecordSpec, ErrorBody, Firewall,
-    FirewallSpec, HostKey, InstallSpec, InstalledConnector, MapPositions, Me, Migration,
-    MigrationBundle, MigrationComplete, MigrationImport, MigrationImported, MigrationUninstall,
-    MigrationUninstalled, NewAccount, NewCloudServer, NewKey, NewProtocolUser, Node, NodeSpec,
-    ProtocolConfig, ProtocolInstalled, ProtocolUninstalled, ProtocolUser, Provider, ProviderSpec,
-    Routing, RoutingSpec, UpdateRequest, UpdateSettings, UpdateStarted, UpdateStatus, API_PREFIX,
+    FirewallSpec, HostKey, InstallSpec, InstalledConnector, LocalConnector, LocalConnectorSpec,
+    MapPositions, Me, Migration, MigrationBundle, MigrationComplete, MigrationImport,
+    MigrationImported, MigrationUninstall, MigrationUninstalled, NewAccount, NewCloudServer,
+    NewKey, NewProtocolUser, Node, NodeSpec, ProtocolConfig, ProtocolInstalled,
+    ProtocolUninstalled, ProtocolUser, Provider, ProviderSpec, Routing, RoutingSpec, UpdateRequest,
+    UpdateSettings, UpdateStarted, UpdateStatus, API_PREFIX,
 };
 use vpn_server::util::fingerprint;
 
@@ -263,6 +264,9 @@ pub struct Snapshot {
     /// Split routings of sing-box entries; empty for non-admins, and for servers too old to
     /// have them.
     pub routings: Vec<Routing>,
+    /// The account's local connectors (how its devices connect); `None` for servers too old
+    /// to keep them.
+    pub local_connectors: Option<Vec<LocalConnector>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -521,52 +525,54 @@ impl Client {
     pub async fn snapshot(&self) -> Result<Snapshot, RemoteError> {
         let me = self.me().await?;
         let admin = me.account.admin;
-        let (nodes, users, accounts, cloud, connectors, dns, update, routings) = tokio::try_join!(
-            self.get::<Vec<Node>>("/nodes"),
-            self.get::<Vec<ProtocolUser>>("/users"),
-            async {
-                if admin {
-                    self.get::<Vec<Account>>("/accounts").await
-                } else {
-                    Ok(Vec::new())
-                }
-            },
-            async {
-                if admin {
-                    self.cloud().await
-                } else {
-                    Ok(None)
-                }
-            },
-            async {
-                if admin {
-                    self.connectors().await
-                } else {
-                    Ok(Vec::new())
-                }
-            },
-            async {
-                if admin {
-                    self.dns().await
-                } else {
-                    Ok(None)
-                }
-            },
-            async {
-                if admin {
-                    self.update_status().await
-                } else {
-                    Ok(None)
-                }
-            },
-            async {
-                if admin {
-                    self.routings().await
-                } else {
-                    Ok(Vec::new())
-                }
-            }
-        )?;
+        let (nodes, users, accounts, cloud, connectors, dns, update, routings, local_connectors) =
+            tokio::try_join!(
+                self.get::<Vec<Node>>("/nodes"),
+                self.get::<Vec<ProtocolUser>>("/users"),
+                async {
+                    if admin {
+                        self.get::<Vec<Account>>("/accounts").await
+                    } else {
+                        Ok(Vec::new())
+                    }
+                },
+                async {
+                    if admin {
+                        self.cloud().await
+                    } else {
+                        Ok(None)
+                    }
+                },
+                async {
+                    if admin {
+                        self.connectors().await
+                    } else {
+                        Ok(Vec::new())
+                    }
+                },
+                async {
+                    if admin {
+                        self.dns().await
+                    } else {
+                        Ok(None)
+                    }
+                },
+                async {
+                    if admin {
+                        self.update_status().await
+                    } else {
+                        Ok(None)
+                    }
+                },
+                async {
+                    if admin {
+                        self.routings().await
+                    } else {
+                        Ok(Vec::new())
+                    }
+                },
+                self.local_connectors(),
+            )?;
         Ok(Snapshot {
             me,
             nodes,
@@ -577,7 +583,35 @@ impl Client {
             dns,
             update,
             routings,
+            local_connectors,
         })
+    }
+
+    /// The account's local connectors; `None` if the server has no `/local-connectors`.
+    async fn local_connectors(&self) -> Result<Option<Vec<LocalConnector>>, RemoteError> {
+        match self.get("/local-connectors").await {
+            Ok(list) => Ok(Some(list)),
+            Err(RemoteError::Api {
+                status: 404 | 405, ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Add a local connector of the account, or with `id` change that one.
+    pub async fn save_local_connector(
+        &self,
+        id: Option<&str>,
+        spec: &LocalConnectorSpec,
+    ) -> Result<LocalConnector, RemoteError> {
+        match id {
+            Some(id) => self.put(&format!("/local-connectors/{id}"), spec).await,
+            None => self.post("/local-connectors", spec).await,
+        }
+    }
+
+    pub async fn delete_local_connector(&self, id: &str) -> Result<(), RemoteError> {
+        self.delete(&format!("/local-connectors/{id}")).await
     }
 
     /// The split routings; none if the server has no `/routings`.

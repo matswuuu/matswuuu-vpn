@@ -35,6 +35,10 @@
 //! | `DELETE` | `/connectors/{id}`                          | admin                   |
 //! | `POST`   | `/nodes/{id}/detect-country` → [`Node`]     | admin                   |
 //! | `PUT`    | `/map/positions` ([`MapPositions`])         | admin                   |
+//! | `GET`    | `/local-connectors` → `Vec<`[`LocalConnector`]`>` | anyone (own only) |
+//! | `POST`   | `/local-connectors` ([`LocalConnectorSpec`]) → [`LocalConnector`] | anyone, for oneself |
+//! | `PUT`    | `/local-connectors/{id}` ([`LocalConnectorSpec`]) → [`LocalConnector`] | its owner |
+//! | `DELETE` | `/local-connectors/{id}`                    | its owner               |
 //! | `GET`    | `/routings` → `Vec<`[`Routing`]`>`          | admin                   |
 //! | `PUT`    | `/nodes/{id}/protocols/{pid}/routing` ([`RoutingSpec`]) → [`Routing`] | admin |
 //! | `DELETE` | `/nodes/{id}/protocols/{pid}/routing?forget=` | admin                 |
@@ -160,6 +164,7 @@ mod account;
 mod cloud;
 mod connector;
 mod dns;
+mod local_connector;
 mod migration;
 mod node;
 mod routing;
@@ -171,6 +176,7 @@ pub use account::*;
 pub use cloud::*;
 pub use connector::*;
 pub use dns::*;
+pub use local_connector::*;
 pub use migration::*;
 pub use node::*;
 pub use routing::*;

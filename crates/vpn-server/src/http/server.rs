@@ -114,7 +114,8 @@ impl Server {
         Ok(f(&loaded.state))
     }
 
-    /// Change the state and save it; nothing changes if `f` fails or saving does.
+    /// Change the state and save it; nothing changes if `f` fails or saving does. Local
+    /// connectors lose what `f` removed (see [`State::prune_local_connectors`]), whatever it was.
     pub(crate) async fn mutate<T>(
         &self,
         f: impl FnOnce(&mut State) -> ApiResult<T>,
@@ -123,6 +124,7 @@ impl Server {
         self.reload_if_changed(&mut loaded)?;
         let mut next = loaded.state.clone();
         let out = f(&mut next)?;
+        next.prune_local_connectors();
         next.save(&self.state_path).map_err(ApiErr::internal)?;
         loaded.modified = mtime(&self.state_path);
         loaded.state = next;

@@ -39,6 +39,8 @@ export interface SessionView {
   connectors: ConnectorItem[];
   /** Split routings of sing-box entries; empty for non-admins. */
   routings: RoutingItem[];
+  /** The account's local connectors: how its devices connect. `null` when the server is too old to keep them. */
+  localConnectors: LocalConnectorItem[] | null;
   /** DNS records; admins of servers that make them only. */
   dns: DnsView | null;
   /** The server is being moved to another machine, or has moved: it changes nothing. */
@@ -149,6 +151,34 @@ export interface RoutingItem {
   warnings: string[];
   /** What the editor starts from. */
   form: RoutingForm;
+}
+
+/** A local connector: how the account's devices connect, through one subscription or with split routing through several. */
+export interface LocalConnectorItem {
+  id: string;
+  name: string;
+  mode: "simple" | "split";
+  /** `node · protocol`, or `Region direct · NL, DE · default: fastest`. */
+  subtitle: string;
+  /** Where it goes: the one subscription of a simple connector, the exits of a split one. */
+  exits: LocalExitItem[];
+  /** The core that connects a simple one (a split one needs sing-box). */
+  backend: UserBackend | null;
+  /** What the editor starts from. */
+  form: LocalConnectorForm;
+}
+
+/** Where a local connector sends traffic: one of the account's protocol users. */
+export interface LocalExitItem {
+  user: string;
+  /** Empty when the subscription is gone. */
+  node: string;
+  protocol: string;
+  country: string | null;
+  /** `node · protocol`. */
+  label: string;
+  /** Where what no rule picks goes (none for `auto` and country defaults). */
+  default: boolean;
 }
 
 /** An exit as applied. */
@@ -310,7 +340,7 @@ export type UserBackend = "xray" | "singbox" | "amneziawg" | "naiveproxy";
 /** This device's VPN connection ("Connect"). */
 export type TunnelStatus =
   | { state: "off"; /** Why the connection ended, if it ended by itself. */ error: string | null }
-  | { state: "connecting"; /** The protocol user's id. */ user: string; label: string; step: string }
+  | { state: "connecting"; /** The protocol user's or local connector's id. */ user: string; label: string; step: string }
   | { state: "on"; user: string; label: string; /** Unix time, s. */ since: number; detail: string };
 
 /** How far one protocol user's connection is (see `pingConnections`). */
@@ -385,7 +415,15 @@ export interface TunnelSupport {
   xray: boolean;
   singBox: boolean;
   amneziawg: boolean;
+  /** Split routing on this device (it needs sing-box). */
+  split: boolean;
   note: string | null;
+}
+
+/** Whether this device can connect through local connector `c`. */
+export function canConnectLocal(support: TunnelSupport, c: LocalConnectorItem): boolean {
+  if (c.mode === "split") return support.split && c.exits.some((e) => e.node);
+  return !!c.backend && canConnect(support, c.backend);
 }
 
 export function canConnect(support: TunnelSupport, backend: UserBackend): boolean {
@@ -703,6 +741,20 @@ export interface RoutingForm {
   regionGateway: string;
 }
 
+/** The editor of a local connector. */
+export interface LocalConnectorForm {
+  name: string;
+  mode: "simple" | "split";
+  /** Simple: the protocol user everything goes through. */
+  user: string;
+  /** Split: the protocol users that are its exits. */
+  exits: string[];
+  /** Split: `auto`, `user:<id>` or `country:<CC>`. */
+  default: string;
+  /** Split: the rules (its exits, default, blocked target and Region gateway are unused). */
+  routing: RoutingForm;
+}
+
 export interface InstallForm {
   backend: Backend;
   settings: string;
@@ -839,6 +891,11 @@ export const api = {
   /** Take the split routing off its entry, or with `forget` only forget it. */
   removeRouting: (node: string, protocol: string, forget: boolean) =>
     invoke<Done<null>>("remove_routing", { node, protocol, forget }),
+  checkLocalConnector: (form: LocalConnectorForm) => invoke<null>("check_local_connector", { form }),
+  /** Add a local connector of the account (or change `id`); the value is its id. */
+  saveLocalConnector: (id: string | null, form: LocalConnectorForm) =>
+    invoke<Done<string>>("save_local_connector", { id, form }),
+  deleteLocalConnector: (id: string) => invoke<Done<null>>("delete_local_connector", { id }),
   /** Ask a node which country it is in, from the node itself. */
   detectCountry: (id: string) => invoke<Done<string | null>>("detect_country", { id }),
 
@@ -858,6 +915,8 @@ export const api = {
   tunnelStatus: () => invoke<TunnelStatus>("tunnel_status"),
   /** Connect this device through a protocol user; replaces the connection there is. */
   connect: (id: string) => invoke<TunnelStatus>("connect", { id }),
+  /** Connect this device through a local connector of the account; replaces the connection there is. */
+  connectLocal: (id: string) => invoke<TunnelStatus>("connect_local", { id }),
   disconnect: () => invoke<TunnelStatus>("disconnect"),
   /** Ping the servers of these protocol users (the best of a few TCP round-trips each). */
   pingConnections: (ids: string[]) => invoke<ConnectionPing[]>("ping_connections", { ids }),

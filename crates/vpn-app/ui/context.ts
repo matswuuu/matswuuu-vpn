@@ -4,6 +4,7 @@ import type {
   AppView,
   Done,
   InitData,
+  LocalConnectorItem,
   NodeItem,
   ProviderItem,
   SessionView,
@@ -72,6 +73,8 @@ export interface AppContext {
   tunnel: TunnelStatus;
   /** Connect this device through a protocol user (after asking, when it replaces another). */
   connect(user: UserItem): void;
+  /** Connect this device through a local connector of the account (after asking, when it replaces another). */
+  connectLocal(connector: LocalConnectorItem): void;
   disconnect(): void;
   /** What the connection is doing, for people (see connection.ts). */
   phase: ConnectionPhase;

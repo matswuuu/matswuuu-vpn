@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub use vpn_api::runner::ssh_client::SshAuth as Auth;
 use vpn_api::runner::ssh_client::{self, SshLogin};
-use vpn_api::AddUserResponse;
+
+use crate::tunnel::TunnelConfig;
 
 /// A machine to set up vpn-server on, reached over SSH. Only used while setting it up: the
 /// app saves no SSH logins (nodes and their credentials live on the vpn-server).
@@ -95,17 +96,20 @@ impl RemoteServer {
     }
 }
 
-/// The VPN this device connected through last: a protocol user, with its config as it was
-/// then, so it connects again without its vpn-server (Android's home-screen widget).
+/// The VPN this device connected through last: a protocol user (or a local connector), with
+/// its config as it was then, so it connects again without its vpn-server (Android's
+/// home-screen widget).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastTunnel {
     /// Id of the login the user is from.
     pub remote: String,
-    /// The protocol user's id.
+    /// What was connected through: a protocol user's or a local connector's id.
     pub user: String,
-    /// `user · node · protocol`, for showing.
+    /// `user · node · protocol` (or the local connector's name), for showing.
     pub label: String,
-    pub config: AddUserResponse,
+    /// Older versions saved a bare protocol user's config here, which reads as
+    /// [`TunnelConfig::Single`].
+    pub config: TunnelConfig,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +307,7 @@ pub fn default_data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vpn_api::AddUserResponse;
 
     fn machine(host: &str) -> SshMachine {
         SshMachine {
@@ -359,7 +364,9 @@ mod tests {
             remote: "r".into(),
             user: "u".into(),
             label: "alice · n1 · xray".into(),
-            config: AddUserResponse::Xray(crate::tunnel::config::tests::xray_user()),
+            config: TunnelConfig::Single(AddUserResponse::Xray(
+                crate::tunnel::config::tests::xray_user(),
+            )),
         });
         store.save(&path).unwrap();
         #[cfg(unix)]
@@ -383,6 +390,33 @@ mod tests {
         assert!(!serde_json::to_string(&store).unwrap().contains("pw"));
     }
 
+    /// state.json of older versions, whose last VPN had a bare protocol user's config, still
+    /// loads; a split routing one is kept as saved.
+    #[test]
+    fn last_tunnels_load_old_and_new() {
+        let xray = AddUserResponse::Xray(crate::tunnel::config::tests::xray_user());
+        let old = serde_json::json!({ "last_tunnel": {
+            "remote": "r", "user": "u", "label": "alice", "config": xray,
+        }});
+        let store: Store = serde_json::from_value(old).unwrap();
+        let last = store.last_tunnel.unwrap();
+        assert_eq!(last.config, TunnelConfig::Single(xray));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let split = Store {
+            last_tunnel: Some(LastTunnel {
+                remote: "r".into(),
+                user: "lc1".into(),
+                label: "Split".into(),
+                config: TunnelConfig::Split(crate::tunnel::split::tests::split()),
+            }),
+            ..Store::default()
+        };
+        split.save(&path).unwrap();
+        assert_eq!(Store::load(&path).unwrap(), split);
+    }
+
     fn login(id: &str, name: &str, url: &str) -> RemoteServer {
         RemoteServer {
             id: id.into(),
@@ -398,7 +432,9 @@ mod tests {
             remote: remote.into(),
             user: "u".into(),
             label: "alice".into(),
-            config: AddUserResponse::Xray(crate::tunnel::config::tests::xray_user()),
+            config: TunnelConfig::Single(AddUserResponse::Xray(
+                crate::tunnel::config::tests::xray_user(),
+            )),
         }
     }
 

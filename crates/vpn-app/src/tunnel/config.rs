@@ -560,6 +560,34 @@ pub fn singbox_socks(c: &SingBoxClientConfig, socks: &LocalSocks) -> Value {
 /// server can't loop into it. DNS queries, whatever server they're for, are answered through
 /// the proxy. `interface`: the TUN's name (macOS picks a `utunN` itself).
 pub fn singbox_tun(proxy: Value, exclude: &[IpAddr], interface: Option<&str>) -> Value {
+    json!({
+        "log": { "level": "warn" },
+        "dns": {
+            "servers": [
+                { "type": "tcp", "tag": "remote", "server": TUN_DNS, "detour": "proxy" },
+                { "type": "local", "tag": "local" },
+            ],
+            "final": "remote",
+            "strategy": "prefer_ipv4",
+        },
+        "inbounds": [tun_inbound(exclude, interface)],
+        "outbounds": [proxy, { "type": "direct", "tag": "direct" }],
+        "route": {
+            "rules": [
+                { "action": "sniff" },
+                { "protocol": "dns", "action": "hijack-dns" },
+                { "ip_is_private": true, "outbound": "direct" },
+            ],
+            "final": "proxy",
+            "auto_detect_interface": true,
+            "default_domain_resolver": "local",
+        },
+    })
+}
+
+/// sing-box's TUN inbound taking all of the device's traffic (desktop), with routes around it
+/// for `exclude`, named `interface` when given.
+pub fn tun_inbound(exclude: &[IpAddr], interface: Option<&str>) -> Value {
     let mut tun = json!({
         "type": "tun",
         "tag": "tun-in",
@@ -583,29 +611,7 @@ pub fn singbox_tun(proxy: Value, exclude: &[IpAddr], interface: Option<&str>) ->
             })
             .collect();
     }
-    json!({
-        "log": { "level": "warn" },
-        "dns": {
-            "servers": [
-                { "type": "tcp", "tag": "remote", "server": TUN_DNS, "detour": "proxy" },
-                { "type": "local", "tag": "local" },
-            ],
-            "final": "remote",
-            "strategy": "prefer_ipv4",
-        },
-        "inbounds": [tun],
-        "outbounds": [proxy, { "type": "direct", "tag": "direct" }],
-        "route": {
-            "rules": [
-                { "action": "sniff" },
-                { "protocol": "dns", "action": "hijack-dns" },
-                { "ip_is_private": true, "outbound": "direct" },
-            ],
-            "final": "proxy",
-            "auto_detect_interface": true,
-            "default_domain_resolver": "local",
-        },
-    })
+    tun
 }
 
 #[cfg(test)]
@@ -1068,5 +1074,13 @@ allowed_ip=::/0
         }
         let tun = singbox_tun(socks_outbound(&socks()), &[], None);
         check("sb-tun-socks.json", &tun, singbox);
+        // Split routing through exits of every kind; the AmneziaWG exit's endpoint needs
+        // sing-box-extended (the bundled one), plain sing-box rejects its `amnezia` options.
+        let split = super::super::split::tests::split();
+        let ips = ["203.0.113.10".parse().unwrap()];
+        let tun = super::super::split::singbox_split_tun(&split, &ips, Some("mvpn0")).unwrap();
+        check("sb-split-tun.json", &tun, singbox);
+        let socks_config = super::super::split::singbox_split_socks(&split, &socks()).unwrap();
+        check("sb-split-socks.json", &socks_config, singbox);
     }
 }

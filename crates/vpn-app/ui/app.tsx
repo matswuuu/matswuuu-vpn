@@ -12,6 +12,7 @@ import {
   type AppView,
   type Done,
   type InitData,
+  type LocalConnectorItem,
   type NodeItem,
   type ProviderItem,
   type SessionView,
@@ -188,13 +189,14 @@ function Shell({ init }: { init: InitData }) {
     });
   }, [t.locale]);
 
-  const connect = useCallback(
-    (user: UserItem) => {
+  /** Connect through `id` (a protocol user or a local connector) with `call`, named `name` and `label`. */
+  const startTunnel = useCallback(
+    (id: string, name: string, label: string, call: () => Promise<TunnelStatus>) => {
       const go = () => {
         setTunnelError(null);
         // Connecting while connected replaces that connection: it reconnects.
         setIntent(tunnel.state === "on" ? "switch" : "none");
-        return api.connect(user.id).then(
+        return call().then(
           (status) => {
             setTunnel(status);
             if (status.state !== "connecting") setIntent("none");
@@ -206,10 +208,10 @@ function Shell({ init }: { init: InitData }) {
           },
         );
       };
-      if (tunnel.state === "on" && tunnel.user !== user.id) {
+      if (tunnel.state === "on" && tunnel.user !== id) {
         setConfirm({
           title: t("app.switchTitle"),
-          text: t("app.switchText", { current: tunnel.label, user: user.name, label: user.label }),
+          text: t("app.switchText", { current: tunnel.label, user: name, label }),
           ok: t("app.switchOk"),
           action: () => void go(),
         });
@@ -218,6 +220,14 @@ function Shell({ init }: { init: InitData }) {
       }
     },
     [tunnel, say, tunnelFailed, t],
+  );
+  const connect = useCallback(
+    (user: UserItem) => startTunnel(user.id, user.name, user.label, () => api.connect(user.id)),
+    [startTunnel],
+  );
+  const connectLocal = useCallback(
+    (c: LocalConnectorItem) => startTunnel(c.id, c.name, c.subtitle, () => api.connectLocal(c.id)),
+    [startTunnel],
   );
 
   const disconnect = useCallback(() => {
@@ -332,13 +342,14 @@ function Shell({ init }: { init: InitData }) {
       editDnsProvider: (onSaved) => setDnsEditor({ onSaved }),
       tunnel,
       connect,
+      connectLocal,
       disconnect,
       phase,
       tunnelError,
       dismissTunnelError: () => setTunnelError(null),
       navigate,
     }),
-    [init, view, isBusy, run, say, fail, tunnel, connect, disconnect, t, phase, tunnelError, navigate],
+    [init, view, isBusy, run, say, fail, tunnel, connect, connectLocal, disconnect, t, phase, tunnelError, navigate],
   );
 
   // Report a broken state file, and open the saved server.

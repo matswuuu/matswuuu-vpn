@@ -49,6 +49,7 @@ impl ApiErr {
             "connector" => vpn_i18n::tr!("connector"),
             "DNS provider" => vpn_i18n::tr!("DNS provider"),
             "DNS record" => vpn_i18n::tr!("DNS record"),
+            "local connector" => vpn_i18n::tr!("local connector"),
             "node" => vpn_i18n::tr!("node"),
             "protocol" => vpn_i18n::tr!("protocol"),
             "provider" => vpn_i18n::tr!("provider"),

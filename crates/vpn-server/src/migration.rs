@@ -128,6 +128,7 @@ fn is_fresh(st: &State) -> bool {
         && st.dns_provider.is_none()
         && st.connectors.is_empty()
         && st.routings.is_empty()
+        && st.local_connectors.is_empty()
 }
 
 /// Turn the old machine's `local` nodes (normally one) into what `mode` says; one note each.

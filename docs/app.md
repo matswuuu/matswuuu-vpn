@@ -109,6 +109,21 @@ named and colored by its type, with dashes flowing the way the traffic goes.
   the default and the service rules (see [Split tunneling through several
   exits](sing-box.md#split-tunneling-through-several-exits)). Node cards show their country; set it, or
   have the node detect it, in the node editor.
+- **This device**: a small card with one output, for how this account's devices connect
+  ("local connectors", kept on the vpn-server per account, so every device of the account can
+  use them; see [Connect](#connect-use-a-vpn-user-on-this-device)). Draw from its output to the
+  input of a protocol you have a subscription on (only those light up), or click the card for
+  its menu: the connections with a power button each, *Edit* and *New connection*. A
+  connection is either *One subscription* (all traffic through it, with its protocol's own
+  core, as Connect always did) or *Split routing*: sing-box on the device sends private
+  addresses and Region sites out directly and the rest through exits (your xray, sing-box and
+  AmneziaWG subscriptions) by the destination's country, with the default exit, service rules
+  and DNS options of a node's split routing. Drawing to a subscription when there are split
+  connections asks whether to add it to one of them as an exit. Simple connections are a solid
+  arrow, split ones dashed to each exit (solid to the default); dashes flow along the one in
+  use. Click a label to connect through it or edit it. A connection whose subscriptions are all
+  removed is removed with them; a split one only loses that exit. The card's own place is
+  kept on this device.
 - Drag cards by their header to move them; the places are kept on this device, per server.
   Scroll or drag the background to pan, Ctrl + scroll or pinch to zoom; the toolbar zooms,
   fits the map to the screen, and arranges the cards in columns along the chains.
@@ -120,8 +135,11 @@ installing them again from the app adds them.
 
 The *Home* page, the main screen, is this device's connection: its state (not connected,
 connecting, reconnecting, connected with how long, disconnecting, or why it failed), the
-power button, and what it connects through. That opens the account's subscriptions sorted by
-ping (admins also see everyone else's). Under it, one *Server* card shows the vpn-server logged
+power button, and what it connects through. That opens the account's local connectors (the
+connections of *This device* on the network map) that this device can use; an account without
+any, or a vpn-server too old to keep them, gets its subscriptions sorted by ping instead.
+Split routing connects on Linux, macOS, Windows and Android (it needs sing-box, which the iOS
+app doesn't have). Under it, one *Server* card shows the vpn-server logged
 in to (with reloading, moving and logging out), where the connection goes (node and country), its
 address, protocol and ping, the account's traffic, and, while connected, the tunnel and since
 when; then the vpn-server's version and updates. *Speed test*, a destination of its own in the

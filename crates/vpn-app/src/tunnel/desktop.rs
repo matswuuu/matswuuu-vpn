@@ -11,14 +11,13 @@ use tauri::AppHandle;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::TcpListener;
-use vpn_api::AddUserResponse;
 use vpn_i18n::tr;
 
 use super::config::random_hex;
 use super::helper::{
     read_msg, write_msg, DevCores, FromHelper, HelperRequest, ToHelper, HELPER_ARG,
 };
-use super::{OnEnd, Tail, TunnelSupport, Watch};
+use super::{OnEnd, Tail, TunnelConfig, TunnelSupport, Watch};
 
 /// How long the user has to answer the password prompt.
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
@@ -31,6 +30,7 @@ pub fn support() -> TunnelSupport {
         xray: true,
         sing_box: true,
         amneziawg: true,
+        split: true,
         note: None,
     }
 }
@@ -55,7 +55,7 @@ type Launch = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 pub async fn start(
     _app: &AppHandle,
-    config: AddUserResponse,
+    config: TunnelConfig,
     exclude: Vec<IpAddr>,
     progress: &(dyn Fn(&str) + Sync),
     on_end: OnEnd,

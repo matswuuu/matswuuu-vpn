@@ -5,6 +5,7 @@
 // amnezia-vpn/amnezia-client (the mono mark).
 import add from "../icons/add.svg";
 import admin from "../icons/admin_panel_settings.svg";
+import altRoute from "../icons/alt_route.svg";
 import arrowBack from "../icons/arrow_back.svg";
 import autoArrange from "../icons/auto_arrange.svg";
 import check from "../icons/check.svg";
@@ -13,6 +14,7 @@ import cloud from "../icons/cloud.svg";
 import cloudFill from "../icons/cloud_fill.svg";
 import copy from "../icons/content_copy.svg";
 import del from "../icons/delete.svg";
+import devices from "../icons/devices.svg";
 import dns from "../icons/dns.svg";
 import dnsFill from "../icons/dns_fill.svg";
 import download from "../icons/download.svg";
@@ -73,6 +75,7 @@ import xray from "../icons/xray.svg";
 export const Icons = {
   add,
   admin,
+  altRoute,
   arrowBack,
   autoArrange,
   check,
@@ -81,6 +84,7 @@ export const Icons = {
   cloudFill,
   copy,
   delete: del,
+  devices,
   dns,
   dnsFill,
   download,

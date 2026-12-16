@@ -113,7 +113,56 @@ pub fn snapshot() -> Snapshot {
             port: Some(1080),
         }],
         routings: Vec::new(),
+        local_connectors: None,
     }
+}
+
+#[test]
+fn local_connectors_in_the_view() {
+    use vpn_server::api::{LocalConnector, LocalConnectorMode, LocalSplitDefault, LocalSplitSpec};
+    let mut s = session();
+    assert!(s.view().local_connectors.is_none());
+    s.snapshot.local_connectors = Some(vec![
+        LocalConnector {
+            id: "l1".into(),
+            account: "a1".into(),
+            name: "Laptop".into(),
+            mode: LocalConnectorMode::Simple { user: "u1".into() },
+        },
+        LocalConnector {
+            id: "l2".into(),
+            account: "a1".into(),
+            name: "Split".into(),
+            mode: LocalConnectorMode::Split(LocalSplitSpec {
+                exits: vec!["u1".into(), "gone".into()],
+                default: LocalSplitDefault::User("u1".into()),
+                ..LocalSplitSpec::default()
+            }),
+        },
+    ]);
+    let v = s.view();
+    let list = v.local_connectors.unwrap();
+    let simple = &list[0];
+    assert_eq!(simple.mode, "simple");
+    assert_eq!(simple.subtitle, "vps · xray");
+    assert_eq!(simple.backend, Some(Protocol::Xray));
+    assert_eq!(simple.form.user, "u1");
+    assert!(simple.exits[0].default);
+
+    let split = &list[1];
+    assert_eq!(split.mode, "split");
+    assert_eq!(split.backend, None);
+    assert_eq!(
+        split.subtitle,
+        "Region direct · NL, a subscription that is gone · default: vps · xray"
+    );
+    assert_eq!(split.exits[0].country.as_deref(), Some("NL"));
+    assert!(split.exits[0].default && !split.exits[1].default);
+    assert_eq!(split.form.default, "user:u1");
+    assert_eq!(
+        split.form.spec().unwrap().mode,
+        s.snapshot.local_connectors.as_ref().unwrap()[1].mode
+    );
 }
 
 pub fn session() -> Session {

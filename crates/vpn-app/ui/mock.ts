@@ -28,6 +28,8 @@ import type {
   RoutingExitItem,
   RoutingForm,
   RoutingItem,
+  LocalConnectorForm,
+  LocalConnectorItem,
   SessionView,
   Shown,
   SpeedReading,
@@ -355,6 +357,48 @@ setRouting("n3", "hy2", {
   regionGateway: "",
 });
 
+// The logged-in account's local connectors, built as the app builds them from the server's.
+const localConnectors: LocalConnectorItem[] = [];
+
+function saveLocal(id: string | null, form: LocalConnectorForm): LocalConnectorItem {
+  const exitOf = (user: string, isDefault: boolean) => {
+    const u = users.find((x) => x.id === user);
+    const n = nodes.find((x) => x.id === u?.node);
+    return {
+      user,
+      node: u?.node ?? "",
+      protocol: u?.protocol ?? "",
+      country: n?.country ?? null,
+      label: u?.label ?? "a subscription that is gone",
+      default: isDefault,
+    };
+  };
+  const split = form.mode === "split";
+  const exits = split
+    ? form.exits.map((u) => exitOf(u, form.default === `user:${u}` || form.exits.length === 1))
+    : [exitOf(form.user, true)];
+  const item: LocalConnectorItem = {
+    id: id ?? `l${localConnectors.length + 1}`,
+    name: form.name,
+    mode: form.mode,
+    subtitle: split
+      ? `Region direct · ${exits.map((e) => e.country ?? e.label).join(", ")} · default: ${form.default === "auto" ? "fastest" : form.default}`
+      : (exits[0]?.label ?? ""),
+    exits,
+    backend: split ? null : (users.find((u) => u.id === form.user)?.backend ?? null),
+    form,
+  };
+  const i = localConnectors.findIndex((c) => c.id === item.id);
+  if (i >= 0) localConnectors[i] = item;
+  else localConnectors.push(item);
+  return item;
+}
+if (asAdmin) {
+  const routing: RoutingForm = { ...routings[0]!.form, exits: [], default: "auto", services: "" };
+  saveLocal(null, { name: "Frankfurt", mode: "simple", user: "u1", exits: [], default: "auto", routing });
+  saveLocal(null, { name: "Split RU", mode: "split", user: "", exits: ["u1", "u2"], default: "user:u1", routing });
+}
+
 /** The saved login: `?state=in` starts with one (opened on start). */
 let remote: RemoteItem | null =
   params.get("state") === "in" ? { id: "r1", name: "main", url: "https://vpn.example.com:8443", active: false } : null;
@@ -383,6 +427,7 @@ function login(url?: string) {
     cloud: me.admin ? cloud : null,
     connectors: me.admin ? connectors : [],
     routings: me.admin ? routings : [],
+    localConnectors,
     dns: me.admin ? dns : null,
     moving: movedTo !== null,
     movedTo,
@@ -527,7 +572,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
         view: view(),
         loadError: null,
         tunnel,
-        tunnelSupport: { xray: true, singBox: true, amneziawg: false, note: "AmneziaWG needs the kernel module (mock)." },
+        tunnelSupport: { xray: true, singBox: true, amneziawg: false, split: true, note: "AmneziaWG needs the kernel module (mock)." },
         cloudSizes: sizes,
       } satisfies InitData;
 
@@ -812,6 +857,20 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       if (i >= 0) routings.splice(i, 1);
       return done(null, a.forget ? "split routing forgotten" : "split routing removed");
     }
+    case "check_local_connector":
+      return null;
+    case "save_local_connector": {
+      if (a.form.mode === "split" && a.form.exits.length === 0) throw failed("choose at least one exit");
+      if (a.form.mode === "simple" && !a.form.user) throw failed("choose the subscription to connect through");
+      const c = saveLocal(a.id, a.form);
+      return done(c.id, `${c.name} saved`);
+    }
+    case "delete_local_connector": {
+      const i = localConnectors.findIndex((c) => c.id === a.id);
+      const name = localConnectors[i]?.name;
+      if (i >= 0) localConnectors.splice(i, 1);
+      return done(null, `${name} removed`);
+    }
     case "detect_country": {
       const n = nodes.find((n) => n.id === a.id)!;
       if (n.id === "n2") throw failed("could not tell the node's country: the lookup services gave no usable or matching answer; set the country by hand");
@@ -866,6 +925,17 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
         await setTunnel({ state: "connecting", user: u.id, label: u.label, step: "Checking that traffic goes through…" });
         await sleep(1000);
         await setTunnel({ state: "on", user: u.id, label: u.label, since: Math.floor(Date.now() / 1000), detail: "10.8.0.2 · mock" });
+      })();
+      tunnel = t;
+      return t;
+    }
+    case "connect_local": {
+      const c = localConnectors.find((c) => c.id === a.id)!;
+      const t: TunnelStatus = { state: "connecting", user: c.id, label: c.name, step: "Starting the TUN (sing-box)…" };
+      void (async () => {
+        await sleep(1500);
+        const detail = c.mode === "split" ? `sing-box TUN, split routing through ${c.exits.length} exits` : "mock";
+        await setTunnel({ state: "on", user: c.id, label: c.name, since: Math.floor(Date.now() / 1000), detail });
       })();
       tunnel = t;
       return t;

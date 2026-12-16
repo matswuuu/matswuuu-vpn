@@ -10,7 +10,8 @@ use vpn_api::{
     XrayClientOptions,
 };
 use vpn_server::api::{
-    default_ssh_port, default_ssh_user, ConnectorEndSpec, ConnectorSpec, InstallSpec, NodeKind,
+    default_ssh_port, default_ssh_user, ConnectorEndSpec, ConnectorSpec, InstallSpec,
+    LocalConnectorMode, LocalConnectorSpec, LocalSplitDefault, LocalSplitSpec, NodeKind,
     NodeProtocol, NodeSpec, OldLocalNode, RoutingDefault, RoutingExitSpec, RoutingSpec,
 };
 
@@ -592,6 +593,115 @@ impl RoutingForm {
     }
 }
 
+/// The editor of a local connector: how this account's devices connect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LocalConnectorForm {
+    pub name: String,
+    /// `simple` or `split`.
+    pub mode: String,
+    /// Simple: the protocol user everything goes through.
+    pub user: String,
+    /// Split: the protocol users that are its exits.
+    pub exits: Vec<String>,
+    /// Split: `auto`, `user:<id>` or `country:<CC>`.
+    pub default: String,
+    /// Split: the rules, as the split routing editor of a node has them (its exits, default,
+    /// blocked-in-region target and Region gateway are not used).
+    pub routing: RoutingForm,
+}
+
+impl Default for LocalConnectorForm {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            mode: "simple".into(),
+            user: String::new(),
+            exits: Vec::new(),
+            default: "auto".into(),
+            routing: RoutingForm::default(),
+        }
+    }
+}
+
+impl LocalConnectorForm {
+    /// The form showing `mode` named `name`.
+    pub fn from_spec(name: &str, mode: &LocalConnectorMode) -> Self {
+        let mut form = Self {
+            name: name.to_string(),
+            ..Self::default()
+        };
+        match mode {
+            LocalConnectorMode::Simple { user } => user.clone_into(&mut form.user),
+            LocalConnectorMode::Split(s) => {
+                form.mode = "split".into();
+                form.exits.clone_from(&s.exits);
+                form.default = match &s.default {
+                    LocalSplitDefault::Auto => "auto".into(),
+                    LocalSplitDefault::User(id) => format!("user:{id}"),
+                    LocalSplitDefault::Country(c) => format!("country:{c}"),
+                };
+                form.routing = RoutingForm::from_spec(&RoutingSpec {
+                    services: s.services.clone(),
+                    dns: s.dns.clone(),
+                    blocked_in_region: s.blocked_in_region.clone(),
+                    available_only_inside: s.available_only_inside.clone(),
+                    ..RoutingSpec::default()
+                });
+            }
+        }
+        form
+    }
+
+    /// The spec this form asks for; the server checks that the users are the account's.
+    pub fn spec(&self) -> Result<LocalConnectorSpec, String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err(tr!("give the connection a name"));
+        }
+        let mode = match self.mode.as_str() {
+            "simple" => LocalConnectorMode::Simple {
+                user: opt(&self.user)
+                    .ok_or_else(|| tr!("choose the subscription to connect through"))?,
+            },
+            "split" => {
+                if self.exits.is_empty() {
+                    return Err(tr!("choose at least one exit"));
+                }
+                let default = match self.default.trim().split_once(':') {
+                    None if matches!(self.default.trim(), "" | "auto") => LocalSplitDefault::Auto,
+                    Some(("user", id)) => LocalSplitDefault::User(id.to_string()),
+                    Some(("country", code)) => LocalSplitDefault::Country(
+                        normalize_country(code).map_err(|e| e.to_string())?,
+                    ),
+                    _ => return Err(tr!("unknown default exit {:?}", self.default)),
+                };
+                let rules = RoutingForm {
+                    exits: Vec::new(),
+                    default: "auto".into(),
+                    blocked_in_region_target: String::new(),
+                    region_gateway: String::new(),
+                    ..self.routing.clone()
+                }
+                .spec()?;
+                LocalConnectorMode::Split(LocalSplitSpec {
+                    exits: self.exits.clone(),
+                    default,
+                    services: rules.services,
+                    dns: rules.dns,
+                    blocked_in_region: rules.blocked_in_region,
+                    available_only_inside: rules.available_only_inside,
+                })
+            }
+            other => return Err(tr!("unknown connection mode {other:?}")),
+        };
+        Ok(LocalConnectorSpec {
+            name: name.to_string(),
+            mode,
+        })
+    }
+}
+
 /// Install a backend on a node.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -995,6 +1105,55 @@ mod tests {
         }
         .spec(false)
         .is_err());
+    }
+
+    #[test]
+    fn local_connector_form() {
+        let simple = LocalConnectorForm {
+            name: " Laptop ".into(),
+            user: "u1".into(),
+            ..LocalConnectorForm::default()
+        };
+        let spec = simple.spec().unwrap();
+        assert_eq!(spec.name, "Laptop");
+        assert_eq!(spec.mode, LocalConnectorMode::Simple { user: "u1".into() });
+        assert_eq!(
+            LocalConnectorForm::from_spec(&spec.name, &spec.mode).spec(),
+            Ok(spec)
+        );
+        let no_user = LocalConnectorForm {
+            user: String::new(),
+            ..simple
+        };
+        assert!(no_user.spec().is_err());
+        assert!(LocalConnectorForm::default().spec().is_err(), "no name");
+
+        let mut split = LocalConnectorForm {
+            name: "Split".into(),
+            mode: "split".into(),
+            exits: vec!["u1".into(), "u2".into()],
+            default: "country:nl".into(),
+            ..LocalConnectorForm::default()
+        };
+        split.routing.services = "openai = US".into();
+        // What the node editor has but a device doesn't use is left out.
+        split.routing.region_gateway = "connector-x-out".into();
+        split.routing.blocked_in_region_target = "exit-x".into();
+        split.routing.blocked_in_region_domain_suffix = "example.com".into();
+        let spec = split.spec().unwrap();
+        let LocalConnectorMode::Split(s) = &spec.mode else {
+            panic!("{spec:?}")
+        };
+        assert_eq!(s.default, LocalSplitDefault::Country("NL".into()));
+        assert_eq!(s.services[0].geosite, ["openai"]);
+        assert_eq!(s.blocked_in_region.domain_suffix, ["example.com"]);
+        assert_eq!(s.blocked_in_region.target, None);
+        assert_eq!(
+            LocalConnectorForm::from_spec(&spec.name, &spec.mode).spec(),
+            Ok(spec)
+        );
+        split.exits.clear();
+        assert!(split.spec().is_err());
     }
 
     #[test]

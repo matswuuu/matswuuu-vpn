@@ -151,4 +151,11 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("took longer than {} minutes; trying again in the next round", "заняло больше {} минут; повтор в следующем цикле"),
     ("upgrading the OS packages: {e}", "обновление пакетов ОС: {e}"),
     ("upgrading {}: {e}", "обновление {}: {e}"),
+    ("local connector", "локальный коннектор"),
+    ("a local connector's name has 1-{MAX_NAME} characters, none of them control characters", "имя локального коннектора — от 1 до {MAX_NAME} символов, без управляющих символов"),
+    ("you have no protocol user {id:?}", "у вас нет пользователя протокола {id:?}"),
+    ("a split connector needs at least one exit", "раздельному коннектору нужен хотя бы один выход"),
+    ("exit {id:?} is listed twice", "выход {id:?} указан дважды"),
+    ("the default exit {id:?} is not one of the exits", "выход по умолчанию {id:?} не входит в число выходов"),
+    ("blocked_in_region.target must be empty: blocked sites go to the default exit", "blocked_in_region.target должен быть пустым: заблокированные сайты идут через выход по умолчанию"),
 ];

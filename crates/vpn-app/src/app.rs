@@ -12,6 +12,8 @@ use crate::progress::Progress;
 use crate::remote::{Client, RemoteError, ServerUrl, Snapshot};
 use crate::store::{LastTunnel, RemoteServer, Store};
 #[cfg(target_os = "android")]
+use crate::tunnel::TunnelConfig;
+#[cfg(target_os = "android")]
 use crate::view;
 use crate::view::{AppView, Session};
 use crate::{lock, CmdResult, Done};
@@ -284,7 +286,8 @@ impl App {
         }
     }
 
-    /// The protocol user `id` is gone: so is the VPN connected through last, if it was theirs.
+    /// The protocol user (or local connector) `id` is gone: so is the VPN connected through
+    /// last, if it was through them.
     pub(crate) fn forget_tunnel(&self, id: &str) {
         self.change_store(|store| {
             let gone = store.last_tunnel.as_ref().is_some_and(|t| t.user == id);
@@ -305,14 +308,7 @@ impl App {
         let fresh = lock(&self.session)
             .as_ref()
             .filter(|s| s.server.id == last.remote)
-            .map(|s| {
-                s.user(&last.user).map(|u| {
-                    (
-                        view::user_title(&u.name, &s.user_label(u)),
-                        u.config.clone(),
-                    )
-                })
-            });
+            .map(|s| fresh_tunnel(s, &last));
         match fresh {
             Some(Some((label, config))) => {
                 last.label = label;
@@ -338,6 +334,25 @@ impl App {
         let error = self.save();
         let info = gone.map(|r| tr!("logged out of {name}", name = r.name));
         self.done((), info, error)
+    }
+}
+
+/// The label and config `last` has in the session `s` now, `None` when it is gone there:
+/// built again from its local connector when it went through one, else from its protocol user.
+#[cfg(target_os = "android")]
+fn fresh_tunnel(s: &Session, last: &LastTunnel) -> Option<(String, TunnelConfig)> {
+    if s.local_connector(&last.user).is_some() {
+        return crate::commands::local_tunnel(s, &last.user).ok();
+    }
+    match &last.config {
+        TunnelConfig::Single(_) => s.user(&last.user).map(|u| {
+            (
+                view::user_title(&u.name, &s.user_label(u)),
+                TunnelConfig::Single(u.config.clone()),
+            )
+        }),
+        // Only local connectors split, and that one is gone.
+        TunnelConfig::Split(_) => None,
     }
 }
 

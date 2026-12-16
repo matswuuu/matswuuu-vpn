@@ -160,6 +160,23 @@ which also holds the request and response types. Some behaviour to know about:
   replaces the old one. `DELETE /connectors/{id}` only forgets one; like
   forgetting a node or protocol, it doesn't change the nodes. Connectors on a
   forgotten or reinstalled protocol are forgotten with it.
+- Local connectors say how an account's devices connect; the app draws them
+  from its *This device* node. The server only keeps them, and each one is
+  its account's: `GET /local-connectors` lists the caller's own (admins too
+  only see theirs), `POST /local-connectors` adds one, `PUT` and `DELETE
+  /local-connectors/{id}` change or delete it. Anyone else's answers `404`.
+  The body is `{"name", "mode"}`, with a name of 1-64 characters. A
+  `{"kind": "simple", "user"}` mode connects through one of the caller's
+  protocol users, with that protocol's own core. A `{"kind": "split",
+  "exits": [...], ...}` mode runs sing-box on the device and splits traffic
+  over exits, as split routing does on an entry node: the exits are the
+  caller's xray, sing-box or AmneziaWG users (not naive ones), `default` is
+  `"auto"`, `{"user": id}` (one of the exits) or `{"country": "NL"}`, and
+  `services`, `dns`, `blocked_in_region` (without a `target`) and
+  `available_only_inside` are checked like a routing's. When a user goes
+  (deleted, or with its protocol, node or account), a simple connector
+  through it goes too; a split one loses the exit, and goes when it has none
+  left.
 
 ```sh
 curl --cacert /var/lib/vpn-server/tls/cert.pem https://localhost:8443/api/v1/me \

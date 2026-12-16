@@ -2,10 +2,11 @@ use vpn_api::ClientConfig;
 use vpn_i18n::tr;
 use vpn_server::api::ProtocolUser;
 use vpn_server::api::{
-    Account, ConnectorEndSpec, InstalledConnector, Node, NodeKind, NodeProtocol, Routing,
+    Account, ConnectorEndSpec, InstalledConnector, LocalConnector, LocalConnectorMode,
+    LocalSplitDefault, Node, NodeKind, NodeProtocol, Routing,
 };
 
-use crate::forms::RoutingForm;
+use crate::forms::{LocalConnectorForm, RoutingForm};
 use crate::remote::{ServerUrl, Snapshot};
 use crate::store::RemoteServer;
 
@@ -126,6 +127,10 @@ impl Session {
                 .map(|c| self.connector_item(c))
                 .collect(),
             routings: snap.routings.iter().map(|r| self.routing_item(r)).collect(),
+            local_connectors: snap
+                .local_connectors
+                .as_ref()
+                .map(|list| list.iter().map(|c| self.local_connector_item(c)).collect()),
             dns: snap.dns.as_ref().map(|d| DnsView {
                 provider: d
                     .provider
@@ -247,6 +252,89 @@ impl Session {
             error: r.error.clone(),
             warnings: r.warnings.clone(),
             form: RoutingForm::from_spec(&r.spec),
+        }
+    }
+
+    pub fn local_connector(&self, id: &str) -> Option<&LocalConnector> {
+        self.snapshot
+            .local_connectors
+            .as_deref()?
+            .iter()
+            .find(|c| c.id == id)
+    }
+
+    /// The country of the node protocol user `u` is on.
+    pub fn user_country(&self, u: &ProtocolUser) -> Option<String> {
+        self.node(&u.node).and_then(|n| n.country.clone())
+    }
+
+    fn local_connector_item(&self, c: &LocalConnector) -> LocalConnectorItem {
+        let default_user = match &c.mode {
+            LocalConnectorMode::Simple { user } => Some(user.as_str()),
+            LocalConnectorMode::Split(s) => match &s.default {
+                LocalSplitDefault::User(id) => Some(id.as_str()),
+                // One exit is the default whichever way it is chosen.
+                _ if s.exits.len() == 1 => s.exits.first().map(String::as_str),
+                _ => None,
+            },
+        };
+        let exits: Vec<LocalExitItem> = c
+            .mode
+            .users()
+            .into_iter()
+            .map(|id| match self.user(id) {
+                Some(u) => LocalExitItem {
+                    user: id.to_string(),
+                    node: u.node.clone(),
+                    protocol: u.protocol.clone(),
+                    country: self.user_country(u),
+                    label: self.user_label(u),
+                    default: default_user == Some(id),
+                },
+                None => LocalExitItem {
+                    user: id.to_string(),
+                    node: String::new(),
+                    protocol: String::new(),
+                    country: None,
+                    label: tr!("a subscription that is gone"),
+                    default: default_user == Some(id),
+                },
+            })
+            .collect();
+        let (mode, subtitle, backend) = match &c.mode {
+            LocalConnectorMode::Simple { user } => (
+                "simple",
+                exits.first().map(|e| e.label.clone()).unwrap_or_default(),
+                self.user(user).map(|u| u.config.protocol()),
+            ),
+            LocalConnectorMode::Split(s) => {
+                let places: Vec<String> = exits
+                    .iter()
+                    .map(|e| e.country.clone().unwrap_or_else(|| e.label.clone()))
+                    .collect();
+                let default = match &s.default {
+                    LocalSplitDefault::Auto => tr!("fastest"),
+                    LocalSplitDefault::Country(cc) => tr!("fastest in {cc}"),
+                    LocalSplitDefault::User(id) => exits
+                        .iter()
+                        .find(|e| e.user == *id)
+                        .map_or_else(|| "?".into(), |e| e.label.clone()),
+                };
+                (
+                    "split",
+                    tr!("Region direct · {} · default: {default}", places.join(", ")),
+                    None,
+                )
+            }
+        };
+        LocalConnectorItem {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            mode: mode.into(),
+            subtitle,
+            exits,
+            backend,
+            form: LocalConnectorForm::from_spec(&c.name, &c.mode),
         }
     }
 

@@ -19,7 +19,7 @@ use vpn_api::AddUserResponse;
 use vpn_i18n::tr;
 
 use super::config::{self, TUN_ADDRESS4, TUN_ADDRESS6, TUN_DNS, TUN_MTU, TUN_PREFIX4, TUN_PREFIX6};
-use super::{OnEnd, TunnelSupport, Watch};
+use super::{OnEnd, TunnelConfig, TunnelSupport, Watch};
 
 fn start_args(session: &str) -> StartArgs {
     StartArgs {
@@ -60,7 +60,7 @@ mod android {
 
     use crate::tunnel::check::Probe;
     use crate::tunnel::config::LocalSocks;
-    use crate::tunnel::{terminate, wait_for_port, Tail};
+    use crate::tunnel::{split, terminate, wait_for_port, Tail};
 
     /// How long the AmneziaWG server has to answer the handshake.
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -70,6 +70,7 @@ mod android {
             xray: true,
             sing_box: true,
             amneziawg: true,
+            split: true,
             note: None,
         }
     }
@@ -113,7 +114,7 @@ mod android {
 
     pub async fn start(
         app: &AppHandle,
-        config: AddUserResponse,
+        config: TunnelConfig,
         _exclude: Vec<IpAddr>,
         progress: &(dyn Fn(&str) + Sync),
         on_end: OnEnd,
@@ -127,21 +128,36 @@ mod android {
         }
         let libs = PathBuf::from(prepared.native_library_dir.unwrap_or_default());
         let socks = LocalSocks::new(super::super::free_port()?);
+        let session = label(&config);
         let (name, file, json) = match &config {
-            AddUserResponse::Xray(c) => (
+            TunnelConfig::Single(AddUserResponse::Xray(c)) => (
                 Protocol::Xray.name(),
                 "libxray.so",
                 config::xray_socks(c, &socks),
             ),
-            AddUserResponse::SingBox(c) => (
+            TunnelConfig::Single(AddUserResponse::SingBox(c)) => (
                 Protocol::SingBox.name(),
                 "libsingbox.so",
                 config::singbox_socks(c, &socks),
             ),
-            AddUserResponse::AmneziaWg(c) => {
-                return start_awg(app, c, &label(&config), &libs, progress, on_end).await
+            TunnelConfig::Single(AddUserResponse::AmneziaWg(c)) => {
+                return start_awg(app, c, &session, &libs, progress, on_end).await
             }
-            AddUserResponse::NaiveProxy(_) => return Err(config::singbox_unsupported_naive()),
+            TunnelConfig::Single(AddUserResponse::NaiveProxy(_)) => {
+                return Err(config::singbox_unsupported_naive())
+            }
+            TunnelConfig::Split(split) => (
+                Protocol::SingBox.name(),
+                "libsingbox.so",
+                split::singbox_split_socks(split, &socks)?,
+            ),
+        };
+        let detail = match &config {
+            TunnelConfig::Split(split) => tr!(
+                "sing-box + Android VPN, split routing through {n} exits",
+                n = split.exits.len()
+            ),
+            TunnelConfig::Single(_) => tr!("{name} + Android VPN"),
         };
         let program = core(&libs, file, name)?;
         let dir = app
@@ -176,7 +192,7 @@ mod android {
 
         let setting_up = tr!("Setting up the VPN…");
         progress(&setting_up);
-        let fd = match tunnel.start(&start_args(&label(&config))).await {
+        let fd = match tunnel.start(&start_args(&session)).await {
             Ok(started) => started
                 .fd
                 .ok_or_else(|| tr!("the VPN service gave no tunnel"))?,
@@ -231,7 +247,7 @@ mod android {
                 watch,
                 probe: Probe::Socks(socks),
             },
-            tr!("{name} + Android VPN"),
+            detail,
         ))
     }
 
@@ -572,6 +588,7 @@ mod ios {
             // VLESS, VMess and Trojan users run on xray; Shadowsocks, Hysteria2 and TUIC don't.
             sing_box: true,
             amneziawg: false,
+            split: false,
             note: Some(tr!(
                 "AmneziaWG users can't connect from this app on iPhone and iPad yet: import their \
                  config into the AmneziaVPN or AmneziaWG app. sing-box users connect when they use \
@@ -599,11 +616,18 @@ mod ios {
 
     pub async fn start(
         app: &AppHandle,
-        config: AddUserResponse,
+        config: TunnelConfig,
         _exclude: Vec<IpAddr>,
         progress: &(dyn Fn(&str) + Sync),
         on_end: OnEnd,
     ) -> Result<(Running, String), String> {
+        let session = label(&config);
+        let TunnelConfig::Single(config) = config else {
+            return Err(tr!(
+                "split routing needs sing-box, which this app doesn't have on iPhone and iPad; \
+                 connect through one user instead"
+            ));
+        };
         let xray = match &config {
             AddUserResponse::Xray(c) => c.clone(),
             AddUserResponse::SingBox(c) => config::xray_from_singbox(c)?,
@@ -619,7 +643,7 @@ mod ios {
         let tunnel = app.vpn_tunnel();
         let starting = tr!("Starting the VPN…");
         progress(&starting);
-        let mut args = start_args(&label(&config));
+        let mut args = start_args(&session);
         args.config = Some(json);
         args.server = Some(xray.address.clone());
         tunnel.start(&args).await?;
@@ -669,8 +693,11 @@ mod ios {
     }
 }
 
-/// The name the system shows for the VPN.
-fn label(config: &AddUserResponse) -> String {
+/// The name the system shows for the VPN: with the user's name, when it is one user.
+fn label(config: &TunnelConfig) -> String {
     use vpn_api::ClientConfig;
-    format!("matswuuu-vpn · {}", config.name())
+    match config {
+        TunnelConfig::Single(c) => format!("matswuuu-vpn · {}", c.name()),
+        TunnelConfig::Split(_) => "matswuuu-vpn".into(),
+    }
 }

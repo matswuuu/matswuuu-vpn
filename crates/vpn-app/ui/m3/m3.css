@@ -1555,6 +1555,17 @@ button {
 .graph-edge.kind-routing.default .line {
   stroke-dasharray: none;
 }
+/* Local connectors, from this device: solid to one subscription; a split one dashed to each
+   exit, solid to the default. Dashes flow only along the one in use. */
+.kind-local {
+  --edge: var(--md-primary);
+}
+.graph-edge.kind-local.split .line {
+  stroke-dasharray: 8 6;
+}
+.graph-edge.kind-local.split.default .line {
+  stroke-dasharray: none;
+}
 
 /* Arrows: a faint line, dashes flowing along it in the traffic's direction, and a wide
    invisible stroke to click. */
@@ -1661,6 +1672,29 @@ button {
 .graph-node.local .graph-node-icon {
   background: var(--md-primary-container);
   color: var(--md-on-primary-container);
+}
+/* This device: a small card that is all header, with one output, where local connectors
+   start. */
+.graph-device {
+  padding-bottom: 0;
+  border-radius: var(--md-shape-full);
+}
+.graph-device .graph-node-head {
+  border-bottom: none;
+  border-radius: var(--md-shape-full);
+  padding: 0 20px 0 12px;
+}
+.graph-device .graph-node-icon {
+  border-radius: 50%;
+  background: var(--md-tertiary-container);
+  color: var(--md-on-tertiary-container);
+}
+.graph-device.active {
+  box-shadow: 0 0 0 2px var(--md-primary), var(--md-elevation-1);
+}
+.graph-device.active .graph-node-icon {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
 }
 .graph-node-title {
   display: flex;

@@ -1,7 +1,7 @@
 use tauri::{AppHandle, State};
 
 use crate::store::LastTunnel;
-use crate::tunnel::{Target, Tunnel, TunnelStatus};
+use crate::tunnel::{Target, Tunnel, TunnelConfig, TunnelStatus};
 use crate::view;
 use crate::{App, CmdResult};
 
@@ -27,7 +27,7 @@ pub(crate) async fn connect(
         remote: s.server.id.clone(),
         user: u.id.clone(),
         label: view::user_title(&u.name, &s.user_label(u)),
-        config: u.config.clone(),
+        config: TunnelConfig::Single(u.config.clone()),
     })?;
     let status = tunnel.connect(&app, target(&last)).await?;
     state.remember_tunnel(last);

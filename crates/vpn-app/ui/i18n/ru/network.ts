@@ -48,4 +48,47 @@ export const network: Messages<typeof en> = {
   "network.connector": "Коннектор",
   "network.reinstall": "Переустановить",
   "network.forget": "Забыть",
+
+  "network.device.title": "Это устройство",
+  "network.device.headTitle": "Как подключаются устройства этого аккаунта",
+  "network.device.manage": "Настроить подключение этого устройства",
+  "network.device.connections": {
+    one: "{count} подключение",
+    few: "{count} подключения",
+    many: "{count} подключений",
+    other: "{count} подключения",
+  },
+  "network.device.outputLabel": "Выход этого устройства",
+  "network.device.outputTitle": "Подключить к протоколу, на котором у вас есть подписка",
+  "network.device.hintChoose": "Выберите вход протокола, на котором у вас есть подписка. Esc — отмена.",
+  "network.device.connection": "Подключение этого устройства",
+  "network.device.menuHint":
+    "Способы, которыми подключаются устройства этого аккаунта; их показывает Главная. Протяните связь от «Это устройство» к протоколу, на котором у вас есть подписка, или добавьте здесь.",
+  "network.device.none": "Пока нет: Главная предлагает ваши подписки.",
+  "network.device.edit": "Изменить {name}",
+  "network.device.editOnMap": "Изменить на карте сети",
+  "network.device.newConnection": "Новое подключение",
+  "network.device.newTitle": "Новое подключение",
+  "network.device.editTitle": "Подключение {name}",
+  "network.device.hint":
+    "Хранится на vpn-server для вашего аккаунта, поэтому через него может подключиться любое ваше устройство.",
+  "network.device.addTo": "Добавить в",
+  "network.device.name": "Название",
+  "network.device.mode": "Как подключаться",
+  "network.device.simple": "Одна подписка",
+  "network.device.split": "Раздельная маршрутизация",
+  "network.device.simpleHint": "Весь трафик идёт через одну подписку, ядром её протокола.",
+  "network.device.through": "Подписка",
+  "network.device.splitHint":
+    "sing-box на устройстве: частные адреса и сайты Региона идут напрямую, остальное — через выход в стране назначения, иначе через выход по умолчанию.",
+  "network.device.splitUnsupported":
+    "Это устройство не может подключаться с раздельной маршрутизацией (нужен sing-box); другие ваши устройства могут.",
+  "network.device.noSubscriptions": "У вас пока нет подписок: сначала добавьте её в разделе «Аккаунты».",
+  "network.device.splitName": "Раздельная маршрутизация",
+  "network.device.saving": "Сохранение {name}…",
+  "network.device.remove": "Удалить подключение",
+  "network.device.removeTitle": "Удалить подключение",
+  "network.device.removeText":
+    "Удалить {name}? Ваши устройства больше не смогут подключаться через него; подписки останутся.",
+  "network.device.removing": "Удаление {name}…",
 };
