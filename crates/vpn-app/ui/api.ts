@@ -209,13 +209,13 @@ export interface SizeItem {
 export interface ProviderItem {
   id: string;
   name: string;
-  /** `Oracle Cloud`. */
+  /** `Oracle Cloud`, `AWS`. */
   kind: string;
   subtitle: string;
   sizes: SizeItem[];
   servers: number;
-  /** The editor's fields; the private key is never sent back, so it is empty. */
-  oracle: ProviderForm;
+  /** The editor's fields; secrets are never sent back, so they are empty. */
+  form: ProviderForm;
 }
 
 /** A server rented from a cloud provider. */
@@ -523,8 +523,8 @@ export interface InitData {
   loadError: string | null;
   tunnel: TunnelStatus;
   tunnelSupport: TunnelSupport;
-  /** The sizes of a new Oracle Cloud server, for setting up a vpn-server there. */
-  cloudSizes: SizeItem[];
+  /** The sizes of a new server at each kind of cloud provider, for setting up a vpn-server there. */
+  cloudSizes: Record<ProviderKind, SizeItem[]>;
 }
 
 // ---- forms ----------------------------------------------------------------------------------
@@ -578,18 +578,28 @@ export interface DeployPlan {
   port: number;
 }
 
-/** An Oracle Cloud account: its API signing key, and where servers go. */
+export type ProviderKind = "oracle" | "aws";
+
+/** A cloud provider account: its API key, and where servers go. One form for every kind. */
 export interface ProviderForm {
+  kind: ProviderKind;
   name: string;
   region: string;
+  /** Oracle Cloud. */
   tenancy: string;
   user: string;
   fingerprint: string;
   /** PEM; empty keeps the stored one when editing. */
   privateKey: string;
   compartment: string;
-  subnet: string;
   availabilityDomain: string;
+  /** AWS. */
+  accessKeyId: string;
+  /** Empty keeps the stored one when editing. */
+  secretAccessKey: string;
+  availabilityZone: string;
+  /** Both. */
+  subnet: string;
   image: string;
   ubuntuVersion: string;
   bootVolumeGb: string;
@@ -641,7 +651,7 @@ export interface FirewallForm {
   sshSources: string;
 }
 
-/** A new vpn-server on a server the app rents from Oracle Cloud. */
+/** A new vpn-server on a server the app rents from a cloud provider. */
 export interface CloudDeployForm {
   provider: ProviderForm;
   name: string;
@@ -825,7 +835,7 @@ export const api = {
   applyAppUpdate: () => invoke<null>("apply_app_update"),
   checkDeploy: (form: DeployForm) => invoke<DeployPlan>("check_deploy", { form }),
   deploy: (form: DeployForm) => invoke<Done<null>>("deploy", { form }),
-  /** Rent a server from Oracle Cloud and set up vpn-server on it; shows its SSH key. */
+  /** Rent a server from a cloud provider and set up vpn-server on it; shows its SSH key. */
   deployCloud: (form: CloudDeployForm) => invoke<Done<Shown>>("deploy_cloud", { form }),
   /** Move the open vpn-server to another machine; this login then opens it there. */
   migrate: (form: MigrateForm) => invoke<Done<null>>("migrate", { form }),

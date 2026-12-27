@@ -2,10 +2,10 @@ use vpn_api::{AddUserResponse, Protocol};
 use vpn_i18n::tr;
 use vpn_server::api::{
     CloudServer, CloudServerStatus, ConnectorType, DnsConfig, DnsRecord, Node, NodeKind,
-    NodeProtocol, ProtocolUser, Provider, ProviderConfig, ServerSize, SizeInfo,
+    NodeProtocol, ProtocolUser, Provider, ServerSize, SizeInfo,
 };
 
-use crate::cloud::{format_rules, DnsProviderForm};
+use crate::cloud::{format_rules, DnsProviderForm, ProviderForm};
 
 use super::types::*;
 /// A protocol user's title: `user · label`.
@@ -71,13 +71,6 @@ pub fn connector_kind(kind: ConnectorType) -> &'static str {
     kind.name()
 }
 
-/// What a provider's kind is called.
-pub fn provider_kind(config: &ProviderConfig) -> &'static str {
-    match config {
-        ProviderConfig::Oracle(_) => "Oracle Cloud",
-    }
-}
-
 pub(super) fn size_name(size: ServerSize) -> String {
     match size {
         ServerSize::Minimal => tr!("Minimal"),
@@ -99,33 +92,18 @@ pub fn size_items(sizes: &[SizeInfo]) -> Vec<SizeItem> {
 }
 
 pub(super) fn provider_item(p: &Provider, servers: usize) -> ProviderItem {
-    let ProviderConfig::Oracle(c) = &p.config;
-    let opt = |o: &Option<String>| o.clone().unwrap_or_default();
     ProviderItem {
         id: p.id.clone(),
         name: p.name.clone(),
-        kind: provider_kind(&p.config).into(),
+        kind: p.config.label().into(),
         subtitle: tr!(
             "{} · {} · {servers} server(s)",
-            provider_kind(&p.config),
-            c.region
+            p.config.label(),
+            p.config.region()
         ),
         sizes: size_items(&p.sizes),
         servers,
-        oracle: OracleFields {
-            name: p.name.clone(),
-            region: c.region.clone(),
-            tenancy: c.tenancy.clone(),
-            user: c.user.clone(),
-            fingerprint: c.fingerprint.clone(),
-            private_key: String::new(),
-            compartment: opt(&c.compartment),
-            subnet: opt(&c.subnet),
-            availability_domain: opt(&c.availability_domain),
-            image: opt(&c.image),
-            ubuntu_version: opt(&c.ubuntu_version),
-            boot_volume_gb: c.boot_volume_gb.map_or_else(String::new, |g| g.to_string()),
-        },
+        form: ProviderForm::of(&p.name, &p.config),
     }
 }
 
@@ -215,7 +193,7 @@ pub(super) fn cloud_server_item(
         id: s.id.clone(),
         name: s.name.clone(),
         provider: s.provider.clone(),
-        provider_kind: provider.map_or_else(|| tr!("Cloud"), |p| provider_kind(&p.config).into()),
+        provider_kind: provider.map_or_else(|| tr!("Cloud"), |p| p.config.label().into()),
         status: status_label(s.status),
         stage: setup_stage(s.status),
         failed: s.status == CloudServerStatus::Failed,

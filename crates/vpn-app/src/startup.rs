@@ -1,7 +1,7 @@
 use serde::Serialize;
 use vpn_api::{ConnectorType, TemplateKind};
-use vpn_server::api::{OracleConfig, OracleShapes, ProviderConfig};
 
+use crate::cloud::ProviderKind;
 use crate::templates;
 use crate::tunnel::{TunnelStatus, TunnelSupport};
 use crate::view::{self, AppView, SizeItem};
@@ -47,27 +47,25 @@ pub struct InitData {
     /// This device's VPN connection.
     pub tunnel: TunnelStatus,
     pub tunnel_support: TunnelSupport,
-    /// What the sizes of a new Oracle Cloud server are, for setting up a vpn-server there.
-    pub cloud_sizes: Vec<SizeItem>,
+    /// What the sizes of a new server are at each kind of cloud provider, for setting up a
+    /// vpn-server there.
+    pub cloud_sizes: CloudSizes,
 }
 
-/// The sizes of an Oracle Cloud account with the default shapes.
-pub(crate) fn oracle_sizes() -> Vec<SizeItem> {
-    let config = ProviderConfig::Oracle(OracleConfig {
-        region: String::new(),
-        tenancy: String::new(),
-        user: String::new(),
-        fingerprint: String::new(),
-        private_key: String::new(),
-        compartment: None,
-        subnet: None,
-        availability_domain: None,
-        image: None,
-        ubuntu_version: None,
-        shapes: OracleShapes::default(),
-        boot_volume_gb: None,
-    });
-    view::size_items(&vpn_server::cloud::sizes(&config))
+/// The sizes of a new server at each kind of cloud provider, with its default machine types.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSizes {
+    pub oracle: Vec<SizeItem>,
+    pub aws: Vec<SizeItem>,
+}
+
+pub(crate) fn cloud_sizes() -> CloudSizes {
+    let sizes = |kind: ProviderKind| view::size_items(&vpn_server::cloud::sizes(&kind.blank()));
+    CloudSizes {
+        oracle: sizes(ProviderKind::Oracle),
+        aws: sizes(ProviderKind::Aws),
+    }
 }
 
 pub(crate) fn templates() -> Templates {

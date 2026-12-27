@@ -32,6 +32,7 @@ server = [
 cloud = [
     "dep:async-trait",
     "dep:base64",
+    "dep:flate2",
     "dep:getrandom",
     "dep:http-body-util",
     "dep:hyper",
@@ -66,7 +67,9 @@ thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["macros", "rt-multi-thread", "net", "signal", "sync", "fs", "time"] }
 uuid = { workspace = true, optional = true }
 # Cloud providers: their HTTPS APIs (hyper and rustls with `ring`, like the app's client), request
-# signing (Oracle Cloud signs with the API key's RSA key) and SSH keys for new servers.
+# signing (Oracle Cloud signs with the API key's RSA key, AWS with HMAC) and SSH keys for new
+# servers; gzip for first-boot scripts too long for AWS's user data otherwise.
+flate2 = { version = "1", optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { version = "1", optional = true, features = ["client", "http1"] }
 hyper-util = { version = "0.1", optional = true, features = ["tokio"] }

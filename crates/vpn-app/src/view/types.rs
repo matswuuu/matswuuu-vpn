@@ -252,32 +252,14 @@ pub struct SizeItem {
 pub struct ProviderItem {
     pub id: String,
     pub name: String,
-    /// `Oracle Cloud`.
+    /// `Oracle Cloud`, `AWS`.
     pub kind: String,
     pub subtitle: String,
     pub sizes: Vec<SizeItem>,
     /// Servers rented from it.
     pub servers: usize,
-    /// The editor's fields; the private key is never sent back, so it is empty.
-    pub oracle: OracleFields,
-}
-
-/// The fields of an Oracle Cloud account, as the editor has them (`ProviderForm`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OracleFields {
-    pub name: String,
-    pub region: String,
-    pub tenancy: String,
-    pub user: String,
-    pub fingerprint: String,
-    pub private_key: String,
-    pub compartment: String,
-    pub subnet: String,
-    pub availability_domain: String,
-    pub image: String,
-    pub ubuntu_version: String,
-    pub boot_volume_gb: String,
+    /// The editor's fields; secrets are never sent back, so they are empty.
+    pub form: crate::cloud::ProviderForm,
 }
 
 /// A server rented from a cloud provider.

@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 
 use super::client::{ClientSecurity, XrayClientConfig};
-use super::settings::{transport_stream, InboundProtocol, Transport};
+use super::settings::{transport_stream, InboundProtocol, OutboundSettings, Transport};
 use crate::backend::uri::{
     self, pct, push_stream_params, query, url_host, LinkSecurity, LinkTransport, Query,
     TransportParams,
@@ -156,19 +156,16 @@ pub(crate) fn client_json(p: &XrayClientConfig) -> Value {
 fn client_json_unchecked(p: &XrayClientConfig) -> Value {
     let settings = match p.inbound_protocol {
         InboundProtocol::Vless => {
-            let mut user = json!({ "id": p.secret, "encryption": "none" });
-            if let Some(flow) = &p.flow {
-                user["flow"] = json!(flow);
-            }
-            json!({ "vnext": [{ "address": p.address, "port": p.port, "users": [user] }] })
+            let mut s = OutboundSettings::new(&p.address, p.port, &p.secret);
+            s.encryption = Some("none".into());
+            s.flow = p.flow.clone().filter(|f| !f.is_empty());
+            json!(s)
         }
-        InboundProtocol::Vmess => json!({
-            "vnext": [{
-                "address": p.address,
-                "port": p.port,
-                "users": [{ "id": p.secret, "security": "auto" }],
-            }]
-        }),
+        InboundProtocol::Vmess => {
+            let mut s = OutboundSettings::new(&p.address, p.port, &p.secret);
+            s.security = Some("auto".into());
+            json!(s)
+        }
         InboundProtocol::Trojan => json!({
             "servers": [{ "address": p.address, "port": p.port, "password": p.secret }]
         }),
@@ -561,10 +558,19 @@ mod tests {
         let v = client_json(&c);
         let proxy = &v["outbounds"][0];
         assert_eq!(proxy["protocol"], "vless");
+        assert_eq!(proxy["tag"], "proxy");
         assert_eq!(
-            proxy["settings"]["vnext"][0]["users"][0]["flow"],
-            "xtls-rprx-vision"
+            proxy["settings"],
+            json!({
+                "address": "vpn.example.com",
+                "port": 443,
+                "id": "id",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
+            })
         );
+        assert!(proxy["settings"]["port"].is_number());
+        assert!(proxy["settings"].get("vnext").is_none());
         assert_eq!(
             proxy["streamSettings"]["realitySettings"]["publicKey"],
             "PUBKEY"
@@ -572,6 +578,74 @@ mod tests {
         assert_eq!(
             proxy["streamSettings"]["realitySettings"]["shortId"],
             "ab12"
+        );
+        assert_eq!(v["outbounds"][1]["protocol"], "freedom");
+        assert_eq!(v["outbounds"][2]["protocol"], "blackhole");
+    }
+
+    #[test]
+    fn client_json_vless_omits_empty_flow() {
+        let v = client_json(&config(
+            InboundProtocol::Vless,
+            Transport::Tcp,
+            ClientSecurity::None,
+            "id",
+        ));
+        assert_eq!(
+            v["outbounds"][0]["settings"],
+            json!({
+                "address": "vpn.example.com",
+                "port": 443,
+                "id": "id",
+                "encryption": "none"
+            })
+        );
+        assert!(v["outbounds"][0]["settings"].get("flow").is_none());
+        assert!(v["outbounds"][0]["settings"].get("vnext").is_none());
+        assert_eq!(v["outbounds"][0]["streamSettings"]["security"], "none");
+    }
+
+    #[test]
+    fn client_json_vmess_is_flat_and_preserves_stream() {
+        let transport = Transport::WebSocket {
+            path: "/ws".into(),
+            host: Some("cdn.example.com".into()),
+        };
+        let v = client_json(&config(
+            InboundProtocol::Vmess,
+            transport,
+            ClientSecurity::Tls {
+                server_name: "vpn.example.com".into(),
+                fingerprint: "chrome".into(),
+                alpn: vec!["h2".into()],
+            },
+            "id",
+        ));
+        let proxy = &v["outbounds"][0];
+        assert_eq!(
+            proxy["settings"],
+            json!({
+                "address": "vpn.example.com",
+                "port": 443,
+                "id": "id",
+                "security": "auto"
+            })
+        );
+        assert!(proxy["settings"].get("vnext").is_none());
+        assert_eq!(proxy["streamSettings"]["network"], "ws");
+        assert_eq!(proxy["streamSettings"]["wsSettings"]["path"], "/ws");
+        assert_eq!(
+            proxy["streamSettings"]["wsSettings"]["host"],
+            "cdn.example.com"
+        );
+        assert_eq!(proxy["streamSettings"]["security"], "tls");
+        assert_eq!(
+            proxy["streamSettings"]["tlsSettings"]["serverName"],
+            "vpn.example.com"
+        );
+        assert_eq!(
+            proxy["streamSettings"]["tlsSettings"]["alpn"],
+            json!(["h2"])
         );
     }
 

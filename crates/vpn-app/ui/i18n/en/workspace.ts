@@ -68,15 +68,14 @@ export const workspace = {
   "workspace.create.machine": "Machine",
   "workspace.create.button": "Create server",
   "workspace.create.busy": "Setting up vpn-server on {host}…",
-  "workspace.create.cloudBusy": "Setting up vpn-server on Oracle Cloud…",
-  "workspace.create.oracleAccount": "Oracle Cloud account",
+  "workspace.create.cloudBusy": "Setting up vpn-server on {provider}…",
+  "workspace.create.account": "Cloud account",
   "workspace.create.server": "Server",
-  "workspace.create.serverSupporting":
-    "On its first boot the server protects itself before anything can log in: SSH with keys only, on a random port, as a new admin user; a firewall that drops everything but SSH, the API port and the ports below; fail2ban. It reports its SSH host key through Oracle Cloud, so the app trusts it without asking. Creating it and setting it up takes 5–15 minutes.",
+  "workspace.create.serverSupporting": "On its first boot the server protects itself before anything can log in: SSH with keys only, on a random port, as a new admin user; a firewall that drops everything but SSH, the API port and the ports below; fail2ban. It reports its SSH host key on its console, which the app reads through the provider, so the app trusts it without asking. Creating it and setting it up takes 5–15 minutes.",
   "workspace.create.name": "Name",
   "workspace.create.size": "Size",
   "workspace.create.openPorts": "Open ports (besides the API)",
-  "workspace.create.keepProvider": "Keep the Oracle Cloud account on the server",
+  "workspace.create.keepProvider": "Keep the cloud account on the server",
   "workspace.create.keepProviderSupporting":
     "To rent more servers as nodes from the Network page, and to change this machine's firewall",
 

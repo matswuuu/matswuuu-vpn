@@ -64,7 +64,7 @@ export const network: Messages<typeof en> = {
   "network.device.connection": "Подключение этого устройства",
   "network.device.menuHint":
     "Способы, которыми подключаются устройства этого аккаунта; их показывает Главная. Протяните связь от «Это устройство» к протоколу, на котором у вас есть подписка, или добавьте здесь.",
-  "network.device.none": "Пока нет: Главная предлагает ваши подписки.",
+  "network.device.none": "Пока нет: добавьте подключение, чтобы подключаться с Главной.",
   "network.device.edit": "Изменить {name}",
   "network.device.editOnMap": "Изменить на карте сети",
   "network.device.newConnection": "Новое подключение",

@@ -1,10 +1,10 @@
 import { api, type ProviderItem } from "../api";
-import { EMPTY_PROVIDER, OracleFields, oracleHelp } from "../forms";
+import { EMPTY_PROVIDER, ProviderFields, providerHelp } from "../forms";
 import { useForm, useSubmit } from "../hooks";
 import { useT } from "../i18n";
 import { Dialog, FormError, Hint } from "../m3/components";
 
-/** Editor of a cloud provider account (Oracle Cloud); `provider: null` adds one. */
+/** Editor of a cloud provider account (Oracle Cloud, AWS); `provider: null` adds one. */
 export function ProviderEditor({
   provider,
   onClose,
@@ -14,7 +14,7 @@ export function ProviderEditor({
   onClose: (added?: string) => void;
 }) {
   const t = useT();
-  const [form, set] = useForm(() => provider?.oracle ?? { ...EMPTY_PROVIDER, name: "oci" });
+  const [form, set] = useForm(() => provider?.form ?? EMPTY_PROVIDER);
   const { error, submit } = useSubmit();
   const isNew = provider === null;
   const save = () =>
@@ -31,8 +31,8 @@ export function ProviderEditor({
       onConfirm={save}
       onDismiss={() => onClose()}
     >
-      <Hint>{t("accounts.provider.hint", { help: oracleHelp(t) })}</Hint>
-      <OracleFields form={form} set={set} editing={!isNew} named />
+      <Hint>{t("accounts.provider.hint", { help: providerHelp(t, form.kind) })}</Hint>
+      <ProviderFields form={form} set={set} editing={!isNew} named />
       {error && <FormError>{error}</FormError>}
     </Dialog>
   );

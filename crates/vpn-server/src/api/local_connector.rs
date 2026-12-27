@@ -78,6 +78,11 @@ pub enum LocalSplitDefault {
     Country(String),
 }
 
+impl LocalConnector {
+    /// Longest name, in characters.
+    pub const MAX_NAME: usize = 64;
+}
+
 impl LocalConnectorMode {
     /// The protocol users it connects through.
     pub fn users(&self) -> Vec<&str> {

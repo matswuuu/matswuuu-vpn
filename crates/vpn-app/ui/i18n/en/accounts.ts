@@ -79,7 +79,7 @@ export const accounts = {
   "accounts.editor.saving": "Saving account {name}…",
 
   // The cloud account editor.
-  "accounts.provider.addTitle": "Add Oracle Cloud account",
+  "accounts.provider.addTitle": "Add cloud account",
   "accounts.provider.editTitle": "Edit {name}",
   "accounts.provider.hint":
     "{help} The vpn-server keeps the key to rent servers; the app never shows it again.",

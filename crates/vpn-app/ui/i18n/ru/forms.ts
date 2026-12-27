@@ -26,8 +26,8 @@ export const forms: Messages<typeof en> = {
 
   "forms.oracle.help":
     "В консоли Oracle Cloud: Profile → API keys → Add API key. Там показаны регион, tenancy, пользователь и отпечаток; вставьте закрытый ключ, который можно там скачать. Пользователю нужны права «manage instance-family» и «manage virtual-network-family» в compartment.",
-  "forms.oracle.accountName": "Название аккаунта",
-  "forms.oracle.region": "Регион",
+  "forms.provider.accountName": "Название аккаунта",
+  "forms.provider.region": "Регион",
   "forms.oracle.tenancy": "OCID tenancy",
   "forms.oracle.user": "OCID пользователя",
   "forms.oracle.fingerprint": "Отпечаток",
@@ -43,9 +43,20 @@ export const forms: Messages<typeof en> = {
   "forms.oracle.availabilityDomainHint": "По умолчанию: по очереди, пока в одном не найдутся ресурсы",
   "forms.oracle.image": "OCID образа",
   "forms.oracle.imageHint": "По умолчанию: новейший образ Canonical Ubuntu для этой формы",
-  "forms.oracle.ubuntuVersion": "Версия Ubuntu",
-  "forms.oracle.bootVolume": "Загрузочный том (ГБ)",
-  "forms.oracle.bootVolumePlaceholder": "как в образе",
+  "forms.provider.ubuntuVersion": "Версия Ubuntu",
+  "forms.provider.bootVolume": "Загрузочный том (ГБ)",
+  "forms.provider.bootVolumePlaceholder": "как в образе",
+  "forms.provider.kind": "Провайдер",
+  "forms.aws.help": "В консоли AWS: IAM → Users → пользователь → Security credentials → Create access key. Пользователю нужно запускать, просматривать и завершать экземпляры EC2, управлять группами безопасности и читать вывод консоли (всё это есть в политике AmazonEC2FullAccess). Серверы создаются в VPC региона по умолчанию.",
+  "forms.aws.accessKeyId": "ID ключа доступа",
+  "forms.aws.secretAccessKey": "Секретный ключ доступа",
+  "forms.aws.secretAccessKeyKeep": "Оставьте пустым, чтобы сохранить текущий секрет. Он больше не показывается.",
+  "forms.aws.subnet": "ID подсети",
+  "forms.aws.subnetHint": "Подсеть с маршрутом в интернет. По умолчанию: подсети по умолчанию в VPC региона по умолчанию",
+  "forms.aws.availabilityZone": "Зона доступности",
+  "forms.aws.availabilityZoneHint": "По умолчанию: по очереди, пока в одной не найдутся ресурсы",
+  "forms.aws.image": "ID AMI",
+  "forms.aws.imageHint": "По умолчанию: новейший образ Canonical Ubuntu для этого типа экземпляра",
 
   "forms.moreOptions": "Больше параметров",
   "forms.fewerOptions": "Меньше параметров",
@@ -88,8 +99,7 @@ export const forms: Messages<typeof en> = {
   "forms.dns.ipHint": "IPv4; оставьте пустым для адреса узла",
 
   "forms.cloud.addAccount": "Добавить аккаунт",
-  "forms.cloud.needAccount":
-    "vpn-server арендует сервер в вашем аккаунте Oracle Cloud, защищает его при первой загрузке (SSH только по ключам на случайном порту, файрвол, fail2ban) и добавляет как узел. Сначала добавьте аккаунт.",
+  "forms.cloud.needAccount": "vpn-server арендует сервер в вашем облачном аккаунте (Oracle Cloud или AWS), защищает его при первой загрузке (SSH только по ключам на случайном порту, файрвол, fail2ban) и добавляет как узел. Сначала добавьте аккаунт.",
   "forms.cloud.about":
     "vpn-server арендует сервер, защищает его при первой загрузке (SSH только по ключам на случайном порту, файрвол, fail2ban) и добавляет как узел. Это занимает несколько минут; тем временем сервер виден на странице «Сеть».",
   "forms.cloud.account": "Облачный аккаунт",

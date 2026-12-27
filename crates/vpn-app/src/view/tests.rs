@@ -234,7 +234,7 @@ fn session_view_from_snapshot() {
 
 #[test]
 fn cloud_servers_in_the_view() {
-    use vpn_server::api::{FirewallProtocol, FirewallRule, OracleConfig, OracleShapes};
+    use vpn_server::api::{FirewallProtocol, FirewallRule, OracleConfig, PerSize};
     let mut s = session();
     let config = ProviderConfig::Oracle(OracleConfig {
         region: "eu-frankfurt-1".into(),
@@ -247,7 +247,7 @@ fn cloud_servers_in_the_view() {
         availability_domain: None,
         image: None,
         ubuntu_version: None,
-        shapes: OracleShapes::default(),
+        shapes: PerSize::default(),
         boot_volume_gb: Some(50),
     });
     let server = |id: &str, node: Option<&str>, status| CloudServer {
@@ -292,7 +292,9 @@ fn cloud_servers_in_the_view() {
     let cloud = v.cloud.unwrap();
     let p = &cloud.providers[0];
     assert_eq!(p.subtitle, "Oracle Cloud · eu-frankfurt-1 · 2 server(s)");
-    assert_eq!(p.oracle.boot_volume_gb, "50");
+    assert_eq!(p.form.boot_volume_gb, "50");
+    assert_eq!(p.form.name, "oci");
+    assert_eq!(p.form.kind, crate::cloud::ProviderKind::Oracle);
     assert_eq!(
         p.sizes[0].label,
         "Minimal: VM.Standard.E2.1.Micro (1 OCPU, 1 GB)"

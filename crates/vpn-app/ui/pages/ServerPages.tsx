@@ -18,7 +18,16 @@ import {
   type SessionView,
 } from "../api";
 import { q, useApp, type HomeSubPage } from "../context";
-import { EMPTY_PROVIDER, FirewallField, OracleFields, SshFields, oracleHelp, sizeChoices } from "../forms";
+import {
+  EMPTY_PROVIDER,
+  FirewallField,
+  ProviderFields,
+  SshFields,
+  providerFilled,
+  providerHelp,
+  providerLabel,
+  sizeChoices,
+} from "../forms";
 import { useForm, type FieldSetter } from "../hooks";
 import { useT, type MessageKey, type Translate } from "../i18n";
 import {
@@ -341,7 +350,7 @@ const CLOUD_DEPLOY_DEFAULTS: CloudDeployForm = {
   addNode: true,
 };
 
-/** Rent a server from Oracle Cloud, protected on its first boot, and set up vpn-server on it. */
+/** Rent a server from a cloud provider, protected on its first boot, and set up vpn-server on it. */
 function CloudDeployFormView({ active }: { active: boolean }) {
   const t = useT();
   const { busy, run, show, init } = useApp();
@@ -350,27 +359,28 @@ function CloudDeployFormView({ active }: { active: boolean }) {
     (key, value) => set("provider", { ...form.provider, [key]: value }),
     [form.provider, set],
   );
-  const p = form.provider;
-  const filled = [p.region, p.tenancy, p.user, p.fingerprint, p.privateKey].every((v) => v.trim() !== "");
+  const kind = form.provider.kind;
+  const filled = providerFilled(form.provider);
 
   const deploy = () => {
     const submitted = { ...form };
-    void run(t("workspace.create.cloudBusy"), () => api.deployCloud(submitted), { enter: true }).then(
+    const busyText = t("workspace.create.cloudBusy", { provider: providerLabel(kind) });
+    void run(busyText, () => api.deployCloud(submitted), { enter: true }).then(
       (r) => r.ok && show(r.value),
     );
   };
 
   return (
     <>
-      <FormSection title={t("workspace.create.oracleAccount")} supporting={oracleHelp(t)}>
-        <OracleFields form={form.provider} set={setProvider} />
+      <FormSection title={t("workspace.create.account")} supporting={providerHelp(t, kind)}>
+        <ProviderFields form={form.provider} set={setProvider} />
       </FormSection>
       <FormSection
         title={t("workspace.create.server")}
         supporting={t("workspace.create.serverSupporting")}
       >
         <TextField label={t("workspace.create.name")} value={form.name} onChange={(v) => set("name", v)} placeholder="vpn-server" />
-        <Select label={t("workspace.create.size")} value={form.size} options={sizeChoices(init.cloudSizes)} onChange={(v) => set("size", v)} />
+        <Select label={t("workspace.create.size")} value={form.size} options={sizeChoices(init.cloudSizes[kind])} onChange={(v) => set("size", v)} />
         <FirewallField value={form.firewall} onChange={(v) => set("firewall", v)} label={t("workspace.create.openPorts")} />
       </FormSection>
       <ServerSection form={form} set={set} active={active}>

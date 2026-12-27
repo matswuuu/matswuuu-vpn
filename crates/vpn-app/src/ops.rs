@@ -282,6 +282,56 @@ async fn download(
     Ok(())
 }
 
+/// Where Let's Encrypt connects for its HTTP-01 challenges.
+pub const ACME_PORT: u16 = 80;
+
+/// `vpn-server init` with a new admin key, listening on `port`, with a self-signed
+/// certificate for `host` and, with `acme`, a certificate from Let's Encrypt for it.
+fn init_args(port: u16, host: Option<&str>, acme: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "--data-dir".into(),
+        SERVER_DATA_DIR.into(),
+        "init".into(),
+        "--listen".into(),
+        format!("0.0.0.0:{port}"),
+        "--new-admin-key".into(),
+        "--json".into(),
+    ];
+    if let Some(host) = host {
+        args.extend(["--host".into(), host.into()]);
+    }
+    if let Some(name) = acme {
+        args.extend(["--acme-domain".into(), name.into()]);
+    }
+    args
+}
+
+/// Whether a vpn-server `config.json` has the default TLS, a self-signed certificate; also
+/// when there is no config yet. Anything else was set up by hand and stays.
+fn is_default_tls(config: &str) -> bool {
+    if config.trim().is_empty() {
+        return true;
+    }
+    let Ok(config) = serde_json::from_str::<serde_json::Value>(config) else {
+        return false;
+    };
+    config.get("tls").is_none_or(|tls| {
+        tls.get("mode").and_then(serde_json::Value::as_str) == Some("self-signed")
+    })
+}
+
+/// [`is_default_tls`] of the server on the machine; `false` if its config can't be read.
+async fn has_default_tls(runner: &Runner) -> bool {
+    let config_path = format!("{SERVER_DATA_DIR}/config.json");
+    script(
+        runner,
+        r#"if [ -e "$1" ]; then cat "$1"; fi"#,
+        &[&config_path],
+    )
+    .await
+    .is_ok_and(|config| is_default_tls(&config))
+}
+
 /// Install `vpn-server` on `machine` as a systemd service, (re)initialize it with a new key
 /// for its `admin` account, and start it. Reports its [`DEPLOY_STEPS`] steps through `progress`.
 pub async fn deploy_server(
@@ -325,20 +375,36 @@ mv -f "$1" "$2""#,
 
     progress.step(tr!("Initializing vpn-server"));
     let host = machine.link_host();
-    let listen = format!("0.0.0.0:{}", options.port);
-    let mut args: Vec<String> = vec![
-        "--data-dir".into(),
-        SERVER_DATA_DIR.into(),
-        "init".into(),
-        "--listen".into(),
-        listen,
-        "--new-admin-key".into(),
-        "--json".into(),
-    ];
-    if let Some(host) = &host {
-        args.extend(["--host".into(), host.clone()]);
+    // VPN apps fetch subscriptions only over HTTPS with a certificate from a public CA, so
+    // the server asks Let's Encrypt for one for its address. TLS settings made by hand stay.
+    let mut acme = match &host {
+        Some(h) if vpn_server::util::certifiable(h) && has_default_tls(runner).await => {
+            Some(h.as_str())
+        }
+        _ => None,
+    };
+    let mut out = runner
+        .run(
+            SERVER_BINARY,
+            &init_args(options.port, host.as_deref(), acme),
+        )
+        .await?;
+    if !out.success() {
+        if let Some(name) = acme.take() {
+            // An older vpn-server, which can't get a certificate for an IP address.
+            progress.note(tr!(
+                "vpn-server keeps its self-signed certificate, so VPN apps won't fetch \
+                 subscriptions from it: getting one from Let's Encrypt for {name} failed ({})",
+                out.error_text()
+            ));
+            out = runner
+                .run(
+                    SERVER_BINARY,
+                    &init_args(options.port, host.as_deref(), None),
+                )
+                .await?;
+        }
     }
-    let out = runner.run(SERVER_BINARY, &args).await?;
     if !out.success() {
         return Err(failed(out.error_text()));
     }
@@ -379,19 +445,29 @@ systemctl is-active --quiet vpn-server || { journalctl -u vpn-server -n 20 --no-
         &[],
     )
     .await?;
-    // Clients reach it from outside: let them through the machine's own firewall. A firewall
-    // at the provider (security group, cloud firewall) is out of reach from here.
-    let port = options.port;
-    match firewall::open_ports(runner, &[(port.into(), firewall::Proto::Tcp)]).await {
-        Ok(opened) => {
-            if !opened.is_empty() {
-                progress.note(tr!("Opened TCP port {port} in {}", opened.join(", ")));
+    // Clients reach it from outside, and Let's Encrypt checks the address on port 80: let
+    // them through the machine's own firewall. A firewall at the provider (security group,
+    // cloud firewall) is out of reach from here.
+    let mut ports = vec![options.port];
+    if let Some(name) = acme {
+        ports.push(ACME_PORT);
+        progress.note(tr!(
+            "vpn-server gets its certificate for {name} from Let's Encrypt (VPN apps need it to \
+             fetch subscriptions): TCP port {ACME_PORT} must reach the machine"
+        ));
+    }
+    for port in ports {
+        match firewall::open_ports(runner, &[(port.into(), firewall::Proto::Tcp)]).await {
+            Ok(opened) => {
+                if !opened.is_empty() {
+                    progress.note(tr!("Opened TCP port {port} in {}", opened.join(", ")));
+                }
             }
+            Err(e) => progress.note(tr!(
+                "opening TCP port {port} in the firewall failed: {}",
+                firewall::failure_reason(&e)
+            )),
         }
-        Err(e) => progress.note(tr!(
-            "opening TCP port {port} in the firewall failed: {}",
-            firewall::failure_reason(&e)
-        )),
     }
     let host = host.unwrap_or_else(|| "127.0.0.1".into());
     Ok(Deployed {
@@ -527,6 +603,30 @@ mod tests {
         let unit = systemd_unit();
         assert!(unit
             .contains("ExecStart=/usr/local/bin/vpn-server --data-dir /var/lib/vpn-server serve"));
+    }
+
+    #[test]
+    fn init_asks_for_a_ca_certificate_only_over_the_default_tls() {
+        let args = init_args(8443, Some("203.0.113.10"), Some("203.0.113.10"));
+        let tail = &args[args.len() - 4..];
+        assert_eq!(
+            tail,
+            ["--host", "203.0.113.10", "--acme-domain", "203.0.113.10"]
+        );
+        assert!(args.contains(&"0.0.0.0:8443".to_string()));
+        assert!(!init_args(8443, Some("h"), None).contains(&"--acme-domain".to_string()));
+
+        assert!(is_default_tls(""));
+        assert!(is_default_tls(r#"{"listen":"0.0.0.0:8443"}"#));
+        assert!(is_default_tls(r#"{"tls":{"mode":"self-signed"}}"#));
+        assert!(!is_default_tls(
+            r#"{"tls":{"mode":"acme","domains":["vpn.example.com"]}}"#
+        ));
+        assert!(!is_default_tls(
+            r#"{"tls":{"mode":"files","cert":"/c","key":"/k"}}"#
+        ));
+        assert!(!is_default_tls(r#"{"tls":{"mode":"none"}}"#));
+        assert!(!is_default_tls("not json"));
     }
 
     #[test]

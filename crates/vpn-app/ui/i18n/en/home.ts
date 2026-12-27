@@ -13,6 +13,9 @@ export const home = {
     "Your account has no subscription this device can connect through. Add one for your account on the Accounts page.",
   "home.noConnectionsUser":
     "Your account has no subscription this device can connect through. Add one on the Subscriptions page.",
+  "home.noDeviceConnections":
+    "This device has no connection yet. Set one up from This device on the Network page.",
+  "home.openNetwork": "Open Network",
   "home.openAccounts": "Open Accounts",
   "home.openSubscriptions": "Open Subscriptions",
   "home.server": "Server",

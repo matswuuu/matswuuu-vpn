@@ -294,6 +294,11 @@ pub struct State {
     /// How the accounts' devices connect, for the app (see [`api::LocalConnector`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_connectors: Vec<api::LocalConnector>,
+    /// Set once every subscription there was got its direct local connector (see
+    /// [`State::add_direct_connectors`]): later ones get theirs when they are added, and one
+    /// deleted afterwards stays deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_connectors_added: bool,
 }
 
 impl State {
@@ -654,6 +659,69 @@ impl State {
         self.local_connectors
             .iter()
             .filter(move |c| c.account == account)
+    }
+
+    /// Give subscription `user` (a protocol user of an account) a direct local connector of its
+    /// account: a simple one through it, named after its node. Nothing happens if a simple
+    /// connector through it is there already, or it belongs to no account.
+    pub fn add_direct_connector(&mut self, user: &str) {
+        let Some(user) = self.user(user) else {
+            return;
+        };
+        let Some(account) = user.account.clone() else {
+            return;
+        };
+        let through = |c: &api::LocalConnector| matches!(&c.mode, api::LocalConnectorMode::Simple { user: u } if *u == user.id);
+        if self.local_connectors_of(&account).any(through) {
+            return;
+        }
+        let node = self.node(&user.node);
+        let protocol = node
+            .and_then(|n| n.protocol(&user.protocol))
+            .map_or_else(|| user.protocol.clone(), NodeProtocol::label);
+        let node = node.map_or("", |n| n.name.trim());
+        // The node's name, as the app suggests; with the protocol when that name is taken.
+        let taken = |name: &str| self.local_connectors_of(&account).any(|c| c.name == name);
+        let name = if node.is_empty() {
+            protocol
+        } else if taken(node) {
+            format!("{node} ({protocol})")
+        } else {
+            node.to_string()
+        };
+        let name: String = name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(api::LocalConnector::MAX_NAME)
+            .collect();
+        let connector = api::LocalConnector {
+            id: secrets::new_id(),
+            account,
+            name: name.trim().to_string(),
+            mode: api::LocalConnectorMode::Simple {
+                user: user.id.clone(),
+            },
+        };
+        self.local_connectors.push(connector);
+    }
+
+    /// Once: give every subscription without one its direct local connector (see
+    /// [`Self::add_direct_connector`]). Returns whether this was the first time.
+    pub fn add_direct_connectors(&mut self) -> bool {
+        if self.direct_connectors_added {
+            return false;
+        }
+        let ids: Vec<String> = self
+            .users
+            .iter()
+            .filter(|u| u.account.is_some())
+            .map(|u| u.id.clone())
+            .collect();
+        for id in ids {
+            self.add_direct_connector(&id);
+        }
+        self.direct_connectors_added = true;
+        true
     }
 
     /// Drop from the local connectors what they refer to that is gone: connectors of deleted

@@ -69,7 +69,8 @@ pub fn init(data: &DataDir, options: &InitOptions) -> Result<InitResult, String>
         let domains = options
             .acme_domains
             .iter()
-            .map(|d| d.trim().to_ascii_lowercase())
+            .map(String::as_str)
+            .map(acme_name)
             .collect();
         let email = trimmed(options.acme_email.as_deref()).map(str::to_string);
         // Settings only the config file sets (another CA, the challenge port) stay.
@@ -108,9 +109,11 @@ pub fn init(data: &DataDir, options: &InitOptions) -> Result<InitResult, String>
         None
     };
 
-    // A CA's certificate needs no pinning (and changes with each renewal).
+    // A CA's certificate needs no pinning (and changes with each renewal); the self-signed
+    // one served until the CA issues one does.
     let fingerprint = match (&config.tls, config.tls_files(data)) {
-        (Tls::Acme(_), _) | (_, None) => None,
+        (_, None) => None,
+        (Tls::Acme(_), _) if data.acme_cert().exists() => None,
         (_, Some((cert, _))) => Some(tls::fingerprint_of(&cert)?),
     };
     Ok(InitResult {
@@ -120,6 +123,13 @@ pub fn init(data: &DataDir, options: &InitOptions) -> Result<InitResult, String>
         listen: config.listen,
         tls: config.tls != Tls::None,
     })
+}
+
+/// A domain in lower case, or an IP address in its canonical form, without IPv6 brackets.
+fn acme_name(name: &str) -> String {
+    let bare = vpn_api::bare_host(name.trim());
+    bare.parse::<std::net::IpAddr>()
+        .map_or_else(|_| bare.to_ascii_lowercase(), |ip| ip.to_string())
 }
 
 /// The self-signed certificate, if TLS needs it and it is missing: with `self-signed`, and
@@ -278,7 +288,11 @@ mod tests {
         };
         let first = init(&data, &options).unwrap();
         assert!(first.tls);
-        assert_eq!(first.fingerprint, None);
+        // The self-signed certificate is served until the CA's comes: clients pin it.
+        assert_eq!(
+            first.fingerprint,
+            Some(tls::fingerprint_of(&data.self_signed_cert()).unwrap())
+        );
         let config = ServerConfig::load(&data.config()).unwrap().unwrap();
         let Tls::Acme(acme) = &config.tls else {
             panic!("{:?}", config.tls)
@@ -311,10 +325,41 @@ mod tests {
         assert_eq!(acme.email.as_deref(), Some("ops@example.com"));
         assert_eq!(acme.directory_url(), "https://acme.example.com/dir");
 
+        // Once the CA's certificate is there, nothing is to be pinned.
+        std::fs::create_dir_all(data.acme_cert().parent().unwrap()).unwrap();
+        std::fs::copy(data.self_signed_cert(), data.acme_cert()).unwrap();
+        std::fs::copy(data.self_signed_key(), data.acme_key()).unwrap();
+        assert_eq!(
+            init(&data, &InitOptions::default()).unwrap().fingerprint,
+            None
+        );
+
         let bad = InitOptions {
-            acme_domains: vec!["203.0.113.10".into()],
+            acme_domains: vec!["10.0.0.1".into()],
             ..Default::default()
         };
         assert!(init(&data, &bad).is_err());
+    }
+
+    #[test]
+    fn init_with_acme_for_an_ip_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = DataDir(dir.path().join("data"));
+        let first = init(
+            &data,
+            &InitOptions {
+                hosts: vec!["2001:DB8::1".into()],
+                acme_domains: vec!["[2001:DB8:0::1]".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(first.fingerprint.is_some());
+        let config = ServerConfig::load(&data.config()).unwrap().unwrap();
+        let Tls::Acme(acme) = &config.tls else {
+            panic!("{:?}", config.tls)
+        };
+        assert_eq!(acme.domains, ["2001:db8::1"]);
+        assert_eq!(acme.profile(), Some(crate::config::SHORTLIVED_PROFILE));
     }
 }

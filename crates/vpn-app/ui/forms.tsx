@@ -1,6 +1,6 @@
 // Form parts that several pages and dialogs share.
 import { useState } from "react";
-import type { AuthKind, NodeItem, ProtocolItem, ProviderForm, SizeItem, Template } from "./api";
+import type { AuthKind, NodeItem, ProtocolItem, ProviderForm, ProviderKind, SizeItem, Template } from "./api";
 import type { FieldSetter } from "./hooks";
 import { useT, type MessageKey, type Translate } from "./i18n";
 import { Button, SegmentedButton, Select, SwitchItem, TextArea, TextField, type Choice } from "./m3/components";
@@ -156,6 +156,7 @@ export function SshFields<F extends SshForm>({
 // ---- cloud servers --------------------------------------------------------------------------
 
 export const EMPTY_PROVIDER: ProviderForm = {
+  kind: "oracle",
   name: "",
   region: "",
   tenancy: "",
@@ -163,21 +164,41 @@ export const EMPTY_PROVIDER: ProviderForm = {
   fingerprint: "",
   privateKey: "",
   compartment: "",
-  subnet: "",
   availabilityDomain: "",
+  accessKeyId: "",
+  secretAccessKey: "",
+  availabilityZone: "",
+  subnet: "",
   image: "",
   ubuntuVersion: "",
   bootVolumeGb: "",
 };
 
-/** What an Oracle Cloud account needs, and where the console shows it. */
-export const oracleHelp = (t: Translate) => t("forms.oracle.help");
+/** The kinds of cloud provider accounts, and what each is called. */
+export const PROVIDER_KINDS: { value: ProviderKind; label: string }[] = [
+  { value: "oracle", label: "Oracle Cloud" },
+  { value: "aws", label: "AWS" },
+];
+
+export const providerLabel = (kind: ProviderKind) => PROVIDER_KINDS.find((k) => k.value === kind)?.label ?? kind;
+
+/** What an account of `kind` needs, and where the provider's console shows it. */
+export const providerHelp = (t: Translate, kind: ProviderKind) =>
+  kind === "aws" ? t("forms.aws.help") : t("forms.oracle.help");
+
+/** Whether everything a new account of its kind needs is filled in. */
+export const providerFilled = (p: ProviderForm) =>
+  (p.kind === "aws"
+    ? [p.region, p.accessKeyId, p.secretAccessKey]
+    : [p.region, p.tenancy, p.user, p.fingerprint, p.privateKey]
+  ).every((v) => v.trim() !== "");
 
 /**
- * The fields of an Oracle Cloud account. `editing`: the stored private key is kept when its
- * field is left empty. `named`: with the account's own name (not when it only sets up a server).
+ * The fields of a cloud provider account, with its kind to pick unless `editing` (an account
+ * keeps its kind; its stored secret is kept when its field is left empty). `named`: with the
+ * account's own name (not when it only sets up a server).
  */
-export function OracleFields({
+export function ProviderFields({
   form,
   set,
   editing,
@@ -190,18 +211,123 @@ export function OracleFields({
 }) {
   const t = useT();
   const [more, setMore] = useState(false);
+  const aws = form.kind === "aws";
   return (
     <>
+      {!editing && (
+        <SegmentedButton
+          label={t("forms.provider.kind")}
+          options={PROVIDER_KINDS.map((k) => k.label)}
+          selected={PROVIDER_KINDS.findIndex((k) => k.value === form.kind)}
+          onSelect={(i) => set("kind", PROVIDER_KINDS[i]?.value ?? "oracle")}
+        />
+      )}
       {named && (
-        <TextField label={t("forms.oracle.accountName")} value={form.name} onChange={(v) => set("name", v)} placeholder="oci" />
+        <TextField
+          label={t("forms.provider.accountName")}
+          value={form.name}
+          onChange={(v) => set("name", v)}
+          placeholder={aws ? "aws" : "oci"}
+        />
       )}
       <TextField
-        label={t("forms.oracle.region")}
+        label={t("forms.provider.region")}
         required
         value={form.region}
         onChange={(v) => set("region", v)}
-        placeholder="eu-frankfurt-1"
+        placeholder={aws ? "eu-central-1" : "eu-frankfurt-1"}
       />
+      {aws ? <AwsKey form={form} set={set} editing={editing} /> : <OracleKey form={form} set={set} editing={editing} />}
+      <div>
+        <Button icon={more ? "expandLess" : "expandMore"} onClick={() => setMore(!more)}>
+          {more ? t("forms.fewerOptions") : t("forms.moreOptions")}
+        </Button>
+      </div>
+      {more && (
+        <>
+          {aws ? (
+            <>
+              <TextField
+                label={t("forms.aws.subnet")}
+                value={form.subnet}
+                onChange={(v) => set("subnet", v)}
+                placeholder="subnet-…"
+                hint={t("forms.aws.subnetHint")}
+              />
+              <TextField
+                label={t("forms.aws.availabilityZone")}
+                value={form.availabilityZone}
+                onChange={(v) => set("availabilityZone", v)}
+                hint={t("forms.aws.availabilityZoneHint")}
+              />
+              <TextField
+                label={t("forms.aws.image")}
+                value={form.image}
+                onChange={(v) => set("image", v)}
+                placeholder="ami-…"
+                hint={t("forms.aws.imageHint")}
+              />
+            </>
+          ) : (
+            <>
+              <TextField
+                label={t("forms.oracle.compartment")}
+                value={form.compartment}
+                onChange={(v) => set("compartment", v)}
+                hint={t("forms.oracle.compartmentHint")}
+              />
+              <TextField
+                label={t("forms.oracle.subnet")}
+                value={form.subnet}
+                onChange={(v) => set("subnet", v)}
+                hint={t("forms.oracle.subnetHint")}
+              />
+              <TextField
+                label={t("forms.oracle.availabilityDomain")}
+                value={form.availabilityDomain}
+                onChange={(v) => set("availabilityDomain", v)}
+                hint={t("forms.oracle.availabilityDomainHint")}
+              />
+              <TextField
+                label={t("forms.oracle.image")}
+                value={form.image}
+                onChange={(v) => set("image", v)}
+                hint={t("forms.oracle.imageHint")}
+              />
+            </>
+          )}
+          <div className="row split">
+            <TextField
+              label={t("forms.provider.ubuntuVersion")}
+              value={form.ubuntuVersion}
+              onChange={(v) => set("ubuntuVersion", v)}
+              placeholder="24.04"
+            />
+            <TextField
+              label={t("forms.provider.bootVolume")}
+              inputMode="numeric"
+              value={form.bootVolumeGb}
+              onChange={(v) => set("bootVolumeGb", v)}
+              placeholder={t("forms.provider.bootVolumePlaceholder")}
+            />
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
+interface KeyFieldsProps {
+  form: ProviderForm;
+  set: FieldSetter<ProviderForm>;
+  editing?: boolean;
+}
+
+/** An Oracle Cloud API signing key. */
+function OracleKey({ form, set, editing }: KeyFieldsProps) {
+  const t = useT();
+  return (
+    <>
       <TextField
         label={t("forms.oracle.tenancy")}
         required
@@ -228,62 +354,34 @@ export function OracleFields({
         required={!editing}
         value={form.privateKey}
         onChange={(v) => set("privateKey", v)}
-        hint={
-          editing
-            ? t("forms.oracle.privateKeyKeep")
-            : t("forms.oracle.privateKeyHint")
-        }
+        hint={editing ? t("forms.oracle.privateKeyKeep") : t("forms.oracle.privateKeyHint")}
         mono
         rows={4}
       />
-      <div>
-        <Button icon={more ? "expandLess" : "expandMore"} onClick={() => setMore(!more)}>
-          {more ? t("forms.fewerOptions") : t("forms.moreOptions")}
-        </Button>
-      </div>
-      {more && (
-        <>
-          <TextField
-            label={t("forms.oracle.compartment")}
-            value={form.compartment}
-            onChange={(v) => set("compartment", v)}
-            hint={t("forms.oracle.compartmentHint")}
-          />
-          <TextField
-            label={t("forms.oracle.subnet")}
-            value={form.subnet}
-            onChange={(v) => set("subnet", v)}
-            hint={t("forms.oracle.subnetHint")}
-          />
-          <TextField
-            label={t("forms.oracle.availabilityDomain")}
-            value={form.availabilityDomain}
-            onChange={(v) => set("availabilityDomain", v)}
-            hint={t("forms.oracle.availabilityDomainHint")}
-          />
-          <TextField
-            label={t("forms.oracle.image")}
-            value={form.image}
-            onChange={(v) => set("image", v)}
-            hint={t("forms.oracle.imageHint")}
-          />
-          <div className="row split">
-            <TextField
-              label={t("forms.oracle.ubuntuVersion")}
-              value={form.ubuntuVersion}
-              onChange={(v) => set("ubuntuVersion", v)}
-              placeholder="24.04"
-            />
-            <TextField
-              label={t("forms.oracle.bootVolume")}
-              inputMode="numeric"
-              value={form.bootVolumeGb}
-              onChange={(v) => set("bootVolumeGb", v)}
-              placeholder={t("forms.oracle.bootVolumePlaceholder")}
-            />
-          </div>
-        </>
-      )}
+    </>
+  );
+}
+
+/** An AWS access key. */
+function AwsKey({ form, set, editing }: KeyFieldsProps) {
+  const t = useT();
+  return (
+    <>
+      <TextField
+        label={t("forms.aws.accessKeyId")}
+        required
+        value={form.accessKeyId}
+        onChange={(v) => set("accessKeyId", v)}
+        placeholder="AKIA…"
+      />
+      <TextField
+        label={t("forms.aws.secretAccessKey")}
+        type="password"
+        required={!editing}
+        value={form.secretAccessKey}
+        onChange={(v) => set("secretAccessKey", v)}
+        hint={editing ? t("forms.aws.secretAccessKeyKeep") : undefined}
+      />
     </>
   );
 }

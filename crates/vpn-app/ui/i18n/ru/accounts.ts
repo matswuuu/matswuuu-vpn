@@ -75,7 +75,7 @@ export const accounts: Messages<typeof en> = {
   "accounts.editor.creating": "Создание аккаунта {name}…",
   "accounts.editor.saving": "Сохранение аккаунта {name}…",
 
-  "accounts.provider.addTitle": "Добавить аккаунт Oracle Cloud",
+  "accounts.provider.addTitle": "Добавить облачный аккаунт",
   "accounts.provider.editTitle": "Изменить {name}",
   "accounts.provider.hint":
     "{help} vpn-server хранит ключ, чтобы арендовать серверы; приложение больше его не показывает.",

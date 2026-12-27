@@ -197,7 +197,10 @@ fn record_new_user(st: &mut State, user: ProtocolUser) -> ApiResult<()> {
             "the account was deleted or lost access to the node meanwhile",
         )));
     }
+    let id = user.id.clone();
     st.record_user(user);
+    // Its account's devices can connect through it straight away.
+    st.add_direct_connector(&id);
     Ok(())
 }
 

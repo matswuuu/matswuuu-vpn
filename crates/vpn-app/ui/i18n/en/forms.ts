@@ -23,8 +23,8 @@ export const forms = {
 
   "forms.oracle.help":
     "In the Oracle Cloud console: Profile → API keys → Add API key. It shows the region, tenancy, user and fingerprint; paste the private key it lets you download. The user needs “manage instance-family” and “manage virtual-network-family” in the compartment.",
-  "forms.oracle.accountName": "Account name",
-  "forms.oracle.region": "Region",
+  "forms.provider.accountName": "Account name",
+  "forms.provider.region": "Region",
   "forms.oracle.tenancy": "Tenancy OCID",
   "forms.oracle.user": "User OCID",
   "forms.oracle.fingerprint": "Fingerprint",
@@ -39,9 +39,20 @@ export const forms = {
   "forms.oracle.availabilityDomainHint": "Default: each in turn until one has capacity",
   "forms.oracle.image": "Image OCID",
   "forms.oracle.imageHint": "Default: the newest Canonical Ubuntu image for the shape",
-  "forms.oracle.ubuntuVersion": "Ubuntu version",
-  "forms.oracle.bootVolume": "Boot volume (GB)",
-  "forms.oracle.bootVolumePlaceholder": "the image's",
+  "forms.provider.ubuntuVersion": "Ubuntu version",
+  "forms.provider.bootVolume": "Boot volume (GB)",
+  "forms.provider.bootVolumePlaceholder": "the image's",
+  "forms.provider.kind": "Provider",
+  "forms.aws.help": "In the AWS console: IAM → Users → a user → Security credentials → Create access key. The user needs to run, describe and terminate EC2 instances, manage security groups and read the console output (the AmazonEC2FullAccess policy has all of it). Servers go into the region's default VPC.",
+  "forms.aws.accessKeyId": "Access key ID",
+  "forms.aws.secretAccessKey": "Secret access key",
+  "forms.aws.secretAccessKeyKeep": "Leave empty to keep the stored secret. It is never shown again.",
+  "forms.aws.subnet": "Subnet ID",
+  "forms.aws.subnetHint": "A subnet with a route to the internet. Default: the default subnets of the region's default VPC",
+  "forms.aws.availabilityZone": "Availability zone",
+  "forms.aws.availabilityZoneHint": "Default: each in turn until one has capacity",
+  "forms.aws.image": "AMI ID",
+  "forms.aws.imageHint": "Default: the newest Canonical Ubuntu image for the instance type",
 
   "forms.moreOptions": "More options",
   "forms.fewerOptions": "Fewer options",
@@ -84,8 +95,7 @@ export const forms = {
   "forms.dns.ipHint": "IPv4; leave empty for the node's address",
 
   "forms.cloud.addAccount": "Add account",
-  "forms.cloud.needAccount":
-    "The vpn-server rents the server from your Oracle Cloud account, protects it on its first boot (SSH with keys only on a random port, a firewall, fail2ban) and adds it as a node. Add the account first.",
+  "forms.cloud.needAccount": "The vpn-server rents the server from your cloud account (Oracle Cloud or AWS), protects it on its first boot (SSH with keys only on a random port, a firewall, fail2ban) and adds it as a node. Add the account first.",
   "forms.cloud.about":
     "The vpn-server rents the server, protects it on its first boot (SSH with keys only on a random port, a firewall, fail2ban) and adds it as a node. That takes a few minutes; it shows on the Network page meanwhile.",
   "forms.cloud.account": "Cloud account",

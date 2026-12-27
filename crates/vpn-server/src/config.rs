@@ -1,6 +1,6 @@
 //! The server's own settings and the files in its data directory.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -58,10 +58,19 @@ pub enum Tls {
 /// Let's Encrypt's production directory, the default CA.
 pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 
+/// The certificate profile Let's Encrypt issues IP address certificates with (valid for
+/// about six days).
+pub(crate) const SHORTLIVED_PROFILE: &str = "shortlived";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcmeConfig {
-    /// The server's domains; their A/AAAA records must point at it.
+    /// The server's domains, whose A/AAAA records must point at it, and its public IP
+    /// addresses.
     pub domains: Vec<String>,
+    /// The CA's certificate profile [default: `shortlived` when there is an IP address, which
+    /// Let's Encrypt requires for them; otherwise the CA's default].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// Contact address for the CA (expiry warnings, policy changes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
@@ -87,6 +96,7 @@ impl AcmeConfig {
     pub fn new(domains: Vec<String>, email: Option<String>) -> Self {
         Self {
             domains,
+            profile: None,
             email,
             directory: None,
             root_cert: None,
@@ -98,22 +108,27 @@ impl AcmeConfig {
         self.directory.as_deref().unwrap_or(LETS_ENCRYPT)
     }
 
-    /// The domains can get a certificate with HTTP-01 challenges.
+    /// The profile to order certificates with, if any.
+    pub(crate) fn profile(&self) -> Option<&str> {
+        self.profile.as_deref().or_else(|| {
+            self.domains
+                .iter()
+                .any(|d| d.parse::<IpAddr>().is_ok())
+                .then_some(SHORTLIVED_PROFILE)
+        })
+    }
+
+    /// The names can get a certificate with HTTP-01 challenges.
     pub fn check(&self) -> Result<(), String> {
         if self.domains.is_empty() {
-            return Err(vpn_i18n::tr!("ACME needs at least one domain"));
+            return Err(vpn_i18n::tr!(
+                "ACME needs at least one domain or IP address"
+            ));
         }
-        for domain in &self.domains {
-            let valid = domain.contains('.')
-                && domain.parse::<std::net::IpAddr>().is_err()
-                && domain.split('.').all(|l| {
-                    !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                });
-            if !valid {
-                return Err(vpn_i18n::tr!(
-                    "{domain:?} is not a domain a certificate can be issued for (no IP addresses or wildcards)"
-                ));
-            }
+        if let Some(domain) = self.domains.iter().find(|d| !crate::util::certifiable(d)) {
+            return Err(vpn_i18n::tr!(
+                "{domain:?} is not a domain or public IP address a certificate can be issued for (no wildcards)"
+            ));
         }
         Ok(())
     }
@@ -222,17 +237,45 @@ mod tests {
         std::fs::write(data.acme_cert(), "c").unwrap();
         std::fs::write(data.acme_key(), "k").unwrap();
         assert_eq!(c.tls_files(&data).unwrap().0, data.acme_cert());
+        assert_eq!(acme.profile(), None);
 
         for bad in [
             &[][..],
-            &["203.0.113.10".into()],
             &["*.example.com".into()],
             &["localhost".into()],
+            &["10.0.0.5".into()],
+            &["192.168.1.1".into()],
+            &["100.64.0.1".into()],
+            &["127.0.0.1".into()],
+            &["fd00::1".into()],
+            &["fe80::1".into()],
+            &["::ffff:10.0.0.5".into()],
         ] {
             assert!(
                 AcmeConfig::new(bad.to_vec(), None).check().is_err(),
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn acme_for_ip_addresses_uses_the_shortlived_profile() {
+        let mut acme = AcmeConfig::new(
+            vec![
+                "203.0.113.10".into(),
+                "2001:db8::1".into(),
+                "vpn.example.com".into(),
+            ],
+            None,
+        );
+        acme.check().unwrap();
+        assert_eq!(acme.profile(), Some(SHORTLIVED_PROFILE));
+        // An explicit profile wins.
+        acme.profile = Some("tlsserver".into());
+        assert_eq!(acme.profile(), Some("tlsserver"));
+        assert_eq!(
+            serde_json::to_value(&acme).unwrap()["profile"],
+            serde_json::json!("tlsserver")
+        );
     }
 }

@@ -1,6 +1,7 @@
 mod client;
 mod connector;
 pub mod discover;
+mod import;
 mod link;
 mod settings;
 mod template;
@@ -27,6 +28,7 @@ use crate::runner::{CommandRunner, SystemRunner};
 pub use crate::backend::xhttp::XHttpTuning;
 pub use client::{ClientSecurity, XrayClientConfig};
 pub(crate) use link::xhttp_extra;
+pub(crate) use settings::OutboundEndpoints;
 pub use settings::{
     render_xhttp_tuning_server, Flow, InboundProtocol, InboundSettings, RealitySettings, Security,
     TlsSettings, Transport, XHttpMode, XrayClientOptions, VISION_FLOW,
@@ -1169,9 +1171,8 @@ mod tests {
         assert!(link.ends_with("#alice"), "{link}");
         assert!(!link.contains("flow="), "{link}");
         let out = &cfg.client_json()["outbounds"][0];
-        assert!(out["settings"]["vnext"][0]["users"][0]
-            .get("flow")
-            .is_none());
+        assert!(out["settings"].get("flow").is_none());
+        assert!(out["settings"].get("vnext").is_none());
         assert_eq!(out["streamSettings"]["network"], "xhttp");
         assert_eq!(out["streamSettings"]["xhttpSettings"]["path"], xpath);
         assert_eq!(out["streamSettings"]["xhttpSettings"]["mode"], "auto");

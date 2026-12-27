@@ -18,7 +18,7 @@ use super::error::{ApiErr, ApiResult, OrNotFound};
 use super::server::Shared;
 
 /// Longest local connector name, in characters.
-const MAX_NAME: usize = 64;
+const MAX_NAME: usize = LocalConnector::MAX_NAME;
 
 /// The caller's local connectors, oldest first. Admins too only get their own.
 async fn list_local_connectors(
@@ -399,6 +399,50 @@ mod tests {
             panic!("not split")
         };
         assert_eq!(stored.blocked_in_region.target, None);
+    }
+
+    #[test]
+    fn subscriptions_get_direct_connectors_once() {
+        let mut st = state();
+        st.users.push(ProtocolUser {
+            account: None,
+            ..user("x0", "x", "routing", xray("routing"))
+        });
+        // bob already connects through his one.
+        st.local_connectors.push(LocalConnector {
+            id: "mine".into(),
+            account: "bob".into(),
+            name: "Mine".into(),
+            mode: simple("b1"),
+        });
+        assert!(st.add_direct_connectors());
+        let of = |st: &State, account: &str| -> Vec<(String, LocalConnectorMode)> {
+            st.local_connectors_of(account)
+                .map(|c| (c.name.clone(), c.mode.clone()))
+                .collect()
+        };
+        assert_eq!(
+            of(&st, "alice"),
+            [
+                ("vps".to_string(), simple("a1")),
+                ("vps (xray)".to_string(), simple("a2")),
+                ("vps (naiveproxy)".to_string(), simple("an")),
+            ]
+        );
+        assert_eq!(of(&st, "bob"), [("Mine".to_string(), simple("b1"))]);
+        // Users of no account (split routing's exits) get none.
+        assert_eq!(st.local_connectors.len(), 4);
+
+        // Deleted ones stay deleted.
+        st.local_connectors.retain(|c| c.account != "alice");
+        assert!(!st.add_direct_connectors());
+        assert_eq!(of(&st, "alice"), []);
+
+        // A new subscription gets its own.
+        st.users.push(user("a3", "x", "alice", xray("alice")));
+        st.add_direct_connector("a3");
+        st.add_direct_connector("a3");
+        assert_eq!(of(&st, "alice"), [("vps".to_string(), simple("a3"))]);
     }
 
     #[test]

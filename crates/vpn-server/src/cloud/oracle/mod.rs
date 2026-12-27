@@ -144,7 +144,7 @@ mod tests {
                 ..config()
             },
             OracleConfig {
-                shapes: crate::api::OracleShapes {
+                shapes: crate::api::PerSize {
                     medium: Some(OracleShape {
                         shape: "VM.Standard.A1.Flex".into(),
                         ocpus: Some(2),

@@ -2,8 +2,8 @@
 pub(crate) static ENTRIES: &[(&str, &str)] = &[
     (" on port {p}", " на порту {p}"),
     ("--acme-email needs --acme-domain", "--acme-email требует --acme-domain"),
-    ("ACME needs at least one domain", "для ACME нужен хотя бы один домен"),
-    ("{domain:?} is not a domain a certificate can be issued for (no IP addresses or wildcards)", "{domain:?} — не домен, на который можно выпустить сертификат (IP-адреса и wildcard не подходят)"),
+    ("ACME needs at least one domain or IP address", "для ACME нужен хотя бы один домен или IP-адрес"),
+    ("{domain:?} is not a domain or public IP address a certificate can be issued for (no wildcards)", "{domain:?} — не домен и не публичный IP-адрес, на который можно выпустить сертификат (wildcard не подходит)"),
     ("DNS provider", "DNS-провайдер"),
     ("DNS record", "DNS-запись"),
     ("GitHub: HTTP {} {message}", "GitHub: HTTP {} {message}"),

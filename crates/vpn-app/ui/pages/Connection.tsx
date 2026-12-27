@@ -51,10 +51,16 @@ function PhaseIcon({ phase }: { phase: ConnectionPhase }) {
 /** The connections this device can use, the one chosen, and how far each one's server is. */
 export interface ConnectionChoice {
   /**
-   * The account's local connectors this device can use. When there are any, they are what Home
-   * connects through and lists; else its subscriptions are.
+   * The account's local connectors this device can use: what Home connects through and lists.
+   * Its subscriptions are listed instead only when it can't have any (see `localOnly`).
    */
   locals: LocalConnectorItem[];
+  /**
+   * Home offers only local connectors ("This device" on the Network page), never the account's
+   * subscriptions: for admins, on a server that has them. Other accounts have no Network page,
+   * and older servers no local connectors, so they keep picking a subscription.
+   */
+  localOnly: boolean;
   /** The local connector in use or chosen, when there are any. */
   local: LocalConnectorItem | undefined;
   candidates: UserItem[];
@@ -85,6 +91,7 @@ export function useConnectionChoice(): ConnectionChoice {
     (u) => u.account === session?.accountId && canConnect(init.tunnelSupport, u.backend),
   );
   const locals = (session?.localConnectors ?? []).filter((c) => canConnectLocal(init.tunnelSupport, c));
+  const localOnly = !!session?.admin && session.localConnectors !== null;
   const { pings, pinging, ping } = usePings(candidates);
   const active = tunnel.state !== "off" ? tunnel.user : null;
   const local =
@@ -93,16 +100,20 @@ export function useConnectionChoice(): ConnectionChoice {
       : active
         ? locals.find((c) => c.id === active)
         : (locals.find((c) => c.id === chosen) ?? locals[0]);
+  // A subscription only stands for itself while it is the one connected (from elsewhere), or
+  // where Home still offers subscriptions.
   const user = local
     ? candidates.find((u) => u.id === mainExit(local)?.user)
     : active
       ? candidates.find((u) => u.id === active)
-      : (candidates.find((u) => u.id === chosen) ?? candidates[0]);
+      : localOnly
+        ? undefined
+        : (candidates.find((u) => u.id === chosen) ?? candidates[0]);
   const choose = (id: string) => {
     setChosen(id);
     localStorage.setItem(LAST_USER, id);
   };
-  return { locals, local, candidates, user, choose, pings, pinging, ping };
+  return { locals, localOnly, local, candidates, user, choose, pings, pinging, ping };
 }
 
 /**
@@ -128,7 +139,7 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
   const session = view.session;
   const [picking, setPicking] = useState(false);
   const connectedFor = useConnectedFor(tunnel);
-  const { locals, local, candidates, user, choose, pings, pinging, ping } = choice;
+  const { locals, localOnly, local, candidates, user, choose, pings, pinging, ping } = choice;
   const active = tunnel.state !== "off" ? tunnel.user : null;
 
   const on = tunnel.state !== "off";
@@ -225,7 +236,8 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
     const place = user ? placeOf(session, user) : { node: tunnel.state !== "off" ? tunnel.label : "", country: null, protocol: null };
     const secondary = user ? [place.protocol?.label, user.name].filter(Boolean).join(" · ") : "";
     const ms = user ? pingText(t, pings, pinging, user) : "";
-    const canPick = !!session && candidates.length > 0 && !transient && !busy;
+    const choices = localOnly ? locals.length : candidates.length;
+    const canPick = !!session && choices > 0 && !transient && !busy;
     const overline = on ? t("home.connectedThrough") : t("workspace.tunnel.through");
     through = (
       <div className="conn-server">
@@ -259,6 +271,18 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
           </Button>
           <Button variant="filled" disabled={busy} onClick={() => onSub("create")}>
             {t("workspace.createNew")}
+          </Button>
+        </div>
+      </div>
+    );
+  } else if (localOnly) {
+    through = (
+      <div className="conn-empty">
+        <p className="body-medium">{t("home.noDeviceConnections")}</p>
+        {init.tunnelSupport.note && <p className="body-small">{init.tunnelSupport.note}</p>}
+        <div className="actions">
+          <Button variant="tonal" onClick={() => navigate("network")}>
+            {t("home.openNetwork")}
           </Button>
         </div>
       </div>
@@ -323,7 +347,7 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
           onClose={() => setPicking(false)}
         />
       )}
-      {picking && locals.length === 0 && (
+      {picking && locals.length === 0 && !localOnly && (
         <ConnectionPicker
           users={candidates}
           pings={pings}

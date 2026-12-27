@@ -467,7 +467,11 @@ impl Client {
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| other(&tr!("building the request"), e))?;
         let started = Instant::now();
-        let exchanged = tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(request))
+        // Boxed: the connection (DNS, TCP, TLS, HTTP) is a ~5 KB future, and a snapshot joins
+        // nine requests. Inline, that made every command's future ~50 KB, which Tauri's IPC
+        // wrappers copy several times over on the Android IPC thread: a stack overflow (SIGSEGV)
+        // as soon as such a command was invoked.
+        let exchanged = tokio::time::timeout(REQUEST_TIMEOUT, Box::pin(self.exchange(request)))
             .await
             .map_err(|_| RemoteError::Other(tr!("the server did not answer in time")))
             .and_then(|r| r);

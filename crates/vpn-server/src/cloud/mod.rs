@@ -7,7 +7,9 @@
 //! SSH, the firewall and fail2ban, and reports the SSH host key on the console, so this server
 //! can pin it before it ever connects.
 
+pub mod aws;
 pub mod bootstrap;
+mod clock;
 pub mod dns;
 pub(crate) mod https;
 pub mod oracle;
@@ -104,6 +106,7 @@ impl Providers for RealProviders {
     fn provider(&self, config: &ProviderConfig) -> Result<Arc<dyn CloudProvider>, String> {
         match config {
             ProviderConfig::Oracle(c) => Ok(Arc::new(oracle::Oracle::new(c.clone())?)),
+            ProviderConfig::Aws(c) => Ok(Arc::new(aws::Aws::new(c.clone()))),
         }
     }
 }
@@ -116,6 +119,7 @@ pub fn sizes(config: &ProviderConfig) -> Vec<SizeInfo> {
             size,
             description: match config {
                 ProviderConfig::Oracle(c) => oracle::shape(c, size).describe(),
+                ProviderConfig::Aws(c) => aws::describe(&aws::instance_type(c, size)),
             },
         })
         .collect()
@@ -124,7 +128,7 @@ pub fn sizes(config: &ProviderConfig) -> Vec<SizeInfo> {
 /// Whether the provider of `config` has network rules of its own.
 pub fn has_network_rules(config: &ProviderConfig) -> bool {
     match config {
-        ProviderConfig::Oracle(_) => true,
+        ProviderConfig::Oracle(_) | ProviderConfig::Aws(_) => true,
     }
 }
 
@@ -132,6 +136,7 @@ pub fn has_network_rules(config: &ProviderConfig) -> bool {
 pub fn validate_config(config: &ProviderConfig) -> Result<(), String> {
     match config {
         ProviderConfig::Oracle(c) => oracle::validate(c),
+        ProviderConfig::Aws(c) => aws::validate(c),
     }
 }
 

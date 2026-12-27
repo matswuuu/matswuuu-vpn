@@ -67,7 +67,7 @@ export const nodes: Messages<typeof en> = {
   "nodes.cloud.title": "Облачные аккаунты",
   "nodes.cloud.hint":
     "С аккаунтом vpn-server арендует новые серверы и добавляет их как узлы: «Добавить узел» → «Новый облачный сервер» на странице «Сеть».",
-  "nodes.cloud.add": "Добавить аккаунт Oracle Cloud",
+  "nodes.cloud.add": "Добавить облачный аккаунт",
 
   // The DNS provider.
   "nodes.dns.removeTitle": "Удалить DNS-провайдера",

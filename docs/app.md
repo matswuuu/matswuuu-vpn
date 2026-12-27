@@ -45,20 +45,28 @@ opens it on start. With no login, *Home* offers:
   github.com. Then it installs
   the systemd service, runs `vpn-server init`, logs in as the admin, and
   optionally adds the machine as the first node. Its certificate is read over
-  SSH, so the app doesn't ask about it. Running it again on the same machine
-  updates the binary, keeps the data and issues a new admin key.
+  SSH, so the app doesn't ask about it. When the machine's address is a public
+  IP or a domain, the server also gets a certificate for it from Let's Encrypt
+  (an IP address one lasts six days and is renewed automatically). VPN apps such
+  as Hiddify fetch subscriptions only from a server with such a certificate. The
+  app opens TCP port 80 in the machine's firewall for that; open it at the
+  hosting provider too. Until the certificate arrives, the server keeps the
+  self-signed one. Running it again on the same machine
+  updates the binary, keeps the data and issues a new admin key. It also
+  switches a server that still has the self-signed certificate to Let's Encrypt.
 - **Create a new server → New cloud server**: the same, on a server the app rents from
-  Oracle Cloud first. You enter the account's API signing key (as for
+  Oracle Cloud or AWS first. You pick the provider and enter the account's key (an OCI API
+  signing key or an AWS access key, as for
   [vpn-server](vpn-server.md#cloud-providers-renting-new-servers)), a name, a size and the ports to open
-  besides the API port. The app creates the server with vpn-server's own first-boot script, so
+  besides the API port and port 80 (for the Let's Encrypt certificate). The app creates the server with vpn-server's own first-boot script, so
   it is protected the same way (a `vpnadmin` user with a new ed25519 key, SSH on a random port,
-  the firewall at OCI and on the machine, fail2ban). It waits for the script to report the SSH
-  host key on the serial console, pins it, and installs vpn-server over SSH as above. That
-  takes 5-15 minutes. The admin user's SSH key is shown once at the end: save it. With *Keep
-  the Oracle Cloud account on the server* (the default), the account is saved on the new
+  the firewall at the provider and on the machine, fail2ban). It waits for the script to report
+  the SSH host key on the serial console, pins it, and installs vpn-server over SSH as above.
+  That takes 5-15 minutes. The admin user's SSH key is shown once at the end: save it. With
+  *Keep the cloud account on the server* (the default), the account is saved on the new
   vpn-server and the machine is imported as its cloud server, so it can rent nodes and change
   this machine's firewall. If anything fails before vpn-server answers, the app deletes the
-  server at OCI again.
+  server at the provider again.
 - **Server card**: once logged in, *Home* shows, under the connect button, the server's name, address and version. Its
   menu has *Reload* and *Log out*. Logging out forgets the login with its key, and nothing
   changes on the server; log out to use another server. If the server can't be reached on
@@ -121,7 +129,9 @@ named and colored by its type, with dashes flowing the way the traffic goes.
   and DNS options of a node's split routing. Drawing to a subscription when there are split
   connections asks whether to add it to one of them as an exit. Simple connections are a solid
   arrow, split ones dashed to each exit (solid to the default); dashes flow along the one in
-  use. Click a label to connect through it or edit it. A connection whose subscriptions are all
+  use. Click a label to connect through it or edit it. Every subscription of the account comes
+  with its own *One subscription* connection, named after its node, which you can rename or
+  remove (it doesn't come back). A connection whose subscriptions are all
   removed is removed with them; a split one only loses that exit. The card's own place is
   kept on this device.
 - Drag cards by their header to move them; the places are kept on this device, per server.

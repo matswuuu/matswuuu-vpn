@@ -48,7 +48,13 @@ impl Server {
         public_url: Option<String>,
         connector: Arc<dyn Connector>,
     ) -> Result<Self, String> {
-        let state = State::load(&state_path)?;
+        let mut state = State::load(&state_path)?;
+        // Subscriptions from before direct connectors get theirs, once; a server that moved
+        // away changes nothing.
+        // Without a state file there is nothing to add: the next change writes the mark.
+        if state.migration.is_none() && state.add_direct_connectors() && state_path.exists() {
+            state.save(&state_path)?;
+        }
         Ok(Self {
             loaded: Mutex::new(Loaded {
                 state,

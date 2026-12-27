@@ -146,7 +146,7 @@ pub(crate) fn timed_out(error: &str) -> bool {
     error.to_ascii_lowercase().contains("timed out")
 }
 
-/// Rent a server from Oracle Cloud, protected on its first boot, install vpn-server on it
+/// Rent a server from a cloud provider, protected on its first boot, install vpn-server on it
 /// over SSH, and log in to it. Shows the server's SSH key (its admin user's, shown only once).
 #[tauri::command]
 pub(crate) async fn deploy_cloud(
@@ -178,11 +178,16 @@ pub(crate) async fn deploy_cloud(
         Ok(d) => d,
         Err(e) => {
             let id = &rented.server.id;
-            return Err(
-                cloud::remove_after(&rented.provider, &rented.data, id, e, &progress)
-                    .await
-                    .into(),
-            );
+            return Err(cloud::remove_after(
+                &plan.rent.config,
+                rented.provider.as_ref(),
+                &rented.data,
+                id,
+                e,
+                &progress,
+            )
+            .await
+            .into());
         }
     };
     let name = plan.rent.name.clone();
@@ -231,8 +236,9 @@ pub(crate) async fn deploy_cloud(
     // machine's firewall.
     let mut error = None;
     let mut snapshot = snapshot;
+    let label = plan.rent.config.label();
     if form.keep_provider {
-        progress.step(tr!("Saving the Oracle Cloud account on the new server"));
+        progress.step(tr!("Saving the {label} account on the new server"));
         let client = Client::new(&deployed.url, &deployed.key, &certs)?;
         let handed = async {
             let provider = client.create_provider(&plan.provider).await?;
@@ -267,7 +273,7 @@ pub(crate) async fn deploy_cloud(
             Ok(s) => snapshot = s,
             Err(e) => {
                 error = Some(tr!(
-                    "vpn-server is running at {}, but saving the Oracle Cloud account on it \
+                    "vpn-server is running at {}, but saving the {label} account on it \
                      failed: {}. Add it on the Nodes page.",
                     deployed.url,
                     OpError::from(e)
@@ -277,7 +283,7 @@ pub(crate) async fn deploy_cloud(
     }
     let mut done = state.enter(remote, snapshot);
     done.info = Some(tr!(
-        "vpn-server is running at {} on a new Oracle Cloud server; its admin key is saved in \
+        "vpn-server is running at {} on a new {label} server; its admin key is saved in \
          this app. Save the server's SSH key now: it is shown only once.",
         deployed.url
     ));

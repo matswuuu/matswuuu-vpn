@@ -39,9 +39,10 @@ enum Command {
         /// certificates).
         #[arg(long)]
         subscription_listen: Option<SocketAddr>,
-        /// Get a certificate for this domain from Let's Encrypt and renew it automatically
-        /// (repeatable). The domain must point at the server, and port 80 must reach it.
-        #[arg(long = "acme-domain", value_name = "DOMAIN")]
+        /// Get a certificate for this domain or public IP address from Let's Encrypt and renew
+        /// it automatically (repeatable). The domain must point at the server, and port 80 must
+        /// reach it. VPN apps only fetch subscriptions from a server with such a certificate.
+        #[arg(long = "acme-domain", value_name = "DOMAIN|IP")]
         acme_domains: Vec<String>,
         /// Contact address for Let's Encrypt.
         #[arg(long, value_name = "EMAIL", requires = "acme_domains")]

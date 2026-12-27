@@ -36,12 +36,31 @@ impl ServerSize {
 pub enum ProviderConfig {
     /// Oracle Cloud Infrastructure.
     Oracle(OracleConfig),
+    /// Amazon Web Services (EC2).
+    Aws(AwsConfig),
 }
 
 impl ProviderConfig {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Oracle(_) => "oracle",
+            Self::Aws(_) => "aws",
+        }
+    }
+
+    /// What the provider is called: `Oracle Cloud`, `AWS`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Oracle(_) => "Oracle Cloud",
+            Self::Aws(_) => "AWS",
+        }
+    }
+
+    /// The region servers are created in.
+    pub fn region(&self) -> &str {
+        match self {
+            Self::Oracle(c) => &c.region,
+            Self::Aws(c) => &c.region,
         }
     }
 
@@ -52,17 +71,25 @@ impl ProviderConfig {
                 private_key: String::new(),
                 ..c.clone()
             }),
+            Self::Aws(c) => Self::Aws(AwsConfig {
+                secret_access_key: String::new(),
+                ..c.clone()
+            }),
         }
     }
 
     /// Take the secrets this config leaves empty from `stored`, the config it replaces.
     pub fn keep_secrets(&mut self, stored: &Self) {
-        match (self, stored) {
-            (Self::Oracle(new), Self::Oracle(old)) => {
-                if new.private_key.trim().is_empty() {
-                    new.private_key.clone_from(&old.private_key);
-                }
+        let (new, old) = match (self, stored) {
+            (Self::Oracle(new), Self::Oracle(old)) => (&mut new.private_key, &old.private_key),
+            (Self::Aws(new), Self::Aws(old)) => {
+                (&mut new.secret_access_key, &old.secret_access_key)
             }
+            // A provider can't change its kind; there is nothing to keep.
+            _ => return,
+        };
+        if new.trim().is_empty() {
+            new.clone_from(old);
         }
     }
 }
@@ -101,26 +128,40 @@ pub struct OracleConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ubuntu_version: Option<String>,
     /// Shapes to use instead of the defaults, per size.
-    #[serde(default, skip_serializing_if = "OracleShapes::is_empty")]
-    pub shapes: OracleShapes,
+    #[serde(default, skip_serializing_if = "PerSize::is_empty")]
+    pub shapes: PerSize<OracleShape>,
     /// Boot volume size in GB; defaults to the image's (usually 47-50 GB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_volume_gb: Option<u32>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OracleShapes {
+/// Something set per [`ServerSize`], like the machine type of each; unset sizes take the
+/// provider's defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+pub struct PerSize<T> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub minimal: Option<OracleShape>,
+    pub minimal: Option<T>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub small: Option<OracleShape>,
+    pub small: Option<T>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub medium: Option<OracleShape>,
+    pub medium: Option<T>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub high: Option<OracleShape>,
+    pub high: Option<T>,
 }
 
-impl OracleShapes {
+impl<T> Default for PerSize<T> {
+    fn default() -> Self {
+        Self {
+            minimal: None,
+            small: None,
+            medium: None,
+            high: None,
+        }
+    }
+}
+
+impl<T> PerSize<T> {
     pub fn is_empty(&self) -> bool {
         self.minimal.is_none()
             && self.small.is_none()
@@ -128,7 +169,7 @@ impl OracleShapes {
             && self.high.is_none()
     }
 
-    pub fn get(&self, size: ServerSize) -> Option<&OracleShape> {
+    pub fn get(&self, size: ServerSize) -> Option<&T> {
         match size {
             ServerSize::Minimal => self.minimal.as_ref(),
             ServerSize::Small => self.small.as_ref(),
@@ -136,6 +177,40 @@ impl OracleShapes {
             ServerSize::High => self.high.as_ref(),
         }
     }
+}
+
+/// An AWS access key (of an IAM user) and where to create servers: EC2 instances, each behind
+/// a security group of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwsConfig {
+    /// e.g. `eu-central-1`.
+    pub region: String,
+    /// The access key's id, `AKIA...`.
+    pub access_key_id: String,
+    /// The access key's secret. Never sent back; empty on `PUT` keeps it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub secret_access_key: String,
+    /// Subnet id (`subnet-...`, one that can reach the internet) for the servers. Without it
+    /// they go into the default subnets of the region's default VPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet: Option<String>,
+    /// Availability zone (`eu-central-1a`) of the default subnet to use; by default each one
+    /// is tried in turn until one has capacity. Ignored with [`AwsConfig::subnet`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability_zone: Option<String>,
+    /// AMI id (`ami-...`); by default the newest Canonical Ubuntu
+    /// [`AwsConfig::ubuntu_version`] image for the instance type's architecture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Ubuntu version of the default image; defaults to `24.04`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ubuntu_version: Option<String>,
+    /// Instance types (`t3.micro`) to use instead of the defaults, per size.
+    #[serde(default, skip_serializing_if = "PerSize::is_empty")]
+    pub instance_types: PerSize<String>,
+    /// Root volume size in GB; defaults to the image's (8 GB for Ubuntu).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_volume_gb: Option<u32>,
 }
 
 /// An OCI shape. Flexible shapes (`*.Flex`) need `ocpus` and `memory_gb`.
@@ -207,6 +282,7 @@ pub struct FirewallRule {
 }
 
 /// At most this many rules per server (OCI allows 120 per security group, a few are ours).
+/// AWS allows 60 inbound rules per security group by default, each source counting as one.
 pub const MAX_FIREWALL_RULES: usize = 100;
 
 impl FirewallRule {
@@ -476,5 +552,31 @@ mod tests {
         let mut update = config.redacted();
         update.keep_secrets(&config);
         assert_eq!(update, config);
+
+        let aws: ProviderConfig = serde_json::from_str(
+            r#"{"kind":"aws","region":"eu-central-1","access_key_id":"AKIAEXAMPLE","secret_access_key":"secret","instance_types":{"high":"c7i.xlarge"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (aws.kind(), aws.label(), aws.region()),
+            ("aws", "AWS", "eu-central-1")
+        );
+        let ProviderConfig::Aws(c) = &aws else {
+            panic!("aws")
+        };
+        assert_eq!(
+            c.instance_types.get(ServerSize::High).map(String::as_str),
+            Some("c7i.xlarge")
+        );
+        assert_eq!(c.instance_types.get(ServerSize::Minimal), None);
+        let shown = serde_json::to_string(&aws.redacted()).unwrap();
+        assert!(!shown.contains("secret"));
+        let mut update = aws.redacted();
+        update.keep_secrets(&aws);
+        assert_eq!(update, aws);
+        // Another kind keeps nothing.
+        let mut other = aws.redacted();
+        other.keep_secrets(&config);
+        assert_eq!(other, aws.redacted());
     }
 }

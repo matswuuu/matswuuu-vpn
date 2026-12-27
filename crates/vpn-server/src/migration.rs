@@ -245,6 +245,8 @@ async fn import(
         ApiErr::bad_request(vpn_i18n::tr!("the export is not a vpn-server's state: {e}"))
     })?;
     imported.migration = None;
+    // From an older server: its subscriptions get their direct connectors, as on a restart.
+    imported.add_direct_connectors();
     if imported.admins() == 0 {
         return Err(ApiErr::bad_request(vpn_i18n::tr!(
             "the export has no admin account"

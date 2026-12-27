@@ -181,6 +181,13 @@ const sizes = [
   { size: "medium" as const, label: "Medium: VM.Standard.E4.Flex (1 OCPU, 8 GB)" },
   { size: "high" as const, label: "High: VM.Standard.E4.Flex (2 OCPU, 16 GB)" },
 ];
+const awsSizes = [
+  { size: "minimal" as const, label: "Minimal: t3.micro (2 vCPU, 1 GB)" },
+  { size: "small" as const, label: "Small: t3.small (2 vCPU, 2 GB)" },
+  { size: "medium" as const, label: "Medium: t3.large (2 vCPU, 8 GB)" },
+  { size: "high" as const, label: "High: t3.xlarge (4 vCPU, 16 GB)" },
+];
+const kindLabel = (kind: string) => (kind === "aws" ? "AWS" : "Oracle Cloud");
 
 /** A cloud server status's setup stage, as `CloudServerItem.stage`. */
 function stageOf(status: string): number | null {
@@ -219,7 +226,8 @@ const cloud: CloudView = {
       subtitle: "Oracle Cloud · eu-frankfurt-1 · 1 server(s)",
       sizes,
       servers: 1,
-      oracle: {
+      form: {
+        kind: "oracle",
         name: "oci",
         region: "eu-frankfurt-1",
         tenancy: "ocid1.tenancy.oc1..aaaa",
@@ -227,8 +235,11 @@ const cloud: CloudView = {
         fingerprint: "12:34:56:78:9a:bc:de:f0:12:34:56:78:9a:bc:de:f0",
         privateKey: "",
         compartment: "",
-        subnet: "",
         availabilityDomain: "",
+        accessKeyId: "",
+        secretAccessKey: "",
+        availabilityZone: "",
+        subnet: "",
         image: "",
         ubuntuVersion: "",
         bootVolumeGb: "",
@@ -573,7 +584,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
         loadError: null,
         tunnel,
         tunnelSupport: { xray: true, singBox: true, amneziawg: false, split: true, note: "AmneziaWG needs the kernel module (mock)." },
-        cloudSizes: sizes,
+        cloudSizes: { oracle: sizes, aws: awsSizes },
       } satisfies InitData;
 
     case "login": {
@@ -640,9 +651,9 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       await progress(`Connecting to ${a.form.host}:22 over SSH`, "Downloading vpn-server v0.2.0 (x86_64)", "Initializing vpn-server", "Starting the vpn-server service", "+Opened TCP port 8443 in ufw", "Waiting for vpn-server to answer", ...(a.form.addNode ? ["Adding this machine as a node"] : []));
       return done(null, "Deployed");
     case "deploy_cloud":
-      await progress("Creating vpn-server at Oracle Cloud (eu-frankfurt-1)", "Waiting for the server to start", "+Still waiting (429 Too Many Requests)", "203.0.113.10 is running; waiting for its first-boot setup (SSH, firewall, fail2ban; a few minutes)", "Connecting to 203.0.113.10:22 over SSH", "Downloading vpn-server v0.2.0 (aarch64)", "Initializing vpn-server", "Starting the vpn-server service", "Waiting for vpn-server to answer");
+      await progress(`Creating vpn-server at ${kindLabel(a.form.provider.kind)} (${a.form.provider.region || "eu-frankfurt-1"})`, "Waiting for the server to start", "+Still waiting (429 Too Many Requests)", "203.0.113.10 is running; waiting for its first-boot setup (SSH, firewall, fail2ban; a few minutes)", "Connecting to 203.0.113.10:22 over SSH", "Downloading vpn-server v0.2.0 (aarch64)", "Initializing vpn-server", "Starting the vpn-server service", "Waiting for vpn-server to answer");
       login("https://203.0.113.10:8443");
-      return done(sshKey(a.form.name || "vpn-server"), "Deployed on Oracle Cloud");
+      return done(sshKey(a.form.name || "vpn-server"), `Deployed on ${kindLabel(a.form.provider.kind)}`);
     case "migrate": {
       if (a.form.target.host === "trust")
         throw { kind: "trust", trust: "ssh", endpoint: "trust:22", fingerprint: "SHA256:ee:ff", node: null };
@@ -713,9 +724,12 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "save_provider": {
       let p = cloud.providers.find((p) => p.id === a.id);
       if (!p) cloud.providers.push((p = { ...structuredClone(cloud.providers[0]!), id: id(), servers: 0 }));
-      p.name = a.form.name || "oci";
-      p.oracle = { ...a.form, privateKey: "" };
-      p.subtitle = `Oracle Cloud · ${a.form.region} · ${p.servers} server(s)`;
+      const aws = a.form.kind === "aws";
+      p.name = a.form.name || (aws ? "aws" : "oci");
+      p.form = { ...a.form, name: p.name, privateKey: "", secretAccessKey: "" };
+      p.kind = kindLabel(a.form.kind);
+      p.sizes = aws ? awsSizes : sizes;
+      p.subtitle = `${p.kind} · ${a.form.region} · ${p.servers} server(s)`;
       return done(p.id, "Saved");
     }
     case "delete_provider":
@@ -885,6 +899,13 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       const u = user(id(), name, n, a.form.protocol, a.form.account, n.protocols.find((p) => p.id === a.form.protocol)?.amneziawg ? "amneziawg" : "xray");
       users.push(u);
       n.users++;
+      // The server gives each new subscription a direct connector of its account.
+      if (a.form.account === accounts.find((x) => x.me)?.id) {
+        const routing: RoutingForm = { ...routings[0]!.form, exits: [], default: "auto", services: "" };
+        const taken = localConnectors.some((c) => c.name === n.name);
+        const name = taken ? `${n.name} (${u.label.split(" · ").pop()})` : n.name;
+        saveLocal(null, { name, mode: "simple", user: u.id, exits: [], default: "auto", routing });
+      }
       return done(shown(`User ${u.name}`, `vless://${u.id}@vpn.example.com:443#${u.name}`));
     }
     case "subscribe":

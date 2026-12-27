@@ -192,7 +192,7 @@
                 ];
               };
               # Update with: nix run nixpkgs#prefetch-npm-deps crates/vpn-app/package-lock.json
-              hash = "sha256-EEcXlXkM4AYXnalmwOmjqafk91lMpKkQWB0i7RgdDk0=";
+              hash = "sha256-MPMGoet5GlDdMrgJ1Z96t0MeYKoHfRoCoPYHSiYWXpE=";
             };
 
             # "Connect" runs xray, sing-box and amneziawg, bundled next to the app's binary

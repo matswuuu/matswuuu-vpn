@@ -483,23 +483,164 @@ pub(crate) fn transport_stream(transport: &Transport) -> Map<String, Value> {
     stream
 }
 
-/// Read an inbound from an existing server config (ours or a compatible hand-written one).
-pub(crate) fn parse_inbound(v: &Value) -> Result<InboundSettings, BackendError> {
-    let tag = str_at(v, "/tag").unwrap_or_default().to_string();
-    let protocol_name = str_at(v, "/protocol").unwrap_or_default();
-    let protocol = InboundProtocol::parse(protocol_name).ok_or_else(|| {
-        config_err(tr!(
-            "inbound {tag:?}: unsupported protocol {protocol_name:?}"
-        ))
-    })?;
+/// One endpoint of a flat VLESS / VMess outbound `settings` object (`address`, `port`, `id`,
+/// plus optional user fields). `port` always serializes as a number; empty optional strings
+/// are omitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboundSettings {
+    pub address: String,
+    pub port: u16,
+    pub id: String,
+    pub encryption: Option<String>,
+    pub flow: Option<String>,
+    pub security: Option<String>,
+    pub level: Option<u32>,
+}
+
+impl OutboundSettings {
+    pub(crate) fn new(address: impl Into<String>, port: u16, id: impl Into<String>) -> Self {
+        Self {
+            address: address.into(),
+            port,
+            id: id.into(),
+            encryption: None,
+            flow: None,
+            security: None,
+            level: None,
+        }
+    }
+}
+
+impl Serialize for OutboundSettings {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("address", &self.address)?;
+        map.serialize_entry("port", &self.port)?;
+        map.serialize_entry("id", &self.id)?;
+        for (key, value) in [
+            ("encryption", self.encryption.as_deref()),
+            ("flow", self.flow.as_deref()),
+            ("security", self.security.as_deref()),
+        ] {
+            if let Some(value) = value.filter(|s| !s.is_empty()) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        if let Some(level) = self.level {
+            map.serialize_entry("level", &level)?;
+        }
+        map.end()
+    }
+}
+
+/// The `settings` object of a VLESS / VMess outbound, normalized from either the flat shape or
+/// the legacy `vnext[].users[]` shape. Multiple legacy entries become separate endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboundEndpoints(pub Vec<OutboundSettings>);
+
+impl OutboundEndpoints {
+    /// Read flat `settings` or legacy `settings.vnext[].users[]` into one endpoint per
+    /// user/server; multiple legacy entries expand instead of being truncated.
+    pub(crate) fn parse(settings: &Value) -> Result<Self, BackendError> {
+        let obj = settings
+            .as_object()
+            .ok_or_else(|| config_err(tr!("outbound settings must be an object")))?;
+        if let Some(vnext) = obj.get("vnext") {
+            let servers = required_array(vnext.as_array(), "vnext", "outbound settings")?;
+            let mut out = Vec::new();
+            for (i, server) in servers.iter().enumerate() {
+                let what = format!("outbound settings.vnext[{i}]");
+                let address = required_str(server, "address", &what)?;
+                let port = required_port(server, &what)?;
+                let users = required_array(
+                    server.get("users").and_then(Value::as_array),
+                    "users",
+                    &what,
+                )?;
+                for (j, user) in users.iter().enumerate() {
+                    out.push(outbound_endpoint(
+                        &address,
+                        port,
+                        server,
+                        user,
+                        &format!("{what}.users[{j}]"),
+                    )?);
+                }
+            }
+            return Ok(Self(out));
+        }
+        let address = required_str(settings, "address", "outbound settings")?;
+        let port = required_port(settings, "outbound settings")?;
+        Ok(Self(vec![outbound_endpoint(
+            &address,
+            port,
+            settings,
+            settings,
+            "outbound settings",
+        )?]))
+    }
+}
+
+impl<'de> Deserialize<'de> for OutboundEndpoints {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Self::parse(&value).map_err(serde::de::Error::custom)
+    }
+}
+
+fn required_str(v: &Value, key: &str, what: &str) -> Result<String, BackendError> {
+    optional_str(v, key).ok_or_else(|| config_err(tr!("{what}: {key} must be a non-empty string")))
+}
+
+fn required_array<'a>(
+    items: Option<&'a Vec<Value>>,
+    key: &str,
+    what: &str,
+) -> Result<&'a Vec<Value>, BackendError> {
+    items
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| config_err(tr!("{what}: {key} must be a non-empty array")))
+}
+
+fn optional_str(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn optional_level(v: &Value) -> Option<u32> {
+    v.get("level")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+fn required_port(v: &Value, what: &str) -> Result<u16, BackendError> {
     let port = v
         .get("port")
         .and_then(Value::as_u64)
-        .and_then(|p| u16::try_from(p).ok())
-        .ok_or_else(|| config_err(tr!("inbound {tag:?}: port must be a single number")))?;
+        .ok_or_else(|| config_err(tr!("{what}: port must be a numeric integer")))?;
+    u16::try_from(port).map_err(|_| config_err(tr!("{what}: port {port} out of range")))
+}
 
-    let empty = Value::Object(Map::new());
-    let stream = v.get("streamSettings").unwrap_or(&empty);
+fn outbound_endpoint(
+    address: &str,
+    port: u16,
+    server: &Value,
+    user: &Value,
+    what: &str,
+) -> Result<OutboundSettings, BackendError> {
+    let mut s = OutboundSettings::new(address, port, required_str(user, "id", what)?);
+    s.encryption = optional_str(user, "encryption").or_else(|| optional_str(server, "encryption"));
+    s.flow = optional_str(user, "flow").or_else(|| optional_str(server, "flow"));
+    s.security = optional_str(user, "security").or_else(|| optional_str(server, "security"));
+    s.level = optional_level(user).or_else(|| optional_level(server));
+    Ok(s)
+}
+
+/// Read the transport of an xray inbound or outbound from its `streamSettings`.
+pub(crate) fn parse_transport(tag: &str, stream: &Value) -> Result<Transport, BackendError> {
     let path_host = |key: &str| {
         let path = str_at(stream, &format!("/{key}/path"))
             .unwrap_or("/")
@@ -558,6 +699,27 @@ pub(crate) fn parse_inbound(v: &Value) -> Result<InboundSettings, BackendError> 
             )))
         }
     };
+    Ok(transport)
+}
+
+/// Read an inbound from an existing server config (ours or a compatible hand-written one).
+pub(crate) fn parse_inbound(v: &Value) -> Result<InboundSettings, BackendError> {
+    let tag = str_at(v, "/tag").unwrap_or_default().to_string();
+    let protocol_name = str_at(v, "/protocol").unwrap_or_default();
+    let protocol = InboundProtocol::parse(protocol_name).ok_or_else(|| {
+        config_err(tr!(
+            "inbound {tag:?}: unsupported protocol {protocol_name:?}"
+        ))
+    })?;
+    let port = v
+        .get("port")
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .ok_or_else(|| config_err(tr!("inbound {tag:?}: port must be a single number")))?;
+
+    let empty = Value::Object(Map::new());
+    let stream = v.get("streamSettings").unwrap_or(&empty);
+    let transport = parse_transport(&tag, stream)?;
 
     let security = match str_at(stream, "/security").unwrap_or("none") {
         "none" | "" => Security::None,
@@ -763,5 +925,117 @@ mod tests {
         inbound.protocol = InboundProtocol::Vless;
         inbound.security = Security::None;
         assert!(!inbound.supports_vision());
+    }
+
+    #[test]
+    fn outbound_settings_serialize_flat_without_empty_optionals() {
+        let mut s = OutboundSettings::new("server.example.com", 443, "u1");
+        s.encryption = Some("none".into());
+        s.flow = Some("xtls-rprx-vision".into());
+        s.level = Some(0);
+        assert_eq!(
+            json!(s),
+            json!({
+                "address": "server.example.com",
+                "port": 443,
+                "id": "u1",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision",
+                "level": 0
+            })
+        );
+        assert!(json!(s).get("vnext").is_none());
+        assert!(json!(s)["port"].is_number());
+
+        s.flow = Some(String::new());
+        s.encryption = None;
+        s.level = None;
+        assert_eq!(
+            json!(s),
+            json!({ "address": "server.example.com", "port": 443, "id": "u1" })
+        );
+    }
+
+    #[test]
+    fn outbound_endpoints_deserialize_flat_and_legacy() {
+        let flat = json!({
+            "address": "server.example.com",
+            "port": 443,
+            "id": "u1",
+            "encryption": "none",
+            "flow": "xtls-rprx-vision",
+            "security": "auto",
+            "level": 1
+        });
+        let parsed = serde_json::from_value::<OutboundEndpoints>(flat.clone()).unwrap();
+        assert_eq!(parsed.0.len(), 1);
+        assert_eq!(json!(parsed.0[0]), flat);
+        assert_eq!(json!(parsed.0[0]).get("vnext"), None);
+
+        // Legacy `vnext[0].users[0]` normalizes to the same flat endpoint.
+        let legacy = json!({
+            "vnext": [{
+                "address": "server.example.com",
+                "port": 443,
+                "users": [{
+                    "id": "u1",
+                    "encryption": "none",
+                    "flow": "xtls-rprx-vision",
+                    "security": "auto",
+                    "level": 1
+                }]
+            }]
+        });
+        let parsed = serde_json::from_value::<OutboundEndpoints>(legacy).unwrap();
+        assert_eq!(parsed.0.len(), 1);
+        assert_eq!(json!(parsed.0[0]), flat);
+    }
+
+    #[test]
+    fn outbound_endpoints_expand_multiple_legacy_entries() {
+        let legacy = json!({
+            "vnext": [
+                {
+                    "address": "a.example.com",
+                    "port": 443,
+                    "users": [
+                        { "id": "u1", "encryption": "none", "flow": "f1" },
+                        { "id": "u2", "encryption": "none" }
+                    ]
+                },
+                {
+                    "address": "b.example.com",
+                    "port": 8443,
+                    "users": [{ "id": "u3", "encryption": "none", "level": 2 }]
+                }
+            ]
+        });
+        let parsed = serde_json::from_value::<OutboundEndpoints>(legacy).unwrap();
+        let json: Vec<Value> = parsed.0.iter().map(|s| json!(s)).collect();
+        assert_eq!(
+            json,
+            [
+                json!({ "address": "a.example.com", "port": 443, "id": "u1", "encryption": "none", "flow": "f1" }),
+                json!({ "address": "a.example.com", "port": 443, "id": "u2", "encryption": "none" }),
+                json!({ "address": "b.example.com", "port": 8443, "id": "u3", "encryption": "none", "level": 2 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn outbound_endpoints_reject_string_port_and_malformed_vnext() {
+        assert!(OutboundEndpoints::parse(&json!({
+            "address": "x", "port": "443", "id": "u1"
+        }))
+        .is_err());
+        assert!(OutboundEndpoints::parse(&json!({ "vnext": [] })).is_err());
+        assert!(OutboundEndpoints::parse(&json!({
+            "vnext": [{ "address": "x", "port": 443, "users": [] }]
+        }))
+        .is_err());
+        assert!(OutboundEndpoints::parse(&json!({
+            "vnext": [{ "address": "x", "port": "443", "users": [{ "id": "u1" }] }]
+        }))
+        .is_err());
     }
 }

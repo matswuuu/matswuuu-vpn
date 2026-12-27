@@ -6,6 +6,7 @@
 use serde_json::{json, Map, Value};
 use vpn_i18n::tr;
 
+use super::settings::OutboundSettings;
 use crate::backend::connector::{
     default_outbound_tag, AwgTun, Bound, Connector, ConnectorSide, LinuxInterface, Socks5,
     VlessKcp, VlessReality, Warp, WarpMode,
@@ -157,16 +158,13 @@ fn outbound(bound: &dyn Bound, tag: &str) -> Result<Value, BackendError> {
         return warp_outbound(warp, tag);
     }
     if let Some(vless) = bound.as_any().downcast_ref::<VlessReality>() {
+        let mut settings =
+            OutboundSettings::new(bare_host(&vless.address), vless.port, &vless.uuid);
+        settings.encryption = Some("none".into());
         return Ok(json!({
             "tag": tag,
             "protocol": "vless",
-            "settings": {
-                "vnext": [{
-                    "address": bare_host(&vless.address),
-                    "port": vless.port,
-                    "users": [{ "id": vless.uuid, "encryption": "none" }],
-                }],
-            },
+            "settings": settings,
             "streamSettings": {
                 "network": "xhttp",
                 "xhttpSettings": { "path": vless.path, "mode": "auto" },
@@ -182,16 +180,12 @@ fn outbound(bound: &dyn Bound, tag: &str) -> Result<Value, BackendError> {
         }));
     }
     if let Some(kcp) = bound.as_any().downcast_ref::<VlessKcp>() {
+        let mut settings = OutboundSettings::new(bare_host(&kcp.address), kcp.port, &kcp.uuid);
+        settings.encryption = Some(kcp.encryption()?);
         return Ok(json!({
             "tag": tag,
             "protocol": "vless",
-            "settings": {
-                "vnext": [{
-                    "address": bare_host(&kcp.address),
-                    "port": kcp.port,
-                    "users": [{ "id": kcp.uuid, "encryption": kcp.encryption()? }],
-                }],
-            },
+            "settings": settings,
             "streamSettings": kcp_stream(kcp),
         }));
     }
@@ -736,7 +730,15 @@ mod tests {
         let mut a = base();
         apply(&mut a, &connector, ConnectorSide::Outbound).unwrap();
         let out = &a["outbounds"][0];
-        assert_eq!(out["settings"]["vnext"][0]["address"], "203.0.113.20");
+        assert_eq!(
+            out["settings"],
+            json!({
+                "address": "203.0.113.20",
+                "port": 443,
+                "id": "11111111-2222-3333-4444-555555555555",
+                "encryption": "none"
+            })
+        );
         assert_eq!(
             out["streamSettings"]["realitySettings"]["publicKey"],
             crate::backend::keys::reality_public_key(private).unwrap()
@@ -769,15 +771,16 @@ mod tests {
         let mut a = base();
         apply(&mut a, &connector, ConnectorSide::Outbound).unwrap();
         let out = &a["outbounds"][0];
-        let server = &out["settings"]["vnext"][0];
-        assert_eq!(server["address"], "203.0.113.20");
+        assert_eq!(out["settings"]["address"], "203.0.113.20");
+        assert_eq!(out["settings"]["port"], 8444);
         assert_eq!(
-            server["users"][0]["encryption"],
+            out["settings"]["encryption"],
             format!(
                 "mlkem768x25519plus.native.0rtt.{}",
                 crate::backend::keys::reality_public_key(private).unwrap()
             )
         );
+        assert!(out["settings"].get("vnext").is_none());
         assert_eq!(out["streamSettings"], inbound["streamSettings"]);
         assert_eq!(
             out["streamSettings"],

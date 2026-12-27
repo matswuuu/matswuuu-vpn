@@ -1,6 +1,5 @@
 use tauri::{AppHandle, State};
 use vpn_i18n::tr;
-use vpn_server::api::{OracleShapes, ProviderConfig};
 
 use crate::cloud::{CloudServerForm, DnsProviderForm, FirewallForm, ProviderForm};
 use crate::view::{AppView, Shown};
@@ -23,23 +22,22 @@ pub(crate) async fn save_provider(
     id: Option<String>,
     form: ProviderForm,
 ) -> CmdResult<Done<String>> {
-    // The form doesn't edit the shapes: keep the stored ones.
-    let shapes = match &id {
-        None => OracleShapes::default(),
-        Some(id) => state
-            .session(|s| {
-                s.snapshot
-                    .cloud
-                    .as_ref()
-                    .and_then(|c| c.providers.iter().find(|p| &p.id == id))
-                    .map(|p| {
-                        let ProviderConfig::Oracle(c) = &p.config;
-                        c.shapes.clone()
-                    })
-            })?
-            .ok_or_else(|| tr!("that cloud account is gone"))?,
+    // What the form doesn't edit (the machine types per size) is kept from the stored account.
+    let stored = match &id {
+        None => None,
+        Some(id) => Some(
+            state
+                .session(|s| {
+                    s.snapshot
+                        .cloud
+                        .as_ref()
+                        .and_then(|c| c.providers.iter().find(|p| &p.id == id))
+                        .map(|p| p.config.clone())
+                })?
+                .ok_or_else(|| tr!("that cloud account is gone"))?,
+        ),
     };
-    let spec = form.spec(id.is_none(), shapes)?;
+    let spec = form.spec(stored.as_ref())?;
     let name = spec.name.clone();
     let (provider, error) = state
         .remote(|c| async move {

@@ -289,8 +289,8 @@ fn xray_security(endpoint: &Value) -> &str {
         .unwrap_or("none")
 }
 
-/// The flows of an xray inbound's clients or an outbound's users (`vnext[].users[]` or the
-/// flat `settings.flow`).
+/// The flows of an xray inbound's clients or an outbound's users (flat `settings.flow` or
+/// legacy `vnext[].users[]`).
 fn xray_flows(endpoint: &Value) -> Vec<&str> {
     let Some(settings) = endpoint.get("settings") else {
         return Vec::new();
@@ -403,10 +403,11 @@ fn sniffing() -> Value {
 }
 
 /// Repair the fixable findings of an xray config in place (see [`LintRule::fixable`]): enable
-/// sniffing, `IPOnDemand` with IP rules, no mux or vision on XHTTP. `go` fingerprints
-/// are rejected, not converted. Returns what changed, one line each; nothing for a clean config.
+/// sniffing, `IPOnDemand` with IP rules, no mux or vision on XHTTP, and flatten legacy
+/// `settings.vnext` outbounds into flat `settings`. `go` fingerprints are rejected, not
+/// converted. Returns what changed, one line each; nothing for a clean config.
 pub fn fix_xray(config: &mut Value) -> Vec<String> {
-    let mut fixed = Vec::new();
+    let mut fixed = normalize_xray_outbounds(config);
     for (kind, list) in [("inbound", "inbounds"), ("outbound", "outbounds")] {
         for endpoint in array_mut(config, list) {
             let at = location(kind, endpoint);
@@ -459,6 +460,55 @@ pub fn fix_xray(config: &mut Value) -> Vec<String> {
         fixed.push(tr!("routing: domainStrategy set to IPOnDemand"));
     }
     fixed
+}
+
+/// Normalize legacy `settings.vnext` outbounds into flat `settings`, expanding multiple
+/// `vnext` / `users` entries into separate outbound items. Flat outbounds and unrelated
+/// protocols stay untouched; a malformed `vnext` is reported instead of being dropped.
+fn normalize_xray_outbounds(config: &mut Value) -> Vec<String> {
+    // korsai-ignore[untyped-json]: xray configs mix arbitrary protocol payloads; legacy outbounds are detected before typed settings parsing
+    let Some(outbounds) = config.get_mut("outbounds").and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    let mut normalized = Vec::with_capacity(outbounds.len());
+    let mut messages = Vec::new();
+    for outbound in std::mem::take(outbounds) {
+        let legacy = matches!(str_of(&outbound, "protocol"), "vless" | "vmess")
+            && outbound
+                .get("settings")
+                .is_some_and(|s| s.get("vnext").is_some());
+        let Some(settings) = legacy.then(|| outbound.get("settings")).flatten() else {
+            normalized.push(outbound);
+            continue;
+        };
+        let tag = str_of(&outbound, "tag").to_string();
+        match super::xray::OutboundEndpoints::parse(settings) {
+            Ok(super::xray::OutboundEndpoints(endpoints)) => {
+                let count = endpoints.len();
+                for (i, endpoint) in endpoints.into_iter().enumerate() {
+                    let mut item = outbound.clone();
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("settings".into(), json!(endpoint));
+                        if i > 0 {
+                            obj.insert("tag".into(), json!(format!("{tag}-{i}")));
+                        }
+                    }
+                    normalized.push(item);
+                }
+                messages.push(tr!(
+                    "outbound {:?}: flattened settings.vnext into {} outbound(s)",
+                    tag,
+                    count
+                ));
+            }
+            Err(e) => {
+                messages.push(tr!("outbound {:?}: {}", tag, e.to_string()));
+                normalized.push(outbound);
+            }
+        }
+    }
+    *outbounds = normalized;
+    messages
 }
 
 /// Drop vision flows from an xray endpoint's users; whether there were any.
@@ -797,8 +847,7 @@ mod tests {
         let mut config = xray(vec![xray_inbound("xhttp", "reality", None)]);
         config["outbounds"] = json!([{
             "tag": "proxy", "protocol": "vless",
-            "settings": { "vnext": [{ "address": "x", "port": 443,
-                "users": [{ "id": "u", "flow": VISION_FLOW }] }] },
+            "settings": { "address": "x", "port": 443, "id": "u", "flow": VISION_FLOW },
             "streamSettings": { "network": "tcp", "security": "reality",
                 "realitySettings": { "fingerprint": "chrome" } }
         }]);
@@ -855,6 +904,82 @@ mod tests {
         let before = config.clone();
         assert!(fix_xray(&mut config).is_empty());
         assert_eq!(config, before);
+    }
+
+    #[test]
+    fn legacy_vnext_outbounds_are_flattened_and_expanded() {
+        let mut config = json!({
+            "inbounds": [],
+            "outbounds": [{
+                "tag": "proxy",
+                "protocol": "vless",
+                "mux": { "enabled": false },
+                "settings": {
+                    "vnext": [
+                        {
+                            "address": "a.example.com",
+                            "port": 443,
+                            "users": [
+                                { "id": "u1", "encryption": "none", "flow": VISION_FLOW },
+                                { "id": "u2", "encryption": "none" }
+                            ]
+                        },
+                        {
+                            "address": "b.example.com",
+                            "port": 8443,
+                            "users": [{ "id": "u3", "encryption": "none" }]
+                        }
+                    ]
+                },
+                "streamSettings": {
+                    "network": "xhttp",
+                    "security": "reality",
+                    "xhttpSettings": { "path": "/x", "mode": "auto" },
+                    "realitySettings": { "fingerprint": "chrome", "publicKey": "PUBKEY" }
+                }
+            }, { "tag": "direct", "protocol": "freedom" }]
+        });
+        // Legacy flows are still seen by lint before normalization.
+        assert_eq!(
+            rules(&lint_xray(&config, &LintOptions::default())),
+            [LintRule::XhttpVision]
+        );
+        let fixed = fix_xray(&mut config);
+        assert_eq!(fixed.len(), 2, "{fixed:?}"); // vision dropped + vnext flattened
+        let outbounds = config["outbounds"].as_array().unwrap();
+        assert_eq!(outbounds.len(), 4); // 3 endpoints + direct
+        for (i, (tag, addr, port, id)) in [
+            ("proxy", "a.example.com", 443, "u1"),
+            ("proxy-1", "a.example.com", 443, "u2"),
+            ("proxy-2", "b.example.com", 8443, "u3"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let o = &outbounds[i];
+            assert_eq!(o["tag"], *tag);
+            assert_eq!(o["protocol"], "vless");
+            assert_eq!(o["settings"]["address"], *addr);
+            assert_eq!(o["settings"]["port"], *port);
+            assert_eq!(o["settings"]["id"], *id);
+            assert!(o["settings"].get("vnext").is_none());
+            assert_eq!(o["mux"], json!({ "enabled": false }));
+            assert_eq!(o["streamSettings"], outbounds[0]["streamSettings"]);
+        }
+        assert!(outbounds[0]["settings"].get("flow").is_none());
+        assert_eq!(outbounds[3]["protocol"], "freedom");
+        assert!(lint_xray(&config, &LintOptions::default()).is_empty());
+
+        // A malformed legacy block is reported, not silently dropped.
+        let mut bad = json!({
+            "outbounds": [{
+                "tag": "proxy", "protocol": "vless",
+                "settings": { "vnext": [] }
+            }]
+        });
+        let messages = fix_xray(&mut bad);
+        assert!(messages.iter().any(|m| m.contains("vnext")), "{messages:?}");
+        assert_eq!(bad["outbounds"][0]["settings"]["vnext"], json!([]));
     }
 
     #[test]

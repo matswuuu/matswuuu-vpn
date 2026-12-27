@@ -54,7 +54,7 @@ export const nodes = {
   "nodes.cloud.title": "Cloud accounts",
   "nodes.cloud.hint":
     "With an account the vpn-server rents new servers and adds them as nodes: Add node → New cloud server, on the Network page.",
-  "nodes.cloud.add": "Add Oracle Cloud account",
+  "nodes.cloud.add": "Add cloud account",
 
   // The DNS provider.
   "nodes.dns.removeTitle": "Remove DNS provider",

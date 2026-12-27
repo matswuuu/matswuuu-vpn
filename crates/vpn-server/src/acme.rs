@@ -6,15 +6,18 @@
 //! restart. After a failure it tries again later, backing off so the CA's rate limits are not
 //! hit.
 //!
-//! The CA checks that the server controls the domains with HTTP-01 challenges: it fetches
-//! `http://<domain>/.well-known/acme-challenge/<token>`, so port 80 must reach the server. That
+//! The names may be domains or public IP addresses; Let's Encrypt issues IP address
+//! certificates only with its six-day `shortlived` profile, which is then asked for.
+//!
+//! The CA checks that the server controls the names with HTTP-01 challenges: it fetches
+//! `http://<name>/.well-known/acme-challenge/<token>`, so port 80 must reach the server. That
 //! listener is only open while a certificate is being issued; if the plain-HTTP subscription
 //! listener is on the same address, it answers the challenges instead.
 
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -162,15 +165,18 @@ fn renewal_reason_der(der: &[u8], domains: &[String], now: i64) -> Option<String
             .iter()
             .filter_map(|name| match name {
                 GeneralName::DNSName(d) => Some(d.to_ascii_lowercase()),
+                GeneralName::IPAddress(bytes) => ip_of(bytes).map(|ip| ip.to_string()),
                 _ => None,
             })
             .collect(),
         _ => Vec::new(),
     };
-    if let Some(missing) = domains
-        .iter()
-        .find(|d| !names.contains(&d.to_ascii_lowercase()))
-    {
+    // IP addresses compare in their canonical form (`2001:db8::1`, not `2001:DB8:0::1`).
+    let canonical = |d: &String| {
+        d.parse::<IpAddr>()
+            .map_or_else(|_| d.to_ascii_lowercase(), |ip| ip.to_string())
+    };
+    if let Some(missing) = domains.iter().find(|d| !names.contains(&canonical(d))) {
         return Some(format!("the current one is not for {missing}"));
     }
     let validity = cert.validity();
@@ -187,6 +193,15 @@ fn renewal_reason_der(der: &[u8], domains: &[String], now: i64) -> Option<String
         });
     }
     None
+}
+
+/// The address in an IP address SAN: 4 bytes for IPv4, 16 for IPv6.
+fn ip_of(bytes: &[u8]) -> Option<IpAddr> {
+    match bytes.len() {
+        4 => <[u8; 4]>::try_from(bytes).ok().map(IpAddr::from),
+        16 => <[u8; 16]>::try_from(bytes).ok().map(IpAddr::from),
+        _ => None,
+    }
 }
 
 /// Get a certificate for `config`'s domains and save it (and its key) in `data`.
@@ -212,9 +227,22 @@ struct ChallengeListener(tokio::task::JoinHandle<()>);
 
 impl ChallengeListener {
     async fn open(addr: SocketAddr, challenges: Challenges) -> Result<Self, String> {
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(|e| format!("listening on {addr} for the CA's challenges: {e}"))?;
+        // The CA connects over IPv6 too (to an IPv6 address, or a domain with an AAAA
+        // record): all IPv4 addresses means IPv6 ones as well, where the machine has IPv6.
+        let dual_stack = match addr {
+            SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                tokio::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, addr.port()))
+                    .await
+                    .ok()
+            }
+            _ => None,
+        };
+        let listener = match dual_stack {
+            Some(listener) => listener,
+            None => tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("listening on {addr} for the CA's challenges: {e}"))?,
+        };
         Ok(Self(tokio::spawn(async move {
             let _ = axum::serve(listener, routes(challenges)).await;
         })))
@@ -248,10 +276,17 @@ async fn order(
     let identifiers: Vec<Identifier> = config
         .domains
         .iter()
-        .map(|d| Identifier::Dns(d.to_ascii_lowercase()))
+        .map(|d| match d.parse::<IpAddr>() {
+            Ok(ip) => Identifier::Ip(ip),
+            Err(_) => Identifier::Dns(d.to_ascii_lowercase()),
+        })
         .collect();
+    let mut new_order = NewOrder::new(&identifiers);
+    if let Some(profile) = config.profile() {
+        new_order = new_order.profile(profile);
+    }
     let mut order = account
-        .new_order(&NewOrder::new(&identifiers))
+        .new_order(&new_order)
         .await
         .map_err(|e| format!("new order: {e}"))?;
     let mut pending = Pending {
@@ -322,7 +357,7 @@ async fn why_invalid(order: &mut Order, status: OrderStatus) -> String {
             problems.push(error.to_string());
         }
     }
-    let hint = "the CA must reach this server on port 80 at each domain";
+    let hint = "the CA must reach this server on port 80 at each domain and IP address";
     if problems.is_empty() {
         format!("the order is {status:?} ({hint})")
     } else {
@@ -503,6 +538,19 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         assert!(renewal_reason(&dir.path().join("cert.pem"), &domains, 0).is_some());
+    }
+
+    #[test]
+    fn ip_address_certificates_match_and_renew_within_days() {
+        // Six days, like Let's Encrypt's IP address certificates.
+        let der = cert(&["203.0.113.10", "2001:db8::1"], (2026, 1, 1), (2026, 1, 7));
+        let names = vec!["203.0.113.10".to_string(), "2001:DB8:0::1".to_string()];
+        assert_eq!(renewal_reason_der(&der, &names, at(2026, 1, 2)), None);
+        assert!(renewal_reason_der(&der, &names, at(2026, 1, 6)).is_some());
+        let other = vec!["203.0.113.11".to_string()];
+        assert!(renewal_reason_der(&der, &other, at(2026, 1, 2))
+            .unwrap()
+            .contains("203.0.113.11"));
     }
 
     #[tokio::test]

@@ -8,20 +8,20 @@
 //! the provider and pins before it logs in to install vpn-server.
 
 use std::fmt::Write;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use vpn_server::api::{
-    normalize_dns_name, validate_sources, CloudServer, CloudServerSpec, CloudServerStatus,
-    CloudflareConfig, DnsConfig, DnsRecordSpec, FirewallProtocol, FirewallRule, FirewallSpec,
-    NamecheapConfig, OracleConfig, OracleShapes, ProviderConfig, ProviderSpec, ServerSize,
+    normalize_dns_name, validate_sources, AwsConfig, CloudServer, CloudServerSpec,
+    CloudServerStatus, CloudflareConfig, DnsConfig, DnsRecordSpec, FirewallProtocol, FirewallRule,
+    FirewallSpec, NamecheapConfig, OracleConfig, PerSize, ProviderConfig, ProviderSpec, ServerSize,
     DEFAULT_CLOUD_USER, DNS_TTL_RANGE, MAX_FIREWALL_RULES,
 };
 use vpn_server::cloud::bootstrap::{self, Bootstrap};
-use vpn_server::cloud::oracle::Oracle;
 use vpn_server::cloud::{
     ingress_rules, new_ssh_key, random_ssh_port, validate_admin_user, CloudProvider, ConsoleReport,
-    CreateRequest, KeyPair, Phase,
+    CreateRequest, KeyPair, Phase, Providers, RealProviders,
 };
 use vpn_server::util::now;
 
@@ -156,80 +156,207 @@ fn ssh_port(text: &str) -> Result<Option<u16>, String> {
 
 // ---- forms ----------------------------------------------------------------------------------
 
-/// An Oracle Cloud account (an API signing key), as filled in.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// A kind of cloud provider account.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    #[default]
+    Oracle,
+    Aws,
+}
+
+impl ProviderKind {
+    pub fn of(config: &ProviderConfig) -> Self {
+        match config {
+            ProviderConfig::Oracle(_) => Self::Oracle,
+            ProviderConfig::Aws(_) => Self::Aws,
+        }
+    }
+
+    /// An account of this kind with nothing filled in: what its defaults are.
+    pub fn blank(self) -> ProviderConfig {
+        match self {
+            Self::Oracle => ProviderConfig::Oracle(OracleConfig {
+                region: String::new(),
+                tenancy: String::new(),
+                user: String::new(),
+                fingerprint: String::new(),
+                private_key: String::new(),
+                compartment: None,
+                subnet: None,
+                availability_domain: None,
+                image: None,
+                ubuntu_version: None,
+                shapes: PerSize::default(),
+                boot_volume_gb: None,
+            }),
+            Self::Aws => ProviderConfig::Aws(AwsConfig {
+                region: String::new(),
+                access_key_id: String::new(),
+                secret_access_key: String::new(),
+                subnet: None,
+                availability_zone: None,
+                image: None,
+                ubuntu_version: None,
+                instance_types: PerSize::default(),
+                boot_volume_gb: None,
+            }),
+        }
+    }
+}
+
+/// A cloud provider account, as filled in: one form for every kind. A stored account's
+/// secrets never come back, so they are empty in [`ProviderForm::of`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ProviderForm {
+    pub kind: ProviderKind,
     pub name: String,
     pub region: String,
+    /// Oracle Cloud.
     pub tenancy: String,
     pub user: String,
     pub fingerprint: String,
     /// PEM; empty keeps the stored one when editing.
     pub private_key: String,
     pub compartment: String,
-    pub subnet: String,
     pub availability_domain: String,
+    /// AWS.
+    pub access_key_id: String,
+    /// Empty keeps the stored one when editing.
+    pub secret_access_key: String,
+    pub availability_zone: String,
+    /// Both.
+    pub subnet: String,
     pub image: String,
     pub ubuntu_version: String,
     pub boot_volume_gb: String,
 }
 
+/// Stand-ins for kept secrets, only to check the other fields of an edited account.
+const TEST_KEY: &str = include_str!("../../vpn-server/src/cloud/testdata/oci_test_key.pem");
+const TEST_SECRET: &str = "kept/kept/kept/kept/kept/kept/kept/kept";
+
 impl ProviderForm {
-    /// The config, with `shapes` (which the form doesn't edit) kept from the stored one.
-    pub fn oracle(&self, shapes: OracleShapes) -> Result<OracleConfig, String> {
+    /// The fields of stored account `name`.
+    pub fn of(name: &str, config: &ProviderConfig) -> Self {
+        let opt = |o: &Option<String>| o.clone().unwrap_or_default();
+        let gb = |g: Option<u32>| g.map_or_else(String::new, |g| g.to_string());
+        let form = Self {
+            kind: ProviderKind::of(config),
+            name: name.to_string(),
+            region: config.region().to_string(),
+            ..Self::default()
+        };
+        match config {
+            ProviderConfig::Oracle(c) => Self {
+                tenancy: c.tenancy.clone(),
+                user: c.user.clone(),
+                fingerprint: c.fingerprint.clone(),
+                compartment: opt(&c.compartment),
+                availability_domain: opt(&c.availability_domain),
+                subnet: opt(&c.subnet),
+                image: opt(&c.image),
+                ubuntu_version: opt(&c.ubuntu_version),
+                boot_volume_gb: gb(c.boot_volume_gb),
+                ..form
+            },
+            ProviderConfig::Aws(c) => Self {
+                access_key_id: c.access_key_id.clone(),
+                availability_zone: opt(&c.availability_zone),
+                subnet: opt(&c.subnet),
+                image: opt(&c.image),
+                ubuntu_version: opt(&c.ubuntu_version),
+                boot_volume_gb: gb(c.boot_volume_gb),
+                ..form
+            },
+        }
+    }
+
+    /// The config as filled in, with what the form doesn't edit (the machine types per size)
+    /// kept from `stored`, the account it changes.
+    fn draft(&self, stored: Option<&ProviderConfig>) -> Result<ProviderConfig, String> {
         let boot_volume_gb = opt(&self.boot_volume_gb)
             .map(|g| {
                 g.parse::<u32>()
                     .map_err(|_| tr!("boot volume is a size in GB"))
             })
             .transpose()?;
-        Ok(OracleConfig {
-            region: self.region.trim().to_string(),
-            tenancy: self.tenancy.trim().to_string(),
-            user: self.user.trim().to_string(),
-            fingerprint: self.fingerprint.trim().to_ascii_lowercase(),
-            private_key: self.private_key.trim().to_string(),
-            compartment: opt(&self.compartment),
-            subnet: opt(&self.subnet),
-            availability_domain: opt(&self.availability_domain),
-            image: opt(&self.image),
-            ubuntu_version: opt(&self.ubuntu_version),
-            shapes,
-            boot_volume_gb,
+        let region = self.region.trim().to_string();
+        Ok(match self.kind {
+            ProviderKind::Oracle => ProviderConfig::Oracle(OracleConfig {
+                region,
+                tenancy: self.tenancy.trim().to_string(),
+                user: self.user.trim().to_string(),
+                fingerprint: self.fingerprint.trim().to_ascii_lowercase(),
+                private_key: self.private_key.trim().to_string(),
+                compartment: opt(&self.compartment),
+                subnet: opt(&self.subnet),
+                availability_domain: opt(&self.availability_domain),
+                image: opt(&self.image),
+                ubuntu_version: opt(&self.ubuntu_version),
+                shapes: match stored {
+                    Some(ProviderConfig::Oracle(c)) => c.shapes.clone(),
+                    _ => PerSize::default(),
+                },
+                boot_volume_gb,
+            }),
+            ProviderKind::Aws => ProviderConfig::Aws(AwsConfig {
+                region,
+                access_key_id: self.access_key_id.trim().to_string(),
+                secret_access_key: self.secret_access_key.trim().to_string(),
+                subnet: opt(&self.subnet),
+                availability_zone: opt(&self.availability_zone),
+                image: opt(&self.image),
+                ubuntu_version: opt(&self.ubuntu_version),
+                instance_types: match stored {
+                    Some(ProviderConfig::Aws(c)) => c.instance_types.clone(),
+                    _ => PerSize::default(),
+                },
+                boot_volume_gb,
+            }),
         })
     }
 
-    /// The config, checked as the server checks it. When editing (`!is_new`) an empty key
-    /// keeps the stored one, so everything else is checked with a stand-in for it.
-    pub fn config(&self, is_new: bool, shapes: OracleShapes) -> Result<ProviderConfig, String> {
-        let config = self.oracle(shapes)?;
-        if config.private_key.is_empty() {
-            if is_new {
-                return Err(tr!("paste the API key's private key (PEM)"));
-            }
-            let mut check = config.clone();
-            check.private_key = TEST_KEY.into();
-            vpn_server::cloud::validate_config(&ProviderConfig::Oracle(check))?;
-        } else {
-            vpn_server::cloud::validate_config(&ProviderConfig::Oracle(config.clone()))?;
+    /// The config, checked as the server checks it. When editing (`stored` is the account
+    /// it changes) an empty secret keeps the stored one, so everything else is checked with
+    /// a stand-in for it.
+    pub fn config(&self, stored: Option<&ProviderConfig>) -> Result<ProviderConfig, String> {
+        if stored.is_some_and(|s| ProviderKind::of(s) != self.kind) {
+            return Err(tr!("a cloud account can't change its kind; add a new one"));
         }
-        Ok(ProviderConfig::Oracle(config))
+        let config = self.draft(stored)?;
+        let mut check = config.clone();
+        let (secret, stand_in) = match &mut check {
+            ProviderConfig::Oracle(c) => (&mut c.private_key, TEST_KEY),
+            ProviderConfig::Aws(c) => (&mut c.secret_access_key, TEST_SECRET),
+        };
+        if secret.is_empty() {
+            if stored.is_none() {
+                return Err(match self.kind {
+                    ProviderKind::Oracle => tr!("paste the API key's private key (PEM)"),
+                    ProviderKind::Aws => tr!("paste the access key's secret"),
+                });
+            }
+            stand_in.clone_into(secret);
+        }
+        vpn_server::cloud::validate_config(&check)?;
+        Ok(config)
     }
 
-    pub fn spec(&self, is_new: bool, shapes: OracleShapes) -> Result<ProviderSpec, String> {
-        let name = opt(&self.name).unwrap_or_else(|| "oci".into());
+    pub fn spec(&self, stored: Option<&ProviderConfig>) -> Result<ProviderSpec, String> {
+        let name = opt(&self.name).unwrap_or_else(|| match self.kind {
+            ProviderKind::Oracle => "oci".into(),
+            ProviderKind::Aws => "aws".into(),
+        });
         check_server_name(&name)
             .map_err(|_| tr!("account names are 1-63 letters, digits, '.', '_' and '-'"))?;
         Ok(ProviderSpec {
             name,
-            config: self.config(is_new, shapes)?,
+            config: self.config(stored)?,
         })
     }
 }
-
-/// An RSA key in PEM, only to check the other fields of an edited account whose key is kept.
-const TEST_KEY: &str = include_str!("../../vpn-server/src/cloud/testdata/oci_test_key.pem");
 
 /// A new cloud server, rented by the vpn-server and added as a node.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -429,7 +556,7 @@ impl FirewallForm {
     }
 }
 
-/// A new vpn-server on a server rented from Oracle Cloud by the app.
+/// A new vpn-server on a server rented from a cloud provider by the app.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CloudDeployForm {
@@ -458,7 +585,7 @@ pub struct CloudDeploy {
 
 impl CloudDeployForm {
     pub fn parse(&self) -> Result<CloudDeploy, String> {
-        let provider = self.provider.spec(true, OracleShapes::default())?;
+        let provider = self.provider.spec(None)?;
         let name = opt(&self.name).unwrap_or_else(|| "vpn-server".into());
         check_server_name(&name)?;
         let options = crate::forms::deploy_options(
@@ -468,22 +595,31 @@ impl CloudDeployForm {
             &self.sha256,
             &self.port,
         )?;
-        let mut firewall = vec![FirewallRule {
+        // The API (and subscriptions), and port 80 for Let's Encrypt to check the server's
+        // address before it issues the certificate VPN apps need to fetch subscriptions.
+        let open = |port: u16, description: &str| FirewallRule {
             protocol: FirewallProtocol::Tcp,
-            port: options.port,
+            port,
             to_port: None,
             sources: Vec::new(),
-            description: Some("vpn-server API".into()),
-        }];
+            description: Some(description.into()),
+        };
+        let mut firewall = vec![open(options.port, "vpn-server API")];
+        if options.port != crate::ops::ACME_PORT {
+            firewall.push(open(
+                crate::ops::ACME_PORT,
+                "vpn-server certificate (Let's Encrypt)",
+            ));
+        }
+        let ours: Vec<(u16, u16)> = firewall.iter().map(FirewallRule::ports).collect();
         firewall.extend(parse_rules(&self.firewall)?.into_iter().filter(|r| {
             !(r.protocol == FirewallProtocol::Tcp
-                && r.ports() == (options.port, options.port)
+                && ours.contains(&r.ports())
                 && r.sources.is_empty())
         }));
-        let ProviderConfig::Oracle(config) = provider.config.clone();
         Ok(CloudDeploy {
             rent: Rent {
-                config,
+                config: provider.config.clone(),
                 name,
                 size: self.size,
                 user: DEFAULT_CLOUD_USER.into(),
@@ -502,7 +638,7 @@ impl CloudDeployForm {
 /// What to rent.
 #[derive(Debug, Clone)]
 pub struct Rent {
-    pub config: OracleConfig,
+    pub config: ProviderConfig,
     pub name: String,
     pub size: ServerSize,
     pub user: String,
@@ -514,7 +650,7 @@ pub struct Rent {
 
 /// A rented, running and protected server.
 pub struct Rented {
-    pub provider: Oracle,
+    pub provider: Arc<dyn CloudProvider>,
     /// What the provider returned when it created it: to delete it, or hand it over.
     pub data: serde_json::Value,
     /// As a vpn-server would keep it, with its address and host key.
@@ -537,7 +673,8 @@ pub const RENT_STEPS: u32 = 3;
 /// Rent a server, wait until it runs and its first-boot setup is done, and learn its SSH host
 /// key from its console. If anything fails once it exists, it is deleted again.
 pub async fn rent(rent: &Rent, progress: &Progress) -> OpResult<Rented> {
-    let provider = Oracle::new(rent.config.clone())?;
+    let provider = RealProviders.provider(&rent.config)?;
+    let label = rent.config.label();
     let key = new_ssh_key(&format!("{}@{}", rent.user, rent.name))?;
     let mut server = CloudServer {
         id: uuid::Uuid::new_v4().simple().to_string(),
@@ -565,9 +702,9 @@ pub async fn rent(rent: &Rent, progress: &Progress) -> OpResult<Rented> {
         rules: &rules,
     });
     progress.step(tr!(
-        "Creating {} at Oracle Cloud ({})",
+        "Creating {} at {label} ({})",
         rent.name,
-        rent.config.region
+        rent.config.region()
     ));
     let data = provider
         .create(&CreateRequest {
@@ -578,8 +715,8 @@ pub async fn rent(rent: &Rent, progress: &Progress) -> OpResult<Rented> {
             rules: &rules,
         })
         .await
-        .map_err(|e| OpError::Failed(tr!("Oracle Cloud: {e}")))?;
-    match wait_ready(&provider, &data, progress).await {
+        .map_err(|e| OpError::Failed(tr!("{label}: {e}")))?;
+    match wait_ready(provider.as_ref(), label, &data, progress).await {
         Ok((public_ip, host_key)) => {
             server.public_ip = Some(public_ip.clone());
             server.host_key = Some(host_key.clone());
@@ -593,14 +730,23 @@ pub async fn rent(rent: &Rent, progress: &Progress) -> OpResult<Rented> {
                 key,
             })
         }
-        Err(e) => Err(remove_after(&provider, &data, &server.id, e, progress).await),
+        Err(e) => Err(remove_after(
+            &rent.config,
+            provider.as_ref(),
+            &data,
+            &server.id,
+            e,
+            progress,
+        )
+        .await),
     }
 }
 
 /// Wait for the server to run and for its first-boot script to report `done`; returns its
 /// address and SSH host key.
 async fn wait_ready(
-    provider: &Oracle,
+    provider: &dyn CloudProvider,
+    label: &str,
     data: &serde_json::Value,
     progress: &Progress,
 ) -> Result<(String, String), String> {
@@ -610,8 +756,8 @@ async fn wait_ready(
         match provider.state(data).await {
             Ok(state) => match (state.phase, state.public_ip) {
                 (Phase::Running, Some(ip)) => break ip,
-                (Phase::Gone, _) => return Err(tr!("Oracle Cloud deleted the server")),
-                (Phase::Stopped, _) => return Err(tr!("the server was stopped at Oracle Cloud")),
+                (Phase::Gone, _) => return Err(tr!("{label} deleted the server")),
+                (Phase::Stopped, _) => return Err(tr!("the server was stopped at {label}")),
                 _ => {}
             },
             Err(e) if Instant::now() > deadline => return Err(e),
@@ -643,7 +789,7 @@ async fn wait_ready(
                     };
                 }
             }
-            Ok(None) => return Err(tr!("Oracle Cloud shows no console for the server")),
+            Ok(None) => return Err(tr!("{label} shows no console for the server")),
             Err(e) => progress.note(tr!("Still waiting ({e})")),
         }
         if Instant::now() > deadline {
@@ -652,9 +798,11 @@ async fn wait_ready(
     }
 }
 
-/// Delete the server after `error`, so nothing is left running; the error says how that went.
+/// Delete the server rented from the account of `config` after `error`, so nothing is left
+/// running; the error says how that went.
 pub async fn remove_after(
-    provider: &Oracle,
+    config: &ProviderConfig,
+    provider: &dyn CloudProvider,
     data: &serde_json::Value,
     id: &str,
     error: impl std::fmt::Display,
@@ -675,11 +823,16 @@ pub async fn remove_after(
         }
         tokio::time::sleep(POLL).await;
     };
-    OpError::Failed(match outcome {
-        Ok(()) => tr!("{error}. The server was deleted at Oracle Cloud again."),
-        Err(e) => tr!(
+    let label = config.label();
+    OpError::Failed(match (outcome, config) {
+        (Ok(()), _) => tr!("{error}. The server was deleted at {label} again."),
+        (Err(e), ProviderConfig::Oracle(_)) => tr!(
             "{error}. Deleting the server again failed ({e}): delete the instance and network \
              security group tagged vpn-server={id} in the Oracle Cloud console."
+        ),
+        (Err(e), ProviderConfig::Aws(_)) => tr!(
+            "{error}. Deleting the server again failed ({e}): terminate the EC2 instance and \
+             delete the security group tagged vpn-server={id} in the AWS console."
         ),
     })
 }
@@ -743,31 +896,86 @@ mod tests {
         }
     }
 
+    fn aws_form() -> ProviderForm {
+        ProviderForm {
+            kind: ProviderKind::Aws,
+            region: " eu-central-1 ".into(),
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            boot_volume_gb: "20".into(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn provider_forms() {
-        let spec = provider_form().spec(true, OracleShapes::default()).unwrap();
+        let spec = provider_form().spec(None).unwrap();
         assert_eq!(spec.name, "oci");
-        let ProviderConfig::Oracle(c) = &spec.config;
+        let ProviderConfig::Oracle(c) = &spec.config else {
+            panic!("oracle")
+        };
         assert_eq!(
             c.fingerprint,
             "12:34:56:78:9a:bc:de:f0:12:34:56:78:9a:bc:de:f0"
         );
         assert_eq!(c.compartment, None);
+        let mut stored = spec.config.clone();
+        if let ProviderConfig::Oracle(c) = &mut stored {
+            c.shapes.high = Some(vpn_server::api::OracleShape {
+                shape: "VM.Standard.A1.Flex".into(),
+                ocpus: Some(4),
+                memory_gb: Some(24),
+            });
+        }
 
-        // Editing keeps the key when it is left empty, and still checks the rest.
+        // Editing keeps the key when it is left empty, and the shapes the form doesn't
+        // edit, and still checks the rest.
         let edit = ProviderForm {
             private_key: String::new(),
             ..provider_form()
         };
-        assert!(edit.spec(true, OracleShapes::default()).is_err());
-        let spec = edit.spec(false, OracleShapes::default()).unwrap();
-        let ProviderConfig::Oracle(c) = &spec.config;
+        assert!(edit.spec(None).is_err());
+        let spec = edit.spec(Some(&stored)).unwrap();
+        let ProviderConfig::Oracle(c) = &spec.config else {
+            panic!("oracle")
+        };
         assert!(c.private_key.is_empty());
+        assert!(c.shapes.high.is_some());
         let bad = ProviderForm {
             tenancy: "nope".into(),
             ..edit
         };
-        assert!(bad.spec(false, OracleShapes::default()).is_err());
+        assert!(bad.spec(Some(&stored)).is_err());
+        // An account can't change its kind.
+        assert!(aws_form().spec(Some(&stored)).is_err());
+    }
+
+    #[test]
+    fn aws_provider_forms() {
+        let spec = aws_form().spec(None).unwrap();
+        assert_eq!(spec.name, "aws");
+        let ProviderConfig::Aws(c) = &spec.config else {
+            panic!("aws")
+        };
+        assert_eq!(
+            (c.region.as_str(), c.boot_volume_gb),
+            ("eu-central-1", Some(20))
+        );
+
+        // The stored account comes back without its secret, and saving it so keeps it.
+        let shown = ProviderForm::of("mine", &spec.config.redacted());
+        assert_eq!(shown.kind, ProviderKind::Aws);
+        assert_eq!(shown.name, "mine");
+        assert!(shown.secret_access_key.is_empty());
+        assert_eq!(shown.boot_volume_gb, "20");
+        assert!(shown.spec(None).is_err());
+        let again = shown.spec(Some(&spec.config)).unwrap();
+        assert_eq!(again.config, spec.config.redacted());
+        let bad = ProviderForm {
+            access_key_id: "nope".into(),
+            ..shown
+        };
+        assert!(bad.spec(Some(&spec.config)).is_err());
     }
 
     #[test]
@@ -873,7 +1081,7 @@ mod tests {
     fn cloud_deploys_open_the_api_port() {
         let form = CloudDeployForm {
             provider: provider_form(),
-            firewall: "tcp 443\ntcp 8443".into(),
+            firewall: "tcp 443\ntcp 8443\ntcp 80".into(),
             source: crate::forms::BinarySource::Release,
             version: "v0.1.0".into(),
             port: "8443".into(),
@@ -884,7 +1092,7 @@ mod tests {
         assert_eq!(plan.rent.user, DEFAULT_CLOUD_USER);
         assert_ne!(plan.rent.ssh_port, 22);
         let ports: Vec<_> = plan.rent.firewall.iter().map(FirewallRule::ports).collect();
-        assert_eq!(ports, [(8443, 8443), (443, 443)]);
+        assert_eq!(ports, [(8443, 8443), (80, 80), (443, 443)]);
         assert_eq!(plan.options.port, 8443);
         assert!(CloudDeployForm {
             version: String::new(),

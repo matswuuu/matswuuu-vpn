@@ -1322,6 +1322,68 @@ fn oracle_provider(name: &str) -> Value {
     })
 }
 
+fn aws_provider(name: &str) -> Value {
+    json!({
+        "name": name,
+        "config": {
+            "kind": "aws",
+            "region": "eu-central-1",
+            "access_key_id": "AKIAIOSFODNN7EXAMPLE",
+            "secret_access_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        }
+    })
+}
+
+#[tokio::test]
+async fn aws_accounts_keep_their_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api_with(dir.path(), FakeProviders::default());
+    let state_file = dir.path().join("data/state.json");
+
+    let (status, provider) = api
+        .admin("POST", "/cloud/providers", Some(aws_provider("aws")))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{provider}");
+    let id = provider["id"].as_str().unwrap().to_string();
+    assert_eq!(provider["config"]["kind"], "aws");
+    assert!(provider["config"].get("secret_access_key").is_none());
+    assert_eq!(provider["network_rules"], true);
+    assert_eq!(
+        provider["sizes"][0]["description"],
+        "t3.micro (2 vCPU, 1 GB)"
+    );
+
+    // Changing it without the secret keeps the stored one.
+    let mut spec = aws_provider("aws-2");
+    spec["config"]["secret_access_key"] = json!("");
+    spec["config"]["instance_types"] = json!({ "minimal": "t4g.micro" });
+    let (status, updated) = api
+        .admin("PUT", &format!("/cloud/providers/{id}"), Some(spec))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(
+        updated["sizes"][0]["description"],
+        "t4g.micro (2 vCPU, 1 GB)"
+    );
+    assert!(std::fs::read_to_string(&state_file)
+        .unwrap()
+        .contains("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"));
+
+    // Nor can it become another kind.
+    let (status, _) = api
+        .admin(
+            "PUT",
+            &format!("/cloud/providers/{id}"),
+            Some(oracle_provider("aws")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut bad = aws_provider("bad");
+    bad["config"]["access_key_id"] = json!("ASIAIOSFODNN7EXAMPLE");
+    let (status, _) = api.admin("POST", "/cloud/providers", Some(bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 /// Poll cloud server `id` until `done` says so.
 async fn wait_for(api: &Api, id: &str, done: impl Fn(StatusCode, &Value) -> bool) -> Value {
     for _ in 0..400 {
@@ -3298,6 +3360,26 @@ async fn accounts_keep_their_own_local_connectors() {
     let [a1, a2, b1] = <[String; 3]>::try_from(ids).unwrap();
     let state_file = dir.path().join("data/state.json");
     let stored = || read_json(&state_file)["local_connectors"].clone();
+
+    // Each subscription came with a direct connector of its account; deleted, they stay gone.
+    for (key, users) in [(&alice_key, vec![&a1, &a2]), (&bob_key, vec![&b1])] {
+        let (_, direct) = api.call("GET", "/local-connectors", Some(key), None).await;
+        let through: Vec<&str> = direct
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                assert_eq!(c["mode"]["kind"], "simple", "{c}");
+                c["mode"]["user"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(through, users, "{direct}");
+        for c in direct.as_array().unwrap() {
+            let path = format!("/local-connectors/{}", c["id"].as_str().unwrap());
+            let (status, _) = api.call("DELETE", &path, Some(key), None).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+    }
 
     // A non-admin manages its own: through one of its users, or split over several.
     let (status, phone) = api

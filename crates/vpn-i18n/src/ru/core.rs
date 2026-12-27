@@ -306,4 +306,15 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("installing the boot check of the amneziawg module failed: {e}", "не удалось установить проверку модуля amneziawg при загрузке: {e}"),
     ("upgraded {name}", "{name} обновлён"),
     ("upgraded {name} to {version}", "{name} обновлён до {version}"),
+
+    ("{what}: {key} must be a non-empty string", "{what}: {key} должен быть непустой строкой"),
+    ("{what}: {key} must be a non-empty array", "{what}: {key} должен быть непустым массивом"),
+    ("{what}: port must be a numeric integer", "{what}: port должен быть целым числом"),
+    ("{what}: port {port} out of range", "{what}: port {port} вне допустимого диапазона"),
+    ("outbound settings must be an object", "настройки outbound должны быть объектом"),
+    ("xray client config: outbounds must be an array", "клиентский конфиг xray: outbounds должен быть массивом"),
+    ("outbound {tag:?}: {}", "outbound {tag:?}: {}"),
+    ("outbound {:?}: {}", "outbound {:?}: {}"),
+    ("outbound {tag:?}: unsupported security {other:?}", "outbound {tag:?}: неподдерживаемый тип защиты {other:?}"),
+    ("outbound {:?}: flattened settings.vnext into {} outbound(s)", "outbound {:?}: settings.vnext развёрнут в {} outbound-ов"),
 ];

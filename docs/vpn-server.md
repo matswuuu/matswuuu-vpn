@@ -75,7 +75,8 @@ connection it shows the fingerprint and asks. It accepts a CA's certificate as
 is.
 
 **Let's Encrypt.** `vpn-server init --acme-domain vpn.example.com
---acme-email you@example.com` writes:
+--acme-email you@example.com` (or `--acme-domain 203.0.113.10` for the server's
+public IP address) writes:
 
 ```json
 {"mode": "acme", "domains": ["vpn.example.com"], "email": "you@example.com",
@@ -95,12 +96,28 @@ and `root_cert` (a PEM file) trusts a private CA's own HTTPS certificate.
 Connect the app with the domain (`https://vpn.example.com:8443`), not the IP
 address: the certificate names only the domain.
 
-VPN apps refuse self-signed certificates when they fetch subscriptions. With
-the default TLS, set `subscription_listen` (e.g. `0.0.0.0:8080`) to serve
-`/sub/...`, and nothing else, over plain HTTP. Then set `public_url` to
-`http://<host>:8080` so the subscription URLs point there. Plain HTTP exposes
-the URL and links to anyone who can watch the traffic, so a CA certificate
-(`acme` or `files`) is the better choice where you have a domain.
+Without a domain, use the public IP address instead. Let's Encrypt issues IP
+address certificates only with its `shortlived` profile, valid for about six
+days. The server asks for that profile when the list has an IP address and
+renews the certificate after four to five days. `profile` in the config picks
+another profile.
+
+VPN apps refuse self-signed certificates when they fetch subscriptions:
+Hiddify, for example, reports `x509: certificate signed by unknown authority`.
+So subscriptions need a CA certificate (`acme` or `files`). The app's *Create a
+new server* sets up `acme` for the machine's address, and opens TCP port 80 for
+the CA. When that is not possible (an older vpn-server, a private address, or
+TLS you set up by hand), the server keeps its current certificate. On a server
+that already runs with the default TLS, run `vpn-server init --acme-domain
+<its public IP or domain>` and restart it, or run *Create a new server* on the
+machine again. Port 80 must not be taken by anything else on the machine, such
+as nginx for a self-steal site.
+
+`subscription_listen` (e.g. `0.0.0.0:8080`) serves `/sub/...`, and nothing
+else, over plain HTTP. Then set `public_url` to `http://<host>:8080` so the
+subscription URLs point there. Plain HTTP exposes the URL and links to anyone
+who can watch the traffic, and Hiddify refuses plain HTTP subscription URLs, so
+use it only for apps that accept them.
 
 Open the port in the firewall. The server runs as root because it also manages
 the machine it runs on. Changing `config.json` takes a restart. `init` may run
@@ -176,7 +193,10 @@ which also holds the request and response types. Some behaviour to know about:
   `available_only_inside` are checked like a routing's. When a user goes
   (deleted, or with its protocol, node or account), a simple connector
   through it goes too; a split one loses the exit, and goes when it has none
-  left.
+  left. Each new subscription comes with a simple connector through it for its
+  account, named after its node (with the protocol when that name is taken);
+  subscriptions from before this got theirs once, when the server first
+  started with it, and deleted ones stay deleted.
 
 ```sh
 curl --cacert /var/lib/vpn-server/tls/cert.pem https://localhost:8443/api/v1/me \
@@ -305,7 +325,8 @@ the next round.
 ## Cloud providers: renting new servers
 
 vpn-server can rent servers from a cloud provider, protect them on their first boot and add
-them as nodes. Oracle Cloud (OCI) is the provider implemented so far. All of it is for admins,
+them as nodes. Oracle Cloud (OCI) and Amazon Web Services (AWS, EC2) are the providers
+implemented so far. All of it is for admins,
 under `/api/v1/cloud` (types in `crates/vpn-server/src/api.rs`, the provider interface in
 `crates/vpn-server/src/cloud/mod.rs`).
 
@@ -347,6 +368,50 @@ Optional fields:
 | `medium`            | `VM.Standard.E4.Flex`: 1 OCPU, 8 GB |
 | `high`              | `VM.Standard.E4.Flex`: 2 OCPU, 16 GB |
 
+**Or an AWS account**, with an IAM user's access key (*IAM → Users → the user → Security
+credentials → Create access key*):
+
+```sh
+curl ... -X POST https://localhost:8443/api/v1/cloud/providers -d '{
+  "name": "aws",
+  "config": {
+    "kind": "aws",
+    "region": "eu-central-1",
+    "access_key_id": "AKIA...",
+    "secret_access_key": "..."
+  }
+}'
+```
+
+The secret is kept like the OCI key and never sent back; `PUT` with an empty
+`secret_access_key` keeps it. Temporary keys (`ASIA...`) are refused: they expire. The user
+needs, in the region: `ec2:RunInstances`, `ec2:TerminateInstances`, `ec2:CreateTags`,
+`ec2:Describe*`, `ec2:GetConsoleOutput`, `ec2:CreateSecurityGroup`,
+`ec2:DeleteSecurityGroup`, `ec2:AuthorizeSecurityGroupIngress` and
+`ec2:RevokeSecurityGroupIngress` (the `AmazonEC2FullAccess` policy has them all). Optional
+fields:
+
+| Field               | Default |
+|---------------------|---------|
+| `subnet`            | the default subnets of the region's default VPC (`aws ec2 create-default-vpc` makes one if it was deleted). A subnet of your own needs a route to an internet gateway. |
+| `availability_zone` | each zone's default subnet in turn until one has capacity (ignored with `subnet`) |
+| `image`             | the newest Canonical Ubuntu `ubuntu_version` (`24.04`) AMI for the instance type's architecture (x86_64 or arm64) |
+| `instance_types`    | per size, e.g. `{"minimal": "t4g.micro", "high": "c7i.xlarge"}` |
+| `boot_volume_gb`    | the image's (8 GB); otherwise a gp3 root volume of that size |
+
+| Size                | EC2 instance type |
+|---------------------|-------------------|
+| `minimal` (default) | `t3.micro`: 2 vCPU, 1 GB (Free Tier eligible) |
+| `small`             | `t3.small`: 2 vCPU, 2 GB |
+| `medium`            | `t3.large`: 2 vCPU, 8 GB |
+| `high`              | `t3.xlarge`: 4 vCPU, 16 GB |
+
+Burstable types (`t*`) are launched with `standard` CPU credits, so they slow down instead of
+billing for CPU beyond their credits. Every server gets a public IPv4 address (which AWS bills
+by the hour), IMDSv2 only, no key pair, and the tag `vpn-server=<id>` on the instance, its
+volume, its network interface and its security group. First-boot scripts longer than the
+16 KB EC2 takes (many rules with long descriptions) are sent gzipped.
+
 **Create a server:**
 
 ```sh
@@ -368,7 +433,7 @@ curl ... -X POST https://localhost:8443/api/v1/cloud/servers -d '{
 
 The answer (`201`) has `ssh_private_key`, the admin user's ed25519 key. **It is shown only
 this once:** vpn-server does not keep it, so save it right away (`chmod 600`). The call returns
-once OCI has started the server; `GET /cloud/servers/{id}` shows its `status`: `provisioning`,
+once the provider has started the server; `GET /cloud/servers/{id}` shows its `status`: `provisioning`,
 `configuring` (its first-boot setup is running), then `ready`, or `failed` with a
 `message`. Then: `ssh -i edge-1_ed25519 -p <ssh_port> vpnadmin@<public_ip>`.
 
@@ -385,10 +450,12 @@ On its first boot (cloud-init user data, before anything can log in), the server
 - installs fail2ban: 5 failed logins in 10 minutes ban the address for an hour, longer each
   time it comes back.
 
-OCI also gets the rules: every server has its own network security group with exactly the SSH
-rule and the `firewall` rules, so the other ports are closed before traffic reaches the
-server. The first-boot script reports the SSH host key on the serial console. vpn-server reads
-it from OCI's console history, pins it, logs in, checks that all of the above is in place
+The provider also gets the rules: every server has its own network security group (OCI) or
+security group (AWS) with exactly the SSH rule and the `firewall` rules (one entry per source,
+and ICMP "fragmentation needed" for path MTU discovery), so the other ports are closed before
+traffic reaches the server. AWS allows 60 inbound rules per security group by default. The
+first-boot script reports the SSH host key on the serial console. vpn-server reads it from
+OCI's console history or EC2's console output, pins it, logs in, checks that all of the above is in place
 (`verified`), and adds the node. That node logs in as the admin user with the same key that
 was returned to you, which vpn-server keeps. With `add_node: false` vpn-server forgets the
 key once it has returned it, and nothing is checked over SSH. The script
@@ -402,8 +469,9 @@ install. If `ssh_sources` leaves out the address vpn-server connects from, it lo
 out of the node.
 
 **Delete:** `DELETE /cloud/servers/{id}` forgets its node at once and terminates the server and
-its security group at OCI in the background (`202`, status `deleting`). `?forget=true` only
-forgets it here and leaves it running. A provider with servers can't be deleted.
+its security group at the provider in the background (`202`, status `deleting`).
+`?forget=true` only forgets it here and leaves it running. A provider with servers can't be
+deleted.
 Provisioning and deleting carry on when vpn-server restarts.
 
 **Import:** `POST /cloud/servers/import` keeps a server that a client rented and protected

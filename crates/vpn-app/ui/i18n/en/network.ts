@@ -58,7 +58,7 @@ export const network = {
   "network.device.connection": "Connection of this device",
   "network.device.menuHint":
     "The ways this account's devices connect; Home lists them. Draw from This device to a protocol you have a subscription on, or add one here.",
-  "network.device.none": "None yet: Home offers your subscriptions instead.",
+  "network.device.none": "None yet: add one for Home to connect through.",
   "network.device.edit": "Edit {name}",
   "network.device.editOnMap": "Change on the network map",
   "network.device.newConnection": "New connection",

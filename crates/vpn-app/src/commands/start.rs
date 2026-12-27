@@ -1,6 +1,6 @@
 use tauri::{AppHandle, State};
 
-use crate::startup::{oracle_sizes, templates, InitData};
+use crate::startup::{cloud_sizes, templates, InitData};
 use crate::tunnel::{self, Tunnel};
 use crate::view::AppView;
 use crate::{lock, widget_changed, App};
@@ -28,6 +28,6 @@ pub(crate) fn init(state: State<'_, App>, tunnel: State<'_, Tunnel>) -> InitData
         load_error: lock(&state.load_error).take(),
         tunnel: tunnel.status(),
         tunnel_support: tunnel::support(),
-        cloud_sizes: oracle_sizes(),
+        cloud_sizes: cloud_sizes(),
     }
 }
