@@ -14,7 +14,7 @@ use crate::api::{
 use crate::http::{ApiErr, ApiResult, Caller, OrNotFound, Shared};
 use crate::nodes::{NodeConn, NodeError};
 use crate::state::{CloudServerRecord, NodeRecord, ProviderRecord};
-pub(super) fn check_rules(rules: &[FirewallRule], ssh_sources: &[String]) -> ApiResult<()> {
+pub(crate) fn check_rules(rules: &[FirewallRule], ssh_sources: &[String]) -> ApiResult<()> {
     if rules.len() > MAX_FIREWALL_RULES {
         return Err(ApiErr::bad_request(tr!(
             "at most {MAX_FIREWALL_RULES} firewall rules"
@@ -143,6 +143,15 @@ async fn set_firewall(
     }
     let view = firewall_view(&server, applied);
     s.mutate(|st| {
+        // A pool's next servers get the rules of the one its node runs on.
+        if let Some(pool) = st
+            .pools
+            .iter_mut()
+            .find(|p| p.pool.server.as_deref() == Some(id.as_str()))
+        {
+            pool.pool.firewall.clone_from(&server.firewall);
+            pool.pool.ssh_sources.clone_from(&server.ssh_sources);
+        }
         let v = st.cloud_server_mut(&id).or_404("server")?;
         v.server.firewall = server.firewall;
         v.server.ssh_sources = server.ssh_sources;

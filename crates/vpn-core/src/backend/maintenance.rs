@@ -74,12 +74,6 @@ fn package(protocol: Protocol) -> Package {
     }
 }
 
-/// The version of `protocol`'s software this build installs, if it pins one.
-pub fn pinned_version(protocol: Protocol) -> Option<&'static str> {
-    let package = package(protocol);
-    package.pinned_check.and(package.pinned_version())
-}
-
 /// Bring `protocol`'s software, if installed, to the version this build pins, restarting what
 /// runs it. Returns a line when it upgraded.
 pub async fn upgrade_core<R: CommandRunner + ?Sized>(
@@ -138,8 +132,6 @@ mod tests {
                 .unwrap();
             assert!(check.contains(shown), "{protocol:?}: {check} vs {version}");
         }
-        assert_eq!(pinned_version(Protocol::AmneziaWg), None);
-        assert_eq!(pinned_version(Protocol::Xray), Some("v26.11.9"));
     }
 
     /// Run `package`'s pinned check with its version command printing `printed`.

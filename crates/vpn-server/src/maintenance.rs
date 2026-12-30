@@ -42,13 +42,23 @@ pub async fn run(s: &Shared, full: bool) {
         }
         rt.maintaining = true;
     }
-    let nodes = s.read(|st| st.nodes.clone()).await.unwrap_or_default();
+    let nodes = match s.read(|st| st.nodes.clone()).await {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            eprintln!(
+                "vpn-server: maintenance: reading the nodes: {}",
+                e.body.message
+            );
+            Vec::new()
+        }
+    };
     let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
     let mut rounds = tokio::task::JoinSet::new();
     for node in nodes {
         let s = s.clone();
         rounds.spawn(vpn_i18n::scoped(async move {
             let result = tokio::time::timeout(NODE_TIMEOUT, maintain(&s, &node, full)).await;
+            // korsai-ignore[silent-error]: the only error is the timeout (`Elapsed`), which becomes the node's reported error "took longer than ... minutes"
             let (done, errors) = result.unwrap_or_else(|_| {
                 (
                     Vec::new(),

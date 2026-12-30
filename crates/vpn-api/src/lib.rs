@@ -333,16 +333,6 @@ impl InstallRequest {
         };
         text.map_err(|e| BackendError::Config(e.to_string()))
     }
-
-    /// Whether the config holds self-steal placeholders, which [`set_self_steal`]
-    /// (Self::set_self_steal) must fill before it can be installed.
-    pub fn needs_self_steal(&self) -> bool {
-        match self {
-            Self::Xray { config } => self_steal::mentions_placeholders(config.config()),
-            Self::SingBox { config } => self_steal::mentions_placeholders(config.config()),
-            Self::AmneziaWg { .. } | Self::NaiveProxy { .. } => false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,15 +390,6 @@ impl AddUserRequest {
             Self::SingBox { .. } => Protocol::SingBox,
             Self::AmneziaWg { .. } => Protocol::AmneziaWg,
             Self::NaiveProxy { .. } => Protocol::NaiveProxy,
-        }
-    }
-
-    pub fn user(&self) -> &str {
-        match self {
-            Self::Xray { user, .. }
-            | Self::SingBox { user, .. }
-            | Self::AmneziaWg { user, .. }
-            | Self::NaiveProxy { user, .. } => user,
         }
     }
 
@@ -641,14 +622,6 @@ impl<R: CommandRunner + 'static> VpnManager<R> {
             naiveproxy_host,
             naiveproxy,
         })
-    }
-
-    pub fn config(&self) -> &ManagerConfig {
-        &self.config
-    }
-
-    pub fn supported_protocols(&self) -> &'static [Protocol] {
-        &Protocol::ALL
     }
 
     /// The public address client configs for `protocol` get, if one is known.
@@ -1373,7 +1346,7 @@ mod tests {
         let remote = Link::Remote {
             b_host: Some("203.0.113.20".into()),
         };
-        let cases = if settings.kind() == ConnectorType::Warp {
+        let cases = if matches!(settings, ConnectorSettings::Warp(_)) {
             // WARP is an outbound of A only: no inbound, no both-sides step.
             vec![(ConnectorSide::Outbound, remote)]
         } else {
@@ -1410,10 +1383,14 @@ mod tests {
     /// the same server, never within one protocol nor across servers: see
     /// `amneziawg_example_connector_applies_on_one_server`.
     fn supported(protocol: Protocol, settings: &ConnectorSettings) -> bool {
-        match settings.kind() {
-            ConnectorType::Amneziawg => false,
-            ConnectorType::Vless | ConnectorType::VlessKcp => protocol != Protocol::SingBox,
-            ConnectorType::Socks5 | ConnectorType::Interface | ConnectorType::Warp => true,
+        match settings {
+            ConnectorSettings::Amneziawg(_) => false,
+            ConnectorSettings::Vless(_) | ConnectorSettings::VlessKcp(_) => {
+                protocol != Protocol::SingBox
+            }
+            ConnectorSettings::Socks5(_)
+            | ConnectorSettings::Interface(_)
+            | ConnectorSettings::Warp(_) => true,
         }
     }
 
@@ -1422,7 +1399,7 @@ mod tests {
     async fn install_amneziawg_example(dir: &Path, b: Protocol) -> (PathBuf, FakeRunner) {
         let (_, settings) = example_connectors()
             .into_iter()
-            .find(|(_, s)| s.kind() == ConnectorType::Amneziawg)
+            .find(|(_, s)| matches!(s, ConnectorSettings::Amneziawg(_)))
             .expect("an amneziawg example");
         let path = dir.join(format!("{b:?}.json"));
         let runner = FakeRunner::new(vec![]);
@@ -1561,7 +1538,7 @@ mod tests {
                     Protocol::Xray => 2,
                     _ => 1,
                 };
-                if settings.kind() == ConnectorType::Warp {
+                if matches!(settings, ConnectorSettings::Warp(_)) {
                     // WARP adds an output (the example binds an existing interface) and an
                     // explicit block target; the count depends on what the config already has.
                     assert!(outbounds.len() > example_outbounds, "{name}");

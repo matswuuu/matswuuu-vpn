@@ -7,6 +7,8 @@
 //! - iOS: [`VpnTunnel::start`] starts the app's Packet Tunnel extension, which runs xray
 //!   (LibXray) on the tunnel itself with the given config.
 //!
+//! - Android: the VPN's notification shows the connection's protocol, speed and traffic
+//!   ([`VpnTunnel::update_notification`]).
 //! - Android: a home-screen widget and a Quick Settings tile ([`VpnTunnel::update_widget`]).
 //!   While the app runs, their taps reach it silently ([`VpnTunnel::watch_widget`]);
 //!   otherwise they open the app with the link `matswuuu-vpn://widget/toggle`.
@@ -95,6 +97,30 @@ pub struct WidgetArgs {
     pub detail: String,
     /// BCP 47 tag of the app's language.
     pub locale: String,
+}
+
+/// Android: what the VPN's notification shows while connected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationArgs {
+    /// What the VPN connects through (`user · node · protocol`, or a connector's name).
+    pub server: String,
+    /// How: `VLESS · REALITY · TCP`, `AmneziaWG`.
+    pub protocol: String,
+    /// Bytes received since connecting.
+    pub rx: u64,
+    /// Bytes sent since connecting.
+    pub tx: u64,
+    /// Bytes per second received lately.
+    pub rx_speed: u64,
+    /// Bytes per second sent lately.
+    pub tx_speed: u64,
+    /// Unix time of connecting, in seconds.
+    pub since: u64,
+    /// BCP 47 tag of the app's language; empty = the device's.
+    pub locale: String,
+    /// Show all the above; otherwise only that the VPN is connected, through `server`.
+    pub details: bool,
 }
 
 pub fn init<R: Runtime>() -> TauriPlugin<R> {

@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Android 13+: showing the VPN's notification (its speed and traffic). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Installing new versions of the app it downloads (UpdateInstaller). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
@@ -57,6 +59,11 @@
                 android:name="android.service.quicksettings.TOGGLEABLE_TILE"
                 android:value="true" />
         </service>
+
+        <!-- The VPN's notification swiped away: it comes back while the VPN is up. -->
+        <receiver
+            android:name="dev.matswuuu.vpn.tunnel.NotificationDismissed"
+            android:exported="false" />
 
         <!-- The outcome of installing a new version of the app (UpdateInstaller). -->
         <receiver

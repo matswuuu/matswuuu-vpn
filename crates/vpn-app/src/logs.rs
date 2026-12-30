@@ -5,16 +5,23 @@
 //! Each run writes to its own file, `logs/YYYY-MM-DD-N.log`, `N` counting that day's files from 1.
 //! A new file (the next `N`) also starts when the day changes or the file grows past
 //! [`MAX_BYTES`]. Files from more than [`KEEP_DAYS`] days ago are removed. Panics are logged too.
+//!
+//! Entries are written by a background thread (`log`), so logging never waits for the disk on
+//! the caller's thread (often an async command); each entry keeps the time it was logged at.
+//! [`flush`] waits for what is queued, before the app exits. Panics are written right away, by
+//! the panicking thread. Should the thread fail to start (or die), entries only go to stderr.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock, TryLockError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Serialize;
 
 use crate::lock;
+use vpn_server::util::now;
 
 /// The folder, under the data folder, the logs are kept in.
 const DIR: &str = "logs";
@@ -54,24 +61,60 @@ struct Current {
 struct Log {
     dir: PathBuf,
     current: Mutex<Option<Current>>,
+    /// To the writer thread; `None` if it could not be started.
+    writer: Option<Sender<Job>>,
+}
+
+/// What the writer thread is asked to do.
+enum Job {
+    /// Write an entry logged at `secs` (Unix time).
+    Entry {
+        secs: u64,
+        level: Level,
+        message: String,
+    },
+    /// Answer once the entries sent before are written.
+    Flush(Sender<()>),
 }
 
 static LOG: OnceLock<Log> = OnceLock::new();
 
+/// How long [`flush`] waits for the queued entries to be written.
+const FLUSH_WAIT: Duration = Duration::from_secs(2);
+
 /// Start logging to `dir`, the app's data folder.
 pub(crate) fn init(dir: &Path) {
     for legacy in LEGACY_FILES {
+        // korsai-ignore[silent-error]: removing files of earlier versions that are usually long gone; one left behind only takes up space
         let _ = std::fs::remove_file(dir.join(legacy));
     }
     let data = dir.display().to_string();
     let dir = dir.join(DIR);
-    let _ = std::fs::create_dir_all(&dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        // Not logged: there is nowhere to log it to.
+        eprintln!("could not create the log folder {}: {e}", dir.display());
+    }
+    let (writer, jobs) = mpsc::channel();
+    let started = std::thread::Builder::new()
+        .name("log".into())
+        .spawn(move || write_entries(jobs));
+    let thread_failed = started.as_ref().err().map(ToString::to_string);
     let log = Log {
         dir,
         current: Mutex::new(None),
+        writer: started.is_ok().then_some(writer),
     };
     if LOG.set(log).is_ok() {
         log_panics();
+        if let Some(e) = thread_failed {
+            // Written here, while the app starts, where waiting for the disk is fine.
+            let message = format!("could not start the log thread, nothing more is logged: {e}");
+            eprintln!("{message}");
+            if let Some(log) = LOG.get() {
+                append(log, &mut lock(&log.current), now(), Level::Error, &message);
+            }
+            return;
+        }
         info(&format!(
             "matswuuu-vpn {} started ({}, pid {}), data in {data}",
             env!("CARGO_PKG_VERSION"),
@@ -121,7 +164,7 @@ fn log_panics() {
                 Err(TryLockError::WouldBlock) => None,
             };
             if let Some(mut current) = current {
-                append(log, &mut current, Level::Error, &crash_message(info));
+                append(log, &mut current, now(), Level::Error, &crash_message(info));
             }
         }
         default(info);
@@ -162,12 +205,54 @@ pub(crate) fn write(level: Level, message: &str) {
         eprintln!("[{}] {message}", level.tag().trim_end());
     }
     let Some(log) = LOG.get() else { return };
-    append(log, &mut lock(&log.current), level, message);
+    let job = Job::Entry {
+        secs: now(),
+        level,
+        message: message.to_owned(),
+    };
+    let sent = log.writer.as_ref().is_some_and(|w| w.send(job).is_ok());
+    // No writer thread (it didn't start, or panicked): stderr is all that is left.
+    if !sent && !cfg!(debug_assertions) {
+        eprintln!("[{}] {message}", level.tag().trim_end());
+    }
 }
 
-/// Write an entry to `current`, the held [`Log::current`].
-fn append(log: &Log, current: &mut Option<Current>, level: Level, message: &str) {
-    let secs = now();
+/// The writer thread: writes the entries as they come, until the app exits.
+fn write_entries(jobs: Receiver<Job>) {
+    for job in jobs {
+        // Set: entries are only sent through `LOG`.
+        let Some(log) = LOG.get() else { continue };
+        match job {
+            Job::Entry {
+                secs,
+                level,
+                message,
+            } => append(log, &mut lock(&log.current), secs, level, &message),
+            Job::Flush(done) => {
+                // Fails only when `flush` stopped waiting already.
+                let _ = done.send(());
+            }
+        }
+    }
+}
+
+/// Wait (a little, at most [`FLUSH_WAIT`]) until the entries logged so far are written: before
+/// the app exits, as the writer thread stops with it.
+pub(crate) fn flush() {
+    let Some(writer) = LOG.get().and_then(|log| log.writer.as_ref()) else {
+        return;
+    };
+    let (done, written) = mpsc::channel();
+    if writer.send(Job::Flush(done)).is_err() {
+        return;
+    }
+    if written.recv_timeout(FLUSH_WAIT).is_err() {
+        eprintln!("the log was not written in time, its last entries may be missing");
+    }
+}
+
+/// Write an entry logged at `secs` to `current`, the held [`Log::current`].
+fn append(log: &Log, current: &mut Option<Current>, secs: u64, level: Level, message: &str) {
     let today = secs / 86_400;
     let entry = format_entry(secs, level, message);
     // A new file on a new day, or once this one is too big.
@@ -191,6 +276,7 @@ fn start(dir: &Path, day: u64) -> Option<Current> {
     let mut last = 0;
     for (path, file_date, n) in files(dir) {
         if file_date < cutoff {
+            // korsai-ignore[silent-error]: dropping an expired log file is cleanup; one that stays is tried again when the next file starts
             let _ = std::fs::remove_file(path);
         } else if file_date == today {
             last = last.max(n);
@@ -306,6 +392,7 @@ pub(crate) fn clear() -> Result<(), String> {
 
 /// The last `max` bytes of `path`; nothing if it can't be read.
 fn tail(path: &Path, max: u64) -> Vec<u8> {
+    // korsai-ignore[silent-error]: only feeds the Settings page's log view, where a file removed meanwhile (rotation, clearing) or cut short just shows less text
     let Ok(mut f) = File::open(path) else {
         return Vec::new();
     };
@@ -316,12 +403,6 @@ fn tail(path: &Path, max: u64) -> Vec<u8> {
     let mut out = Vec::new();
     let _ = f.take(max).read_to_end(&mut out);
     out
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// `2026-12-10 08:30:00Z INFO  message`, further lines of the message indented.

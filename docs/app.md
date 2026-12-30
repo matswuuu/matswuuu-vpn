@@ -57,8 +57,11 @@ opens it on start. With no login, *Home* offers:
 - **Create a new server → New cloud server**: the same, on a server the app rents from
   Oracle Cloud or AWS first. You pick the provider and enter the account's key (an OCI API
   signing key or an AWS access key, as for
-  [vpn-server](vpn-server.md#cloud-providers-renting-new-servers)), a name, a size and the ports to open
-  besides the API port and port 80 (for the Let's Encrypt certificate). The app creates the server with vpn-server's own first-boot script, so
+  [vpn-server](vpn-server.md#cloud-providers-renting-new-servers)), a name, a machine type and the ports to open
+  besides the API port and port 80 (for the Let's Encrypt certificate). The machine types are
+  the account's own, as the provider lists them, cheapest first, with what each costs per hour,
+  day and month where the provider publishes it (OCPUs and memory of a flexible OCI shape are
+  chosen too). The app creates the server with vpn-server's own first-boot script, so
   it is protected the same way (a `vpnadmin` user with a new ed25519 key, SSH on a random port,
   the firewall at the provider and on the machine, fail2ban). It waits for the script to report
   the SSH host key on the serial console, pins it, and installs vpn-server over SSH as above.
@@ -134,6 +137,16 @@ named and colored by its type, with dashes flowing the way the traffic goes.
   remove (it doesn't come back). A connection whose subscriptions are all
   removed is removed with them; a split one only loses that exit. The card's own place is
   kept on this device.
+- **Pools**: *Add node* → *Pool* has a form of its own. It sets up a node on servers the
+  vpn-server rents from a cloud account, one at a time: once the vpn-server finds the address
+  blocked, it rents a new server and moves the node there (see [Pools](vpn-server.md#pools-moving-a-node-off-blocked-servers)).
+  A pool is a frame round its node's card. The node keeps its ports and arrows like any other.
+  The frame's head shows the last check, or the server being set up; it is dashed while the
+  pool sets something up and red once the address is blocked. Drag the head to move both, and
+  click it for the pool's menu: *Check now*, *Move now*, the last check's findings, moving by
+  itself on or off, how often to check, and *Delete* (with its node and servers, or only
+  forgetting the pool). A pool that has no node yet is a card beside the map, as servers
+  being set up are.
 - Drag cards by their header to move them; the places are kept on this device, per server.
   Scroll or drag the background to pan, Ctrl + scroll or pinch to zoom; the toolbar zooms,
   fits the map to the screen, and arranges the cards in columns along the chains.
@@ -256,7 +269,8 @@ with keys, strings, numbers, booleans, `null`, sections, comments, query keys an
 schemes in color; the copy button copies the plain text.
 
 *Add node → New cloud server* has the vpn-server rent a server from one of its cloud
-accounts and add it as a node once it is set up (`POST /cloud/servers`). The accounts are
+accounts and add it as a node once it is set up (`POST /cloud/servers`), on a machine type
+picked from the account's own (`GET /cloud/providers/{id}/machines`, with prices). The accounts are
 listed, added and edited under *Cloud and DNS* (the cloud button in the map's toolbar). While a
 server is starting it has a card of its own over the map, and the page reloads every 10 seconds until it is
 a node. The server's SSH key is shown once, when it is created. Nodes that are cloud servers

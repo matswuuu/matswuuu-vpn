@@ -38,11 +38,6 @@ pub enum WarpMode {
 }
 
 impl WarpMode {
-    /// Whether this mode dials a WireGuard endpoint itself (all but the existing interface).
-    pub fn uses_wireguard(self) -> bool {
-        self != Self::ExistingInterface
-    }
-
     /// Whether this mode selects between WARP and a gateway outbound.
     pub fn has_gateway(self) -> bool {
         matches!(self, Self::GatewayFallback | Self::WarpFallback)

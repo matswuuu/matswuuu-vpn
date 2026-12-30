@@ -358,15 +358,7 @@ Optional fields:
 | `subnet`              | a VCN and public subnet called `vpn-server`, set up on first use and shared by every server. Its security list lets nothing in, so each server's own network security group decides what reaches it. With your own subnet, its security lists apply on top of that. |
 | `availability_domain` | each one in turn until one has capacity |
 | `image`               | the newest Canonical Ubuntu `ubuntu_version` (`24.04`) image for the shape |
-| `shapes`              | per size, e.g. `{"minimal": {"shape": "VM.Standard.A1.Flex", "ocpus": 1, "memory_gb": 6}}` |
 | `boot_volume_gb`      | the image's |
-
-| Size                | OCI shape |
-|---------------------|-----------|
-| `minimal` (default) | `VM.Standard.E2.1.Micro`: 1 OCPU, 1 GB (Always Free) |
-| `small`             | `VM.Standard.E3.Flex`: 1 OCPU, 1 GB (paid; for when the Always Free micro has no capacity) |
-| `medium`            | `VM.Standard.E4.Flex`: 1 OCPU, 8 GB |
-| `high`              | `VM.Standard.E4.Flex`: 2 OCPU, 16 GB |
 
 **Or an AWS account**, with an IAM user's access key (*IAM → Users → the user → Security
 credentials → Create access key*):
@@ -388,42 +380,56 @@ The secret is kept like the OCI key and never sent back; `PUT` with an empty
 needs, in the region: `ec2:RunInstances`, `ec2:TerminateInstances`, `ec2:CreateTags`,
 `ec2:Describe*`, `ec2:GetConsoleOutput`, `ec2:CreateSecurityGroup`,
 `ec2:DeleteSecurityGroup`, `ec2:AuthorizeSecurityGroupIngress` and
-`ec2:RevokeSecurityGroupIngress` (the `AmazonEC2FullAccess` policy has them all). Optional
-fields:
+`ec2:RevokeSecurityGroupIngress` (the `AmazonEC2FullAccess` policy has them all), and
+`pricing:GetProducts` to show what the instance types cost (without it they are listed
+without prices). Optional fields:
 
 | Field               | Default |
 |---------------------|---------|
 | `subnet`            | the default subnets of the region's default VPC (`aws ec2 create-default-vpc` makes one if it was deleted). A subnet of your own needs a route to an internet gateway. |
 | `availability_zone` | each zone's default subnet in turn until one has capacity (ignored with `subnet`) |
 | `image`             | the newest Canonical Ubuntu `ubuntu_version` (`24.04`) AMI for the instance type's architecture (x86_64 or arm64) |
-| `instance_types`    | per size, e.g. `{"minimal": "t4g.micro", "high": "c7i.xlarge"}` |
 | `boot_volume_gb`    | the image's (8 GB); otherwise a gp3 root volume of that size |
 
-| Size                | EC2 instance type |
-|---------------------|-------------------|
-| `minimal` (default) | `t3.micro`: 2 vCPU, 1 GB (Free Tier eligible) |
-| `small`             | `t3.small`: 2 vCPU, 2 GB |
-| `medium`            | `t3.large`: 2 vCPU, 8 GB |
-| `high`              | `t3.xlarge`: 4 vCPU, 16 GB |
-
-Burstable types (`t*`) are launched with `standard` CPU credits, so they slow down instead of
+Burstable types (`t2`, `t3`, `t4g`, ...) are launched with `standard` CPU credits, so they slow down instead of
 billing for CPU beyond their credits. Every server gets a public IPv4 address (which AWS bills
 by the hour), IMDSv2 only, no key pair, and the tag `vpn-server=<id>` on the instance, its
 volume, its network interface and its security group. First-boot scripts longer than the
 16 KB EC2 takes (many rules with long descriptions) are sent gzipped.
 
+**Machine types:** `GET /cloud/providers/{id}/machines` lists what new servers at the
+account can run on, as the provider lists it, cheapest first: OCI's shapes for the compartment
+(and `availability_domain`, if set), or the EC2 instance types the region offers on demand
+(on x86_64 or arm64). Each has its `name`, `cpus` (OCPUs at OCI, vCPUs at AWS), `memory_gb`,
+`processor`, `network`, `arch` (AWS), `free` (in the provider's free tier: Always Free or
+free up to an allowance at OCI, free-tier eligible at AWS), and, where the provider publishes
+it, a pay-as-you-go `price`: `{"currency": "USD", "hour", "ocpu_hour", "gb_hour"}`, per hour of
+the machine alone, plus per OCPU and per GB of memory for a flexible shape. A day is 24 hours,
+a month 730. Storage and traffic cost extra.
+
+| Provider | Prices |
+|----------|--------|
+| OCI      | Oracle's public [price list](https://www.oracle.com/cloud/price-list/) has each part's price, and the shape list of Oracle's [cost estimator](https://www.oracle.com/cloud/costestimator.html) which parts (OCPUs, memory, GPUs, local NVMe) a shape is billed by; a shape on neither has no price. Arm cores free up to an allowance are priced at what is paid beyond it. |
+| AWS      | the [Price List Query API](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/using-price-list-query-api.html): on-demand Linux, shared tenancy. It takes `pricing:GetProducts`; GovCloud has no prices. |
+
+Prices are kept for a day, the lists of machine types for an hour.
+
 **Create a server:**
 
 ```sh
 curl ... -X POST https://localhost:8443/api/v1/cloud/servers -d '{
-  "provider": "<provider id>", "name": "edge-1", "size": "minimal",
+  "provider": "<provider id>", "name": "edge-1",
+  "machine": { "name": "VM.Standard.E2.1.Micro" },
   "firewall": [{ "protocol": "tcp", "port": 443, "description": "xray" }]
 }'
 ```
 
+`machine` is one of the provider's machine types by `name`; a flexible OCI shape (`*.Flex`)
+also takes `ocpus` and `memory_gb`, within the shape's `flex` ranges, e.g.
+`{"name": "VM.Standard.A1.Flex", "ocpus": 1, "memory_gb": 6}`.
+
 | Field         | Default |
 |---------------|---------|
-| `size`        | `minimal` |
 | `user`        | `vpnadmin`: the admin user to create |
 | `ssh_port`    | random, 20000-60999 (never 22) |
 | `ssh_sources` | anywhere; addresses or CIDR blocks SSH may come from |
@@ -475,7 +481,7 @@ deleted.
 Provisioning and deleting carry on when vpn-server restarts.
 
 **Import:** `POST /cloud/servers/import` keeps a server that a client rented and protected
-itself with the same first-boot script, `ready` at once: `{"provider", "name", "size",
+itself with the same first-boot script, `ready` at once: `{"provider", "name", "machine",
 "provider_data", "public_ip", "ssh_port", "user", "ssh_sources", "firewall", "host_key",
 "node"}`, with `provider_data` as the provider returned it. The app does this for the machine
 it sets up a vpn-server on (see [Servers](app.md#servers)), so that machine's firewall can be
@@ -484,6 +490,69 @@ changed like any other's. vpn-server can't delete the machine it runs on (`409`)
 
 The providers' clients and the first-boot script are in the crate's `cloud` feature too
 (without the routes), which the app uses to rent a server before there is a vpn-server.
+
+### Pools: moving a node off blocked servers
+
+A pool is one node on servers rented from a provider account, one server at a time. vpn-server
+checks the address of the current server. Once the address is blocked, it rents a new server
+like it, moves the node there and deletes the blocked one. It works with every provider above.
+All of it is for admins (types in `crates/vpn-server/src/api/pool.rs`).
+
+```sh
+curl ... -X POST https://localhost:8443/api/v1/pools -d '{
+  "provider": "<provider id>", "name": "edge",
+  "machine": { "name": "VM.Standard.E2.1.Micro" },
+  "firewall": [{ "protocol": "tcp", "port": 443 }]
+}'
+```
+
+`machine`, `user`, `ssh_sources` and `firewall` are as for a server, and hold for every server
+of the pool. `check_minutes` (5-1440, default 30) is how often the address is checked. Names
+are at most 56 characters: the servers are called `<name>-1`, `<name>-2` and so on, each with a
+random SSH port. The answer (`201`) is the pool with `status: "starting"`; its first server
+becomes its node (named like the pool) once it is ready. No SSH key is returned: only the node
+keeps it. `GET /pools` lists the pools, with `status` (`starting`, `active`, `replacing`,
+`failed`), `message`, `node`, `server` (the one the node runs on), `pending` (one being set up),
+`last_check` and `replaced` (how often the node moved).
+
+**Blocked** means that **this vpn-server** found the address blocked. The devices using the node
+have no say. The check uses the block lists and probes of [`vpn-blockcheck`](../crates/vpn-blockcheck),
+from vpn-server's own network:
+
+- the address is in one of Roskomnadzor's blocked subnets: replaced at once;
+- or the traceroute past the DPI of vpn-server's network gets no answer (TSPU drops it) on two
+  checks in a row. This takes a vpn-server whose network has a DPI, that is one in Russia;
+  elsewhere the lists decide alone.
+
+Being in a CDN's throttled ranges is listed in `last_check.findings` but doesn't count: the
+provider's other addresses are in the same ranges. The probes need root or `CAP_NET_RAW`. The
+lists are downloaded when vpn-server starts, and checks fail (`last_check.error`) until they
+are in.
+
+**Moving the node.** The blocked server may be out of reach, so nothing is copied from it. The
+pool keeps what was set up on its node through this API, and sets it up again on the new
+server: each protocol's install request, each subscription's request, and each connector's
+settings with its secrets. The node keeps its id, its protocols and subscriptions theirs, so
+accounts' access, connectors, split routings and local connectors stay as they are. Only the
+addresses and keys in the subscriptions' configs change, and client apps pick those up when
+they next refresh their subscriptions. Then the node's DNS record moves to the new address,
+split routings through the node are applied again (their exit users on it are made anew), and
+the old server is deleted. A protocol that was not installed through vpn-server can't be set
+up again; the pool's `message` says so. The new server's address is checked first: if it is
+blocked too, the server is deleted and another one rented. After 3 failed servers in a row the
+pool is `failed` and replaces nothing by itself until asked.
+
+| Call | What it does |
+|------|--------------|
+| `PUT /pools/{id}` | `{"check_minutes", "auto", "machine"}`, each optional. `auto: false` only checks: the pool moves when asked |
+| `POST /pools/{id}/check` | check the address now (`202`; the result is the next `last_check`) |
+| `POST /pools/{id}/replace` | move the node to a new server now, blocked or not (`202`); a failed pool tries again |
+| `DELETE /pools/{id}` | delete the pool, its node and its servers (in the background). `?forget=true` keeps the node and servers as ordinary ones |
+
+The node and servers of a pool can't be deleted by themselves (`409`): delete the pool. The
+same goes for a provider account that pools use. Changing the firewall of the pool's current
+server changes it for its next servers too. Pools carry on when vpn-server restarts. A server
+can't be moved to another machine while a pool is setting a server up.
 
 ## DNS names for nodes
 

@@ -1,42 +1,21 @@
 use vpn_i18n::tr;
 
 use super::sign::signing_key;
-use crate::api::{OracleConfig, OracleShape, ServerSize};
-/// The shape for `size`: the configured one, or the default.
-pub fn shape(config: &OracleConfig, size: ServerSize) -> OracleShape {
-    if let Some(s) = config.shapes.get(size) {
-        return s.clone();
-    }
-    let flex = |shape: &str, ocpus, memory_gb| OracleShape {
-        shape: shape.into(),
-        ocpus: Some(ocpus),
-        memory_gb: Some(memory_gb),
-    };
-    match size {
-        // Always Free eligible (in the home region).
-        ServerSize::Minimal => OracleShape {
-            shape: "VM.Standard.E2.1.Micro".into(),
-            ocpus: None,
-            memory_gb: None,
-        },
-        // As small as Minimal, but paid: for when the Always Free micro shape is out of capacity.
-        ServerSize::Small => flex("VM.Standard.E3.Flex", 1, 1),
-        ServerSize::Medium => flex("VM.Standard.E4.Flex", 1, 8),
-        ServerSize::High => flex("VM.Standard.E4.Flex", 2, 16),
-    }
-}
+use crate::api::{Machine, OracleConfig};
 
-impl OracleShape {
-    pub(super) fn is_flex(&self) -> bool {
-        self.shape.ends_with(".Flex")
-    }
-
-    pub fn describe(&self) -> String {
-        match (self.ocpus, self.memory_gb, self.shape.as_str()) {
-            (Some(c), Some(m), _) => tr!("{} ({c} OCPU, {m} GB)", self.shape),
-            (_, _, "VM.Standard.E2.1.Micro") => tr!("{} (1 OCPU, 1 GB)", self.shape),
-            _ => self.shape.clone(),
-        }
+/// A shape is launched with OCPUs and memory exactly when it is flexible (`*.Flex`).
+pub(crate) fn validate_machine(m: &Machine) -> Result<(), String> {
+    let flexible = m.name.ends_with(".Flex");
+    match (m.ocpus, m.memory_gb) {
+        (Some(c), Some(g)) if flexible && c > 0 && g > 0 => Ok(()),
+        (None, None) if !flexible => Ok(()),
+        _ if flexible => Err(tr!(
+            "{} is flexible: give it ocpus and memory_gb (at least 1)",
+            m.name
+        )),
+        _ => Err(tr!(
+            "only flexible shapes (*.Flex) take ocpus and memory_gb"
+        )),
     }
 }
 
@@ -44,6 +23,7 @@ fn is_ocid(s: &str, kind: &str) -> bool {
     s.starts_with(&format!("ocid1.{kind}.")) && !s.contains(|c: char| c.is_whitespace() || c == '/')
 }
 
+// korsai-ignore[stringly-error]: through `cloud::validate_config` the message goes as is to whoever entered the config (an HTTP 400 body, the app's provider form); no caller tells failures apart
 pub fn validate(c: &OracleConfig) -> Result<(), String> {
     if c.region.is_empty()
         || !c
@@ -76,19 +56,6 @@ pub fn validate(c: &OracleConfig) -> Result<(), String> {
     }
     if c.image.as_deref().is_some_and(|s| !is_ocid(s, "image")) {
         return Err(tr!("image must be an image OCID"));
-    }
-    for size in ServerSize::ALL {
-        let s = shape(c, size);
-        if s.shape.trim().is_empty() || s.shape.contains(char::is_whitespace) {
-            return Err(tr!("the {} shape has no name", size.name()));
-        }
-        if s.is_flex() && (s.ocpus.is_none() || s.memory_gb.is_none()) {
-            return Err(tr!(
-                "{} is flexible: give the {} size ocpus and memory_gb",
-                s.shape,
-                size.name()
-            ));
-        }
     }
     if c.boot_volume_gb.is_some_and(|g| g < 47) {
         return Err(tr!("boot volumes are at least 47 GB"));

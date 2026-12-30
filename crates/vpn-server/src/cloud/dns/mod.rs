@@ -9,8 +9,6 @@ pub mod namecheap;
 #[cfg(feature = "server")]
 pub mod routes;
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 
 use crate::api::DnsConfig;
@@ -27,14 +25,15 @@ pub trait DnsProvider: Send + Sync {
 }
 
 /// The real DNS provider of `config`.
-pub fn provider(config: &DnsConfig) -> Result<Arc<dyn DnsProvider>, String> {
-    Ok(match config {
-        DnsConfig::Cloudflare(c) => Arc::new(cloudflare::Cloudflare::new(c.clone())),
-        DnsConfig::Namecheap(c) => Arc::new(namecheap::Namecheap::new(c.clone())),
-    })
+pub fn provider(config: &DnsConfig) -> Box<dyn DnsProvider> {
+    match config {
+        DnsConfig::Cloudflare(c) => Box::new(cloudflare::Cloudflare::new(c.clone())),
+        DnsConfig::Namecheap(c) => Box::new(namecheap::Namecheap::new(c.clone())),
+    }
 }
 
 /// Check a DNS provider config before it is stored.
+// korsai-ignore[stringly-error]: the message goes as is to whoever entered the config (an HTTP 400 body from `PUT /dns/provider`, the app's DNS provider form); no caller tells failures apart
 pub fn validate_config(config: &DnsConfig) -> Result<(), String> {
     match config {
         DnsConfig::Cloudflare(c) => cloudflare::validate(c),

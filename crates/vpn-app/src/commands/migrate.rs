@@ -15,6 +15,7 @@ use crate::{lock, App, CmdResult, Done};
 /// new server" does), freeze the old one and hand everything it keeps over, then record on the
 /// old one where it went and point this app's logins to it at the new address.
 #[tauri::command]
+// korsai-ignore[blocking-in-async]: the blocking part is `Store::save` writing state.json (a few KB, in the app's own data folder) under the store lock, which keeps concurrent saves in order; moving it off this thread would need an ordered async save
 pub(crate) async fn migrate(
     app: AppHandle,
     state: State<'_, App>,
@@ -164,6 +165,7 @@ pub(crate) async fn migrate(
     }
     let remote = state
         .saved_remote(&old.id)
+        // korsai-ignore[silent-error]: `saved_remote` fails only when the login was removed meanwhile; then the old login, pointed at the new address, is used instead
         .unwrap_or_else(|_| RemoteServer {
             url: deployed.url.clone(),
             ..old.clone()
@@ -230,6 +232,7 @@ pub(crate) async fn migrate(
 /// The open server moved to another machine: point its logins to the new address and open it
 /// there (the keys are the same).
 #[tauri::command]
+// korsai-ignore[blocking-in-async]: the blocking part is `Store::save` writing state.json (a few KB, in the app's own data folder) under the store lock, which keeps concurrent saves in order; moving it off this thread would need an ordered async save
 pub(crate) async fn follow_move(state: State<'_, App>) -> CmdResult<Done<()>> {
     let (old, moved_to) = state.session(|s| (s.server.clone(), s.moved_to()))?;
     let moved_to = moved_to.ok_or_else(|| tr!("this server has not moved"))?;

@@ -60,6 +60,7 @@ pub(crate) fn check_deploy(form: DeployForm) -> CmdResult<DeployPlan> {
 /// The user trusted what a [`CmdError::Trust`] asked about: remember it. Retry the command
 /// afterwards.
 #[tauri::command]
+// korsai-ignore[blocking-in-async]: the blocking part is `Store::save` writing state.json (a few KB, in the app's own data folder) under the store lock, which keeps concurrent saves in order; moving it off this thread would need an ordered async save
 pub(crate) async fn trust(
     state: State<'_, App>,
     trust: TrustKind,

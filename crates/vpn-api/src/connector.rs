@@ -382,7 +382,8 @@ impl ConnectorSettings {
         })
     }
 
-    /// The connector's id, which names what it adds to the configs.
+    /// The connector's id, which names what it adds to the configs. Only tests ask for it.
+    #[cfg(test)]
     pub fn id(&self) -> &str {
         match self {
             Self::Socks5(s) => &s.id,
@@ -405,7 +406,9 @@ impl ConnectorSettings {
         }
     }
 
-    pub fn kind(&self) -> ConnectorType {
+    /// Which connector this is. Only this module's tests ask for it.
+    #[cfg(test)]
+    fn kind(&self) -> ConnectorType {
         match self {
             Self::Socks5(_) => ConnectorType::Socks5,
             Self::Interface(_) => ConnectorType::Interface,

@@ -1,11 +1,32 @@
 //! Small helpers shared across the crate and with its clients.
 
 use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine;
 use sha2::{Digest, Sha256};
+
+/// The TLS client setup for HTTPS to public services (provider APIs, ACME, GitHub):
+/// certificates checked against the Mozilla roots (`webpki-roots`), made once.
+// korsai-ignore[stringly-error]: its callers (`cloud::https::send`, ACME, the app's update downloads) pass the message on with `?` into errors shown to people or logged; none tells failures apart
+pub fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(c) = CONFIG.get() {
+        return Ok(c.clone());
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| vpn_i18n::tr!("TLS setup: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
+}
 
 /// Seconds since the Unix epoch, or 0 if the clock is before it.
 pub fn now() -> u64 {

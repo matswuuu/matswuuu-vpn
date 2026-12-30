@@ -1,10 +1,23 @@
 //! The HTTP API end to end, with nodes whose commands are faked (files are real, in a
 //! temporary directory).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::api::{MachineType, Price, API_PREFIX};
+use crate::cloud::dns::DnsProvider;
+use crate::cloud::{CloudProvider, CreateRequest, InstanceState, Phase, Providers, Timings};
+use crate::config::DataDir;
+use crate::daemon::{self, InitOptions};
+use crate::http::{router, Server, Shared};
+use crate::migration::SelfRemoval;
+use crate::nodes::{Connector, NodeConn, NodeError};
+use crate::pool::{AddressCheck, AddressVerdict};
+use crate::state::NodeRecord;
+use crate::traffic::{Counter, TrafficMeter};
+use crate::update::Updater;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -15,17 +28,6 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use vpn_api::runner::ssh_client::ConnectError;
 use vpn_core::test_support::{example_config, FakeRunner};
-use vpn_server::api::API_PREFIX;
-use vpn_server::cloud::dns::DnsProvider;
-use vpn_server::cloud::{CloudProvider, CreateRequest, InstanceState, Phase, Providers, Timings};
-use vpn_server::config::DataDir;
-use vpn_server::daemon::{self, InitOptions};
-use vpn_server::http::{router, Server};
-use vpn_server::migration::SelfRemoval;
-use vpn_server::nodes::{Connector, NodeConn, NodeError};
-use vpn_server::state::NodeRecord;
-use vpn_server::traffic::{Counter, TrafficMeter};
-use vpn_server::update::Updater;
 
 /// A cloud provider that creates servers instantly, records what it is asked, and whose
 /// servers report a finished first boot on their console.
@@ -34,6 +36,10 @@ struct FakeProviders {
     log: Arc<Mutex<Vec<String>>>,
     /// The last first-boot script it got.
     user_data: Arc<Mutex<String>>,
+    /// Addresses for the next servers it creates, in turn; then [`FAKE_IP`].
+    ips: Arc<Mutex<Vec<String>>>,
+    /// The address of each server it created with one of `ips`, by instance.
+    given: Arc<Mutex<HashMap<String, String>>>,
 }
 
 const FAKE_IP: &str = "203.0.113.50";
@@ -43,18 +49,51 @@ impl FakeProviders {
     fn log(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
     }
+
+    /// The next servers get `ips`, in turn.
+    fn give_ips(&self, ips: &[&str]) {
+        self.ips
+            .lock()
+            .unwrap()
+            .extend(ips.iter().map(ToString::to_string));
+    }
+}
+
+/// Addresses are blocked once the test says so: in the block list as their /24.
+#[derive(Clone, Default)]
+struct FakeBlocks(Arc<Mutex<HashMap<String, AddressVerdict>>>);
+
+impl FakeBlocks {
+    fn block(&self, ip: &str) {
+        let net = format!("{}.0/24", ip.rsplit_once('.').unwrap().0);
+        self.0.lock().unwrap().insert(
+            ip.to_string(),
+            AddressVerdict {
+                findings: vec![format!("listed as {net}")],
+                listed: vec![net],
+                dropped: false,
+            },
+        );
+    }
+}
+
+#[async_trait]
+impl AddressCheck for FakeBlocks {
+    async fn check(&self, ip: &str) -> Result<AddressVerdict, String> {
+        Ok(self.0.lock().unwrap().get(ip).cloned().unwrap_or_default())
+    }
 }
 
 impl Providers for FakeProviders {
     fn provider(
         &self,
-        _config: &vpn_server::api::ProviderConfig,
-    ) -> Result<Arc<dyn CloudProvider>, String> {
-        Ok(Arc::new(self.clone()))
+        _config: &crate::api::ProviderConfig,
+    ) -> Result<Box<dyn CloudProvider>, String> {
+        Ok(Box::new(self.clone()))
     }
 
-    fn dns(&self, _config: &vpn_server::api::DnsConfig) -> Result<Arc<dyn DnsProvider>, String> {
-        Ok(Arc::new(self.clone()))
+    fn dns(&self, _config: &crate::api::DnsConfig) -> Result<Box<dyn DnsProvider>, String> {
+        Ok(Box::new(self.clone()))
     }
 }
 
@@ -84,24 +123,54 @@ impl DnsProvider for FakeProviders {
 
 #[async_trait]
 impl CloudProvider for FakeProviders {
+    async fn machine_types(&self) -> Result<Vec<MachineType>, String> {
+        Ok(vec![MachineType {
+            name: "VM.Standard.E2.1.Micro".into(),
+            cpus: 1.0,
+            memory_gb: 1.0,
+            arch: None,
+            processor: None,
+            network: None,
+            free: true,
+            flex: None,
+            price: Some(Price {
+                currency: "USD".into(),
+                hour: 0.0,
+                ocpu_hour: 0.0,
+                gb_hour: 0.0,
+            }),
+        }])
+    }
+
     async fn create(&self, request: &CreateRequest<'_>) -> Result<Value, String> {
-        if request.name == "no-capacity" {
+        if request.name.starts_with("no-capacity") {
             return Err("Out of host capacity.".into());
         }
         *self.user_data.lock().unwrap() = request.user_data.to_string();
         self.log.lock().unwrap().push(format!(
-            "create {} {:?} rules={}",
+            "create {} {} rules={}",
             request.name,
-            request.size,
+            request.machine.describe(),
             request.rules.len()
         ));
-        Ok(json!({ "instance": format!("i-{}", request.name) }))
+        let instance = format!("i-{}", request.name);
+        let mut ips = self.ips.lock().unwrap();
+        if !ips.is_empty() {
+            let ip = ips.remove(0);
+            self.given.lock().unwrap().insert(instance.clone(), ip);
+        }
+        Ok(json!({ "instance": instance }))
     }
 
-    async fn state(&self, _data: &Value) -> Result<InstanceState, String> {
+    async fn state(&self, data: &Value) -> Result<InstanceState, String> {
+        let given = self.given.lock().unwrap();
+        let ip = data["instance"]
+            .as_str()
+            .and_then(|i| given.get(i))
+            .map_or(FAKE_IP, String::as_str);
         Ok(InstanceState {
             phase: Phase::Running,
-            public_ip: Some(FAKE_IP.into()),
+            public_ip: Some(ip.into()),
         })
     }
 
@@ -114,7 +183,7 @@ impl CloudProvider for FakeProviders {
     async fn set_rules(
         &self,
         data: &Value,
-        rules: &[vpn_server::api::FirewallRule],
+        rules: &[crate::api::FirewallRule],
     ) -> Result<(), String> {
         let ports: Vec<String> = rules.iter().map(|r| r.port.to_string()).collect();
         self.log.lock().unwrap().push(format!(
@@ -224,7 +293,7 @@ impl Updater for FakeUpdater {
     }
 
     /// A newer Xray; every other core is up to date, but NaiveProxy can't be looked up.
-    async fn latest_core(&self, core: &vpn_server::cores::Core) -> Result<String, String> {
+    async fn latest_core(&self, core: &crate::cores::Core) -> Result<String, String> {
         match core.name {
             "Xray" => Ok("v99.1.0".into()),
             "NaiveProxy" => Err("HTTP 403 rate limit exceeded".into()),
@@ -248,10 +317,13 @@ impl Updater for FakeUpdater {
 
 struct Api {
     app: Router,
+    /// The server behind `app`, for what runs beside the API (e.g. [`crate::pool::spawn`]).
+    server: Shared,
     admin_key: String,
     removal: FakeSelfRemoval,
     updater: FakeUpdater,
     meter: FakeMeter,
+    blocks: FakeBlocks,
 }
 
 impl Api {
@@ -360,11 +432,11 @@ fn open_api(dir: &Path, admin_key: String, providers: FakeProviders) -> Api {
     let server = Server::new(
         data.state(),
         Some("https://vpn.example.com:8443".into()),
-        Arc::new(FakeConnector),
+        Box::new(FakeConnector),
     )
     .unwrap()
     .with_providers(
-        Arc::new(providers),
+        Box::new(providers),
         Timings {
             poll: fast,
             console_poll: fast,
@@ -376,16 +448,21 @@ fn open_api(dir: &Path, admin_key: String, providers: FakeProviders) -> Api {
     let removal = FakeSelfRemoval::default();
     let updater = FakeUpdater::default();
     let meter = FakeMeter::default();
+    let blocks = FakeBlocks::default();
     let server = server
         .with_self_removal(Arc::new(removal.clone()))
         .with_updater(Arc::new(updater.clone()))
-        .with_traffic_meter(Arc::new(meter.clone()));
+        .with_traffic_meter(Box::new(meter.clone()))
+        .with_address_check(Box::new(blocks.clone()));
+    let server = Arc::new(server);
     Api {
-        app: router(Arc::new(server)),
+        app: router(server.clone()),
+        server,
         admin_key,
         removal,
         updater,
         meter,
+        blocks,
     }
 }
 
@@ -972,9 +1049,10 @@ async fn connectors_chain_two_nodes() {
     assert_eq!(list, json!([]));
 }
 
-/// Node places on the network map are kept on the server, for every admin's app.
+/// Node places on the network map are kept on the server: admins move them, every account
+/// sees them.
 #[tokio::test]
-async fn map_positions_are_kept_for_admins() {
+async fn map_positions_are_kept_for_everyone() {
     let dir = tempfile::tempdir().unwrap();
     let api = api(dir.path());
     let (a, _) = node_with_xray(&api, dir.path(), "203.0.113.10").await;
@@ -1014,13 +1092,14 @@ async fn map_positions_are_kept_for_admins() {
     assert!(position(&nodes, &a).is_null());
     assert_eq!(position(&nodes, &b), json!({ "x": 300, "y": 0 }));
 
-    // Others neither see nor move them.
+    // Others see them on the nodes they may use, in the same places, but don't move them.
     let (_, alice) = api
         .create_account(json!({ "name": "alice", "nodes": [b] }))
         .await;
     let alice_key = alice["key"].as_str().unwrap().to_string();
     let (_, nodes) = api.call("GET", "/nodes", Some(&alice_key), None).await;
-    assert!(position(&nodes, &b).is_null());
+    assert_eq!(nodes.as_array().unwrap().len(), 1);
+    assert_eq!(position(&nodes, &b), json!({ "x": 300, "y": 0 }));
     let (status, _) = api
         .call("PUT", "/map/positions", Some(&alice_key), Some(json!({})))
         .await;
@@ -1334,6 +1413,14 @@ fn aws_provider(name: &str) -> Value {
     })
 }
 
+/// A new server `name` at Oracle account `provider`, on the Always Free shape.
+fn micro_server(provider: &str, name: &str) -> Value {
+    json!({
+        "provider": provider, "name": name,
+        "machine": { "name": "VM.Standard.E2.1.Micro" },
+    })
+}
+
 #[tokio::test]
 async fn aws_accounts_keep_their_secret() {
     let dir = tempfile::tempdir().unwrap();
@@ -1348,23 +1435,15 @@ async fn aws_accounts_keep_their_secret() {
     assert_eq!(provider["config"]["kind"], "aws");
     assert!(provider["config"].get("secret_access_key").is_none());
     assert_eq!(provider["network_rules"], true);
-    assert_eq!(
-        provider["sizes"][0]["description"],
-        "t3.micro (2 vCPU, 1 GB)"
-    );
 
     // Changing it without the secret keeps the stored one.
     let mut spec = aws_provider("aws-2");
     spec["config"]["secret_access_key"] = json!("");
-    spec["config"]["instance_types"] = json!({ "minimal": "t4g.micro" });
     let (status, updated) = api
         .admin("PUT", &format!("/cloud/providers/{id}"), Some(spec))
         .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
-    assert_eq!(
-        updated["sizes"][0]["description"],
-        "t4g.micro (2 vCPU, 1 GB)"
-    );
+    assert_eq!(updated["name"], "aws-2");
     assert!(std::fs::read_to_string(&state_file)
         .unwrap()
         .contains("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"));
@@ -1413,11 +1492,22 @@ async fn cloud_servers_are_created_protected_and_deleted() {
     let provider_id = provider["id"].as_str().unwrap().to_string();
     assert!(provider["config"].get("private_key").is_none());
     assert_eq!(provider["network_rules"], true);
-    assert_eq!(provider["sizes"][0]["size"], "minimal");
-    assert!(provider["sizes"][0]["description"]
-        .as_str()
-        .unwrap()
-        .starts_with("VM.Standard.E2.1.Micro"));
+    // Its machine types, as the provider lists them.
+    let (status, machines) = api
+        .admin(
+            "GET",
+            &format!("/cloud/providers/{provider_id}/machines"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{machines}");
+    assert_eq!(machines[0]["name"], "VM.Standard.E2.1.Micro");
+    assert_eq!(machines[0]["free"], true);
+    assert_eq!(machines[0]["price"]["currency"], "USD");
+    let (status, _) = api
+        .admin("GET", "/cloud/providers/nope/machines", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     // Changing it without a key keeps the stored one.
     let mut spec = oracle_provider("oci-2");
     spec["config"]["private_key"] = json!("");
@@ -1448,8 +1538,15 @@ async fn cloud_servers_are_created_protected_and_deleted() {
             json!([{ "protocol": "tcp", "port": 443, "to_port": 80 }]),
         ),
         ("name", json!("a b")),
+        ("machine", json!({ "name": "" })),
+        // Flexible shapes are given a size; fixed ones aren't.
+        ("machine", json!({ "name": "VM.Standard.A1.Flex" })),
+        (
+            "machine",
+            json!({ "name": "VM.Standard.E2.1.Micro", "ocpus": 1, "memory_gb": 1 }),
+        ),
     ] {
-        let mut spec = json!({ "provider": provider_id, "name": "edge" });
+        let mut spec = micro_server(&provider_id, "edge");
         spec[field] = value;
         let (status, body) = api.admin("POST", "/cloud/servers", Some(spec)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
@@ -1458,7 +1555,7 @@ async fn cloud_servers_are_created_protected_and_deleted() {
         .admin(
             "POST",
             "/cloud/servers",
-            Some(json!({ "provider": provider_id, "name": "no-capacity" })),
+            Some(micro_server(&provider_id, "no-capacity")),
         )
         .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
@@ -1474,6 +1571,7 @@ async fn cloud_servers_are_created_protected_and_deleted() {
             "/cloud/servers",
             Some(json!({
                 "provider": provider_id, "name": "edge-1",
+                "machine": { "name": "VM.Standard.E4.Flex", "ocpus": 1, "memory_gb": 8 },
                 "firewall": [{ "protocol": "tcp", "port": 443, "description": "xray" }],
             })),
         )
@@ -1486,11 +1584,14 @@ async fn cloud_servers_are_created_protected_and_deleted() {
     assert_eq!(created["ssh_key_file"], "edge-1_ed25519");
     let server = &created["server"];
     let id = server["id"].as_str().unwrap().to_string();
-    assert_eq!(server["size"], "minimal");
+    assert_eq!(server["machine"]["name"], "VM.Standard.E4.Flex");
     assert_eq!(server["user"], "vpnadmin");
     let ssh_port = server["ssh_port"].as_u64().unwrap();
     assert!((20000..=60999).contains(&ssh_port));
-    assert_eq!(fake.log(), vec!["create edge-1 Minimal rules=2"]);
+    assert_eq!(
+        fake.log(),
+        vec!["create edge-1 VM.Standard.E4.Flex (1 OCPU, 8 GB) rules=2"]
+    );
     // The first boot authorizes only the user's key, which this server keeps for the node.
     let user_data = fake.user_data.lock().unwrap().clone();
     let keys: Vec<&str> = user_data
@@ -1609,14 +1710,15 @@ async fn cloud_servers_without_a_node_and_for_admins_only() {
             "POST",
             "/cloud/servers",
             Some(json!({
-                "provider": provider_id, "name": "plain", "size": "high",
+                "provider": provider_id, "name": "plain",
+                "machine": { "name": "VM.Standard2.1" },
                 "user": "ops", "ssh_port": 40022, "add_node": false,
             })),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let id = created["server"]["id"].as_str().unwrap().to_string();
-    assert_eq!(fake.log(), vec!["create plain High rules=1"]);
+    assert_eq!(fake.log(), vec!["create plain VM.Standard2.1 rules=1"]);
     // Only the user's key gets in.
     let user_data = fake.user_data.lock().unwrap().clone();
     assert_eq!(
@@ -1679,7 +1781,7 @@ async fn servers_set_up_by_a_client_are_imported() {
     let import = |node: &str, data: Value| {
         json!({
             "provider": provider_id, "name": "vpn-server", "provider_data": data,
-            "public_ip": "203.0.113.50", "ssh_port": 40022, "user": "vpnadmin",
+            "machine": { "name": "VM.Standard.E2.1.Micro" }, "public_ip": "203.0.113.50", "ssh_port": 40022, "user": "vpnadmin",
             "firewall": [{ "protocol": "tcp", "port": 8443 }], "node": node,
         })
     };
@@ -2100,7 +2202,10 @@ async fn dns_records_follow_cloud_servers() {
             .admin(
                 "POST",
                 "/cloud/servers",
-                Some(json!({ "provider": provider_id, "name": "edge", "dns": dns })),
+                Some(json!({
+                    "provider": provider_id, "name": "edge", "dns": dns,
+                    "machine": { "name": "VM.Standard.E2.1.Micro" },
+                })),
             )
             .await;
         assert!(status.is_client_error(), "{dns}: {body}");
@@ -2114,6 +2219,7 @@ async fn dns_records_follow_cloud_servers() {
             "/cloud/servers",
             Some(json!({
                 "provider": provider_id, "name": "edge",
+                "machine": { "name": "VM.Standard.E2.1.Micro" },
                 "dns": { "name": "VPN.Example.com." },
             })),
         )
@@ -2528,7 +2634,7 @@ async fn the_server_updates_itself() {
     assert_eq!(update["available"], false);
     assert!(update.get("latest").is_none(), "nothing checked yet");
     let cores = update["cores"].as_array().unwrap();
-    assert_eq!(cores.len(), vpn_server::cores::SERVER_CORES.len());
+    assert_eq!(cores.len(), crate::cores::SERVER_CORES.len());
     assert!(cores
         .iter()
         .all(|c| c.get("latest").is_none() && c["available"] == false));
@@ -3509,4 +3615,264 @@ async fn accounts_keep_their_own_local_connectors() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Poll pool `id` until `done` says so.
+async fn wait_pool(api: &Api, id: &str, done: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..400 {
+        let (_, pools) = api.admin("GET", "/pools", None).await;
+        let pool = pools
+            .as_array()
+            .and_then(|p| p.iter().find(|p| p["id"] == id))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if done(&pool) {
+            return pool;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("pool {id} did not get there");
+}
+
+/// Poll the subscriptions of account `account` until `done` says so.
+async fn wait_users(api: &Api, account: &str, done: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..400 {
+        let (_, users) = api
+            .admin("GET", &format!("/users?account={account}"), None)
+            .await;
+        if done(&users) {
+            return users;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the subscriptions of {account} did not get there");
+}
+
+#[tokio::test]
+async fn pools_move_their_node_off_blocked_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeProviders::default();
+    let api = api_with(dir.path(), fake.clone());
+    // Pools take their servers over as they step, every few milliseconds here.
+    crate::pool::spawn(api.server.clone());
+    let (_, provider) = api
+        .admin("POST", "/cloud/providers", Some(oracle_provider("oci")))
+        .await;
+    let provider_id = provider["id"].as_str().unwrap().to_string();
+    let spec = |name: &str| {
+        json!({
+            "provider": provider_id, "name": name,
+            "machine": { "name": "VM.Standard.E2.1.Micro" },
+            "firewall": [{ "protocol": "tcp", "port": 443 }],
+        })
+    };
+
+    // Bad pools never reach the provider; pools are for admins only.
+    for (field, value) in [
+        ("name", json!("a b")),
+        ("name", json!("x".repeat(57))),
+        ("check_minutes", json!(1)),
+        ("user", json!("root")),
+        ("machine", json!({ "name": "VM.Standard.A1.Flex" })),
+    ] {
+        let mut spec = spec("edge");
+        spec[field] = value;
+        let (status, body) = api.admin("POST", "/pools", Some(spec)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+    }
+    let (status, _) = api.admin("POST", "/pools", Some(spec("no-capacity"))).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(fake.log().is_empty());
+    let (_, pools) = api.admin("GET", "/pools", None).await;
+    assert_eq!(pools, json!([]));
+    let (_, alice) = api.create_account(json!({ "name": "alice" })).await;
+    let alice_key = alice["key"].as_str().unwrap().to_string();
+    let (status, _) = api.call("GET", "/pools", Some(&alice_key), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Its first server becomes its node.
+    fake.give_ips(&["198.51.100.10", "198.51.100.20"]);
+    let (status, pool) = api.admin("POST", "/pools", Some(spec("edge"))).await;
+    assert_eq!(status, StatusCode::CREATED, "{pool}");
+    assert_eq!(pool["status"], "starting");
+    assert_eq!(pool["check_minutes"], 30);
+    assert_eq!(pool["auto"], true);
+    let id = pool["id"].as_str().unwrap().to_string();
+    let pool = wait_pool(&api, &id, |p| p["status"] == "active").await;
+    let node = pool["node"].as_str().unwrap().to_string();
+    let first = pool["server"].as_str().unwrap().to_string();
+    assert_eq!(pool["last_check"]["ip"], "198.51.100.10", "{pool}");
+    assert!(pool.get("pending").is_none(), "{pool}");
+    let (_, server) = api
+        .admin("GET", &format!("/cloud/servers/{first}"), None)
+        .await;
+    assert_eq!(server["name"], "edge-1");
+    assert_eq!(server["pool"], id.as_str());
+    assert_eq!(server["node"], node.as_str());
+    let (_, nodes) = api.admin("GET", "/nodes", None).await;
+    assert_eq!(nodes[0]["id"], node.as_str());
+    assert_eq!(nodes[0]["name"], "edge");
+    assert_eq!(nodes[0]["connection"]["host"], "198.51.100.10");
+    assert_eq!(nodes[0]["connection"]["host_key"], FAKE_HOST_KEY);
+    // Its node and server go with the pool only.
+    let (status, _) = api.admin("DELETE", &format!("/nodes/{node}"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = api
+        .admin("DELETE", &format!("/cloud/servers/{first}"), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = api
+        .admin("DELETE", &format!("/cloud/providers/{provider_id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Set up on its node: a protocol, a subscription, and a connector from another node.
+    let (status, protocol) = api
+        .install(&node, xray_install(dir.path().join("edge.json")))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{protocol}");
+    let protocol = protocol["id"].as_str().unwrap().to_string();
+    let (status, carol) = api
+        .create_account(json!({ "name": "carol", "nodes": [node] }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{carol}");
+    let carol_id = carol["account"]["id"].as_str().unwrap().to_string();
+    // Access to a pool's node subscribes her to its protocols by itself.
+    let auto = wait_users(&api, &carol_id, |u| u.as_array().is_some_and(|u| u.len() == 1)).await;
+    assert_eq!(auto[0]["node"], node.as_str(), "{auto}");
+    assert_eq!(auto[0]["protocol"], protocol.as_str());
+    assert_eq!(auto[0]["config"]["address"], "198.51.100.10");
+    // Asking for one with her own options replaces it.
+    let (status, user) = api
+        .add_user(
+            &api.admin_key,
+            &carol_id,
+            &node,
+            &protocol,
+            json!({ "protocol": "xray", "user": "carol", "options": { "remark": "phone" } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{user}");
+    assert_eq!(user["config"]["address"], "198.51.100.10");
+    let user_id = user["id"].as_str().unwrap().to_string();
+    let (a, a_protocol) = node_with_xray(&api, dir.path(), "203.0.113.10").await;
+    let (status, connector) = api
+        .admin(
+            "POST",
+            "/connectors",
+            Some(json!({
+                "type": "socks5",
+                "settings": { "id": "to-edge", "port": 10800 },
+                "a": { "node": a, "protocol": a_protocol },
+                "b": { "node": node, "protocol": protocol }
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{connector}");
+
+    // A check that finds nothing changes nothing.
+    let (status, _) = api
+        .admin("POST", &format!("/pools/{id}/check"), None)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let checked = pool["last_check"]["at"].as_u64().unwrap();
+    let pool = wait_pool(&api, &id, |p| {
+        p["checking"].is_null() && p["last_check"]["at"].as_u64() >= Some(checked)
+    })
+    .await;
+    assert_eq!(pool["last_check"]["blocked"], false, "{pool}");
+    assert_eq!(pool["server"], first.as_str());
+
+    // Once its address is blocked, the node moves to a new server and the old one goes.
+    api.blocks.block("198.51.100.10");
+    api.admin("POST", &format!("/pools/{id}/check"), None).await;
+    let pool = wait_pool(&api, &id, |p| p["replaced"] == 1).await;
+    assert_eq!(pool["status"], "active", "{pool}");
+    assert!(pool["message"].is_null(), "{pool}");
+    assert_eq!(pool["node"], node.as_str());
+    assert_eq!(pool["last_check"]["ip"], "198.51.100.20");
+    let second = pool["server"].as_str().unwrap().to_string();
+    assert_ne!(second, first);
+    wait_for(&api, &first, |status, _| status == StatusCode::NOT_FOUND).await;
+    let (_, server) = api
+        .admin("GET", &format!("/cloud/servers/{second}"), None)
+        .await;
+    assert_eq!(server["name"], "edge-2");
+    assert_eq!(server["node"], node.as_str());
+    // Everything that refers to the node and its subscriptions stays; their address moved.
+    let (_, nodes) = api.admin("GET", "/nodes", None).await;
+    let edge = nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == node.as_str())
+        .unwrap();
+    assert_eq!(edge["connection"]["host"], "198.51.100.20");
+    assert_eq!(edge["protocols"][0]["id"], protocol.as_str());
+    let (_, users) = api.admin("GET", &format!("/users?node={node}"), None).await;
+    assert_eq!(users[0]["id"], user_id.as_str(), "{users}");
+    assert_eq!(users[0]["config"]["address"], "198.51.100.20");
+    assert_eq!(users[0]["config"]["remark"], "phone");
+    let (_, connectors) = api.admin("GET", "/connectors", None).await;
+    assert_eq!(connectors.as_array().unwrap().len(), 1, "{connectors}");
+    assert_eq!(connectors[0]["name"], "to-edge");
+    // Only accounts given the node are subscribed, once each.
+    assert_eq!(users.as_array().unwrap().len(), 1, "{users}");
+    let (_, dave) = api.create_account(json!({ "name": "dave" })).await;
+    let dave_id = dave["account"]["id"].as_str().unwrap().to_string();
+    let (status, _) = api
+        .admin(
+            "PUT",
+            &format!("/accounts/{dave_id}"),
+            Some(json!({ "name": "dave", "nodes": [node] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let auto = wait_users(&api, &dave_id, |u| u.as_array().is_some_and(|u| u.len() == 1)).await;
+    assert_eq!(auto[0]["config"]["address"], "198.51.100.20", "{auto}");
+
+    // A new server whose address is blocked already is let go; the next one takes over.
+    fake.give_ips(&["198.51.100.30", "198.51.100.40"]);
+    api.blocks.block("198.51.100.30");
+    let (status, _) = api
+        .admin("POST", &format!("/pools/{id}/replace"), None)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let pool = wait_pool(&api, &id, |p| p["replaced"] == 2).await;
+    assert_eq!(pool["last_check"]["ip"], "198.51.100.40", "{pool}");
+    let created: Vec<String> = fake
+        .log()
+        .into_iter()
+        .filter(|l| l.starts_with("create "))
+        .collect();
+    assert_eq!(created.len(), 4, "{created:?}");
+    assert!(created[2].starts_with("create edge-3 ") && created[3].starts_with("create edge-4 "));
+
+    // Its settings.
+    let (status, pool) = api
+        .admin(
+            "PUT",
+            &format!("/pools/{id}"),
+            Some(json!({ "auto": false, "check_minutes": 60 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{pool}");
+    assert_eq!((pool["auto"].as_bool(), pool["check_minutes"].as_u64()), (Some(false), Some(60)));
+    let (status, _) = api
+        .admin("PUT", &format!("/pools/{id}"), Some(json!({ "check_minutes": 2 })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Deleting it deletes its node and servers.
+    let current = pool["server"].as_str().unwrap().to_string();
+    let (status, _) = api.admin("DELETE", &format!("/pools/{id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, pools) = api.admin("GET", "/pools", None).await;
+    assert_eq!(pools, json!([]));
+    let (_, nodes) = api.admin("GET", "/nodes", None).await;
+    assert_eq!(nodes.as_array().unwrap().len(), 1);
+    assert_eq!(nodes[0]["id"], a.as_str());
+    wait_for(&api, &current, |status, _| status == StatusCode::NOT_FOUND).await;
+    let (_, servers) = api.admin("GET", "/cloud/servers", None).await;
+    assert_eq!(servers, json!([]));
 }

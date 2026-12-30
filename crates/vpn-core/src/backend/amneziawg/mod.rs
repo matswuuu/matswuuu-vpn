@@ -156,6 +156,7 @@ impl<R: CommandRunner> AmneziaWgBackend<R> {
         if result.is_err() {
             if let Some(previous) = previous {
                 if self.write(previous).await.is_ok() {
+                    // korsai-ignore[silent-error]: restoring the old config is best effort; `apply` still returns the activation error of the new one (`result`), so the failure is reported either way
                     let _ = self.activate(&interface, true).await;
                 }
             }

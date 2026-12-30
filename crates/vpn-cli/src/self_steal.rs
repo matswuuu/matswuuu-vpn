@@ -166,6 +166,7 @@ fn config_text(request: &InstallRequest) -> CliResult<String> {
 }
 
 /// Run a self-steal command for `protocol` on the server of `config`.
+// korsai-ignore[blocking-in-async]: the one blocking call is `request` reading the local `--settings` file once, before anything else runs on the CLI's runtime; it stays sync for its sync unit tests
 pub async fn run(config: ManagerConfig, protocol: Protocol, args: SelfStealArgs) -> CliResult<()> {
     match args.command {
         SelfStealCommand::Render(args) => {
@@ -188,6 +189,7 @@ pub async fn run(config: ManagerConfig, protocol: Protocol, args: SelfStealArgs)
     }
 }
 
+// korsai-ignore[blocking-in-async]: the one blocking call is `request` reading the local `--settings` file once, before anything else runs on the CLI's runtime; it stays sync for its sync unit tests
 async fn install(config: ManagerConfig, protocol: Protocol, args: &InstallArgs) -> CliResult<()> {
     let s = args.self_steal()?;
     // Everything that needs no server first: a bad template fails before anything changes.

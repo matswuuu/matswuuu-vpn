@@ -180,10 +180,6 @@ impl<S> RemoteRunner<S> {
     pub fn shell(&self) -> &S {
         &self.shell
     }
-
-    pub fn sudo(&self) -> bool {
-        self.sudo
-    }
 }
 
 impl<S: RemoteShell> RemoteRunner<S> {
@@ -227,10 +223,6 @@ impl SshRunner {
             },
             transport: Transport::LocalShell,
         }
-    }
-
-    pub fn target(&self) -> &SshTarget {
-        &self.target
     }
 
     /// Command line as the remote shell will see it.

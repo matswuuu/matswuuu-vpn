@@ -84,6 +84,7 @@ export const forms: Messages<typeof en> = {
 
   "forms.mode.existing": "Существующая машина",
   "forms.mode.cloud": "Новый облачный сервер",
+  "forms.mode.pool": "Пул",
   "forms.mode.label": "Где находится узел",
 
   "forms.dns.needProvider":
@@ -104,10 +105,35 @@ export const forms: Messages<typeof en> = {
     "vpn-server арендует сервер, защищает его при первой загрузке (SSH только по ключам на случайном порту, файрвол, fail2ban) и добавляет как узел. Это занимает несколько минут; тем временем сервер виден на странице «Сеть».",
   "forms.cloud.account": "Облачный аккаунт",
   "forms.cloud.name": "Имя",
-  "forms.cloud.size": "Размер",
   "forms.cloud.adminUser": "Администратор",
   "forms.cloud.sshPort": "Порт SSH",
   "forms.cloud.sshPortPlaceholder": "случайный",
+
+  "forms.machine.label": "Тип машины",
+  "forms.machine.choose": "Выберите тип машины",
+  "forms.machine.title": "Тип машины",
+  "forms.machine.reload": "Загрузить снова",
+  "forms.machine.loading": "Загрузка типов машин провайдера…",
+  "forms.machine.needAccount": "Сначала заполните облачный аккаунт",
+  "forms.machine.search": "Поиск",
+  "forms.machine.searchPlaceholder": "t3.micro, 2 vCPU, arm64…",
+  "forms.machine.count": "{shown} из {total}",
+  "forms.machine.none": "Ни один тип машины не подходит",
+  "forms.machine.freeTier": "Бесплатный уровень",
+  "forms.machine.free": "Бесплатно",
+  "forms.machine.noPrice": "цена неизвестна",
+  "forms.machine.from": "от",
+  "forms.machine.perHour": "{price}/ч",
+  "forms.machine.perDay": "{price}/день",
+  "forms.machine.perMonth": "{price}/мес",
+  "forms.machine.price": "{hour}/ч · {day}/день · {month}/месяц",
+  "forms.machine.priceNote": "Цены pay-as-you-go только за машину (хранилище и трафик оплачиваются отдельно); месяц — {hours} часов. Машины бесплатного уровня бесплатны в пределах лимита провайдера.",
+  "forms.machine.noPrices": "Провайдер не прислал цены. AWS отдаёт их только ключам доступа с разрешением pricing:GetProducts.",
+  "forms.machine.ocpus": "OCPU",
+  "forms.machine.ocpusHint": "{min}–{max}",
+  "forms.machine.memory": "Память (ГБ)",
+  "forms.machine.memoryHint": "{min}–{max} ГБ, {perMin}–{perMax} ГБ на OCPU",
+  "forms.machine.outOfRange": "Целое число от {min} до {max}",
 
   "forms.node.creating": "Создание {name}…",
   "forms.node.saving": "Сохранение узла {name}…",
@@ -123,6 +149,18 @@ export const forms: Messages<typeof en> = {
   "forms.node.limitHint": "Общий для всех, кто использует этот узел; пусто — без ограничения",
   "forms.node.hostKey": "Доверенный ключ хоста",
   "forms.node.forgetHostKey": "Забыть ключ хоста",
+
+  "forms.pool.title": "Новый пул",
+  "forms.pool.create": "Создать пул",
+  "forms.pool.creating": "Создание пула {name}…",
+  "forms.pool.needAccount":
+    "Пул — это узел на серверах, которые vpn-server по одному арендует в вашем облачном аккаунте (Oracle Cloud или AWS). Сначала добавьте аккаунт.",
+  "forms.pool.about":
+    "Один узел на серверах, которые vpn-server арендует для него по одному. vpn-server проверяет адрес сервера по спискам блокировок России и из своей сети. Как только адрес заблокирован, vpn-server арендует такой же новый сервер, переносит туда узел (его протоколы, подписки, коннекторы и DNS-имя) и удаляет заблокированный. Приложения получат новый адрес, когда обновят подписки.",
+  "forms.pool.name": "Имя",
+  "forms.pool.nameHint": "Имя узла; его серверы называются имя-1, имя-2…",
+  "forms.pool.checkMinutes": "Проверять каждые (минут)",
+  "forms.pool.checkMinutesHint": "5–1440; пусто — 30",
 
   "forms.firewallEditor.updating": "Обновление файрвола {name}…",
   "forms.firewallEditor.title": "Файрвол {name}",

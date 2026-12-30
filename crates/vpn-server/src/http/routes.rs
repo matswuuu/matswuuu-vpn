@@ -19,6 +19,7 @@ pub fn router(server: Shared) -> Router {
         .merge(super::traffic::routes())
         .merge(crate::routing::routes())
         .merge(crate::cloud::routes::routes())
+        .merge(crate::pool::routes())
         .merge(crate::cloud::dns::routes::routes())
         // A server that moved away changes nothing: only reads and /migration get through.
         .route_layer(axum::middleware::from_fn_with_state(

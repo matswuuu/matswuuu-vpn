@@ -46,6 +46,9 @@ pub struct HelperRequest {
     /// Debug builds only: cores from the user's `PATH`, for when none are bundled.
     #[serde(default)]
     pub dev_cores: DevCores,
+    /// AmneziaWG: datagrams per UDP port, for port hopping; `None` keeps one port.
+    #[serde(default)]
+    pub awg_hop: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -163,6 +166,7 @@ impl Out {
 }
 
 /// Send `msg` on a line-per-message stream.
+// korsai-ignore[stringly-error]: callers end the exchange on any failure (the other side is gone) and show or forward the text; none tells failures apart
 pub async fn write_msg<T: Serialize, W: AsyncWrite + Unpin>(
     write: &mut W,
     msg: &T,
@@ -174,6 +178,7 @@ pub async fn write_msg<T: Serialize, W: AsyncWrite + Unpin>(
 }
 
 /// The next message of a line-per-message stream; `None` at its end.
+// korsai-ignore[stringly-error]: callers end the exchange on any failure (the other side is gone or garbled) and show or forward the text; none tells failures apart
 pub async fn read_msg<T: for<'de> Deserialize<'de>, R: AsyncRead + Unpin>(
     lines: &mut Lines<BufReader<R>>,
 ) -> Result<Option<T>, String> {
@@ -214,6 +219,7 @@ async fn serve(port: u16, token: String) -> Result<(), String> {
             },
             why = cores.exited() => break Some(why),
             Some(line) = log_rx.recv() => {
+                // korsai-ignore[silent-error]: the helper reports to the app over its one connection; when a send fails the app is gone and there is no one left to tell (here, and for the last message below, sent as the helper exits)
                 let _ = out.send(&FromHelper::Log { line }).await;
             }
         }
@@ -257,12 +263,17 @@ impl PrivateDir {
     }
 }
 
-/// Write a new file `name` in `dir`, readable only by its owner.
-fn write_private(dir: &Path, name: &str, contents: &[u8]) -> Result<PathBuf, String> {
+/// Write a new file `name` in `dir`, readable only by its owner, on a blocking thread.
+async fn write_private(dir: &Path, name: &str, contents: Vec<u8>) -> Result<PathBuf, String> {
     let path = dir.join(name);
-    crate::store::create_private(&path)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, contents))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let target = path.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::store::create_private(&target)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &contents))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -369,14 +380,15 @@ mod windows_flags {
 
 /// A core bundled next to this binary (Tauri puts sidecars there); in debug builds, else the
 /// one from the app's `PATH`.
-fn core(name: &str, dev: Option<&PathBuf>) -> Result<PathBuf, String> {
+async fn core(name: &str, dev: Option<&PathBuf>) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let bundled = exe.with_file_name(format!(
         "matswuuu-vpn-{name}{}",
         std::env::consts::EXE_SUFFIX
     ));
     // Debug builds bundle empty placeholders when the cores weren't fetched.
-    if bundled.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+    let metadata = tokio::fs::metadata(&bundled).await;
+    if metadata.is_ok_and(|m| m.is_file() && m.len() > 0) {
         return Ok(bundled);
     }
     if cfg!(debug_assertions) {
@@ -425,6 +437,7 @@ impl Cores {
         }
     }
 
+    // korsai-ignore[blocking-in-async]: the blocking call is `free_port` binding 127.0.0.1:0, a local syscall that returns at once
     async fn run(
         &mut self,
         request: &HelperRequest,
@@ -447,13 +460,15 @@ impl Cores {
         let singbox_config = match config {
             AddUserResponse::Xray(c) => {
                 let name = Protocol::Xray.name();
-                let xray = core(name, request.dev_cores.xray.as_ref())?;
+                let xray = core(name, request.dev_cores.xray.as_ref()).await?;
                 let socks = LocalSocks::new(super::free_port()?);
                 let path = write_private(
                     dir,
                     "xray.json",
-                    &json_bytes(&config::xray_socks(c, &socks))?,
-                )?;
+                    json_bytes(&config::xray_socks(c, &socks))?,
+                )
+                .await?;
+                // korsai-ignore[silent-error]: a progress note to the app; if it cannot be sent the app has gone away, and the `Ready` or `Failed` that `serve` must send next fails too and ends the helper
                 let _ = out
                     .send(&FromHelper::Progress {
                         step: tr!("Starting xray…"),
@@ -501,8 +516,9 @@ impl Cores {
         log: &mpsc::UnboundedSender<String>,
     ) -> Result<(), String> {
         let name = Protocol::SingBox.name();
-        let singbox = core(name, request.dev_cores.sing_box.as_ref())?;
-        let path = write_private(dir, "sing-box.json", &json_bytes(singbox_config)?)?;
+        let singbox = core(name, request.dev_cores.sing_box.as_ref()).await?;
+        let path = write_private(dir, "sing-box.json", json_bytes(singbox_config)?).await?;
+        // korsai-ignore[silent-error]: a progress note to the app; if it cannot be sent the app has gone away, and the `Ready` or `Failed` that `serve` must send next fails too and ends the helper
         let _ = out
             .send(&FromHelper::Progress {
                 step: tr!("Starting the TUN (sing-box)…"),
@@ -533,12 +549,13 @@ impl Cores {
         out: &mut Out,
         log: &mpsc::UnboundedSender<String>,
     ) -> Result<(), String> {
-        let program = core(AWG_CORE, request.dev_cores.amneziawg.as_ref())?;
+        let program = core(AWG_CORE, request.dev_cores.amneziawg.as_ref()).await?;
         let settings = format!(
             "{}\n{}\n",
-            config::awg_local(c, socks)?,
+            config::awg_local(c, socks, request.awg_hop)?,
             config::awg_uapi(c)?
         );
+        // korsai-ignore[silent-error]: a progress note to the app; if it cannot be sent the app has gone away, and the `Ready` or `Failed` that `serve` must send next fails too and ends the helper
         let _ = out
             .send(&FromHelper::Progress {
                 step: tr!("Starting AmneziaWG…"),
@@ -654,6 +671,7 @@ mod tests {
                 sing_box: which("sing-box"),
                 amneziawg: None,
             },
+            awg_hop: None,
         };
         let start = ToHelper::Start {
             request: Box::new(request),
@@ -673,10 +691,12 @@ mod tests {
         helper.await.unwrap().unwrap();
     }
 
-    #[test]
-    fn private_dir_is_removed() {
+    #[tokio::test]
+    async fn private_dir_is_removed() {
         let dir = PrivateDir::new().unwrap();
-        let path = write_private(&dir.0, "a.json", b"{}").unwrap();
+        let path = write_private(&dir.0, "a.json", b"{}".to_vec())
+            .await
+            .unwrap();
         assert!(path.exists());
         #[cfg(unix)]
         {

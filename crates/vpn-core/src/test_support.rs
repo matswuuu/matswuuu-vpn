@@ -6,14 +6,16 @@ use crate::error::BackendError;
 use crate::runner::{CommandOutput, CommandRunner};
 
 /// Group id of `path`.
-pub fn group_of(path: &std::path::Path) -> u32 {
+#[cfg(test)]
+pub(crate) fn group_of(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path).unwrap().gid()
 }
 
 /// A group the current user belongs to other than their primary one (like `xray` for a
 /// config owned by `root:xray`), if there is one.
-pub fn secondary_group() -> Option<u32> {
+#[cfg(test)]
+pub(crate) fn secondary_group() -> Option<u32> {
     let id = |flag| {
         let out = std::process::Command::new("id").arg(flag).output().ok()?;
         String::from_utf8(out.stdout).ok()
@@ -33,6 +35,7 @@ struct Inner {
     responses: Mutex<Vec<CommandOutput>>,
 }
 
+// korsai-ignore[test-only-api]: vpn-core's own unit tests use it too, so it can't move to a separate test crate (that crate would see a second copy of `vpn_core` whose `CommandRunner` these tests don't use); the feature shares it with the tests of vpn-api and vpn-server
 #[derive(Clone)]
 pub struct FakeRunner {
     inner: Arc<Inner>,
@@ -95,6 +98,7 @@ impl CommandRunner for FakeRunner {
 }
 
 /// `configs/<rel>` of the repository: the example configs.
+// korsai-ignore[test-only-api]: vpn-core's own unit tests use it too, so it can't move to a separate test crate that depends on vpn-core; the feature shares it with the tests of vpn-api and vpn-server
 pub fn example_config(rel: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../configs")
@@ -103,7 +107,8 @@ pub fn example_config(rel: &str) -> std::path::PathBuf {
 
 /// The `.json` example configs in `configs/<dir>`, sorted, parsed with `parse`; panics unless
 /// there are at least `min`.
-pub fn example_configs<T, E: std::fmt::Display>(
+#[cfg(test)]
+pub(crate) fn example_configs<T, E: std::fmt::Display>(
     dir: &str,
     min: usize,
     parse: impl Fn(&[u8]) -> Result<T, E>,
@@ -131,7 +136,8 @@ pub fn example_configs<T, E: std::fmt::Display>(
 }
 
 /// Run `program` with `args` and then `path`; panic with its output unless it succeeds.
-pub fn assert_command_ok(program: &str, args: &[&str], path: &std::path::Path) {
+#[cfg(test)]
+pub(crate) fn assert_command_ok(program: &str, args: &[&str], path: &std::path::Path) {
     let out = std::process::Command::new(program)
         .args(args)
         .arg(path)
@@ -159,4 +165,51 @@ pub(crate) fn temp_config(json: &str) -> (tempfile::TempDir, std::path::PathBuf)
 #[cfg(test)]
 pub(crate) fn read_json(path: &std::path::Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// A failed command's output, for tests to script runners with.
+#[cfg(test)]
+impl CommandOutput {
+    pub(crate) fn fail(code: i32, stderr: impl Into<String>) -> Self {
+        Self {
+            status: code,
+            stdout: String::new(),
+            stderr: stderr.into(),
+        }
+    }
+}
+
+/// Production code gets a `Socks5` by deserializing it; tests build them.
+#[cfg(test)]
+impl crate::backend::connector::Socks5 {
+    pub(crate) fn new(address: impl Into<String>, port: u16) -> Self {
+        Self {
+            address: address.into(),
+            port,
+            auth: None,
+            udp: true,
+        }
+    }
+
+    pub(crate) fn with_auth(mut self, user: impl Into<String>, pass: impl Into<String>) -> Self {
+        self.auth = Some(crate::backend::connector::Socks5Auth {
+            user: user.into(),
+            pass: pass.into(),
+        });
+        self
+    }
+}
+
+/// Production code parses ranges; tests build them.
+#[cfg(test)]
+impl crate::backend::xhttp::RangeU32 {
+    /// `min..=max`; `min <= max`. `0` is only allowed where the field itself permits it.
+    pub(crate) fn new(min: u32, max: u32) -> Result<Self, BackendError> {
+        if min > max {
+            return Err(crate::error::config_err(vpn_i18n::tr!(
+                "reversed range {min}-{max}: min must not exceed max"
+            )));
+        }
+        Ok(Self { min, max })
+    }
 }

@@ -134,6 +134,7 @@ pub(crate) async fn update_over_ssh(
             let mut info = tr!("vpn-server was updated from {old} to {version}");
             let supports = state
                 .session(|s| s.snapshot.update.is_some())
+                // korsai-ignore[silent-error]: `session` fails only when the server was closed meanwhile; then the hint about updating itself is just left out
                 .unwrap_or(false);
             if supports {
                 info.push_str(&tr!("; from now on it can update itself"));

@@ -1739,7 +1739,7 @@ mod tests {
                 RoutingExit {
                     tag: "exit-nl1".into(),
                     country: Some("NL".into()),
-                    outbound: ExitOutbound::Outbound(reality_user.outbound("x")),
+                    outbound: ExitOutbound::Outbound(reality_user.try_outbound("x").unwrap()),
                 },
                 RoutingExit {
                     tag: "exit-nl2".into(),

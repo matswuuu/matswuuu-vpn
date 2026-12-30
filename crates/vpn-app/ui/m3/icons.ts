@@ -40,6 +40,7 @@ import power from "../icons/power_settings_new.svg";
 import qrCode from "../icons/qr_code_2.svg";
 import remove from "../icons/remove.svg";
 import rocket from "../icons/rocket_launch.svg";
+import route from "../icons/route.svg";
 import rss from "../icons/rss_feed.svg";
 import rssFill from "../icons/rss_feed_fill.svg";
 import settings from "../icons/settings.svg";
@@ -110,6 +111,7 @@ export const Icons = {
   qrCode,
   remove,
   rocket,
+  route,
   rss,
   rssFill,
   settings,

@@ -413,6 +413,21 @@ export function inCountry(c: Country, lat: number, lon: number): boolean {
   return inside;
 }
 
+/** The country with an ISO 3166-1 alpha-2 code, if the map has it (the smallest it doesn't). */
+export function countryByCode(code: string): Country | null {
+  const upper = code.toUpperCase();
+  return allCountries().find((c) => c.code === upper) ?? null;
+}
+
+/** How many map colors there are: `--country-0` to `--country-6` in the stylesheet. */
+export const COUNTRY_COLOR_COUNT = 7;
+
+/** The CSS color of a country by its code: its map color, gray if it isn't known or on the map. */
+export function countryColor(code: string | null | undefined): string {
+  const c = code ? countryByCode(code) : null;
+  return c ? `var(--country-${c.color % COUNTRY_COLOR_COUNT})` : "var(--country-none)";
+}
+
 /** The country at a latitude and longitude, in degrees, if any. */
 export function countryAt(lat: number, lon: number): Country | null {
   return allCountries().find((c) => inCountry(c, lat, lon)) ?? null;

@@ -205,6 +205,7 @@ fn best_site(output: &str) -> Option<String> {
         else {
             continue;
         };
+        // korsai-ignore[silent-error]: a handshake time curl printed that is no number counts as a failed attempt for that site, as a missing line does
         let Ok(time) = time.parse::<f64>() else {
             continue;
         };

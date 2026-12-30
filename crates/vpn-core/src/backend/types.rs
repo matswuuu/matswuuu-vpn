@@ -10,8 +10,6 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    pub const ALL: [Self; 4] = [Self::Xray, Self::SingBox, Self::AmneziaWg, Self::NaiveProxy];
-
     /// The backend's name, as its [`VpnBackend::name`](super::VpnBackend::name) and in
     /// messages: `xray`, `sing-box`, `amneziawg` or `naiveproxy`.
     pub const fn name(self) -> &'static str {

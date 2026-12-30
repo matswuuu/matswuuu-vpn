@@ -9,16 +9,18 @@ members = [
     "crates/tauri-plugin-vpn-tunnel",
     "crates/vpn-i18n",
     "crates/vpn-i18n-macros",
+    "crates/vpn-blockcheck",
 ]
 
 [workspace.package]
-version = "0.0.19"
+version = "0.0.20"
 edition = "2021"
 
 [workspace.dependencies]
 vpn-core = { path = "crates/vpn-core" }
 vpn-api = { path = "crates/vpn-api" }
 vpn-i18n = { path = "crates/vpn-i18n" }
+vpn-blockcheck = { path = "crates/vpn-blockcheck" }
 vpn-server = { path = "crates/vpn-server", default-features = false }
 
 async-trait = "0.1"

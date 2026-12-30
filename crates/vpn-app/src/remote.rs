@@ -24,10 +24,11 @@ use vpn_server::api::{
     codes, Account, AccountSpec, CheckResult, CloudServer, CloudServerImport, CloudServerSpec,
     ConnectorResult, ConnectorSpec, DnsConfig, DnsProvider, DnsRecordSpec, ErrorBody, Firewall,
     FirewallSpec, HostKey, InstallSpec, InstalledConnector, LocalConnector, LocalConnectorSpec,
-    MapPositions, Me, Migration, MigrationBundle, MigrationComplete, MigrationImport,
+    MachineType, MapPositions, Me, Migration, MigrationBundle, MigrationComplete, MigrationImport,
     MigrationImported, MigrationUninstall, MigrationUninstalled, NewAccount, NewCloudServer,
-    NewKey, NewProtocolUser, Node, NodeSpec, ProtocolConfig, ProtocolInstalled,
-    ProtocolUninstalled, ProtocolUser, Provider, ProviderSpec, Routing, RoutingSpec, UpdateRequest,
+    NewKey, NewProtocolUser, Node, NodeSpec, Pool, PoolSettings, PoolSpec, ProtocolConfig,
+    ProtocolInstalled, ProtocolUninstalled, ProtocolUser, Provider, ProviderSpec, Routing,
+    RoutingSpec, UpdateRequest,
     UpdateSettings, UpdateStarted, UpdateStatus, API_PREFIX,
 };
 use vpn_server::util::fingerprint;
@@ -52,6 +53,7 @@ pub struct ServerUrl {
 
 impl ServerUrl {
     /// Parse a URL; without a scheme it is `https://`, without a port the scheme's default.
+    // korsai-ignore[stringly-error]: its callers show the message, or only use whether the URL parsed (`ok()`, `map_or`); none tells failures apart
     pub fn parse(url: &str) -> Result<Self, String> {
         let url = url.trim();
         let (https, rest) = match url.split_once("://") {
@@ -279,6 +281,9 @@ pub struct Dns {
 pub struct Cloud {
     pub providers: Vec<Provider>,
     pub servers: Vec<CloudServer>,
+    /// Nodes that move to a new server once their address is blocked; none on servers too old
+    /// to have them.
+    pub pools: Vec<Pool>,
 }
 
 #[derive(Debug, Clone)]
@@ -333,6 +338,7 @@ fn located(endpoint: &str, host: &str, addrs: &[SocketAddr]) -> String {
 impl Client {
     /// Client for `url` with API `key`, trusting the certificate stored for its endpoint in
     /// `known_certs`.
+    // korsai-ignore[stringly-error]: its callers return the message (a bad URL or key, or plain http) to the command's form or error as is; none tells failures apart
     pub fn new(
         url: &str,
         key: &str,
@@ -413,7 +419,16 @@ impl Client {
             .map_err(|_| RemoteError::TimedOut {
                 endpoint: at.clone(),
             })?
-            .map_err(|e| failed(&at, &e))?;
+            .map_err(|e| {
+                // The system gave up first (`ETIMEDOUT`): the same as ours.
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    RemoteError::TimedOut {
+                        endpoint: at.clone(),
+                    }
+                } else {
+                    failed(&at, &e)
+                }
+            })?;
         if !self.url.https {
             return send(TokioIo::new(tcp), request, &at).await;
         }
@@ -747,17 +762,59 @@ impl Client {
         }
     }
 
-    /// The providers and cloud servers; `None` if the server has no `/cloud` endpoints.
+    /// The providers, cloud servers and pools; `None` if the server has no `/cloud` endpoints.
     async fn cloud(&self) -> Result<Option<Cloud>, RemoteError> {
-        let both = tokio::try_join!(
+        let all = tokio::try_join!(
             self.get::<Vec<Provider>>("/cloud/providers"),
             self.get::<Vec<CloudServer>>("/cloud/servers"),
+            self.pools(),
         );
-        match both {
-            Ok((providers, servers)) => Ok(Some(Cloud { providers, servers })),
+        match all {
+            Ok((providers, servers, pools)) => Ok(Some(Cloud {
+                providers,
+                servers,
+                pools,
+            })),
             Err(RemoteError::Api { status: 404, .. }) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The pools; none if the server has no `/pools`.
+    async fn pools(&self) -> Result<Vec<Pool>, RemoteError> {
+        match self.get("/pools").await {
+            Err(RemoteError::Api {
+                status: 404 | 405, ..
+            }) => Ok(Vec::new()),
+            other => other,
+        }
+    }
+
+    /// Create a pool; its first server is rented in the background.
+    pub async fn create_pool(&self, spec: &PoolSpec) -> Result<Pool, RemoteError> {
+        self.post("/pools", spec)
+            .await
+            .map_err(|e| missing_endpoint(e, &tr!("replace blocked servers")))
+    }
+
+    pub async fn update_pool(&self, id: &str, settings: &PoolSettings) -> Result<Pool, RemoteError> {
+        self.put(&format!("/pools/{id}"), settings).await
+    }
+
+    /// Delete a pool with its node and servers (in the background), or only `forget` it: its
+    /// node and servers stay as ordinary ones.
+    pub async fn delete_pool(&self, id: &str, forget: bool) -> Result<(), RemoteError> {
+        self.delete(&format!("/pools/{id}?forget={forget}")).await
+    }
+
+    /// Check the pool's address now, in the background.
+    pub async fn check_pool(&self, id: &str) -> Result<Pool, RemoteError> {
+        self.post(&format!("/pools/{id}/check"), &()).await
+    }
+
+    /// Move the pool's node to a new server now, blocked or not.
+    pub async fn replace_pool_server(&self, id: &str) -> Result<Pool, RemoteError> {
+        self.post(&format!("/pools/{id}/replace"), &()).await
     }
 
     pub async fn create_provider(&self, spec: &ProviderSpec) -> Result<Provider, RemoteError> {
@@ -774,6 +831,11 @@ impl Client {
 
     pub async fn delete_provider(&self, id: &str) -> Result<(), RemoteError> {
         self.delete(&format!("/cloud/providers/{id}")).await
+    }
+
+    /// The machine types new servers at provider `id` can have, cheapest first.
+    pub async fn machine_types(&self, id: &str) -> Result<Vec<MachineType>, RemoteError> {
+        self.get(&format!("/cloud/providers/{id}/machines")).await
     }
 
     pub async fn create_cloud_server(
@@ -1017,6 +1079,7 @@ where
         .map_err(|e| failed(endpoint, &e))?;
     // Drives the connection; ends when the response is read and the sender dropped.
     tokio::spawn(async move {
+        // korsai-ignore[silent-error]: a failed connection also fails `send_request` or the body read waiting on it, which return the error
         let _ = conn.await;
     });
     let response = sender

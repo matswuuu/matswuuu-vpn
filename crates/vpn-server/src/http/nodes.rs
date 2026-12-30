@@ -184,6 +184,12 @@ async fn delete_node(
     let cleanup = s
         .mutate(|st| {
             st.node(&id).or_404("node")?;
+            if let Some(pool) = st.pool_of_node(&id) {
+                return Err(ApiErr::conflict(vpn_i18n::tr!(
+                    "this node is pool {:?}'s: delete the pool instead",
+                    pool.pool.name
+                )));
+            }
             Ok(st.remove_node(&id))
         })
         .await?;

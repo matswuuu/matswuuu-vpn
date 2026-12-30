@@ -1,14 +1,12 @@
-use std::sync::Arc;
-
 use axum::extract::{Path, State as AxState};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
 use vpn_i18n::tr;
 
-use super::super::{has_network_rules, sizes, validate_config, CloudProvider};
+use super::super::{has_network_rules, validate_config, CloudProvider};
 use super::check_name;
-use crate::api::{codes, Provider, ProviderSpec};
+use crate::api::{codes, MachineType, Provider, ProviderSpec};
 use crate::http::{ApiErr, ApiResult, Caller, OrNotFound, Shared};
 use crate::secrets;
 use crate::state::ProviderRecord;
@@ -21,7 +19,6 @@ fn provider_view(p: &ProviderRecord) -> Provider {
         id: p.id.clone(),
         name: p.name.clone(),
         config: p.config.redacted(),
-        sizes: sizes(&p.config),
         network_rules: has_network_rules(&p.config),
     }
 }
@@ -107,6 +104,11 @@ async fn delete_provider(
                 "the provider still has servers here: delete or forget them first"
             )));
         }
+        if st.pools.iter().any(|p| p.pool.provider == id) {
+            return Err(ApiErr::conflict(tr!(
+                "pools rent their servers from this provider: delete them first"
+            )));
+        }
         st.providers.retain(|p| p.id != id);
         Ok(())
     })
@@ -114,11 +116,23 @@ async fn delete_provider(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The machine types new servers at the provider can have, cheapest first, as it lists them.
+async fn list_machines(
+    AxState(s): AxState<Shared>,
+    caller: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<MachineType>>> {
+    caller.admin()?;
+    let (_, provider) = provider_of(&s, &id).await?;
+    let types = provider.machine_types().await.map_err(provider_failed)?;
+    Ok(Json(types))
+}
+
 /// The provider of cloud server record `v`.
 pub(super) async fn provider_of(
     s: &Shared,
     provider: &str,
-) -> ApiResult<(ProviderRecord, Arc<dyn CloudProvider>)> {
+) -> ApiResult<(ProviderRecord, Box<dyn CloudProvider>)> {
     let record = s
         .read(|st| st.provider(provider).cloned())
         .await?
@@ -140,4 +154,5 @@ pub(super) fn routes() -> Router<Shared> {
             "/cloud/providers/{id}",
             axum::routing::put(update_provider).delete(delete_provider),
         )
+        .route("/cloud/providers/{id}/machines", get(list_machines))
 }

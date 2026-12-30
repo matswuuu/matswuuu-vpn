@@ -36,6 +36,7 @@ impl Core {
     }
 
     /// The newest version, out of the answer to [`Core::latest_path`].
+    // korsai-ignore[stringly-error]: its callers (the server's and the app's update checks) only collect the message into the shown or logged "checking for new core versions" error; none tells failures apart
     pub fn parse_latest(&self, json: &[u8]) -> Result<String, String> {
         let bad = |e: &dyn std::fmt::Display| vpn_i18n::tr!("unexpected answer from GitHub: {e}");
         let tag = match self.source {

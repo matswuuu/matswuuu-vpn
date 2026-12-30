@@ -272,6 +272,7 @@ fn connector_plan(args: &ConnectorInstallArgs) -> CliResult<ConnectorPlan> {
     Ok(ConnectorPlan { connector, steps })
 }
 
+// korsai-ignore[blocking-in-async]: the one blocking call is `connector_plan` reading the local `--settings` file once, before anything else runs on the CLI's runtime; it stays sync for its sync unit tests
 async fn install_connector(args: &ConnectorInstallArgs) -> CliResult<()> {
     let plan = connector_plan(args)?;
     for step in &plan.steps {
@@ -621,7 +622,9 @@ async fn run_lint(
 ) -> CliResult<()> {
     let options = args.rules.into();
     if let Some(path) = &args.settings {
-        let bytes = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|e| format!("reading {}: {e}", path.display()))?;
         let mut request = InstallRequest::from_json(protocol, &bytes)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         if args.fix {
@@ -803,6 +806,7 @@ impl AmneziaWgCommand {
 
 /// Do `action` with the `protocol` backend of `config`; `installed` is what to report after
 /// an install. `color` syntax-colors printed configs (and share links).
+// korsai-ignore[blocking-in-async]: the one blocking call is `install_request` reading the local `--settings` file once, before anything else runs on the CLI's runtime; it stays sync for its sync unit tests
 async fn execute(
     config: ManagerConfig,
     protocol: Protocol,

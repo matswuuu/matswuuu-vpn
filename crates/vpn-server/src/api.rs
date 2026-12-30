@@ -46,6 +46,7 @@
 //! | `POST`   | `/cloud/providers` ([`ProviderSpec`])       | admin                   |
 //! | `PUT`    | `/cloud/providers/{id}` ([`ProviderSpec`])  | admin                   |
 //! | `DELETE` | `/cloud/providers/{id}`                     | admin                   |
+//! | `GET`    | `/cloud/providers/{id}/machines` ([`MachineType`]s) | admin           |
 //! | `GET`    | `/cloud/servers`                            | admin                   |
 //! | `POST`   | `/cloud/servers` ([`CloudServerSpec`])      | admin                   |
 //! | `POST`   | `/cloud/servers/import` ([`CloudServerImport`]) | admin               |
@@ -55,6 +56,12 @@
 //! | `PUT`    | `/cloud/servers/{id}/firewall` ([`FirewallSpec`]) | admin               |
 //! | `PUT`    | `/cloud/servers/{id}/dns` ([`DnsRecordSpec`]) | admin (until it is a node) |
 //! | `DELETE` | `/cloud/servers/{id}/dns`                   | admin (until it is a node) |
+//! | `GET`    | `/pools` → `Vec<`[`Pool`]`>`                | admin                   |
+//! | `POST`   | `/pools` ([`PoolSpec`]) → [`Pool`]          | admin                   |
+//! | `PUT`    | `/pools/{id}` ([`PoolSettings`]) → [`Pool`] | admin                   |
+//! | `DELETE` | `/pools/{id}?forget=`                       | admin                   |
+//! | `POST`   | `/pools/{id}/check` → [`Pool`]              | admin                   |
+//! | `POST`   | `/pools/{id}/replace` → [`Pool`]            | admin                   |
 //! | `PUT`    | `/nodes/{id}/dns` ([`DnsRecordSpec`])       | admin                   |
 //! | `DELETE` | `/nodes/{id}/dns`                           | admin                   |
 //! | `GET`    | `/dns/provider` → `Option<`[`DnsProvider`]`>` | admin                 |
@@ -85,6 +92,12 @@
 //! the destination's country (see [`RoutingSpec`]). Each exit gets a protocol user the entry
 //! connects as. The server keeps the routing and applies it again whenever an exit is
 //! forgotten, reinstalled or changes country, and when the entry is reinstalled.
+//!
+//! Pools (see [`PoolSpec`]): a node on rented cloud servers, one at a time. This server checks
+//! the current server's address against the block lists and with probes from its own network;
+//! once it is blocked, it rents a new server, moves the node there (protocols, subscriptions,
+//! connectors, split routing, DNS record) and deletes the old one. The node keeps its id, so
+//! everything that refers to it stays as it is.
 //!
 //! Moving the server to another machine: `export` freezes this server (from then on it changes
 //! nothing; see [`codes::MOVED`]) and returns everything it keeps, secrets included. `import`
@@ -167,6 +180,7 @@ mod dns;
 mod local_connector;
 mod migration;
 mod node;
+mod pool;
 mod routing;
 mod traffic;
 mod update;
@@ -179,6 +193,7 @@ pub use dns::*;
 pub use local_connector::*;
 pub use migration::*;
 pub use node::*;
+pub use pool::*;
 pub use routing::*;
 pub use traffic::*;
 pub use update::*;

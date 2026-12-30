@@ -63,11 +63,16 @@ pub(super) fn spawn_provision(s: &Shared, id: String) {
     tokio::spawn(vpn_i18n::scoped(async move {
         if let Err(Stop::Failed(message)) = provision(&s, &id).await {
             eprintln!("vpn-server: setting up server {id} failed: {message}");
-            let _ = update(&s, &id, |v| {
+            let kept = update(&s, &id, |v| {
                 v.server.status = CloudServerStatus::Failed;
                 v.server.message = Some(message);
             })
             .await;
+            // Gone: deleted or being deleted meanwhile, so there is nothing to mark. A pool's
+            // server, failed, is the pool's to let go of (see `crate::pool`).
+            if let Err(Stop::Failed(e)) = kept {
+                eprintln!("vpn-server: server {id}: keeping that its setup failed: {e}");
+            }
         }
     }));
 }
@@ -114,13 +119,13 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
         )));
     }
     let (_, provider) = provider_of(s, &v.server.provider).await?;
-    let data = v.provider_data.clone();
+    let data = &v.provider_data;
 
     // 1. Running, with an address.
     let deadline = Instant::now() + t.boot;
     let ip = loop {
         current(s, id).await?;
-        match provider.state(&data).await {
+        match provider.state(data).await {
             Ok(state) => match (state.phase, state.public_ip) {
                 (Phase::Running, Some(ip)) => break ip,
                 (Phase::Gone, _) => {
@@ -157,7 +162,7 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
     let mut report = ConsoleReport::default();
     loop {
         current(s, id).await?;
-        match provider.console(&data).await {
+        match provider.console(data).await {
             Ok(Some(console)) => {
                 report = ConsoleReport::parse(&console);
                 if let Some(reason) = &report.failed {
@@ -181,8 +186,8 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
         }
         tokio::time::sleep(t.console_poll).await;
     }
-    let host_key = report.host_key.clone();
-    update(s, id, |v| v.server.host_key.clone_from(&host_key)).await?;
+    let host_key = &report.host_key;
+    update(s, id, |v| v.server.host_key.clone_from(host_key)).await?;
 
     // 3. Check it over SSH and add it as a node.
     let v = current(s, id).await?;
@@ -226,6 +231,15 @@ async fn provision(s: &Shared, id: &str) -> Result<(), Stop> {
         current(s, id).await?;
         match check_over_ssh(s, &node, &v.server).await {
             Ok(()) => return register(s, id, node, true, None).await,
+            // A pool's node moves only to a server whose key it knows.
+            Err(NodeError::Connect(ConnectError::UnknownHostKey { fingerprint, .. }))
+                if v.server.pool.is_some() =>
+            {
+                return Err(Stop::Failed(tr!(
+                    "its SSH host key {fingerprint} was not reported on its console, so it \
+                     can't be checked"
+                )));
+            }
             Err(NodeError::Connect(ConnectError::UnknownHostKey { fingerprint, .. })) => {
                 // The provider shows no console to learn the key from: add the node untrusted,
                 // like any new node.
@@ -297,7 +311,8 @@ async fn check_over_ssh(
 }
 
 /// Add `node` and make it record `id`'s node; the record is then ready. The server's DNS
-/// record becomes the node's.
+/// record becomes the node's. A pool's server is only ready: its pool takes it over on its
+/// next step (see `crate::pool`), with the key it keeps until then.
 async fn register(
     s: &Shared,
     id: &str,
@@ -313,6 +328,12 @@ async fn register(
             else {
                 return Ok(false);
             };
+            if v.server.pool.is_some() {
+                v.server.status = CloudServerStatus::Ready;
+                v.server.verified = verified;
+                v.server.message = Some(tr!("ready; its pool takes it over"));
+                return Ok(true);
+            }
             v.server.node = Some(node.id.clone());
             v.server.status = CloudServerStatus::Ready;
             v.server.verified = verified;

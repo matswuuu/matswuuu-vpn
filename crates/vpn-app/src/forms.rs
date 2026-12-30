@@ -167,6 +167,7 @@ pub enum BinarySource {
 }
 
 /// Where vpn-server comes from and its port, as both deploy forms have them.
+// korsai-ignore[stringly-error]: only the forms' `spec`/`parse` call it (adding the field's name) and their callers put the message on the form as is; none tells failures apart
 pub fn deploy_options(
     source: BinarySource,
     version: &str,
@@ -199,6 +200,7 @@ pub struct DeployPlan {
 }
 
 impl DeployForm {
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn parse(&self) -> Result<(SshMachine, DeployOptions), String> {
         let auth = auth_of(
             self.auth,
@@ -218,6 +220,7 @@ impl DeployForm {
         Ok((machine, options))
     }
 
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn plan(&self) -> Result<DeployPlan, String> {
         let (machine, options) = self.parse()?;
         Ok(DeployPlan {
@@ -290,6 +293,7 @@ impl MigratePlan {
 
 impl MigrateForm {
     /// `has_local`: whether the open server manages its own machine as a node.
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn parse(&self, has_local: bool) -> Result<MigratePlan, String> {
         let (machine, options) = self.target.parse()?;
         let o = &self.old;
@@ -353,6 +357,7 @@ pub struct NodeForm {
 
 impl NodeForm {
     /// The node spec; for an existing node (`!is_new`) empty credentials keep the stored ones.
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn spec(&self, is_new: bool) -> Result<NodeSpec, String> {
         let name = self.name.trim().to_string();
         if name.is_empty() {
@@ -515,6 +520,7 @@ impl RoutingForm {
 
     /// The spec this form asks for. The server checks the rest (which nodes exist, the rule
     /// sets), so this only catches what is wrong on its face.
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn spec(&self) -> Result<RoutingSpec, String> {
         let exits = self
             .exits
@@ -654,6 +660,7 @@ impl LocalConnectorForm {
     }
 
     /// The spec this form asks for; the server checks that the users are the account's.
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn spec(&self) -> Result<LocalConnectorSpec, String> {
         let name = self.name.trim();
         if name.is_empty() {
@@ -719,6 +726,7 @@ pub struct InstallForm {
 
 impl InstallForm {
     /// The install spec and the protocol's label (`xray@relay`).
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn spec(&self) -> Result<(InstallSpec, String), String> {
         let protocol = self.backend.protocol();
         let mut install = InstallRequest::from_json(protocol, self.settings.as_bytes())
@@ -767,6 +775,7 @@ pub struct ConnectorForm {
 }
 
 impl ConnectorForm {
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn spec(&self) -> Result<ConnectorSpec, String> {
         let settings: serde_json::Value =
             serde_json::from_str(&self.settings).map_err(|e| tr!("connector settings: {e}"))?;
@@ -827,6 +836,7 @@ pub struct AddUserForm {
 
 impl AddUserForm {
     /// The request for a protocol of `protocol`'s backend, for the account called `user`.
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn request(&self, protocol: Protocol, user: &str) -> Result<AddUserRequest, String> {
         let user = user.trim().to_string();
         if let Some(fingerprint) = opt_fingerprint(&self.fingerprint) {
@@ -906,6 +916,7 @@ pub struct AccountForm {
 }
 
 impl AccountForm {
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn spec(&self) -> Result<vpn_server::api::AccountSpec, String> {
         let name = self.name.trim().to_string();
         if !vpn_api::is_valid_user_name(&name) {

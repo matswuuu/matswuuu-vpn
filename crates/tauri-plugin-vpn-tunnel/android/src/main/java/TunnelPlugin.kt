@@ -1,17 +1,22 @@
 package dev.matswuuu.vpn.tunnel
 
+import android.Manifest
 import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.result.ActivityResult
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
+import app.tauri.annotation.Permission
+import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
@@ -42,11 +47,11 @@ class StartArgs {
   var excludeSelf: Boolean = true
 }
 
-/** A socket to keep out of the VPN ([TunnelPlugin.protect]). */
+/** Sockets to keep out of the VPN ([TunnelPlugin.protect]). */
 @InvokeArg
 class ProtectArgs {
-  /** The socket's file descriptor, in this process. */
-  var fd: Int = -1
+  /** The sockets' file descriptors, in this process. */
+  var fds: IntArray = intArrayOf()
 }
 
 /** What the home-screen widget shows ([VpnWidget.update]). */
@@ -60,6 +65,27 @@ class WidgetArgs {
   var detail: String = ""
   /** BCP 47 tag of the app's language; empty = the device's. */
   var locale: String = ""
+}
+
+/** What the VPN's notification shows while connected ([TunnelService.showStats]). */
+@InvokeArg
+class NotificationArgs {
+  /** What the VPN connects through. */
+  var server: String = ""
+  /** How: `VLESS · REALITY · TCP`. */
+  var protocol: String = ""
+  /** Bytes received and sent since connecting. */
+  var rx: Long = 0
+  var tx: Long = 0
+  /** Bytes per second received and sent lately. */
+  var rxSpeed: Long = 0
+  var txSpeed: Long = 0
+  /** Unix time of connecting, in seconds. */
+  var since: Long = 0
+  /** BCP 47 tag of the app's language; empty = the device's. */
+  var locale: String = ""
+  /** Show all the above; otherwise only that the VPN is connected, through [server]. */
+  var details: Boolean = true
 }
 
 /** Where taps on the widget go while the app runs ([VpnWidget.watch]). */
@@ -82,8 +108,18 @@ class InstallArgs {
  * [TunnelService] and hands its fd to the caller (the app's Rust side, which feeds it to the
  * core), [stop] takes it down.
  */
-@TauriPlugin
+@TauriPlugin(
+  permissions = [
+    // Android 13+: without it the VPN's notification (its speed and traffic) isn't shown.
+    Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications"),
+  ]
+)
 class TunnelPlugin(activity: Activity) : Plugin(activity) {
+  companion object {
+    private const val PREFS = "vpn_tunnel"
+    private const val ASKED_NOTIFICATIONS = "askedNotifications"
+  }
+
   /**
    * Not the activity: the plugin outlives the one it was made with when the app is closed
    * while connected and opened again (the process stays, the activity doesn't).
@@ -119,8 +155,35 @@ class TunnelPlugin(activity: Activity) : Plugin(activity) {
     put("nativeLibraryDir", context.applicationInfo.nativeLibraryDir)
   }
 
+  /**
+   * Ask for the VPN (and, the first time on Android 13+, for showing its notification): the
+   * notification is asked for once, while the app is in the foreground, and connecting goes
+   * on whatever the answer.
+   */
   @Command
   fun prepare(invoke: Invoke) {
+    if (askNotifications()) {
+      context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        .putBoolean(ASKED_NOTIFICATIONS, true)
+        .apply()
+      requestPermissionForAlias("notifications", invoke, "notificationsAnswered")
+    } else {
+      prepareVpn(invoke)
+    }
+  }
+
+  @PermissionCallback
+  fun notificationsAnswered(invoke: Invoke) {
+    prepareVpn(invoke)
+  }
+
+  private fun askNotifications(): Boolean =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      resumed?.get() != null &&
+      context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+      !context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(ASKED_NOTIFICATIONS, false)
+
+  private fun prepareVpn(invoke: Invoke) {
     val intent = VpnService.prepare(context)
     if (intent == null) {
       invoke.resolve(prepared(true))
@@ -159,13 +222,15 @@ class TunnelPlugin(activity: Activity) : Plugin(activity) {
   }
 
   /**
-   * Keep a socket out of the VPN (VpnService.protect): `protected` is false when there is no
-   * VPN running or the system refused.
+   * Keep sockets out of the VPN (VpnService.protect): `protected` is false when there is no
+   * VPN running or the system refused any of them.
    */
   @Command
   fun protect(invoke: Invoke) {
     val args = invoke.parseArgs(ProtectArgs::class.java)
-    val done = args.fd >= 0 && TunnelService.instance?.protect(args.fd) == true
+    val service = TunnelService.instance
+    val done = service != null && args.fds.isNotEmpty() &&
+      args.fds.all { it >= 0 && service.protect(it) }
     invoke.resolve(JSObject().apply { put("protected", done) })
   }
 
@@ -174,6 +239,13 @@ class TunnelPlugin(activity: Activity) : Plugin(activity) {
     invoke.resolve(JSObject().apply {
       put("state", if (TunnelService.running) "connected" else "disconnected")
     })
+  }
+
+  @Command
+  fun updateNotification(invoke: Invoke) {
+    val args = invoke.parseArgs(NotificationArgs::class.java)
+    TunnelService.showStats(args)
+    invoke.resolve()
   }
 
   @Command

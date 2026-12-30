@@ -14,6 +14,7 @@
 //	address=10.8.0.2        the tunnel addresses (one line each)
 //	dns=1.1.1.1             DNS servers for names asked through SOCKS (one line each)
 //	mtu=1420
+//	hop_packets=4           optional: a new UDP port every so many datagrams (hop.go)
 //
 // then the UAPI settings of the device (private_key=…, jc=…, public_key=…, endpoint=…). It
 // prints "handshake" on stdout once the server has answered, and runs until SIGTERM or
@@ -46,6 +47,7 @@ type local struct {
 	addresses []netip.Addr
 	dns       []netip.Addr
 	mtu       int
+	hop       int
 }
 
 func parseLocal(block string) (*local, error) {
@@ -82,6 +84,12 @@ func parseLocal(block string) (*local, error) {
 				return nil, fmt.Errorf("bad mtu %q", value)
 			}
 			l.mtu = mtu
+		case "hop_packets":
+			hop, err := strconv.Atoi(value)
+			if err != nil || hop < 1 {
+				return nil, fmt.Errorf("bad hop_packets %q", value)
+			}
+			l.hop = hop
 		default:
 			return nil, fmt.Errorf("unknown setting %q", key)
 		}
@@ -115,11 +123,16 @@ func main() {
 	if err != nil {
 		fail("the tunnel: %v", err)
 	}
-	dev := device.NewDevice(tunDev, conn.NewDefaultBind(), logger)
+	bind := conn.NewDefaultBind()
+	if l.hop > 0 {
+		bind = newHopBind(l.hop, nil)
+	}
+	dev := device.NewDevice(tunDev, bind, logger)
 	if err := dev.IpcSet(settings); err != nil {
 		dev.Close()
 		fail("the settings: %v", err)
 	}
+	nudgeThroughPeer(bind, dev, settings)
 	if err := dev.Up(); err != nil {
 		dev.Close()
 		fail("bringing the device up: %v", err)

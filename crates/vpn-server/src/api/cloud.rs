@@ -5,28 +5,98 @@ use serde::{Deserialize, Serialize};
 use super::{DnsRecord, DnsRecordSpec};
 // ---- Cloud providers and the servers they rent out ---------------------------------------------
 
-/// Hardware of a new server. Each provider maps the sizes to its own machine types (see
-/// [`Provider::sizes`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ServerSize {
-    #[default]
-    Minimal,
-    Small,
-    Medium,
-    High,
+/// The hardware of a new server: one of its provider's [`MachineType`]s, by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    /// The OCI shape (`VM.Standard.E2.1.Micro`) or EC2 instance type (`t3.micro`).
+    pub name: String,
+    /// OCPUs of a flexible OCI shape (one with [`MachineType::flex`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocpus: Option<u32>,
+    /// Memory (GB) of a flexible OCI shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_gb: Option<u32>,
 }
 
-impl ServerSize {
-    pub const ALL: [Self; 4] = [Self::Minimal, Self::Small, Self::Medium, Self::High];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Minimal => "minimal",
-            Self::Small => "small",
-            Self::Medium => "medium",
-            Self::High => "high",
+impl Machine {
+    /// `VM.Standard.E4.Flex (1 OCPU, 8 GB)`, `t3.micro`.
+    pub fn describe(&self) -> String {
+        match (self.ocpus, self.memory_gb) {
+            (Some(c), Some(m)) => vpn_i18n::tr!("{} ({c} OCPU, {m} GB)", self.name),
+            _ => self.name.clone(),
         }
+    }
+}
+
+/// Hours in a month, for monthly prices: a year's 8760 over 12.
+pub const HOURS_PER_MONTH: f64 = 730.0;
+
+/// A machine type a provider account can rent (`GET /cloud/providers/{id}/machines`), as the
+/// provider describes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineType {
+    /// What [`Machine::name`] takes.
+    pub name: String,
+    /// vCPUs at AWS; OCPUs (cores: 2 vCPUs on x86, 1 on Arm) at Oracle Cloud. A flexible
+    /// shape's default.
+    pub cpus: f64,
+    /// A flexible shape's default.
+    pub memory_gb: f64,
+    /// `x86_64` or `arm64`, where the provider says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    /// e.g. `2.55 GHz AMD EPYC 7J13`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processor: Option<String>,
+    /// e.g. `Up to 5 Gigabit`, `1 Gbps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// In the provider's free tier: always free (Oracle's `VM.Standard.E2.1.Micro`), free up
+    /// to an allowance (Oracle's Arm cores), or free-tier eligible (AWS).
+    #[serde(default)]
+    pub free: bool,
+    /// A flexible OCI shape: its OCPUs and memory are chosen in [`Machine`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flex: Option<FlexRange>,
+    /// What it costs, where the provider publishes its prices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<Price>,
+}
+
+/// What a flexible shape takes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlexRange {
+    pub min_ocpus: u32,
+    pub max_ocpus: u32,
+    pub min_memory_gb: u32,
+    pub max_memory_gb: u32,
+    /// Memory per OCPU, at least and at most.
+    pub min_memory_per_ocpu_gb: f64,
+    pub max_memory_per_ocpu_gb: f64,
+}
+
+/// The pay-as-you-go price of a machine per hour: `hour`, plus `ocpu_hour` per OCPU and
+/// `gb_hour` per GB of memory of a flexible shape. A day is 24 hours, a month
+/// [`HOURS_PER_MONTH`]. Storage and traffic cost extra.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Price {
+    /// ISO 4217: `USD`.
+    pub currency: String,
+    pub hour: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ocpu_hour: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gb_hour: f64,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+impl Price {
+    /// Per hour, of `ocpus` and `memory_gb` for a flexible shape.
+    pub(crate) fn hourly(&self, ocpus: f64, memory_gb: f64) -> f64 {
+        self.hour + self.ocpu_hour * ocpus + self.gb_hour * memory_gb
     }
 }
 
@@ -127,56 +197,9 @@ pub struct OracleConfig {
     /// Ubuntu version of the default image; defaults to `24.04`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ubuntu_version: Option<String>,
-    /// Shapes to use instead of the defaults, per size.
-    #[serde(default, skip_serializing_if = "PerSize::is_empty")]
-    pub shapes: PerSize<OracleShape>,
     /// Boot volume size in GB; defaults to the image's (usually 47-50 GB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_volume_gb: Option<u32>,
-}
-
-/// Something set per [`ServerSize`], like the machine type of each; unset sizes take the
-/// provider's defaults.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(bound(deserialize = "T: Deserialize<'de>"))]
-pub struct PerSize<T> {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub minimal: Option<T>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub small: Option<T>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub medium: Option<T>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub high: Option<T>,
-}
-
-impl<T> Default for PerSize<T> {
-    fn default() -> Self {
-        Self {
-            minimal: None,
-            small: None,
-            medium: None,
-            high: None,
-        }
-    }
-}
-
-impl<T> PerSize<T> {
-    pub fn is_empty(&self) -> bool {
-        self.minimal.is_none()
-            && self.small.is_none()
-            && self.medium.is_none()
-            && self.high.is_none()
-    }
-
-    pub fn get(&self, size: ServerSize) -> Option<&T> {
-        match size {
-            ServerSize::Minimal => self.minimal.as_ref(),
-            ServerSize::Small => self.small.as_ref(),
-            ServerSize::Medium => self.medium.as_ref(),
-            ServerSize::High => self.high.as_ref(),
-        }
-    }
 }
 
 /// An AWS access key (of an IAM user) and where to create servers: EC2 instances, each behind
@@ -205,22 +228,9 @@ pub struct AwsConfig {
     /// Ubuntu version of the default image; defaults to `24.04`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ubuntu_version: Option<String>,
-    /// Instance types (`t3.micro`) to use instead of the defaults, per size.
-    #[serde(default, skip_serializing_if = "PerSize::is_empty")]
-    pub instance_types: PerSize<String>,
     /// Root volume size in GB; defaults to the image's (8 GB for Ubuntu).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_volume_gb: Option<u32>,
-}
-
-/// An OCI shape. Flexible shapes (`*.Flex`) need `ocpus` and `memory_gb`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OracleShape {
-    pub shape: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ocpus: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_gb: Option<u32>,
 }
 
 /// Add a provider account, or change one. On `PUT`, secrets left empty keep the stored ones.
@@ -230,21 +240,12 @@ pub struct ProviderSpec {
     pub config: ProviderConfig,
 }
 
-/// What a size means at a provider.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SizeInfo {
-    pub size: ServerSize,
-    /// e.g. `VM.Standard.E2.1.Micro (1 OCPU, 1 GB)`.
-    pub description: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provider {
     pub id: String,
     pub name: String,
     /// Without secrets.
     pub config: ProviderConfig,
-    pub sizes: Vec<SizeInfo>,
     /// Whether the provider has its own network rules (a firewall in front of the server),
     /// which the firewall endpoints then keep in line with the server's.
     pub network_rules: bool,
@@ -291,6 +292,7 @@ impl FirewallRule {
         (self.port, self.to_port.unwrap_or(self.port))
     }
 
+    // korsai-ignore[stringly-error]: the message goes as is to whoever wrote the rule (an HTTP 400 body from the firewall route, the app's firewall form); no caller tells failures apart
     pub fn validate(&self) -> Result<(), String> {
         let (from, to) = self.ports();
         if from == 0 {
@@ -314,6 +316,7 @@ impl FirewallRule {
 }
 
 /// Refuse anything in `sources` that isn't an IP address or CIDR block.
+// korsai-ignore[stringly-error]: the message goes as is to whoever wrote the sources (an HTTP 400 body from the firewall route, the app's forms, `FirewallRule::validate`'s message); no caller tells failures apart
 pub fn validate_sources(sources: &[String]) -> Result<(), String> {
     match sources.iter().find(|s| parse_cidr(s).is_none()) {
         Some(bad) => Err(vpn_i18n::tr!(
@@ -348,8 +351,8 @@ pub struct CloudServerSpec {
     /// [`Provider::id`].
     pub provider: String,
     pub name: String,
-    #[serde(default)]
-    pub size: ServerSize,
+    /// One of the provider's machine types (`GET /cloud/providers/{id}/machines`).
+    pub machine: Machine,
     /// The admin user to create; defaults to [`DEFAULT_CLOUD_USER`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
@@ -398,7 +401,9 @@ pub struct CloudServer {
     pub name: String,
     /// [`Provider::id`].
     pub provider: String,
-    pub size: ServerSize,
+    /// `None` for servers created before machines were chosen by type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<Machine>,
     pub status: CloudServerStatus,
     /// What is going on, or what went wrong.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -428,17 +433,12 @@ pub struct CloudServer {
     /// ([`Node::dns`]). Deleted with the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<DnsRecord>,
-}
-
-impl CloudServer {
-    /// `ssh -i <key> -p <port> <user>@<ip>`, once the address is known.
-    pub fn ssh_command(&self, key_file: &str) -> Option<String> {
-        let ip = self.public_ip.as_deref()?;
-        Some(format!(
-            "ssh -i {key_file} -p {} {}@{ip}",
-            self.ssh_port, self.user
-        ))
-    }
+    /// [`Pool::id`](super::Pool::id) of the pool it was rented for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// Its address was found blocked (it is then replaced, if it was a pool's).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
 }
 
 /// A new server and the admin user's SSH key. The private key is shown only here: the server
@@ -461,8 +461,7 @@ pub struct CloudServerImport {
     /// [`Provider::id`].
     pub provider: String,
     pub name: String,
-    #[serde(default)]
-    pub size: ServerSize,
+    pub machine: Machine,
     /// What the provider returned when it created the server.
     pub provider_data: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -539,9 +538,23 @@ mod tests {
 
     #[test]
     fn cloud_spec_defaults_and_secrets() {
-        let spec: CloudServerSpec = serde_json::from_str(r#"{"provider":"p","name":"n"}"#).unwrap();
-        assert_eq!(spec.size, ServerSize::Minimal);
+        let spec: CloudServerSpec = serde_json::from_str(
+            r#"{"provider":"p","name":"n","machine":{"name":"VM.Standard.E4.Flex","ocpus":1,"memory_gb":8}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            spec.machine.describe(),
+            "VM.Standard.E4.Flex (1 OCPU, 8 GB)"
+        );
         assert!(spec.add_node && spec.user.is_none() && spec.ssh_port.is_none());
+        // A machine is chosen, not assumed.
+        assert!(serde_json::from_str::<CloudServerSpec>(r#"{"provider":"p","name":"n"}"#).is_err());
+        // Servers kept from before machines were chosen by type still load.
+        let old: CloudServer = serde_json::from_str(
+            r#"{"id":"c","name":"n","provider":"p","size":"minimal","status":"ready","ssh_port":40022,"user":"u","created":0}"#,
+        )
+        .unwrap();
+        assert_eq!(old.machine, None);
 
         let config: ProviderConfig = serde_json::from_str(
             r#"{"kind":"oracle","region":"r","tenancy":"t","user":"u","fingerprint":"f","private_key":"secret"}"#,
@@ -553,6 +566,7 @@ mod tests {
         update.keep_secrets(&config);
         assert_eq!(update, config);
 
+        // Accounts stored with machine types per size (no longer kept) still load.
         let aws: ProviderConfig = serde_json::from_str(
             r#"{"kind":"aws","region":"eu-central-1","access_key_id":"AKIAEXAMPLE","secret_access_key":"secret","instance_types":{"high":"c7i.xlarge"}}"#,
         )
@@ -561,14 +575,6 @@ mod tests {
             (aws.kind(), aws.label(), aws.region()),
             ("aws", "AWS", "eu-central-1")
         );
-        let ProviderConfig::Aws(c) = &aws else {
-            panic!("aws")
-        };
-        assert_eq!(
-            c.instance_types.get(ServerSize::High).map(String::as_str),
-            Some("c7i.xlarge")
-        );
-        assert_eq!(c.instance_types.get(ServerSize::Minimal), None);
         let shown = serde_json::to_string(&aws.redacted()).unwrap();
         assert!(!shown.contains("secret"));
         let mut update = aws.redacted();

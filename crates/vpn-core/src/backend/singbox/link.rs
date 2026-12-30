@@ -387,10 +387,6 @@ fn client_xhttp_mode(p: &SingBoxClientConfig) -> Option<crate::backend::xray::XH
     }
 }
 
-pub(super) fn outbound(p: &SingBoxClientConfig) -> Value {
-    try_outbound(p).expect("invalid outbound: rejected value (e.g. invalid fingerprint)")
-}
-
 fn outbound_unchecked(p: &SingBoxClientConfig) -> Value {
     let mut out = Map::new();
     out.insert("type".into(), json!(p.credentials.kind()));

@@ -22,9 +22,13 @@ import type {
   Done,
   InitData,
   IpReport,
+  MachineItem,
   NodeItem,
+  PoolItem,
   ProgressEvent,
   RemoteItem,
+  RouteHop,
+  RouteTrace,
   RoutingExitItem,
   RoutingForm,
   RoutingItem,
@@ -95,6 +99,7 @@ const nodes: NodeItem[] = [
     limit: 50 * 1024 ** 3,
     usage: 12 * 1024 ** 3,
     cloud: "c1",
+    pool: null,
     dns: dnsItem("fra.vpn.example.com", "198.51.100.9"),
     country: "DE",
     countryOverride: null,
@@ -121,6 +126,7 @@ const nodes: NodeItem[] = [
     limit: null,
     usage: 0,
     cloud: null,
+    pool: null,
     dns: {
       ...dnsItem("ams.vpn.example.com", null),
       error: "no zone of this Cloudflare account holds ams.vpn.example.com",
@@ -146,10 +152,30 @@ const nodes: NodeItem[] = [
     limit: null,
     usage: 0,
     cloud: null,
+    pool: null,
     dns: null,
     country: "RU",
     countryOverride: null,
     detectedCountry: "RU",
+    position: null,
+  },
+  {
+    id: "n4",
+    name: "edge",
+    subtitle: "vpnadmin@198.51.100.31:41022 · key · sudo",
+    summary: "Xray · 1 inbound",
+    local: false,
+    protocols: [{ id: "edge-reality", label: "VLESS Reality", configPath: null, users: 1, xray: true, amneziawg: false, singbox: false, naiveproxy: false }],
+    connection: { host: "198.51.100.31", port: 41022, user: "vpnadmin", password: false, sudo: true, publicHost: null, hostKey: "SHA256:7be1…09" },
+    users: 1,
+    limit: null,
+    usage: 3 * 1024 ** 3,
+    cloud: "c2",
+    pool: "pl1",
+    dns: null,
+    country: "DE",
+    countryOverride: null,
+    detectedCountry: "DE",
     position: null,
   },
 ];
@@ -175,17 +201,34 @@ function updateDnsProvider() {
   }
 }
 
-const sizes = [
-  { size: "minimal" as const, label: "Minimal: VM.Standard.E2.1.Micro (1 OCPU, 1 GB)" },
-  { size: "small" as const, label: "Small: VM.Standard.E3.Flex (1 OCPU, 1 GB)" },
-  { size: "medium" as const, label: "Medium: VM.Standard.E4.Flex (1 OCPU, 8 GB)" },
-  { size: "high" as const, label: "High: VM.Standard.E4.Flex (2 OCPU, 16 GB)" },
+const usd = (hour: number, ocpuHour = 0, gbHour = 0) => ({ currency: "USD", hour, ocpuHour, gbHour, hoursPerMonth: 730 });
+const flex = (maxOcpus: number, maxMemoryGb: number, perOcpu: number) => ({
+  minOcpus: 1,
+  maxOcpus,
+  minMemoryGb: 1,
+  maxMemoryGb,
+  minMemoryPerOcpuGb: 1,
+  maxMemoryPerOcpuGb: perOcpu,
+  ocpus: 1,
+  memoryGb: 1,
+});
+/** Machine types as the app lists them: cheapest first. */
+const ociMachines: MachineItem[] = [
+  { name: "VM.Standard.E2.1.Micro", specs: "1 OCPU · 1 GB", details: "2.0 GHz AMD EPYC 7551 · 0.48 Gbps", free: true, flex: null, price: usd(0) },
+  { name: "VM.Standard.A1.Flex", specs: "1-76 OCPU · 1-472 GB", details: "3.0 GHz Ampere Altra · 1 Gbps", free: true, flex: flex(76, 472, 64), price: usd(0, 0.01, 0.0015) },
+  { name: "VM.Standard.E4.Flex", specs: "1-64 OCPU · 1-1024 GB", details: "2.55 GHz AMD EPYC 7J13 · 1 Gbps", free: false, flex: flex(64, 1024, 64), price: usd(0, 0.025, 0.0015) },
+  { name: "VM.Standard.E5.Flex", specs: "1-94 OCPU · 1-1049 GB", details: "2.4 GHz AMD EPYC 9J14 · 1 Gbps", free: false, flex: flex(94, 1049, 64), price: usd(0, 0.03, 0.002) },
+  { name: "VM.Standard2.1", specs: "1 OCPU · 15 GB", details: "2.0 GHz Intel Xeon Platinum 8167M · 1 Gbps", free: false, flex: null, price: usd(0.0638) },
+  { name: "VM.GPU.A10.1", specs: "15 OCPU · 240 GB", details: "2.6 GHz Intel Xeon Platinum 8358 · 24 Gbps", free: false, flex: null, price: usd(2) },
+  { name: "BM.Standard.E2.64", specs: "64 OCPU · 512 GB", details: "2.0 GHz AMD EPYC 7551 · 2x25 Gbps", free: false, flex: null, price: null },
 ];
-const awsSizes = [
-  { size: "minimal" as const, label: "Minimal: t3.micro (2 vCPU, 1 GB)" },
-  { size: "small" as const, label: "Small: t3.small (2 vCPU, 2 GB)" },
-  { size: "medium" as const, label: "Medium: t3.large (2 vCPU, 8 GB)" },
-  { size: "high" as const, label: "High: t3.xlarge (4 vCPU, 16 GB)" },
+const awsMachines: MachineItem[] = [
+  { name: "t4g.nano", specs: "2 vCPU · 0.5 GB", details: "AWS, 2.5 GHz · Up to 5 Gigabit · arm64", free: false, flex: null, price: usd(0.0048) },
+  { name: "t3.nano", specs: "2 vCPU · 0.5 GB", details: "Intel, 2.5 GHz · Up to 5 Gigabit · x86_64", free: false, flex: null, price: usd(0.006) },
+  { name: "t4g.micro", specs: "2 vCPU · 1 GB", details: "AWS, 2.5 GHz · Up to 5 Gigabit · arm64", free: true, flex: null, price: usd(0.0096) },
+  { name: "t3.micro", specs: "2 vCPU · 1 GB", details: "Intel, 2.5 GHz · Up to 5 Gigabit · x86_64", free: true, flex: null, price: usd(0.012) },
+  { name: "t3.small", specs: "2 vCPU · 2 GB", details: "Intel, 2.5 GHz · Up to 5 Gigabit · x86_64", free: false, flex: null, price: usd(0.024) },
+  { name: "c7i.large", specs: "2 vCPU · 4 GB", details: "Intel, 3.2 GHz · Up to 12.5 Gigabit · x86_64", free: false, flex: null, price: usd(0.0997) },
 ];
 const kindLabel = (kind: string) => (kind === "aws" ? "AWS" : "Oracle Cloud");
 
@@ -206,7 +249,7 @@ function cloudServer(id: string, name: string, node: string | null, status: stri
     failed: status === "Failed",
     deleting: status === "Deleting",
     busy: status === "Starting" || status === "Setting up" || status === "Deleting",
-    subtitle: `oci · minimal${node ? " · vpnadmin@fra.example.com:40022" : " · creating it at the provider"}`,
+    subtitle: `oci · VM.Standard.E2.1.Micro${node ? " · vpnadmin@fra.example.com:40022" : " · creating it at the provider"}`,
     node,
     local: false,
     sshPort: 40022,
@@ -214,6 +257,8 @@ function cloudServer(id: string, name: string, node: string | null, status: stri
     sshSources: "",
     networkRules: true,
     dns: null,
+    pool: null,
+    blocked: false,
   };
 }
 
@@ -224,7 +269,6 @@ const cloud: CloudView = {
       name: "oci",
       kind: "Oracle Cloud",
       subtitle: "Oracle Cloud · eu-frankfurt-1 · 1 server(s)",
-      sizes,
       servers: 1,
       form: {
         kind: "oracle",
@@ -246,10 +290,90 @@ const cloud: CloudView = {
       },
     },
   ],
-  servers: [cloudServer("c1", "Frankfurt", "n1", "Ready")],
+  servers: [
+    cloudServer("c1", "Frankfurt", "n1", "Ready"),
+    { ...cloudServer("c2", "edge-3", "n4", "Ready"), pool: "pl1", subtitle: "oci · VM.Standard.E2.1.Micro · vpnadmin@198.51.100.31:41022" },
+  ],
+  pools: [
+    {
+      id: "pl1",
+      name: "edge",
+      provider: "p1",
+      providerKind: "Oracle Cloud",
+      status: "Active",
+      starting: false,
+      replacing: false,
+      failed: false,
+      busy: false,
+      message: null,
+      subtitle: "oci · VM.Standard.E2.1.Micro · checked every 30 min · moved 2 times",
+      machine: "VM.Standard.E2.1.Micro",
+      node: "n4",
+      server: "c2",
+      ip: "198.51.100.31",
+      pending: null,
+      checkMinutes: 30,
+      auto: true,
+      replaced: 2,
+      checking: false,
+      lastCheck: { at: Math.floor(Date.now() / 1000) - 540, ip: "198.51.100.31", blocked: false, error: null, findings: ["no DPI found on this server's network: only the lists count"] },
+    },
+  ],
 };
+
+/** The subtitle of pool `p`, as the app builds it. */
+function poolSubtitle(p: PoolItem) {
+  const parts = ["oci", p.machine, `checked every ${p.checkMinutes} min`];
+  if (p.replaced > 0) parts.push(`moved ${p.replaced} times`);
+  if (!p.auto) parts.push("moves only when asked");
+  return parts.join(" · ");
+}
+
+/** Pool `p` rents a server to move to (or its first one). */
+function rentForPool(p: PoolItem, why: string) {
+  const s: CloudServerItem = { ...cloudServer(id(), `${p.name}-${p.replaced + 4}`, null, "Starting"), pool: p.id };
+  cloud.servers.push(s);
+  Object.assign(p, { pending: s.id, busy: true, message: why });
+  if (p.node) Object.assign(p, { status: "Moving", replacing: true });
+  refreshes = 0;
+}
+
+/** A pool's new server is ready: its node moves there (or it becomes the pool's node). */
+function settlePool(p: PoolItem) {
+  const s = cloud.servers.find((s) => s.id === p.pending);
+  if (!s) return;
+  const ip = `198.51.100.${40 + Math.floor(Math.random() * 50)}`;
+  Object.assign(s, { status: "Ready", stage: 2, busy: false, subtitle: `oci · ${p.machine} · vpnadmin@${ip}:41022` });
+  let n = nodes.find((n) => n.id === p.node);
+  if (!n) {
+    n = { ...structuredClone(nodes.find((n) => n.id === "n4") ?? nodes[0]!), id: id(), name: p.name, protocols: [], summary: "nothing installed", users: 0, usage: 0, pool: p.id };
+    nodes.push(n);
+  } else {
+    const old = cloud.servers.find((x) => x.id === p.server);
+    if (old) Object.assign(old, { status: "Deleting", stage: null, deleting: true, busy: true, node: null, blocked: true });
+    p.replaced++;
+  }
+  Object.assign(n, { cloud: s.id, subtitle: `vpnadmin@${ip}:41022 · key · sudo` });
+  n.connection = { ...(n.connection ?? { port: 41022, user: "vpnadmin", password: false, sudo: true, publicHost: null, hostKey: null }), host: ip };
+  s.node = n.id;
+  Object.assign(p, {
+    status: "Active",
+    starting: false,
+    replacing: false,
+    busy: false,
+    message: null,
+    node: n.id,
+    server: s.id,
+    ip,
+    pending: null,
+    lastCheck: { at: Math.floor(Date.now() / 1000), ip, blocked: false, error: null, findings: [] },
+  });
+  p.subtitle = poolSubtitle(p);
+}
 /** Refreshes until a starting server is a node. */
 let refreshes = 0;
+/** Checks of pools' addresses so far: every other one finds it blocked. */
+let poolChecks = 0;
 
 const accounts: AccountItem[] = [
   { id: "a1", name: "admin", subtitle: "Admin · all nodes", admin: true, me: asAdmin, nodes: ["n1", "n2", "n3"], subscriptions: 2, limit: null, usage: 0 },
@@ -562,7 +686,7 @@ async function setAppUpdate(patch: Partial<AppUpdateStatus>) {
   return appUpdate;
 }
 
-const readOnly = new Set(["app_update_status", "check_app_update", "download_app_update", "init", "tunnel_status", "user_config", "protocol_config", "subscription", "server_releases", "app_logs", "check_deploy", "check_install", "check_connector", "ping_connections", "speed_test", "ip_check"]);
+const readOnly = new Set(["app_update_status", "check_app_update", "download_app_update", "init", "tunnel_status", "user_config", "protocol_config", "subscription", "server_releases", "app_logs", "check_deploy", "check_install", "check_connector", "ping_connections", "trace_route", "speed_test", "ip_check"]);
 
 async function handle(cmd: string, a: Args): Promise<unknown> {
   await sleep(250 + Math.random() * 350);
@@ -571,6 +695,9 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
   switch (cmd) {
     case "set_locale":
       return view();
+    case "set_notification_details":
+    case "set_awg_port_hopping":
+      return null;
     case "init":
       return {
         templates: {
@@ -584,7 +711,6 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
         loadError: null,
         tunnel,
         tunnelSupport: { xray: true, singBox: true, amneziawg: false, split: true, note: "AmneziaWG needs the kernel module (mock)." },
-        cloudSizes: { oracle: sizes, aws: awsSizes },
       } satisfies InitData;
 
     case "login": {
@@ -712,12 +838,16 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     }
 
     case "refresh":
-      if (++refreshes >= 2)
-        for (const s of cloud.servers.filter((s) => s.busy && !s.deleting)) {
+      if (++refreshes >= 2) {
+        for (const p of cloud.pools) if (p.pending) settlePool(p);
+        for (const p of cloud.pools) p.checking = false;
+      }
+      if (refreshes >= 2)
+        for (const s of cloud.servers.filter((s) => s.busy && !s.deleting && !s.pool)) {
           const record = s.dns && { ...s.dns, ip: "198.51.100.9", subtitle: `→ 198.51.100.9 · TTL ${s.dns.ttl}` };
-          const n = { id: id(), name: s.name, subtitle: "vpnadmin@198.51.100.9:40022 · key · sudo", summary: "nothing installed", local: false, protocols: [], connection: null, users: 0, limit: null, usage: 0, cloud: s.id, dns: record, country: "DE", countryOverride: null, detectedCountry: "DE", position: null };
+          const n = { id: id(), name: s.name, subtitle: "vpnadmin@198.51.100.9:40022 · key · sudo", summary: "nothing installed", local: false, protocols: [], connection: null, users: 0, limit: null, usage: 0, cloud: s.id, pool: null, dns: record, country: "DE", countryOverride: null, detectedCountry: "DE", position: null };
           nodes.push(n);
-          Object.assign(s, { status: "Ready", stage: 2, busy: false, node: n.id, subtitle: "oci · minimal · vpnadmin@198.51.100.9:40022", dns: null });
+          Object.assign(s, { status: "Ready", stage: 2, busy: false, node: n.id, subtitle: "oci · VM.Standard.E2.1.Micro · vpnadmin@198.51.100.9:40022", dns: null });
         }
       cloud.servers = cloud.servers.filter((s) => !s.deleting);
       return view();
@@ -728,10 +858,19 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       p.name = a.form.name || (aws ? "aws" : "oci");
       p.form = { ...a.form, name: p.name, privateKey: "", secretAccessKey: "" };
       p.kind = kindLabel(a.form.kind);
-      p.sizes = aws ? awsSizes : sizes;
       p.subtitle = `${p.kind} · ${a.form.region} · ${p.servers} server(s)`;
       return done(p.id, "Saved");
     }
+    case "cloud_machines": {
+      await new Promise((r) => setTimeout(r, 600));
+      const p = cloud.providers.find((p) => p.id === a.id);
+      if (!p) throw failed("that cloud account is gone");
+      return p.form.kind === "aws" ? awsMachines : ociMachines;
+    }
+    case "deploy_machines":
+      await new Promise((r) => setTimeout(r, 1200));
+      if (String(a.provider.region).includes("fail")) throw failed("Oracle Cloud: 401 NotAuthenticated: The required information to complete authentication was not provided.");
+      return a.provider.kind === "aws" ? awsMachines.map((m) => ({ ...m, price: null })) : ociMachines;
     case "delete_provider":
       cloud.providers = cloud.providers.filter((p) => p.id !== a.id);
       return done(null);
@@ -754,13 +893,93 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       Object.assign(s, { firewall: a.form.rules, sshSources: a.form.sshSources });
       return done(null, "firewall applied at the provider and on the server");
     }
+    case "create_pool": {
+      const f = a.form;
+      const name = String(f.name).trim();
+      if (!/^[A-Za-z0-9._-]{1,56}$/.test(name)) throw failed("pool names are at most 56 characters: letters, digits, '.', '_' and '-'");
+      if (f.checkMinutes && !(Number(f.checkMinutes) >= 5 && Number(f.checkMinutes) <= 1440)) throw failed("check every 5-1440 minutes");
+      await progress(`Ordering the first server of "${name}" from the cloud provider`, "Reloading from the server");
+      const p: PoolItem = {
+        ...structuredClone(cloud.pools[0] ?? ({} as PoolItem)),
+        id: id(),
+        name,
+        provider: f.provider || "p1",
+        status: "Starting",
+        starting: true,
+        replacing: false,
+        failed: false,
+        machine: f.machine?.name || "VM.Standard.E2.1.Micro",
+        node: null,
+        server: null,
+        ip: null,
+        pending: null,
+        checkMinutes: Number(f.checkMinutes) || 30,
+        auto: true,
+        replaced: 0,
+        checking: false,
+        lastCheck: null,
+      };
+      p.subtitle = poolSubtitle(p);
+      cloud.pools.push(p);
+      rentForPool(p, "renting its first server");
+      return done(p.id, `${name} is starting; its node is ready in a few minutes`);
+    }
+    case "update_pool": {
+      const p = cloud.pools.find((p) => p.id === a.id)!;
+      if (a.checkMinutes != null) {
+        const m = Number(a.checkMinutes);
+        if (!(m >= 5 && m <= 1440)) throw failed("check every 5-1440 minutes");
+        p.checkMinutes = m;
+      }
+      if (a.auto != null) p.auto = a.auto;
+      p.subtitle = poolSubtitle(p);
+      return done(null, "pool saved");
+    }
+    case "delete_pool": {
+      const p = cloud.pools.find((p) => p.id === a.id)!;
+      cloud.pools = cloud.pools.filter((x) => x.id !== a.id);
+      if (a.forget) {
+        for (const s of cloud.servers) if (s.pool === p.id) s.pool = null;
+        for (const n of nodes) if (n.pool === p.id) n.pool = null;
+        return done(null, "pool forgotten; its node and server stay");
+      }
+      const i = nodes.findIndex((n) => n.id === p.node);
+      if (i >= 0) nodes.splice(i, 1);
+      for (const s of cloud.servers.filter((s) => s.pool === p.id))
+        Object.assign(s, { status: "Deleting", stage: null, deleting: true, busy: true, node: null });
+      return done(null, "pool deleted; its servers are being deleted at the provider");
+    }
+    case "check_pool": {
+      const p = cloud.pools.find((p) => p.id === a.id)!;
+      await sleep(800);
+      // Every other check finds the address blocked, to show the move.
+      const blocked = poolChecks++ % 2 === 1;
+      p.lastCheck = {
+        at: Math.floor(Date.now() / 1000),
+        ip: p.ip ?? "?",
+        blocked,
+        error: null,
+        findings: blocked ? [`in Roskomnadzor's list of blocked subnets as ${(p.ip ?? "0.0.0.0").replace(/\.\d+$/, ".0/24")}`] : [],
+      };
+      const old = cloud.servers.find((s) => s.id === p.server);
+      if (old) old.blocked = blocked;
+      if (blocked && p.auto) rentForPool(p, `${p.ip} is blocked: renting a server to take over`);
+      return done(null, "checking its address");
+    }
+    case "replace_pool_server": {
+      const p = cloud.pools.find((p) => p.id === a.id)!;
+      if (p.pending) throw failed("the pool is setting up a server already");
+      Object.assign(p, { failed: false });
+      rentForPool(p, "renting a new server, as asked");
+      return done(null, "renting a new server; the node moves there once it is ready");
+    }
 
     case "save_node": {
       const f = a.form;
       let n = nodes.find((n) => n.id === a.id);
       if (!n) {
         await progress(`Connecting to "${f.name}" and adding it as a node`, "Reloading from the server");
-        nodes.push((n = { id: id(), name: "", subtitle: "", summary: "Nothing installed", local: false, protocols: [], connection: null, users: 0, limit: null, usage: 0, cloud: null, dns: null, country: null, countryOverride: null, detectedCountry: null, position: null }));
+        nodes.push((n = { id: id(), name: "", subtitle: "", summary: "Nothing installed", local: false, protocols: [], connection: null, users: 0, limit: null, usage: 0, cloud: null, pool: null, dns: null, country: null, countryOverride: null, detectedCountry: null, position: null }));
         if (f.dns) n.dns = dnsItem(String(f.dnsName).toLowerCase(), f.dnsIp || (f.local ? null : f.host) || "198.51.100.20");
       }
       n.name = f.name;
@@ -966,6 +1185,37 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       return tunnel;
     case "ping_connections":
       return ((a.ids as string[]) ?? []).map((id, i) => ({ id, ms: 12 + ((i * 37) % 90), error: null }));
+    case "trace_route": {
+      // A route from Moscow, through Stockholm, to where the node is.
+      await sleep(2500);
+      const n = nodes.find((x) => x.id === a.node);
+      const ends: Record<string, [number, number, string]> = {
+        DE: [50.11, 8.68, "Frankfurt am Main"],
+        NL: [52.37, 4.9, "Amsterdam"],
+        RU: [59.93, 30.36, "Saint Petersburg"],
+      };
+      const [lat, lon, city] = ends[n?.country ?? ""] ?? [48.85, 2.35, "Paris"];
+      const place = (lat: number, lon: number, country: string, city: string, isp: string, asn: string) => ({ lat, lon, country, city, isp, asn });
+      const hop = (ttl: number | null, ip: string | null, ms: number[], extra: Partial<RouteHop> = {}): RouteHop => ({
+        ttl,
+        ip,
+        ms,
+        node: false,
+        private: false,
+        place: null,
+        ...extra,
+      });
+      const hops: RouteHop[] = [
+        hop(1, "192.168.1.1", [1.2, 1.4, 2.1], { private: true }),
+        hop(2, "100.64.12.1", [4.8, 5.1, 6.3], { private: true }),
+        hop(3, "195.34.53.1", [6.1, 6.4, 7.0], { place: place(55.75, 37.62, "RU", "Moscow", "MTS PJSC", "AS8359") }),
+        hop(4, null, []),
+        hop(5, "80.239.128.1", [24.9, 25.3, 26.0], { place: place(59.33, 18.07, "SE", "Stockholm", "Arelion Sweden AB", "AS1299") }),
+        hop(6, "62.115.123.1", [38.2, 38.9, 40.4], { place: place(lat + 0.4, lon - 0.3, n?.country ?? "FR", city, "Arelion Sweden AB", "AS1299") }),
+        hop(null, "203.0.113.10", [41], { node: true, place: place(lat, lon, n?.country ?? "FR", city, "Hetzner Online GmbH", "AS24940") }),
+      ];
+      return { host: "203.0.113.10", ip: "203.0.113.10", hops, reached: true, notes: [] } satisfies RouteTrace;
+    }
     case "speed_test": {
       // Live readings over time, as the real command reports them.
       const reading = (

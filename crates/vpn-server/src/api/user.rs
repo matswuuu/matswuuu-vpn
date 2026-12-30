@@ -48,9 +48,6 @@ pub fn valid_user_name(name: &str) -> bool {
     vpn_api::is_valid_user_name(name)
 }
 
-/// The characters [`valid_user_name`] accepts, for error messages.
-pub const USER_NAME_CHARS: &str = "letters, digits, '.', '_', '@' and '-'";
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -192,6 +192,7 @@ async fn check(AxState(s): AxState<Shared>, caller: Caller) -> ApiResult<Json<Up
     caller.admin()?;
     // Failures are in the status.
     refresh_cores(&s).await;
+    // korsai-ignore[silent-error]: `refresh` keeps its failure in the runtime's `error` (or it is the updater's `unsupported` reason), and both are in the status returned just below
     let _ = refresh(&s).await;
     Ok(Json(current_status(&s).await?))
 }
@@ -410,6 +411,7 @@ fn install_blocking(tag: &str, arch: &str) -> Result<(), String> {
         }
     };
     let fail = |e: String| {
+        // korsai-ignore[silent-error]: best-effort removal of the rejected download; `e` is what is returned, and the next download's `> "$1"` overwrites a leftover anyway
         let _ = std::fs::remove_file(&new);
         e
     };
@@ -432,8 +434,15 @@ fn install_blocking(tag: &str, arch: &str) -> Result<(), String> {
     }
     // Keep the old binary to go back to by hand.
     let previous = with_suffix(&exe, ".previous");
+    // Makes room for the link below; there is usually nothing there (NotFound), and any other
+    // failure shows up as the link failing, which is logged.
     let _ = std::fs::remove_file(&previous);
-    let _ = std::fs::hard_link(&exe, &previous);
+    if let Err(e) = std::fs::hard_link(&exe, &previous) {
+        eprintln!(
+            "vpn-server: keeping the old binary as {}: {e}",
+            previous.display()
+        );
+    }
     std::fs::rename(&new, &exe)
         .map_err(|e| fail(vpn_i18n::tr!("replacing {}: {e}", exe.display(), e = e)))?;
     Ok(())

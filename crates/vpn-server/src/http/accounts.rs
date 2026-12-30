@@ -79,6 +79,8 @@ async fn create_account(
         Ok(())
     })
     .await?;
+    // Pools' nodes it was given subscribe it.
+    crate::pool::subscribe_soon(&s, None);
     Ok((StatusCode::CREATED, Json(NewAccount { account, key })))
 }
 
@@ -117,6 +119,8 @@ async fn update_account(
             Ok(Ok(account.clone()))
         })
         .await?;
+    // Pools' nodes it was given (or whose limit it is under now) subscribe it.
+    crate::pool::subscribe_soon(&s, None);
     Ok(Json(s.account_view(&account)))
 }
 
@@ -202,6 +206,8 @@ async fn reset_usage(
             st.account(&id).cloned().or_404("account")
         })
         .await?;
+    // Its limit lifted, it gets the pool subscriptions it went without.
+    crate::pool::subscribe_soon(&s, None);
     Ok(Json(s.account_view(&account)))
 }
 

@@ -85,7 +85,7 @@ export function LocalConnectionPicker({
   pinging: boolean;
   current: string | null;
   onPick: (connector: LocalConnectorItem) => void;
-  /** Change them (on the network map); admins only. */
+  /** Change them (on the network map). */
   onEdit?: () => void;
   onRefresh: () => void;
   onClose: () => void;

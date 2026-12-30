@@ -1,45 +1,26 @@
 use vpn_i18n::tr;
 
-use crate::api::{AwsConfig, ServerSize};
+use crate::api::{AwsConfig, Machine};
 
-/// The instance type for `size`: the configured one, or the default.
-pub fn instance_type(config: &AwsConfig, size: ServerSize) -> String {
-    if let Some(t) = config.instance_types.get(size) {
-        return t.clone();
+/// An instance type's name (`t3.micro`, `c7i.large`): its family and its size. Their sizes are
+/// fixed.
+pub(crate) fn validate_machine(m: &Machine) -> Result<(), String> {
+    if m.ocpus.is_some() || m.memory_gb.is_some() {
+        return Err(tr!(
+            "EC2 instance types have a fixed size: leave out ocpus and memory_gb"
+        ));
     }
-    match size {
-        // Free Tier eligible.
-        ServerSize::Minimal => "t3.micro",
-        ServerSize::Small => "t3.small",
-        ServerSize::Medium => "t3.large",
-        ServerSize::High => "t3.xlarge",
-    }
-    .to_string()
-}
-
-/// Burstable instance types (`t2`, `t3`, `t4g`, ...), which run on CPU credits.
-pub(super) fn is_burstable(instance_type: &str) -> bool {
-    instance_type.starts_with('t')
-}
-
-/// `t3.micro (2 vCPU, 1 GB)` for the burstable types whose sizes are known; other types by
-/// name.
-pub fn describe(instance_type: &str) -> String {
-    let family = instance_type.split('.').next().unwrap_or_default();
-    let size = instance_type.split('.').nth(1).unwrap_or_default();
-    let known = match size {
-        "nano" => Some((2, "0.5")),
-        "micro" => Some((2, "1")),
-        "small" => Some((2, "2")),
-        "medium" => Some((2, "4")),
-        "large" => Some((2, "8")),
-        "xlarge" => Some((4, "16")),
-        "2xlarge" => Some((8, "32")),
-        _ => None,
-    };
-    match known.filter(|_| matches!(family, "t3" | "t3a" | "t4g")) {
-        Some((cpus, memory)) => tr!("{instance_type} ({cpus} vCPU, {memory} GB)"),
-        None => instance_type.to_string(),
+    let ok = m.name.split_once('.').is_some_and(|(family, size)| {
+        !family.is_empty()
+            && !size.is_empty()
+            && m.name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(tr!("instance types look like t3.micro"))
     }
 }
 
@@ -55,6 +36,7 @@ fn is_id(s: &str, prefix: &str) -> bool {
         })
 }
 
+// korsai-ignore[stringly-error]: through `cloud::validate_config` the message goes as is to whoever entered the config (an HTTP 400 body, the app's provider form); no caller tells failures apart
 pub fn validate(c: &AwsConfig) -> Result<(), String> {
     let region_ok = c.region.contains('-')
         && c.region
@@ -107,18 +89,6 @@ pub fn validate(c: &AwsConfig) -> Result<(), String> {
         });
         if !ok {
             return Err(tr!("the Ubuntu version looks like 24.04"));
-        }
-    }
-    for size in ServerSize::ALL {
-        let t = instance_type(c, size);
-        let ok = t.split_once('.').is_some_and(|(family, size)| {
-            !family.is_empty()
-                && !size.is_empty()
-                && t.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-        });
-        if !ok {
-            return Err(tr!("the {} instance type looks like t3.micro", size.name()));
         }
     }
     if c.boot_volume_gb.is_some_and(|g| !(8..=16384).contains(&g)) {

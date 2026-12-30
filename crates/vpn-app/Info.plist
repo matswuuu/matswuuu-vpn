@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged into the macOS bundle's Info.plist by the Tauri bundler. -->
+<plist version="1.0">
+<dict>
+	<!-- The Home page's globe shows where the device is (navigator.geolocation). -->
+	<key>NSLocationUsageDescription</key>
+	<string>Your location is shown on the globe, linked to the server you connect through. It stays on this device.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Your location is shown on the globe, linked to the server you connect through. It stays on this device.</string>
+</dict>
+</plist>

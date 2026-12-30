@@ -8,15 +8,14 @@
 //! the provider and pins before it logs in to install vpn-server.
 
 use std::fmt::Write;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use vpn_server::api::{
     normalize_dns_name, validate_sources, AwsConfig, CloudServer, CloudServerSpec,
     CloudServerStatus, CloudflareConfig, DnsConfig, DnsRecordSpec, FirewallProtocol, FirewallRule,
-    FirewallSpec, NamecheapConfig, OracleConfig, PerSize, ProviderConfig, ProviderSpec, ServerSize,
-    DEFAULT_CLOUD_USER, DNS_TTL_RANGE, MAX_FIREWALL_RULES,
+    FirewallSpec, Machine, NamecheapConfig, OracleConfig, PoolSpec, ProviderConfig, ProviderSpec,
+    DEFAULT_CLOUD_USER, DNS_TTL_RANGE, MAX_FIREWALL_RULES, MAX_POOL_NAME, POOL_CHECK_MINUTES,
 };
 use vpn_server::cloud::bootstrap::{self, Bootstrap};
 use vpn_server::cloud::{
@@ -35,6 +34,7 @@ use crate::progress::Progress;
 
 /// One rule per line: `tcp 443`, `udp 51820-51830`, `tcp 8080 from 203.0.113.0/24 198.51.100.7`,
 /// each optionally followed by `# description`. Empty lines are skipped.
+// korsai-ignore[stringly-error]: only the forms' `spec`/`parse` call it (adding the field's name) and their callers put the message on the form as is; none tells failures apart
 pub fn parse_rules(text: &str) -> Result<Vec<FirewallRule>, String> {
     let mut rules = Vec::new();
     for (i, line) in text.lines().enumerate() {
@@ -115,6 +115,7 @@ pub fn format_rules(rules: &[FirewallRule]) -> String {
 }
 
 /// Addresses or CIDR blocks, separated by commas or spaces; empty is anywhere.
+// korsai-ignore[stringly-error]: only the forms' `spec`/`parse` call it (adding the field's name) and their callers put the message on the form as is; none tells failures apart
 pub fn parse_sources(text: &str) -> Result<Vec<String>, String> {
     let sources: Vec<String> = text
         .split(|c: char| c == ',' || c.is_whitespace())
@@ -170,37 +171,6 @@ impl ProviderKind {
         match config {
             ProviderConfig::Oracle(_) => Self::Oracle,
             ProviderConfig::Aws(_) => Self::Aws,
-        }
-    }
-
-    /// An account of this kind with nothing filled in: what its defaults are.
-    pub fn blank(self) -> ProviderConfig {
-        match self {
-            Self::Oracle => ProviderConfig::Oracle(OracleConfig {
-                region: String::new(),
-                tenancy: String::new(),
-                user: String::new(),
-                fingerprint: String::new(),
-                private_key: String::new(),
-                compartment: None,
-                subnet: None,
-                availability_domain: None,
-                image: None,
-                ubuntu_version: None,
-                shapes: PerSize::default(),
-                boot_volume_gb: None,
-            }),
-            Self::Aws => ProviderConfig::Aws(AwsConfig {
-                region: String::new(),
-                access_key_id: String::new(),
-                secret_access_key: String::new(),
-                subnet: None,
-                availability_zone: None,
-                image: None,
-                ubuntu_version: None,
-                instance_types: PerSize::default(),
-                boot_volume_gb: None,
-            }),
         }
     }
 }
@@ -273,9 +243,8 @@ impl ProviderForm {
         }
     }
 
-    /// The config as filled in, with what the form doesn't edit (the machine types per size)
-    /// kept from `stored`, the account it changes.
-    fn draft(&self, stored: Option<&ProviderConfig>) -> Result<ProviderConfig, String> {
+    /// The config as filled in.
+    fn draft(&self) -> Result<ProviderConfig, String> {
         let boot_volume_gb = opt(&self.boot_volume_gb)
             .map(|g| {
                 g.parse::<u32>()
@@ -295,10 +264,6 @@ impl ProviderForm {
                 availability_domain: opt(&self.availability_domain),
                 image: opt(&self.image),
                 ubuntu_version: opt(&self.ubuntu_version),
-                shapes: match stored {
-                    Some(ProviderConfig::Oracle(c)) => c.shapes.clone(),
-                    _ => PerSize::default(),
-                },
                 boot_volume_gb,
             }),
             ProviderKind::Aws => ProviderConfig::Aws(AwsConfig {
@@ -309,10 +274,6 @@ impl ProviderForm {
                 availability_zone: opt(&self.availability_zone),
                 image: opt(&self.image),
                 ubuntu_version: opt(&self.ubuntu_version),
-                instance_types: match stored {
-                    Some(ProviderConfig::Aws(c)) => c.instance_types.clone(),
-                    _ => PerSize::default(),
-                },
                 boot_volume_gb,
             }),
         })
@@ -321,11 +282,12 @@ impl ProviderForm {
     /// The config, checked as the server checks it. When editing (`stored` is the account
     /// it changes) an empty secret keeps the stored one, so everything else is checked with
     /// a stand-in for it.
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn config(&self, stored: Option<&ProviderConfig>) -> Result<ProviderConfig, String> {
         if stored.is_some_and(|s| ProviderKind::of(s) != self.kind) {
             return Err(tr!("a cloud account can't change its kind; add a new one"));
         }
-        let config = self.draft(stored)?;
+        let config = self.draft()?;
         let mut check = config.clone();
         let (secret, stand_in) = match &mut check {
             ProviderConfig::Oracle(c) => (&mut c.private_key, TEST_KEY),
@@ -344,6 +306,7 @@ impl ProviderForm {
         Ok(config)
     }
 
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn spec(&self, stored: Option<&ProviderConfig>) -> Result<ProviderSpec, String> {
         let name = opt(&self.name).unwrap_or_else(|| match self.kind {
             ProviderKind::Oracle => "oci".into(),
@@ -358,13 +321,46 @@ impl ProviderForm {
     }
 }
 
+/// The machine type of a new server, as chosen: its name, and for a flexible shape its OCPUs
+/// and memory as typed (empty for other types).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MachineForm {
+    pub name: String,
+    pub ocpus: String,
+    pub memory_gb: String,
+}
+
+impl MachineForm {
+    /// The machine as the vpn-server takes it; why not, for the form to show.
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
+    pub fn machine(&self) -> Result<Machine, String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err(tr!("choose a machine type"));
+        }
+        // Empty, or a whole number from 1.
+        let count = |text: &str| {
+            opt(text)
+                .map(|t| t.parse::<u32>().ok().filter(|n| *n > 0).ok_or(()))
+                .transpose()
+        };
+        Ok(Machine {
+            name: name.to_string(),
+            ocpus: count(&self.ocpus).map_err(|()| tr!("OCPUs are a whole number, at least 1"))?,
+            memory_gb: count(&self.memory_gb)
+                .map_err(|()| tr!("memory is a whole number of GB, at least 1"))?,
+        })
+    }
+}
+
 /// A new cloud server, rented by the vpn-server and added as a node.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CloudServerForm {
     pub provider: String,
     pub name: String,
-    pub size: ServerSize,
+    pub machine: MachineForm,
     pub user: String,
     pub ssh_port: String,
     pub ssh_sources: String,
@@ -375,6 +371,7 @@ pub struct CloudServerForm {
 }
 
 impl CloudServerForm {
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn spec(&self) -> Result<CloudServerSpec, String> {
         if self.provider.is_empty() {
             return Err(tr!("choose a cloud account, or add one"));
@@ -388,7 +385,7 @@ impl CloudServerForm {
         Ok(CloudServerSpec {
             provider: self.provider.clone(),
             name,
-            size: self.size,
+            machine: self.machine.machine()?,
             user,
             ssh_port: ssh_port(&self.ssh_port)?,
             ssh_sources: parse_sources(&self.ssh_sources)?,
@@ -402,10 +399,70 @@ impl CloudServerForm {
     }
 }
 
+/// A new pool: a node on servers rented by the vpn-server, moved to a new one whenever the
+/// address of its server is blocked.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PoolForm {
+    pub provider: String,
+    /// The node's name; its servers are `<name>-<n>`.
+    pub name: String,
+    pub machine: MachineForm,
+    pub user: String,
+    pub ssh_sources: String,
+    pub firewall: String,
+    /// Minutes between checks of the address; empty for the default.
+    pub check_minutes: String,
+}
+
+impl PoolForm {
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
+    pub fn spec(&self) -> Result<PoolSpec, String> {
+        if self.provider.is_empty() {
+            return Err(tr!("choose a cloud account, or add one"));
+        }
+        let name = self.name.trim().to_string();
+        check_server_name(&name)?;
+        if name.len() > MAX_POOL_NAME {
+            return Err(tr!("pool names are at most {MAX_POOL_NAME} characters"));
+        }
+        let user = opt(&self.user);
+        if let Some(user) = &user {
+            validate_admin_user(user)?;
+        }
+        Ok(PoolSpec {
+            provider: self.provider.clone(),
+            name,
+            machine: self.machine.machine()?,
+            user,
+            ssh_sources: parse_sources(&self.ssh_sources)?,
+            firewall: parse_rules(&self.firewall)?,
+            check_minutes: check_minutes(&self.check_minutes)?,
+        })
+    }
+}
+
+/// Minutes between checks of a pool's address, as typed; empty is the server's default.
+// korsai-ignore[stringly-error]: the message goes on the form as is
+pub fn check_minutes(text: &str) -> Result<Option<u32>, String> {
+    let Some(text) = opt(text) else {
+        return Ok(None);
+    };
+    match text.parse::<u32>() {
+        Ok(m) if POOL_CHECK_MINUTES.contains(&m) => Ok(Some(m)),
+        _ => Err(tr!(
+            "check every {}-{} minutes",
+            POOL_CHECK_MINUTES.start(),
+            POOL_CHECK_MINUTES.end()
+        )),
+    }
+}
+
 // ---- DNS ------------------------------------------------------------------------------------
 
 /// An A record, as filled in: `ip` and `ttl` may be empty (the node's address, the default
 /// TTL).
+// korsai-ignore[stringly-error]: only the forms' `spec`/`parse` call it (adding the field's name) and their callers put the message on the form as is; none tells failures apart
 pub fn dns_record(name: &str, ip: &str, ttl: &str) -> Result<DnsRecordSpec, String> {
     let name = normalize_dns_name(name)?;
     let ip = opt(ip)
@@ -444,6 +501,7 @@ pub struct DnsRecordForm {
 }
 
 impl DnsRecordForm {
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn spec(&self) -> Result<DnsRecordSpec, String> {
         dns_record(&self.name, &self.ip, &self.ttl)
     }
@@ -506,6 +564,7 @@ impl DnsProviderForm {
 
     /// The config, checked as the server checks it. `keeps_secret` (editing a provider of
     /// the same kind) lets the secret be empty: the stored one stays.
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn config(&self, keeps_secret: bool) -> Result<DnsConfig, String> {
         let config = match self.kind {
             DnsKind::Cloudflare => DnsConfig::Cloudflare(CloudflareConfig {
@@ -548,6 +607,7 @@ pub struct FirewallForm {
 }
 
 impl FirewallForm {
+    // korsai-ignore[stringly-error]: its callers put the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn spec(&self) -> Result<FirewallSpec, String> {
         Ok(FirewallSpec {
             rules: parse_rules(&self.rules)?,
@@ -562,7 +622,7 @@ impl FirewallForm {
 pub struct CloudDeployForm {
     pub provider: ProviderForm,
     pub name: String,
-    pub size: ServerSize,
+    pub machine: MachineForm,
     /// Ports to open besides SSH and the API, as [`parse_rules`] reads them.
     pub firewall: String,
     pub ssh_sources: String,
@@ -584,10 +644,13 @@ pub struct CloudDeploy {
 }
 
 impl CloudDeployForm {
+    // korsai-ignore[stringly-error]: its one caller, the `deploy_cloud` command, puts the message on the form as is, as the other forms' `spec`s do; none tells failures apart
     pub fn parse(&self) -> Result<CloudDeploy, String> {
         let provider = self.provider.spec(None)?;
         let name = opt(&self.name).unwrap_or_else(|| "vpn-server".into());
         check_server_name(&name)?;
+        let machine = self.machine.machine()?;
+        vpn_server::cloud::validate_machine(&provider.config, &machine)?;
         let options = crate::forms::deploy_options(
             self.source,
             &self.version,
@@ -621,7 +684,7 @@ impl CloudDeployForm {
             rent: Rent {
                 config: provider.config.clone(),
                 name,
-                size: self.size,
+                machine,
                 user: DEFAULT_CLOUD_USER.into(),
                 ssh_port: random_ssh_port(),
                 ssh_sources: parse_sources(&self.ssh_sources)?,
@@ -640,7 +703,7 @@ impl CloudDeployForm {
 pub struct Rent {
     pub config: ProviderConfig,
     pub name: String,
-    pub size: ServerSize,
+    pub machine: Machine,
     pub user: String,
     pub ssh_port: u16,
     pub ssh_sources: Vec<String>,
@@ -650,7 +713,7 @@ pub struct Rent {
 
 /// A rented, running and protected server.
 pub struct Rented {
-    pub provider: Arc<dyn CloudProvider>,
+    pub provider: Box<dyn CloudProvider>,
     /// What the provider returned when it created it: to delete it, or hand it over.
     pub data: serde_json::Value,
     /// As a vpn-server would keep it, with its address and host key.
@@ -680,7 +743,7 @@ pub async fn rent(rent: &Rent, progress: &Progress) -> OpResult<Rented> {
         id: uuid::Uuid::new_v4().simple().to_string(),
         name: rent.name.clone(),
         provider: String::new(),
-        size: rent.size,
+        machine: Some(rent.machine.clone()),
         status: CloudServerStatus::Provisioning,
         message: None,
         public_ip: None,
@@ -693,6 +756,8 @@ pub async fn rent(rent: &Rent, progress: &Progress) -> OpResult<Rented> {
         verified: false,
         created: now(),
         dns: None,
+        pool: None,
+        blocked: false,
     };
     let rules = ingress_rules(&server);
     let user_data = bootstrap::user_data(&Bootstrap {
@@ -710,7 +775,7 @@ pub async fn rent(rent: &Rent, progress: &Progress) -> OpResult<Rented> {
         .create(&CreateRequest {
             id: &server.id,
             name: &rent.name,
-            size: rent.size,
+            machine: &rent.machine,
             user_data: &user_data,
             rules: &rules,
         })
@@ -919,17 +984,9 @@ mod tests {
             "12:34:56:78:9a:bc:de:f0:12:34:56:78:9a:bc:de:f0"
         );
         assert_eq!(c.compartment, None);
-        let mut stored = spec.config.clone();
-        if let ProviderConfig::Oracle(c) = &mut stored {
-            c.shapes.high = Some(vpn_server::api::OracleShape {
-                shape: "VM.Standard.A1.Flex".into(),
-                ocpus: Some(4),
-                memory_gb: Some(24),
-            });
-        }
+        let stored = spec.config.clone();
 
-        // Editing keeps the key when it is left empty, and the shapes the form doesn't
-        // edit, and still checks the rest.
+        // Editing keeps the key when it is left empty, and still checks the rest.
         let edit = ProviderForm {
             private_key: String::new(),
             ..provider_form()
@@ -940,7 +997,6 @@ mod tests {
             panic!("oracle")
         };
         assert!(c.private_key.is_empty());
-        assert!(c.shapes.high.is_some());
         let bad = ProviderForm {
             tenancy: "nope".into(),
             ..edit
@@ -983,11 +1039,19 @@ mod tests {
         let form = CloudServerForm {
             provider: "p1".into(),
             name: "edge-1".into(),
-            size: ServerSize::Medium,
+            machine: MachineForm {
+                name: " VM.Standard.E4.Flex ".into(),
+                ocpus: "2".into(),
+                memory_gb: "16".into(),
+            },
             firewall: "tcp 443".into(),
             ..Default::default()
         };
         let spec = form.spec().unwrap();
+        assert_eq!(
+            spec.machine.describe(),
+            "VM.Standard.E4.Flex (2 OCPU, 16 GB)"
+        );
         assert_eq!(spec.user, None);
         assert_eq!(spec.ssh_port, None);
         assert!(spec.add_node);
@@ -1004,6 +1068,29 @@ mod tests {
         }
         .spec()
         .is_err());
+        for machine in [
+            MachineForm::default(),
+            MachineForm {
+                name: "VM.Standard.E4.Flex".into(),
+                ocpus: "0".into(),
+                memory_gb: "16".into(),
+            },
+            MachineForm {
+                name: "VM.Standard.E4.Flex".into(),
+                ocpus: "1".into(),
+                memory_gb: "1.5".into(),
+            },
+        ] {
+            assert!(
+                CloudServerForm {
+                    machine: machine.clone(),
+                    ..form.clone()
+                }
+                .spec()
+                .is_err(),
+                "{machine:?}"
+            );
+        }
         assert!(CloudServerForm {
             provider: String::new(),
             ..form
@@ -1063,6 +1150,10 @@ mod tests {
         let form = CloudServerForm {
             provider: "p1".into(),
             name: "edge-1".into(),
+            machine: MachineForm {
+                name: "VM.Standard.E2.1.Micro".into(),
+                ..Default::default()
+            },
             dns_name: "Edge.Example.com".into(),
             ..Default::default()
         };
@@ -1081,6 +1172,11 @@ mod tests {
     fn cloud_deploys_open_the_api_port() {
         let form = CloudDeployForm {
             provider: provider_form(),
+            machine: MachineForm {
+                name: "VM.Standard.A1.Flex".into(),
+                ocpus: "1".into(),
+                memory_gb: "6".into(),
+            },
             firewall: "tcp 443\ntcp 8443\ntcp 80".into(),
             source: crate::forms::BinarySource::Release,
             version: "v0.1.0".into(),
@@ -1088,12 +1184,26 @@ mod tests {
             ..Default::default()
         };
         let plan = form.parse().unwrap();
+        assert_eq!(
+            plan.rent.machine.describe(),
+            "VM.Standard.A1.Flex (1 OCPU, 6 GB)"
+        );
         assert_eq!(plan.rent.name, "vpn-server");
         assert_eq!(plan.rent.user, DEFAULT_CLOUD_USER);
         assert_ne!(plan.rent.ssh_port, 22);
         let ports: Vec<_> = plan.rent.firewall.iter().map(FirewallRule::ports).collect();
         assert_eq!(ports, [(8443, 8443), (80, 80), (443, 443)]);
         assert_eq!(plan.options.port, 8443);
+        // The machine is checked as the provider takes it: a flexible shape needs a size.
+        assert!(CloudDeployForm {
+            machine: MachineForm {
+                name: "VM.Standard.A1.Flex".into(),
+                ..Default::default()
+            },
+            ..form.clone()
+        }
+        .parse()
+        .is_err());
         assert!(CloudDeployForm {
             version: String::new(),
             ..form

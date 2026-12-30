@@ -9,7 +9,8 @@ use vpn_i18n::tr;
 
 use super::super::bootstrap::{self, Bootstrap};
 use super::super::{
-    ingress_rules, new_ssh_key, random_ssh_port, validate_admin_user, CreateRequest,
+    ingress_rules, new_ssh_key, random_ssh_port, validate_admin_user, validate_machine,
+    CreateRequest, KeyPair,
 };
 use super::delete::spawn_delete;
 use super::firewall::check_rules;
@@ -17,8 +18,8 @@ use super::provider::{provider_failed, provider_of};
 use super::provision::spawn_provision;
 use super::{check_name, cloud_lock_key, now};
 use crate::api::{
-    CloudServer, CloudServerImport, CloudServerSpec, CloudServerStatus, NewCloudServer, NodeKind,
-    DEFAULT_CLOUD_USER,
+    CloudServer, CloudServerImport, CloudServerSpec, CloudServerStatus, DnsRecord, FirewallRule,
+    Machine, NewCloudServer, NodeKind, DEFAULT_CLOUD_USER,
 };
 use crate::http::{ApiErr, ApiResult, Caller, OrNotFound, Shared};
 use crate::secrets;
@@ -53,16 +54,15 @@ async fn create_server(
     Json(spec): Json<CloudServerSpec>,
 ) -> ApiResult<(StatusCode, Json<NewCloudServer>)> {
     caller.admin()?;
-    let name = spec.name.trim().to_string();
-    check_name(&tr!("server"), &name)?;
+    let name = spec.name.trim();
+    check_name(&tr!("server"), name)?;
     let user = spec
         .user
         .as_deref()
         .map(str::trim)
         .filter(|u| !u.is_empty())
-        .unwrap_or(DEFAULT_CLOUD_USER)
-        .to_string();
-    validate_admin_user(&user).map_err(ApiErr::bad_request)?;
+        .unwrap_or(DEFAULT_CLOUD_USER);
+    validate_admin_user(user).map_err(ApiErr::bad_request)?;
     let ssh_port = spec.ssh_port.unwrap_or_else(random_ssh_port);
     if ssh_port == 0 || ssh_port == 22 {
         return Err(ApiErr::bad_request(tr!(
@@ -77,35 +77,90 @@ async fn create_server(
         }
         None => None,
     };
-    let (provider_record, provider) = provider_of(&s, &spec.provider).await?;
+    let (server, user_key) = launch(
+        &s,
+        Launch {
+            id,
+            provider: spec.provider,
+            name: name.to_string(),
+            machine: spec.machine,
+            user: user.to_string(),
+            ssh_port,
+            ssh_sources: spec.ssh_sources,
+            firewall: spec.firewall,
+            keep_key: spec.add_node,
+            dns,
+            pool: None,
+        },
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(NewCloudServer {
+            server,
+            ssh_private_key: user_key.private,
+            ssh_public_key: user_key.public,
+            ssh_key_file: format!("{name}_ed25519"),
+        }),
+    ))
+}
 
-    // One key, for the admin user: it goes back to the caller, and with `add_node` it is also
+/// A server to rent ([`launch`]), checked.
+pub(crate) struct Launch {
+    pub id: String,
+    /// [`ProviderRecord::id`](crate::state::ProviderRecord::id).
+    pub provider: String,
+    pub name: String,
+    pub machine: Machine,
+    /// The admin user.
+    pub user: String,
+    pub ssh_port: u16,
+    pub ssh_sources: Vec<String>,
+    pub firewall: Vec<FirewallRule>,
+    /// Keep the admin user's key until it moves to the server's node.
+    pub keep_key: bool,
+    pub dns: Option<DnsRecord>,
+    /// The pool it is for.
+    pub pool: Option<String>,
+}
+
+/// Rent the server `spec` describes: keep its record, have the provider create it, and set it
+/// up in the background (see [`spawn_provision`]). Returns once the provider has started it,
+/// with the admin user's key (kept here only with `keep_key`).
+pub(crate) async fn launch(s: &Shared, spec: Launch) -> ApiResult<(CloudServer, KeyPair)> {
+    let (provider_record, provider) = provider_of(s, &spec.provider).await?;
+    validate_machine(&provider_record.config, &spec.machine).map_err(ApiErr::bad_request)?;
+
+    // One key, for the admin user: it goes back to the caller, and with `keep_key` it is also
     // kept until it moves to the node, which manages the server with it.
-    let user_key = new_ssh_key(&format!("{user}@{name}")).map_err(ApiErr::internal)?;
+    let user_key =
+        new_ssh_key(&format!("{}@{}", spec.user, spec.name)).map_err(ApiErr::internal)?;
     let authorized = vec![user_key.public.clone()];
 
     let server = CloudServer {
-        id,
-        name: name.clone(),
+        id: spec.id,
+        name: spec.name.clone(),
         provider: provider_record.id.clone(),
-        size: spec.size,
+        machine: Some(spec.machine.clone()),
         status: CloudServerStatus::Provisioning,
         message: Some(tr!("creating it at the provider")),
         public_ip: None,
-        ssh_port,
-        user: user.clone(),
-        ssh_sources: spec.ssh_sources.clone(),
-        firewall: spec.firewall.clone(),
+        ssh_port: spec.ssh_port,
+        user: spec.user.clone(),
+        ssh_sources: spec.ssh_sources,
+        firewall: spec.firewall,
         node: None,
         host_key: None,
         verified: false,
         created: now(),
-        dns,
+        dns: spec.dns,
+        pool: spec.pool,
+        blocked: false,
     };
     let rules = ingress_rules(&server);
     let user_data = bootstrap::user_data(&Bootstrap {
-        user: &user,
-        ssh_port,
+        user: &spec.user,
+        ssh_port: spec.ssh_port,
         authorized_keys: &authorized,
         rules: &rules,
     });
@@ -113,7 +168,7 @@ async fn create_server(
     let record = CloudServerRecord {
         server,
         provider_data: serde_json::Value::Null,
-        pending_auth: spec.add_node.then(|| SshAuth::Key {
+        pending_auth: spec.keep_key.then(|| SshAuth::Key {
             private_key: user_key.private.clone(),
             passphrase: String::new(),
         }),
@@ -126,15 +181,15 @@ async fn create_server(
     .await?;
 
     // In a task of its own, so a client hanging up doesn't leave a half-created server.
-    let size = spec.size;
+    let machine = spec.machine;
     let task = tokio::spawn({
-        let (s, id, name) = (s.clone(), id.clone(), name.clone());
+        let (s, id, name) = (s.clone(), id.clone(), spec.name);
         vpn_i18n::scoped(async move {
             let created = provider
                 .create(&CreateRequest {
                     id: &id,
                     name: &name,
-                    size,
+                    machine: &machine,
                     user_data: &user_data,
                     rules: &rules,
                 })
@@ -166,15 +221,7 @@ async fn create_server(
         .read(|st| st.cloud_server(&id).map(|v| v.server.clone()))
         .await?
         .or_404("server")?;
-    Ok((
-        StatusCode::CREATED,
-        Json(NewCloudServer {
-            server,
-            ssh_private_key: user_key.private,
-            ssh_public_key: user_key.public,
-            ssh_key_file: format!("{name}_ed25519"),
-        }),
-    ))
+    Ok((server, user_key))
 }
 
 /// Keep a server a client rented and protected itself (see [`CloudServerImport`]).
@@ -200,7 +247,7 @@ async fn import_server(
         id: secrets::new_id(),
         name,
         provider: spec.provider.clone(),
-        size: spec.size,
+        machine: Some(spec.machine.clone()),
         status: CloudServerStatus::Ready,
         message: Some(tr!("set up by a client")),
         public_ip: spec.public_ip,
@@ -213,10 +260,13 @@ async fn import_server(
         verified: false,
         created: now(),
         dns: None,
+        pool: None,
+        blocked: false,
     };
     let view = server.clone();
     s.mutate(|st| {
-        st.provider(&spec.provider).or_404("provider")?;
+        let provider = st.provider(&spec.provider).or_404("provider")?;
+        validate_machine(&provider.config, &spec.machine).map_err(ApiErr::bad_request)?;
         if let Some(node) = &spec.node {
             st.node(node).or_404("node")?;
             if st
@@ -263,6 +313,12 @@ async fn delete_server(
     let (server, start, cleanup) = s
         .mutate(|st| {
             let v = st.cloud_server(&id).cloned().or_404("server")?;
+            if let Some(pool) = st.pool_using(&id) {
+                return Err(ApiErr::conflict(tr!(
+                    "this server is pool {:?}'s, which needs it: delete the pool instead",
+                    pool.pool.name
+                )));
+            }
             if !q.forget
                 && v.provider_data.is_null()
                 && v.server.status == CloudServerStatus::Provisioning

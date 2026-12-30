@@ -23,6 +23,14 @@ export const settings = {
   "settings.logsClearTitle": "Clear the logs?",
   "settings.logsClearText": "Everything this app has logged so far is deleted from this device.",
   "settings.logsClearing": "Clearing the logs…",
+  "settings.connection": "Connection",
+  "settings.awgPortHopping": "AmneziaWG port hopping",
+  "settings.awgPortHoppingSupporting":
+    "Send from a new UDP port every few packets. Turn on if AmneziaWG connects but nothing loads on some network: there, connections to foreign servers freeze after their first packets. Takes effect on the next connection",
+  "settings.notification": "Notification",
+  "settings.notificationDetails": "Connection details",
+  "settings.notificationDetailsSupporting":
+    "Show the server, protocol, speed and traffic in the notification while connected; off, it only says the VPN is connected",
   "settings.updates": "Updates",
   "settings.autoUpdate": "Update automatically",
   "settings.autoUpdateSupporting": "Download and install new versions of the app as soon as they are out",

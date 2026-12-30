@@ -421,12 +421,11 @@ fn substitute(
             *v = Value::Bool(reused.unwrap_or(false));
         }
         Value::String(s) if XHTTP_STRING_PLACEHOLDERS.contains(&s.as_str()) => {
-            let placeholder = s.clone();
             let reused = old
                 .and_then(|o| o.pointer(pointer))
                 .and_then(Value::as_str)
                 .filter(|o| !o.is_empty() && !is_placeholder_like(o));
-            let generated = match placeholder.as_str() {
+            let generated = match s.as_str() {
                 XHTTP_X_PADDING_KEY => "x_padding",
                 XHTTP_X_PADDING_HEADER => "X-Padding",
                 XHTTP_X_PADDING_PLACEMENT => "queryInHeader",
@@ -436,7 +435,6 @@ fn substitute(
             *v = Value::String(reused.unwrap_or(generated).to_string());
         }
         Value::String(s) if XHTTP_RANGE_PLACEHOLDERS.contains(&s.as_str()) => {
-            let placeholder = s.clone();
             let reused = old.and_then(|o| o.pointer(pointer)).filter(|o| match o {
                 Value::String(s) => !s.is_empty() && !is_placeholder_like(s),
                 Value::Number(_) => true,
@@ -444,16 +442,15 @@ fn substitute(
             });
             *v = match reused {
                 Some(value) => value.clone(),
-                None => Value::String(generate(&placeholder)?),
+                None => Value::String(generate(s)?),
             };
         }
         Value::String(s) if XHTTP_NUMBER_PLACEHOLDERS.contains(&s.as_str()) => {
-            let placeholder = s.clone();
             let reused = old
                 .and_then(|o| o.pointer(pointer))
                 .and_then(Value::as_u64)
                 .filter(|n| u32::try_from(*n).is_ok());
-            let generated = if placeholder == XHTTP_SC_MAX_BUFFERED_POSTS {
+            let generated = if s.as_str() == XHTTP_SC_MAX_BUFFERED_POSTS {
                 crate::backend::xhttp::XHttpTuning::non_patterned()
                     .sc_max_buffered_posts
                     .unwrap_or(30)

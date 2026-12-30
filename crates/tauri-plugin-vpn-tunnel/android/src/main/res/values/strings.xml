@@ -1,6 +1,13 @@
 <resources>
   <string name="vpn_channel">VPN connection</string>
   <string name="vpn_connected">Connected</string>
+  <string name="vpn_disconnect">Disconnect</string>
+  <string name="vpn_connect">Connect</string>
+  <string name="vpn_speed">↓ %1$s/s  ↑ %2$s/s</string>
+  <string name="vpn_summary">%1$s · %2$s</string>
+  <string name="vpn_protocol">Protocol: %1$s</string>
+  <string name="vpn_speed_line">Speed: %1$s</string>
+  <string name="vpn_traffic">Traffic: %1$s (↓ %2$s · ↑ %3$s)</string>
   <string name="vpn_setup_failed">could not set up the VPN: %1$s</string>
   <string name="vpn_setup_failed_plain">could not set up the VPN</string>
   <string name="vpn_start_failed">could not start the VPN service: %1$s</string>

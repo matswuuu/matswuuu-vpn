@@ -395,53 +395,6 @@ fn parse_xhttp_tuning(
     })
 }
 
-/// Explicit server-side XHTTP `xPadding*` + `sc*`; `xmux` is client-only. `sc*` are rendered
-/// only for modes that read them; `scMaxEachPostBytes` server clamp + client packet pacing are
-/// both in `scMaxEachPostBytes`, but this server renderer emits it for `packet-up`.
-pub fn render_xhttp_tuning_server(
-    obj: &mut Value,
-    mode: XHttpMode,
-    tuning: &crate::backend::xhttp::XHttpTuning,
-) {
-    let set = |obj: &mut Value, key: &str, value: Value| obj[key] = value;
-    if let Some(r) = tuning.x_padding_bytes {
-        set(obj, "xPaddingBytes", r.render());
-    }
-    if let Some(v) = tuning.x_padding_obfs_mode {
-        set(obj, "xPaddingObfsMode", json!(v));
-    }
-    if let Some(v) = &tuning.x_padding_key {
-        set(obj, "xPaddingKey", json!(v));
-    }
-    if let Some(v) = &tuning.x_padding_header {
-        set(obj, "xPaddingHeader", json!(v));
-    }
-    if let Some(v) = tuning.x_padding_placement {
-        set(obj, "xPaddingPlacement", json!(v.as_str()));
-    }
-    if let Some(v) = tuning.x_padding_method {
-        set(obj, "xPaddingMethod", json!(v.as_str()));
-    }
-    let auto = mode == XHttpMode::Auto;
-    let packet_up = mode == XHttpMode::PacketUp;
-    let stream_up = mode == XHttpMode::StreamUp;
-    if packet_up || auto {
-        if let Some(r) = tuning.sc_max_each_post_bytes {
-            set(obj, "scMaxEachPostBytes", r.render());
-        }
-    }
-    if packet_up {
-        if let Some(n) = tuning.sc_max_buffered_posts {
-            set(obj, "scMaxBufferedPosts", json!(n));
-        }
-    }
-    if packet_up || stream_up || auto {
-        if let Some(r) = tuning.sc_stream_up_server_secs {
-            set(obj, "scStreamUpServerSecs", r.render());
-        }
-    }
-}
-
 /// `network` plus the transport-specific settings block; identical on server and client.
 pub(crate) fn transport_stream(transport: &Transport) -> Map<String, Value> {
     fn path_host(path: &str, host: Option<&String>) -> Value {
@@ -858,39 +811,6 @@ mod tests {
 
     /// Raw TCP keeps vision (the legacy setups); XHTTP, the recommended transport, never
     /// gets it.
-    #[test]
-    fn render_server_side_xhttp_tuning_by_mode() {
-        use crate::backend::xhttp::{RangeU32, XHttpTuning};
-        let tuning = XHttpTuning {
-            x_padding_bytes: Some(RangeU32::new(100, 1000).unwrap()),
-            sc_max_each_post_bytes: Some(RangeU32::new(1_000_000, 1_500_000).unwrap()),
-            sc_max_buffered_posts: Some(30),
-            sc_stream_up_server_secs: Some(RangeU32::new(20, 80).unwrap()),
-            sc_min_posts_interval_ms: Some(RangeU32::new(30, 60).unwrap()), // client-only
-            xmux: Some(Default::default()),                                 // client-only
-            ..XHttpTuning::default()
-        };
-        let mut one = json!({});
-        render_xhttp_tuning_server(&mut one, XHttpMode::StreamOne, &tuning);
-        assert_eq!(one["xPaddingBytes"], json!("100-1000"));
-        assert!(one.get("scMaxEachPostBytes").is_none());
-        assert!(one.get("scMaxBufferedPosts").is_none());
-        assert!(one.get("scStreamUpServerSecs").is_none());
-        assert!(one.get("scMinPostsIntervalMs").is_none());
-        assert!(one.get("xmux").is_none());
-
-        let mut packet = json!({});
-        render_xhttp_tuning_server(&mut packet, XHttpMode::PacketUp, &tuning);
-        assert_eq!(packet["scMaxEachPostBytes"], json!("1000000-1500000"));
-        assert_eq!(packet["scMaxBufferedPosts"], json!(30));
-        assert_eq!(packet["scStreamUpServerSecs"], json!("20-80"));
-        assert!(packet.get("scMinPostsIntervalMs").is_none()); // client renders this
-        let mut stream = json!({});
-        render_xhttp_tuning_server(&mut stream, XHttpMode::StreamUp, &tuning);
-        assert!(stream.get("scMaxEachPostBytes").is_none());
-        assert_eq!(stream["scStreamUpServerSecs"], json!("20-80"));
-    }
-
     #[test]
     fn vision_stays_on_raw_tcp_only() {
         for network in ["raw", "tcp"] {

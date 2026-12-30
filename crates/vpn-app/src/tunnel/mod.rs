@@ -17,6 +17,8 @@ mod desktop;
 pub mod helper;
 #[cfg(mobile)]
 mod mobile;
+#[cfg(any(target_os = "android", test))]
+mod notification;
 pub mod split;
 
 pub use split::{SplitConfig, SplitExit, TunnelConfig};
@@ -138,6 +140,7 @@ impl Tunnel {
             TunnelStatus::Off { error: None } => crate::logs::info("VPN disconnected"),
         }
         *lock(&self.status) = status.clone();
+        // korsai-ignore[silent-error]: a live update for the window, which may be closed; the status is kept above and `tunnel_status` returns it when the window asks
         let _ = app.emit(TUNNEL_EVENT, status);
         crate::widget_changed(app);
     }
@@ -154,6 +157,7 @@ impl Tunnel {
 
     /// Connect through `target`, after closing any connection there is. Returns the new
     /// status, or why connecting failed.
+    // korsai-ignore[stringly-error]: the connect commands return the message to the UI, and the Android widget shows it as the status's error; nothing tells failures apart
     pub async fn connect(&self, app: &AppHandle, target: Target) -> Result<TunnelStatus, String> {
         match &target.config {
             TunnelConfig::Single(c) => unsupported(c)?,
@@ -204,13 +208,16 @@ impl Tunnel {
         };
         match result {
             Ok((handle, detail)) => {
+                let since = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                #[cfg(target_os = "android")]
+                let handle = handle.notify(target.label.clone(), since);
                 *running = Some(handle);
                 let status = TunnelStatus::On {
                     user: target.user,
                     label: target.label,
-                    since: SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs()),
+                    since,
                     detail,
                 };
                 self.set(app, status.clone());
@@ -372,7 +379,9 @@ impl Watch {
 
     /// Tell it to stop, and give it `grace` to finish.
     pub async fn stop(self, grace: Duration) {
+        // Fails only when the watch ended already.
         let _ = self.stop.send(());
+        // korsai-ignore[silent-error]: the watch is only given `grace` to finish; one that takes longer finishes on its own, and the task cannot fail (a panic in it is logged by the panic hook)
         let _ = tokio::time::timeout(grace, self.task).await;
     }
 }
@@ -446,6 +455,7 @@ pub async fn terminate(child: &mut tokio::process::Child, grace: Duration) {
 /// Wait up to 10 s for core `name` to listen on loopback `port`. `quit` says why the core
 /// quit, once it has.
 #[cfg(any(desktop, target_os = "android"))]
+// korsai-ignore[stringly-error]: the message ends up as the connection's error (the helper's `Failed`, or what `Tunnel::connect` returns), shown to the user as is; nothing tells failures apart
 pub async fn wait_for_port(
     name: &str,
     port: u16,
@@ -466,7 +476,17 @@ pub async fn wait_for_port(
     Err(tr!("{name} didn't open its local port {port} in 10 s"))
 }
 
+/// AmneziaWG port hopping (the UI's setting): how many datagrams a UDP port carries, sent and
+/// received, before the amneziawg program moves to a new one; `None` keeps one port.
+#[cfg(any(desktop, target_os = "android"))]
+fn awg_hop_packets(app: &AppHandle) -> Option<u32> {
+    app.state::<crate::App>()
+        .awg_port_hopping()
+        .then_some(config::AWG_HOP_PACKETS)
+}
+
 /// A free TCP port on loopback, for a core's local SOCKS inbound.
+// korsai-ignore[stringly-error]: the message ends up as the connection's error (the helper's `Failed`, or what `Tunnel::connect` returns), shown to the user as is; nothing tells failures apart
 pub fn free_port() -> Result<u16, String> {
     std::net::TcpListener::bind(("127.0.0.1", 0))
         .and_then(|l| l.local_addr())

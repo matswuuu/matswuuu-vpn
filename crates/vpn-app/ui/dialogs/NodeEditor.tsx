@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, type CloudServerForm, type NodeForm, type NodeItem } from "../api";
 import { useApp } from "../context";
-import { FirewallField, SshFields, SshSourcesField, sizeChoices } from "../forms";
+import { FirewallField, SshFields, SshSourcesField } from "../forms";
 import { useForm, useSubmit, type FieldSetter } from "../hooks";
 import { useT, type MessageKey } from "../i18n";
 import {
@@ -17,6 +17,8 @@ import {
   SwitchItem,
   TextField,
 } from "../m3/components";
+import { MachineField, NO_MACHINE } from "./MachinePicker";
+import { PoolFields, POOL_DEFAULTS } from "./PoolFields";
 
 function initial(node: NodeItem | null): NodeForm {
   const c = node?.connection;
@@ -78,7 +80,7 @@ function CountryField({ node, value, onChange }: { node: NodeItem | null; value:
 const CLOUD_DEFAULTS: CloudServerForm = {
   provider: "",
   name: "",
-  size: "minimal",
+  machine: NO_MACHINE,
   user: "",
   sshPort: "",
   sshSources: "",
@@ -87,10 +89,11 @@ const CLOUD_DEFAULTS: CloudServerForm = {
   dnsName: "",
 };
 
-type Mode = "existing" | "cloud";
+type Mode = "existing" | "cloud" | "pool";
 const MODES: { value: Mode; label: MessageKey }[] = [
   { value: "existing", label: "forms.mode.existing" },
   { value: "cloud", label: "forms.mode.cloud" },
+  { value: "pool", label: "forms.mode.pool" },
 ];
 
 /**
@@ -198,7 +201,13 @@ function CloudServerFields({ form, set }: { form: CloudServerForm; set: FieldSet
       />
       <Actions start>{addAccount}</Actions>
       <TextField label={t("forms.cloud.name")} required value={form.name} onChange={(v) => set("name", v)} placeholder="edge-1" autoFocus />
-      <Select label={t("forms.cloud.size")} value={form.size} options={sizeChoices(provider.sizes)} onChange={(v) => set("size", v)} />
+      <MachineField
+        value={form.machine}
+        onChange={(m) => set("machine", m)}
+        load={() => api.cloudMachines(provider.id)}
+        source={provider.id}
+        eager
+      />
       <FirewallField value={form.firewall} onChange={(v) => set("firewall", v)} />
       <DnsFields
         on={form.dns}
@@ -236,17 +245,24 @@ export function NodeEditor({ node, onClose }: { node: NodeItem | null; onClose: 
   const t = useT();
   const [form, set] = useForm(() => initial(node));
   const [cloud, setCloud] = useForm(CLOUD_DEFAULTS);
+  const [pool, setPool] = useForm(POOL_DEFAULTS);
   const { error, submit } = useSubmit();
   const isNew = node === null;
   const canRent = isNew && view.session?.cloud != null;
   const [mode, setMode] = useState<Mode>("existing");
   const renting = canRent && mode === "cloud";
+  // A pool: its own form, for a node the vpn-server moves off blocked servers.
+  const pooling = canRent && mode === "pool";
   // The trusted host key, as of the latest snapshot (it changes when forgotten).
   const hostKey = view.session?.nodes.find((n) => n.id === node?.id)?.connection?.hostKey ?? null;
   const providers = view.session?.cloud?.providers ?? [];
 
   const save = () => {
-    if (renting) {
+    if (pooling) {
+      const provider = providers.find((p) => p.id === pool.provider) ?? providers[0];
+      const submitted = { ...pool, provider: provider?.id ?? "" };
+      void submit(t("forms.pool.creating", { name: pool.name.trim() }), () => api.createPool(submitted), onClose);
+    } else if (renting) {
       const provider = providers.find((p) => p.id === cloud.provider) ?? providers[0];
       const submitted = { ...cloud, provider: provider?.id ?? "" };
       void submit(t("forms.node.creating", { name: cloud.name.trim() }), () => api.createCloudServer(submitted), (key) => {
@@ -264,10 +280,10 @@ export function NodeEditor({ node, onClose }: { node: NodeItem | null; onClose: 
 
   return (
     <Dialog
-      title={isNew ? t("forms.node.addTitle") : t("forms.node.editTitle")}
+      title={pooling ? t("forms.pool.title") : isNew ? t("forms.node.addTitle") : t("forms.node.editTitle")}
       fullScreenWhenCompact
-      confirmText={renting ? t("forms.node.createServer") : t("common.save")}
-      confirmDisabled={renting && providers.length === 0}
+      confirmText={pooling ? t("forms.pool.create") : renting ? t("forms.node.createServer") : t("common.save")}
+      confirmDisabled={(renting || pooling) && providers.length === 0}
       onConfirm={save}
       onDismiss={onClose}
     >
@@ -279,7 +295,9 @@ export function NodeEditor({ node, onClose }: { node: NodeItem | null; onClose: 
           onSelect={(i) => setMode(MODES[i]?.value ?? "existing")}
         />
       )}
-      {renting ? (
+      {pooling ? (
+        <PoolFields form={pool} set={setPool} />
+      ) : renting ? (
         <CloudServerFields form={cloud} set={setCloud} />
       ) : (
         <>

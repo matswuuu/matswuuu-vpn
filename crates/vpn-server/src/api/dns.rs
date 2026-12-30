@@ -130,6 +130,7 @@ pub struct DnsRecord {
 
 /// `name` lowercased and without a trailing dot, if it is a valid host name with at least
 /// two labels.
+// korsai-ignore[stringly-error]: the message goes as is to whoever typed the name (an HTTP 400 body from the DNS routes, the app's DNS form); no caller tells failures apart
 pub fn normalize_dns_name(name: &str) -> Result<String, String> {
     let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
     let labels: Vec<&str> = name.split('.').collect();

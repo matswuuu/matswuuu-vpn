@@ -14,8 +14,11 @@ mod server;
 
 use axum::Router;
 
+pub(crate) use delete::spawn_delete;
+pub(crate) use firewall::check_rules;
 pub(crate) use provider::provider_failed;
 pub use provision::resume;
+pub(crate) use server::{launch, Launch};
 
 use crate::http::Shared;
 use crate::util::now;

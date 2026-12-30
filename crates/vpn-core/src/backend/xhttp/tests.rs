@@ -220,9 +220,8 @@ fn non_patterned_is_per_instance_randomized_safe_ranges() {
 }
 
 #[test]
-fn default_is_backwards_compatible_and_empty() {
+fn default_is_backwards_compatible() {
     let d = XHttpTuning::default();
-    assert!(d.is_empty());
     d.validate(XHttpMode::Auto).unwrap();
     let t: XHttpTuning = serde_json::from_str("{}").unwrap();
     assert_eq!(t, XHttpTuning::default());

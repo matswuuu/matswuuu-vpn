@@ -236,6 +236,7 @@ pub fn pending() -> Vec<IpReport> {
 
 /// Ask every service at once over `probe`. `update` gets all of them (the ones still asked
 /// too) each time one answers or fails; the result is them all, done.
+// korsai-ignore[stringly-error]: its one caller, the `ip_check` command, returns the message to the UI as is; nothing tells failures apart
 pub async fn check(
     probe: &Probe,
     update: impl Fn(&[IpReport]) + Send + Sync + 'static,

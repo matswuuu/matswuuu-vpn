@@ -80,6 +80,7 @@ export const forms = {
 
   "forms.mode.existing": "Existing machine",
   "forms.mode.cloud": "New cloud server",
+  "forms.mode.pool": "Pool",
   "forms.mode.label": "Where the node is",
 
   "forms.dns.needProvider":
@@ -100,10 +101,35 @@ export const forms = {
     "The vpn-server rents the server, protects it on its first boot (SSH with keys only on a random port, a firewall, fail2ban) and adds it as a node. That takes a few minutes; it shows on the Network page meanwhile.",
   "forms.cloud.account": "Cloud account",
   "forms.cloud.name": "Name",
-  "forms.cloud.size": "Size",
   "forms.cloud.adminUser": "Admin user",
   "forms.cloud.sshPort": "SSH port",
   "forms.cloud.sshPortPlaceholder": "random",
+
+  "forms.machine.label": "Machine type",
+  "forms.machine.choose": "Choose a machine type",
+  "forms.machine.title": "Machine type",
+  "forms.machine.reload": "Load again",
+  "forms.machine.loading": "Loading the provider's machine types…",
+  "forms.machine.needAccount": "Fill in the cloud account first",
+  "forms.machine.search": "Search",
+  "forms.machine.searchPlaceholder": "t3.micro, 2 vCPU, arm64…",
+  "forms.machine.count": "{shown} of {total}",
+  "forms.machine.none": "No machine type matches",
+  "forms.machine.freeTier": "Free tier",
+  "forms.machine.free": "Free",
+  "forms.machine.noPrice": "no price",
+  "forms.machine.from": "from",
+  "forms.machine.perHour": "{price}/h",
+  "forms.machine.perDay": "{price}/day",
+  "forms.machine.perMonth": "{price}/mo",
+  "forms.machine.price": "{hour}/h · {day}/day · {month}/month",
+  "forms.machine.priceNote": "Pay-as-you-go prices of the machine alone (storage and traffic cost extra); a month is {hours} hours. Free-tier machines are free within the provider's allowance.",
+  "forms.machine.noPrices": "The provider sent no prices. AWS gives them only to access keys allowed pricing:GetProducts.",
+  "forms.machine.ocpus": "OCPUs",
+  "forms.machine.ocpusHint": "{min}–{max}",
+  "forms.machine.memory": "Memory (GB)",
+  "forms.machine.memoryHint": "{min}–{max} GB, {perMin}–{perMax} GB per OCPU",
+  "forms.machine.outOfRange": "A whole number from {min} to {max}",
 
   "forms.node.creating": "Creating {name}…",
   "forms.node.saving": "Saving node {name}…",
@@ -119,6 +145,18 @@ export const forms = {
   "forms.node.limitHint": "Shared by everyone using this node; empty is unlimited",
   "forms.node.hostKey": "Trusted host key",
   "forms.node.forgetHostKey": "Forget host key",
+
+  "forms.pool.title": "New pool",
+  "forms.pool.create": "Create pool",
+  "forms.pool.creating": "Creating pool {name}…",
+  "forms.pool.needAccount":
+    "A pool is a node on servers the vpn-server rents from your cloud account (Oracle Cloud or AWS), one at a time. Add the account first.",
+  "forms.pool.about":
+    "One node on servers the vpn-server rents for it, one at a time. The vpn-server checks the server's address against Russia's block lists and from its own network. Once it is blocked, the vpn-server rents a new server like it, moves the node there (its protocols, subscriptions, connectors and DNS name) and deletes the blocked one. Apps get the new address when they refresh their subscriptions.",
+  "forms.pool.name": "Name",
+  "forms.pool.nameHint": "The node's name; its servers are called name-1, name-2…",
+  "forms.pool.checkMinutes": "Check every (minutes)",
+  "forms.pool.checkMinutesHint": "5–1440; empty is 30",
 
   "forms.firewallEditor.updating": "Updating the firewall of {name}…",
   "forms.firewallEditor.title": "Firewall of {name}",

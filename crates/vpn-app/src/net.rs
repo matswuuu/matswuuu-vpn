@@ -44,6 +44,7 @@ pub fn millis(d: Duration) -> u64 {
 }
 
 /// The best TCP round-trip to `host:port` over `probe` in `tries` attempts, in milliseconds.
+// korsai-ignore[stringly-error]: `ping_connections` shows the message next to the connection, the speed test only keeps whether it worked; nothing tells failures apart
 pub async fn ping(
     probe: &Probe,
     host: &str,
@@ -104,12 +105,14 @@ pub struct Exchange {
 }
 
 /// Send `f` over `probe` and read the answer, counting its bytes.
+// korsai-ignore[stringly-error]: its one caller, the speed test, shows the message as the result's `error`; nothing tells failures apart
 pub async fn fetch(probe: &Probe, f: Fetch<'_>) -> Result<Exchange, String> {
     fetch_keeping(probe, f, 0).await.map(|(x, _)| x)
 }
 
 /// A small answer to read whole: a GET of `path` on `host`, its status and (up to `limit`
 /// bytes of) its body, within `deadline` from sending it.
+// korsai-ignore[stringly-error]: the IP check shows the message as a service's error, or tries the next lookup on any failure; nothing tells failures apart
 pub async fn get(
     probe: &Probe,
     host: &str,
@@ -129,6 +132,36 @@ pub async fn get(
         deadline,
         progress: None,
     };
+    read_whole(probe, f, limit).await
+}
+
+/// `get`, but a POST of `body`, over plain HTTP.
+// korsai-ignore[stringly-error]: its one caller, the route's geolocation, only notes the message next to the route; nothing tells failures apart
+pub async fn post(
+    probe: &Probe,
+    host: &str,
+    port: u16,
+    path: &str,
+    body: Bytes,
+    deadline: Duration,
+    limit: usize,
+) -> Result<(u16, Vec<u8>), String> {
+    let f = Fetch {
+        host,
+        port,
+        tls: false,
+        method: Method::POST,
+        path,
+        body,
+        deadline,
+        progress: None,
+    };
+    read_whole(probe, f, limit).await
+}
+
+/// `f`'s status and (up to `limit` bytes of) its answer, which must arrive whole.
+async fn read_whole(probe: &Probe, f: Fetch<'_>, limit: usize) -> Result<(u16, Vec<u8>), String> {
+    let host = f.host;
     let (x, body) = fetch_keeping(probe, f, limit).await?;
     if !x.complete {
         return Err(tr!("{host}: no answer in time", host = host_of(host)));
@@ -271,6 +304,7 @@ where
         .await
         .map_err(|e| e.to_string())?;
     tokio::spawn(async move {
+        // korsai-ignore[silent-error]: a failed connection also fails `send_request` or the body read waiting on it, which return the error
         let _ = conn.await;
     });
     let started = Instant::now();

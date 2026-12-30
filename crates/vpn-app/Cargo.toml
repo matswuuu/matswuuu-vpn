@@ -25,6 +25,8 @@ tauri-plugin-clipboard-manager = "2"
 # The system VPN on Android and iOS (does nothing on desktop).
 tauri-plugin-vpn-tunnel = { path = "../tauri-plugin-vpn-tunnel" }
 vpn-api = { workspace = true, features = ["russh"] }
+# Block checks of domains and addresses (the lists, and probes from the device's network).
+vpn-blockcheck.workspace = true
 # `cloud`: renting a server from a provider for a new vpn-server, with the server's own client.
 vpn-server = { workspace = true, features = ["cloud"] }
 qrcode = { workspace = true, features = ["svg"] }
@@ -48,10 +50,12 @@ webpki-roots = "1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Starting the VPN helper with administrator rights (UAC).
+# Starting the VPN helper with administrator rights (UAC); tracing routes.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    # Tracing the route to a node (IcmpSendEcho).
+    "Win32_NetworkManagement_IpHelper",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",

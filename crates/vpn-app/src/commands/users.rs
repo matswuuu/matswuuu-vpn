@@ -94,6 +94,7 @@ pub(crate) fn user_config(state: State<'_, App>, id: String) -> CmdResult<Shown>
 
 /// Remove a protocol user from its node.
 #[tauri::command]
+// korsai-ignore[blocking-in-async]: the blocking part is `Store::save` writing state.json (a few KB, in the app's own data folder) under the store lock, which keeps concurrent saves in order; moving it off this thread would need an ordered async save
 pub(crate) async fn delete_user(
     app: AppHandle,
     state: State<'_, App>,

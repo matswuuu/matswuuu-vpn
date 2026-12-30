@@ -4,10 +4,7 @@
 //!
 //! [`REGION_DOMAIN_SUFFIXES`], [`REGION_GEOSITE`], [`REGION_GEOIP`], [`REGION_COUNTRY_CODE`]
 //! and the Xray counterparts [`REGION_GEOSITE_XRAY`] / [`REGION_GEOIP_XRAY`] name the
-//! region's domain TLDs and verified rule sets; [`REGION_NAME`] is the human-readable name.
-
-/// Human-readable name of the region restrictions are shipped for.
-pub const REGION_NAME: &str = "Russia";
+//! region's domain TLDs and verified rule sets.
 
 /// ISO 3166-1 alpha-2 country code of the region.
 pub const REGION_COUNTRY_CODE: &str = "RU";

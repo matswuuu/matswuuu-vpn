@@ -205,6 +205,8 @@ fn ip_of(bytes: &[u8]) -> Option<IpAddr> {
 }
 
 /// Get a certificate for `config`'s domains and save it (and its key) in `data`.
+// korsai-ignore[blocking-in-async]: the only blocking calls write the new key and certificate chain (a few KB of PEM) to the local data directory, once per issuance (weeks apart)
+// korsai-ignore[stringly-error]: its one caller, the renewal loop in `spawn`, only logs the message and retries later; it never tells failures apart
 pub async fn issue(
     data: &DataDir,
     config: &AcmeConfig,
@@ -244,6 +246,7 @@ impl ChallengeListener {
                 .map_err(|e| format!("listening on {addr} for the CA's challenges: {e}"))?,
         };
         Ok(Self(tokio::spawn(async move {
+            // korsai-ignore[silent-error]: axum's `serve` never resolves, let alone with an error: it retries failed accepts itself; the listener only ends by being aborted on drop
             let _ = axum::serve(listener, routes(challenges)).await;
         })))
     }
@@ -373,6 +376,7 @@ struct SavedAccount {
 }
 
 /// The saved account at the configured CA, or a new one.
+// korsai-ignore[blocking-in-async]: the only blocking calls read and write the ACME account's credentials, a JSON file of a few hundred bytes in the local data directory, once per issuance
 async fn account(data: &DataDir, config: &AcmeConfig) -> Result<Account, String> {
     let directory = config.directory_url();
     let http = Https::new(config.root_cert.as_deref())?;
@@ -417,7 +421,7 @@ struct Https(Arc<rustls::ClientConfig>);
 impl Https {
     fn new(root_cert: Option<&Path>) -> Result<Self, String> {
         let Some(path) = root_cert else {
-            return crate::cloud::https::tls_config().map(Self);
+            return crate::util::tls_config().map(Self);
         };
         let mut roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
@@ -460,7 +464,7 @@ async fn send(
     tls: Arc<rustls::ClientConfig>,
     mut req: hyper::Request<BodyWrapper<Bytes>>,
 ) -> Result<BytesResponse, instant_acme::Error> {
-    let uri = req.uri().clone();
+    let uri = req.uri();
     if uri.scheme_str() != Some("https") {
         return Err(instant_acme::Error::Str(
             "the ACME directory must be https://",
@@ -488,6 +492,7 @@ async fn send(
         .await
         .map_err(other)?;
     tokio::spawn(async move {
+        // korsai-ignore[silent-error]: this only drives the connection; when it fails, `send_request` below fails too and that error is returned to instant-acme
         let _ = conn.await;
     });
     let authority = uri.authority().map_or(host, |a| a.as_str().to_string());

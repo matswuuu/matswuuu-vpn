@@ -60,6 +60,7 @@ mod android {
 
     use crate::tunnel::check::Probe;
     use crate::tunnel::config::LocalSocks;
+    use crate::tunnel::notification::{self, Counters, Traffic};
     use crate::tunnel::{split, terminate, wait_for_port, Tail};
 
     /// How long the AmneziaWG server has to answer the handshake.
@@ -81,9 +82,28 @@ mod android {
         cancel: Option<CancellationToken>,
         watch: Watch,
         probe: Probe,
+        /// How it connects, for the notification: `VLESS · REALITY · TCP`.
+        protocol: String,
+        /// What it carried, for the notification.
+        traffic: Traffic,
+        /// Keeps the notification up to date, once connected ([`Running::notify`]).
+        notifier: Option<Watch>,
     }
 
     impl Running {
+        /// Connected through `server` since `since` (Unix time, s): from now on the VPN's
+        /// notification says so, with the protocol, the speed and what moved since then.
+        pub fn notify(mut self, server: String, since: u64) -> Self {
+            self.notifier = Some(notification::spawn(
+                self.app.clone(),
+                server,
+                self.protocol.clone(),
+                since,
+                self.traffic.clone(),
+            ));
+            self
+        }
+
         /// The VPN leaves out this app's own traffic (xray, sing-box): through the core's
         /// SOCKS inbound. AmneziaWG's VPN takes it like the rest: directly.
         pub fn probe(&self) -> Probe {
@@ -91,6 +111,9 @@ mod android {
         }
 
         pub async fn stop(self) {
+            if let Some(notifier) = self.notifier {
+                notifier.stop(Duration::from_secs(1)).await;
+            }
             if let Some(cancel) = &self.cancel {
                 cancel.cancel();
             }
@@ -129,6 +152,7 @@ mod android {
         let libs = PathBuf::from(prepared.native_library_dir.unwrap_or_default());
         let socks = LocalSocks::new(super::super::free_port()?);
         let session = label(&config);
+        let protocol = notification::protocol(&config);
         let (name, file, json) = match &config {
             TunnelConfig::Single(AddUserResponse::Xray(c)) => (
                 Protocol::Xray.name(),
@@ -141,7 +165,7 @@ mod android {
                 config::singbox_socks(c, &socks),
             ),
             TunnelConfig::Single(AddUserResponse::AmneziaWg(c)) => {
-                return start_awg(app, c, &session, &libs, progress, on_end).await
+                return start_awg(app, c, &session, protocol, &libs, progress, on_end).await
             }
             TunnelConfig::Single(AddUserResponse::NaiveProxy(_)) => {
                 return Err(config::singbox_unsupported_naive())
@@ -192,7 +216,13 @@ mod android {
 
         let setting_up = tr!("Setting up the VPN…");
         progress(&setting_up);
-        let fd = match tunnel.start(&start_args(&session)).await {
+        let args = StartArgs {
+            // Everything but the LAN: the core sends private addresses direct anyway, this
+            // keeps them off the TUN altogether (ping works, nothing detours through the core).
+            routes: config::lan_bypass_routes(&[], &[]),
+            ..start_args(&session)
+        };
+        let fd = match tunnel.start(&args).await {
             Ok(started) => started
                 .fd
                 .ok_or_else(|| tr!("the VPN service gave no tunnel"))?,
@@ -208,6 +238,7 @@ mod android {
             .ipv6_enabled(true)
             .setup(false);
         args.max_sessions = 2000;
+        let traffic = Traffic::proxied();
         let cancel = CancellationToken::new();
         let mut tun = tokio::spawn(tun2proxy::general_run_async(
             args,
@@ -217,7 +248,9 @@ mod android {
         ));
 
         let watch_cancel = cancel.clone();
+        let watcher = app.clone();
         let watch = Watch::spawn(|mut stopped| async move {
+            let mut ticks = 0u32;
             let ended = loop {
                 tokio::select! {
                     _ = &mut stopped => break None,
@@ -229,6 +262,10 @@ mod android {
                     () = tokio::time::sleep(Duration::from_millis(500)) => {
                         if let Some(why) = quit(&mut child, name, &tail) {
                             break Some(why);
+                        }
+                        ticks += 1;
+                        if ticks.is_multiple_of(4) && revoked(&watcher).await {
+                            break Some(tr!("the VPN was turned off"));
                         }
                     }
                 }
@@ -246,6 +283,9 @@ mod android {
                 cancel: Some(cancel),
                 watch,
                 probe: Probe::Socks(socks),
+                protocol,
+                traffic,
+                notifier: None,
             },
             detail,
         ))
@@ -259,6 +299,7 @@ mod android {
         app: &AppHandle,
         c: &AmneziaWgClientConfig,
         session: &str,
+        protocol: String,
         libs: &Path,
         progress: &(dyn Fn(&str) + Sync),
         on_end: OnEnd,
@@ -267,6 +308,15 @@ mod android {
         let program = core(libs, "libamneziawg.so", NAME)?;
         let settings = config::awg_uapi(c)?;
         let tun = config::awg_tun(c)?;
+        // The LAN stays reachable; the tunnel's own subnet and DNS servers, often private
+        // too, still go into it.
+        let inside: Vec<String> = [&tun.address4, &tun.address6]
+            .into_iter()
+            .flatten()
+            .map(|(ip, prefix)| format!("{ip}/{prefix}"))
+            .chain(tun.dns.iter().cloned())
+            .collect();
+        let routes = config::lan_bypass_routes(&tun.routes, &inside);
         let (address4, prefix4) = tun.address4.unwrap_or_default();
         let (address6, prefix6) = tun.address6.unwrap_or_default();
         let args = StartArgs {
@@ -276,7 +326,7 @@ mod android {
             address6,
             prefix6,
             dns: tun.dns.join(","),
-            routes: tun.routes,
+            routes,
             exclude_self: false,
             ..start_args(session)
         };
@@ -296,12 +346,15 @@ mod android {
         progress(&starting);
         let started = match std::os::unix::net::UnixStream::pair() {
             Ok((ours, theirs)) => match serve_protect(app, ours) {
-                Ok(()) => spawn_awg(&program, fd, theirs.into(), &settings).await,
+                Ok(()) => {
+                    let hop = super::super::awg_hop_packets(app);
+                    spawn_awg(&program, fd, theirs.into(), &settings, hop).await
+                }
                 Err(e) => Err(e),
             },
             Err(e) => Err(tr!("could not start AmneziaWG: {e}")),
         };
-        let (mut child, stdin, handshake, tail) = match started {
+        let (mut child, stdin, handshake, tail, counters) = match started {
             Ok(started) => started,
             Err(e) => {
                 let _ = tunnel.stop().await;
@@ -340,15 +393,9 @@ mod android {
                         if let Some(why) = quit(&mut child, NAME, &tail) {
                             break Some(why);
                         }
-                        // The VPN taken away (another VPN, or turned off in the settings)
-                        // leaves amneziawg-go on a dead TUN, unaware.
                         ticks += 1;
-                        if ticks.is_multiple_of(4) {
-                            if let Ok(s) = watcher.vpn_tunnel().status().await {
-                                if s.state == "disconnected" {
-                                    break Some(tr!("the VPN was turned off"));
-                                }
-                            }
+                        if ticks.is_multiple_of(4) && revoked(&watcher).await {
+                            break Some(tr!("the VPN was turned off"));
                         }
                     }
                 }
@@ -365,6 +412,9 @@ mod android {
                 cancel: None,
                 watch,
                 probe: Probe::Direct,
+                protocol,
+                traffic: Traffic::Own(counters),
+                notifier: None,
             },
             tr!("AmneziaWG + Android VPN"),
         ))
@@ -375,24 +425,30 @@ mod android {
         tokio::process::ChildStdin,
         oneshot::Receiver<()>,
         Arc<Mutex<Tail>>,
+        Arc<Counters>,
     );
 
     /// Start amneziawg-go on the TUN `fd` with `settings`, its UDP sockets to protect sent
     /// over `protect` ([`serve_protect`]); both fds are passed down to it, and closed here.
-    /// Its stdin stays open; the receiver resolves at its first handshake.
+    /// With `hop`, it sends from a new UDP port every `hop` datagrams.
+    /// Its stdin stays open; the receiver resolves at its first handshake, and the counters
+    /// follow what it reports moving.
     async fn spawn_awg(
         program: &Path,
         fd: OwnedFd,
         protect: OwnedFd,
         settings: &str,
+        hop: Option<u32>,
     ) -> Result<AwgChild, String> {
         use std::os::fd::AsRawFd;
         let raw = fd.as_raw_fd();
         let raw_protect = protect.as_raw_fd();
         let mut cmd = Command::new(program);
-        cmd.arg(raw.to_string())
-            .arg(raw_protect.to_string())
-            .stdin(Stdio::piped())
+        cmd.arg(raw.to_string()).arg(raw_protect.to_string());
+        if let Some(hop) = hop {
+            cmd.arg(hop.to_string());
+        }
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -418,15 +474,20 @@ mod android {
             collect(stderr, tail.clone());
         }
         let (shook, handshake) = oneshot::channel();
+        let counters = Arc::new(Counters::default());
         if let Some(stdout) = child.stdout.take() {
+            let counters = counters.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 let mut shook = Some(shook);
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if line.trim() == "handshake" {
+                    let line = line.trim();
+                    if line == "handshake" {
                         if let Some(shook) = shook.take() {
                             let _ = shook.send(());
                         }
+                    } else if let Some(totals) = notification::awg_traffic(line) {
+                        counters.set(totals);
                     }
                 }
             });
@@ -445,12 +506,12 @@ mod android {
             let why = wait_quit(&mut child, "AmneziaWG", &tail).await;
             return Err(tr!("could not configure AmneziaWG ({e}): {why}"));
         }
-        Ok((child, stdin, handshake, tail))
+        Ok((child, stdin, handshake, tail, counters))
     }
 
     /// Protect amneziawg-go's UDP sockets from the VPN as it opens them, until it closes its
-    /// end of `sock`: each request is one byte with the socket as SCM_RIGHTS, each answer
-    /// one byte, 1 once protected.
+    /// end of `sock`: each request is one byte, how many sockets, with them as SCM_RIGHTS
+    /// (up to [`PROTECT_BATCH`]); each answer one byte, 1 once all are protected.
     fn serve_protect(app: &AppHandle, sock: std::os::unix::net::UnixStream) -> Result<(), String> {
         use std::os::fd::AsRawFd;
         use tokio::io::Interest;
@@ -463,19 +524,20 @@ mod android {
                 if sock.readable().await.is_err() {
                     return;
                 }
-                let request = match sock.try_io(Interest::READABLE, || recv_fd(sock.as_raw_fd())) {
+                let request = match sock.try_io(Interest::READABLE, || recv_fds(sock.as_raw_fd())) {
                     Ok(request) => request,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                     Err(_) => return,
                 };
                 let protected = match request {
                     Request::Closed => return,
-                    Request::Socket(fd) => {
-                        matches!(app.vpn_tunnel().protect(fd.as_raw_fd()).await, Ok(true))
+                    Request::Sockets(fds) => {
+                        let raw: Vec<i32> = fds.iter().map(AsRawFd::as_raw_fd).collect();
+                        matches!(app.vpn_tunnel().protect(&raw).await, Ok(true))
                     }
-                    Request::NoSocket => false,
+                    Request::Malformed => false,
                 };
-                // Its socket was protected, not this copy, which goes now.
+                // Its sockets were protected, not these copies, which go now.
                 if sock.writable().await.is_err() {
                     return;
                 }
@@ -487,26 +549,32 @@ mod android {
         Ok(())
     }
 
+    /// The most sockets amneziawg-go sends in one protect request (`protectBatch` in
+    /// main_android.go).
+    const PROTECT_BATCH: usize = 16;
+
     /// One protect request read from amneziawg-go.
     enum Request {
         /// It closed its end (it quit).
         Closed,
-        Socket(OwnedFd),
-        /// A request without a socket.
-        NoSocket,
+        Sockets(Vec<OwnedFd>),
+        /// No sockets, or not as many as it said.
+        Malformed,
     }
 
-    /// Read one request (one byte, a socket with it as SCM_RIGHTS) from `sock`.
-    fn recv_fd(sock: std::os::fd::RawFd) -> std::io::Result<Request> {
+    /// Read one request (one byte, how many sockets, with them as SCM_RIGHTS) from `sock`.
+    fn recv_fds(sock: std::os::fd::RawFd) -> std::io::Result<Request> {
         use std::os::fd::RawFd;
         let mut byte = [0u8; 1];
         let mut iov = libc::iovec {
             iov_base: byte.as_mut_ptr().cast(),
             iov_len: byte.len(),
         };
-        // Room for one fd; u64s for cmsghdr's alignment.
+        // Room for a full batch; u64s for cmsghdr's alignment.
         // SAFETY: arithmetic only.
-        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+        let space = unsafe {
+            libc::CMSG_SPACE((PROTECT_BATCH * std::mem::size_of::<RawFd>()) as u32)
+        } as usize;
         let mut control = vec![0u64; space.div_ceil(8)];
         // SAFETY: an all-zero msghdr is a valid, empty one.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -519,7 +587,7 @@ mod android {
         if n < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let mut socket = None;
+        let mut sockets = Vec::new();
         // SAFETY: msg is as recvmsg filled it in; the headers walked are within `control`.
         unsafe {
             let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
@@ -529,19 +597,27 @@ mod android {
                     let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
                     let len = header.cmsg_len as usize - libc::CMSG_LEN(0) as usize;
                     for i in 0..len / std::mem::size_of::<RawFd>() {
-                        // Ours now: the first is the request's, any other is closed.
-                        let fd = OwnedFd::from_raw_fd(data.add(i).read_unaligned());
-                        socket.get_or_insert(fd);
+                        // Ours now: closed when dropped.
+                        sockets.push(OwnedFd::from_raw_fd(data.add(i).read_unaligned()));
                     }
                 }
                 cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
             }
         }
-        Ok(match socket {
-            Some(fd) => Request::Socket(fd),
-            None if n == 0 => Request::Closed,
-            None => Request::NoSocket,
+        // A truncated batch (more than fit) leaves some of its sockets unprotected.
+        let truncated = msg.msg_flags & libc::MSG_CTRUNC != 0;
+        Ok(match sockets.len() {
+            0 if n == 0 => Request::Closed,
+            count if count == usize::from(byte[0]) && !truncated => Request::Sockets(sockets),
+            _ => Request::Malformed,
         })
+    }
+
+    /// Whether the system took the VPN away: another app's VPN replaced it, or it was turned
+    /// off in the settings (`TunnelService.onRevoke`). Android only resets the TUN then, it
+    /// doesn't close it, so the core (or tun2proxy) sits on a dead TUN, unaware.
+    async fn revoked(app: &AppHandle) -> bool {
+        matches!(app.vpn_tunnel().status().await, Ok(s) if s.state == "disconnected")
     }
 
     /// Keep the last lines `pipe` prints in `tail`.

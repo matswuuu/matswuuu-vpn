@@ -141,16 +141,6 @@ pub enum TemplateKind {
     Legacy,
 }
 
-impl TemplateKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Recommended => "recommended",
-            Self::Alternative => "alternative",
-            Self::Legacy => "legacy",
-        }
-    }
-}
-
 fn kind_of(findings: &[LintFinding], all_recommended: bool) -> TemplateKind {
     if findings
         .iter()
@@ -397,8 +387,9 @@ pub fn lint_xray(config: &Value, options: &LintOptions) -> Vec<LintFinding> {
     findings
 }
 
-/// The sniffing every shipped template has.
-fn sniffing() -> Value {
+/// The sniffing every shipped template has, and the app's own xray configs: what the
+/// `sniffing-disabled` check expects and [`fix_xray`] fills in.
+pub fn sniffing() -> Value {
     json!({ "enabled": true, "destOverride": ["http", "tls", "quic"] })
 }
 
@@ -412,7 +403,7 @@ pub fn fix_xray(config: &mut Value) -> Vec<String> {
         for endpoint in array_mut(config, list) {
             let at = location(kind, endpoint);
             let network = xray_network(endpoint);
-            let security = xray_security(endpoint).to_string();
+            let security = xray_security(endpoint);
             if network == "xhttp" && security != "none" && drop_xray_vision(endpoint) {
                 fixed.push(tr!("{at}: dropped {VISION_FLOW}"));
             }
@@ -1226,12 +1217,14 @@ mod tests {
             let rows = doc_rows(doc);
             for (name, config) in shipped(dir) {
                 let kind = classify(&config);
+                // The docs name a kind as it is serialized.
+                let kind_name = serde_json::to_value(kind).unwrap();
                 let row = rows
                     .iter()
                     .find(|r| r.starts_with(&format!("| `{name}`")))
                     .unwrap_or_else(|| panic!("{doc_name} has no row for {dir}/{name}"));
                 assert!(
-                    row.contains(&format!("**{}**", kind.as_str())),
+                    row.contains(&format!("**{}**", kind_name.as_str().unwrap())),
                     "{dir}/{name} is {kind:?}; {doc_name} row: {row}"
                 );
                 // With raw TCP allowed, every shipped template passes the other checks.

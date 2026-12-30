@@ -1,5 +1,5 @@
-// Managing nodes, opened from the network map: a node's menu, cloud servers being set up, and
-// the cloud and DNS providers.
+// Managing nodes, opened from the network map: a node's menu (with the route from this device to
+// the node), cloud servers being set up, and the cloud and DNS providers.
 import { useEffect, useState } from "react";
 import {
   api,
@@ -15,6 +15,7 @@ import { useT, type Translate } from "../i18n";
 import { DnsRecordDialog } from "../dialogs/DnsRecordDialog";
 import { FirewallEditor } from "../dialogs/FirewallEditor";
 import { CopyArea } from "../dialogs/ResultDialog";
+import { RouteDialog } from "../dialogs/RouteDialog";
 import { RoutingEditor } from "../dialogs/RoutingEditor";
 import { protocolIcon } from "../m3/icons";
 import {
@@ -256,7 +257,7 @@ function DnsProvider({ dns }: { dns: DnsView }) {
 const SETUP_STAGES = 3;
 
 /** How far a cloud server being set up (or deleted) is. */
-function SetupProgress({ server }: { server: CloudServerItem }) {
+export function SetupProgress({ server }: { server: CloudServerItem }) {
   const t = useT();
   if (server.deleting) return <LinearProgress label={t("nodes.setup.deleting", { name: server.name })} />;
   const stage = server.stage;
@@ -338,6 +339,7 @@ export function NodeMenu({
   const [installing, setInstalling] = useState(false);
   const [routing, setRouting] = useState<ProtocolItem | null>(null);
   const [config, setConfig] = useState<ProtocolConfig | null>(null);
+  const [tracing, setTracing] = useState(false);
   const node = session?.nodes.find((n) => n.id === nodeId) ?? null;
   // Whether the vpn-server reaches it over SSH; null until known (or for non-admins, who can't ask).
   const [online, setOnline] = useState<boolean | null>(null);
@@ -368,6 +370,8 @@ export function NodeMenu({
   }
 
   const server = session.cloud?.servers.find((s) => s.id === node.cloud) ?? null;
+  // A pool's node goes with its pool, which also keeps its servers' firewall.
+  const pool = session.cloud?.pools.find((p) => p.id === node.pool) ?? null;
   const tags: TagItem[] = [
     ...(session.admin
       ? [
@@ -381,6 +385,7 @@ export function NodeMenu({
     ...(node.country ? [node.country] : []),
     ...(node.local ? [t("nodes.menu.thisServer")] : []),
     ...(server ? [server.providerKind] : []),
+    ...(pool ? [t("nodes.menu.inPool", { name: pool.name })] : []),
   ];
   const viewConfig = async (p: ProtocolItem) => {
     const r = await run(t("nodes.protocol.readingConfig", { label: p.label, node: node.name }), () => api.protocolConfig(node.id, p.id));
@@ -431,6 +436,9 @@ export function NodeMenu({
           />
         )}
         <Actions start>
+          <Action narrow={narrow} icon="route" onClick={() => setTracing(true)}>
+            {t("home.route.open")}
+          </Action>
           <Action narrow={narrow} icon="sync" label={t("nodes.resetUsage")} onClick={resetUsage}>
             {t("nodes.resetUsage")}
           </Action>
@@ -447,10 +455,13 @@ export function NodeMenu({
           <Action narrow={narrow} icon="edit" onClick={() => editNode(node)}>
             {t("common.edit")}
           </Action>
-          <Action narrow={narrow} icon="delete" destructive onClick={remove}>
-            {t("common.delete")}
-          </Action>
+          {!pool && (
+            <Action narrow={narrow} icon="delete" destructive onClick={remove}>
+              {t("common.delete")}
+            </Action>
+          )}
         </Actions>
+        {pool && <Hint>{t("nodes.menu.poolHint", { name: pool.name })}</Hint>}
         <Divider />
         <SectionTitle>{t("nodes.menu.protocols")}</SectionTitle>
         {node.protocols.length === 0 && <Hint>{t("nodes.menu.noProtocols")}</Hint>}
@@ -508,6 +519,7 @@ export function NodeMenu({
       {naming && <DnsRecordDialog node={naming} onClose={() => setNaming(null)} />}
       {config && <ProtocolConfigDialog config={config} onClose={() => setConfig(null)} />}
       {routing && <RoutingEditor node={node} protocol={routing} onClose={() => setRouting(null)} />}
+      {tracing && <RouteDialog node={node} onClose={() => setTracing(false)} />}
       {removing && (
         <ProtocolRemoveDialog
           removing={removing}

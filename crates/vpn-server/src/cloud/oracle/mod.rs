@@ -12,11 +12,13 @@ mod client;
 mod config;
 mod error;
 mod instance;
+mod machines;
 mod network;
 mod sign;
 
 pub use client::Oracle;
-pub use config::{shape, validate};
+pub use config::validate;
+pub(crate) use config::validate_machine;
 
 /// Core services API version (compute, networking).
 const CORE: &str = "/20160918";
@@ -45,7 +47,7 @@ mod tests {
     use super::network::{nsg_rules, rule_key};
     use super::sign::{http_date, signing_string};
     use super::*;
-    use crate::api::{FirewallProtocol, FirewallRule, OracleConfig, OracleShape, ServerSize};
+    use crate::api::{FirewallProtocol, FirewallRule, Machine, OracleConfig};
 
     /// A throwaway 2048-bit RSA key (PKCS#8), only for these tests.
     const TEST_KEY: &str = include_str!("../testdata/oci_test_key.pem");
@@ -61,7 +63,6 @@ mod tests {
             availability_domain: None,
             image: None,
             ubuntu_version: None,
-            shapes: Default::default(),
             boot_volume_gb: None,
         }
     }
@@ -143,17 +144,6 @@ mod tests {
                 boot_volume_gb: Some(10),
                 ..config()
             },
-            OracleConfig {
-                shapes: crate::api::PerSize {
-                    medium: Some(OracleShape {
-                        shape: "VM.Standard.A1.Flex".into(),
-                        ocpus: Some(2),
-                        memory_gb: None,
-                    }),
-                    ..Default::default()
-                },
-                ..config()
-            },
         ];
         for c in bad {
             assert!(validate(&c).is_err(), "{c:?}");
@@ -161,27 +151,22 @@ mod tests {
     }
 
     #[test]
-    fn sizes_map_to_shapes() {
-        let c = config();
-        assert_eq!(
-            shape(&c, ServerSize::Minimal).shape,
-            "VM.Standard.E2.1.Micro"
-        );
-        assert_eq!(
-            shape(&c, ServerSize::Small).describe(),
-            "VM.Standard.E3.Flex (1 OCPU, 1 GB)"
-        );
-        assert_eq!(
-            shape(&c, ServerSize::High).describe(),
-            "VM.Standard.E4.Flex (2 OCPU, 16 GB)"
-        );
-        let mut c = config();
-        c.shapes.minimal = Some(OracleShape {
-            shape: "VM.Standard.A1.Flex".into(),
-            ocpus: Some(1),
-            memory_gb: Some(6),
-        });
-        assert_eq!(shape(&c, ServerSize::Minimal).shape, "VM.Standard.A1.Flex");
+    fn flexible_shapes_need_a_size() {
+        let machine = |name: &str, ocpus, memory_gb| Machine {
+            name: name.into(),
+            ocpus,
+            memory_gb,
+        };
+        validate_machine(&machine("VM.Standard.E2.1.Micro", None, None)).unwrap();
+        validate_machine(&machine("VM.Standard.A1.Flex", Some(1), Some(6))).unwrap();
+        for bad in [
+            machine("VM.Standard.A1.Flex", Some(2), None),
+            machine("VM.Standard.A1.Flex", None, None),
+            machine("VM.Standard.A1.Flex", Some(0), Some(6)),
+            machine("VM.Standard.E2.1.Micro", Some(1), Some(1)),
+        ] {
+            assert!(validate_machine(&bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

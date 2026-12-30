@@ -10,7 +10,6 @@
 //! again after a restart if need be ([`resume`]).
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::{Path, State as AxState};
@@ -119,7 +118,7 @@ async fn delete_provider(AxState(s): AxState<Shared>, caller: Caller) -> ApiResu
 }
 
 /// The server's DNS provider.
-async fn dns(s: &Shared) -> ApiResult<Arc<dyn DnsProvider>> {
+async fn dns(s: &Shared) -> ApiResult<Box<dyn DnsProvider>> {
     let config = s
         .read(|st| st.dns_provider.clone())
         .await?
@@ -198,6 +197,7 @@ async fn node_address(node: &NodeRecord, ip: Option<&str>, name: &str) -> ApiRes
         .iter()
         .filter(|h| h.parse::<IpAddr>().is_err() && !h.eq_ignore_ascii_case(name))
     {
+        // korsai-ignore[silent-error]: a host that doesn't resolve just gives no address; when none does, the caller gets the 400 "has no IPv4 address to point ... at: give the record's address"
         let Ok(addrs) = tokio::net::lookup_host((*h, 0)).await else {
             continue;
         };
@@ -456,7 +456,7 @@ pub(crate) async fn ensure_record(s: &Shared, id: &str) {
     if let Err(e) = &made {
         eprintln!("vpn-server: server {id}: making its DNS record failed: {e}");
     }
-    let _ = s
+    let kept = s
         .mutate(|st| {
             let Some(v) = st.cloud_server_mut(id) else {
                 return Ok(());
@@ -477,6 +477,12 @@ pub(crate) async fn ensure_record(s: &Shared, id: &str) {
             Ok(())
         })
         .await;
+    if let Err(e) = kept {
+        eprintln!(
+            "vpn-server: server {id}: keeping its DNS record's state failed: {}",
+            e.body.message
+        );
+    }
 }
 
 // ---- deleting records of servers and nodes that are gone -----------------------------------

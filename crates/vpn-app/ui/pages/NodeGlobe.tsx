@@ -3,6 +3,9 @@
 // routing's exits, which only admins see), and countries' borders: the one under the pointer (or
 // tapped) stands out in its color, with its name. Only a picture: it changes nothing.
 //
+// With the device's location (see `../globe/position`), this device is on it too, linked to the
+// server it connects through: dashed until connected, with traffic moving on it while it is.
+//
 // It is the page's background: the canvas fills the whole page behind its content, and the
 // globe's middle is in the room the page leaves free for it (`GlobeWindow`).
 import {
@@ -18,10 +21,11 @@ import { useApp } from "../context";
 import { useT } from "../i18n";
 import { flagUrl } from "../dialogs/ConnectionPicker";
 import { useMediaQuery } from "../m3/components";
-import { countryAt, type Country } from "../globe/countries";
+import { COUNTRY_COLOR_COUNT, countryAt, countryByCode, type Country } from "../globe/countries";
 import {
   drawGlobe,
   MAX_ZOOM,
+  midpoint,
   MIN_ZOOM,
   pick,
   viewOf,
@@ -30,6 +34,7 @@ import {
   type GlobePoint,
   type GlobeView,
 } from "../globe/render";
+import { useDevicePosition, type DevicePosition } from "../globe/position";
 import { countryPoint } from "../globe/world";
 import { countryName } from "./Connection";
 
@@ -40,56 +45,83 @@ const MAX_TILT = 75;
 const IDLE_SPIN = 6;
 /** How far a finger may move for a touch to still be a tap, in CSS pixels. */
 const TAP_SLOP = 8;
-
-/** Countries' colors, by their map color: deeper on a light theme, lighter on a dark one. */
-const COUNTRY_COLORS = {
-  light: ["#e8590c", "#2f9e44", "#1c7ed6", "#d6336c", "#f08c00", "#7048e8", "#0c8599"],
-  dark: ["#ff922b", "#69db7c", "#74c0fc", "#f783ac", "#ffd43b", "#b197fc", "#66d9e8"],
-};
-
-/** Whether a CSS color (`#rrggbb`) is dark. */
-function isDark(color: string): boolean {
-  const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(color);
-  if (!m) return false;
-  const [r, g, b] = m.slice(1).map((h) => parseInt(h, 16) / 255) as [number, number, number];
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5;
-}
+/** This device's point on the globe (servers' ids are UUIDs). */
+const DEVICE_ID = "this-device";
 
 interface Scene {
   points: GlobePoint[];
   links: GlobeLink[];
 }
 
-/** The servers on the globe, spread a little where several are in one country, and their links. */
-function sceneOf(session: SessionView, user: UserItem | undefined, connected: boolean): Scene {
-  const points: GlobePoint[] = [];
-  const perCountry = new Map<string, number>();
+/**
+ * The servers on the globe, one point per country (however many servers are in it), and the
+ * links between those points; this device where it is, if known, linked to the point of the
+ * server it connects through.
+ */
+function sceneOf(
+  session: SessionView,
+  user: UserItem | undefined,
+  connected: boolean,
+  device: { at: DevicePosition; name: string } | null,
+  locale: string,
+): Scene {
+  // The servers in each country, in the session's order.
+  const byCountry = new Map<string, { at: [number, number]; names: string[]; mine: string | null }>();
+  /** Each placed server's point. */
+  const pointOf = new Map<string, string>();
   for (const node of session.nodes) {
     const at = node.country ? countryPoint(node.country) : null;
     // A server whose country isn't known has no place on the globe.
     if (!at) continue;
-    const i = perCountry.get(node.country!) ?? 0;
-    perCountry.set(node.country!, i + 1);
-    // A spiral around the country's point, a few degrees apart: each its own cell.
-    const angle = i * 2.4;
-    const dist = 4 * Math.sqrt(i);
-    const lat = at[0] + Math.sin(angle) * dist;
-    const lon = at[1] + (Math.cos(angle) * dist) / Math.max(0.3, Math.cos(at[0] * DEG));
-    const mine = user?.node === node.id;
-    points.push({ id: node.id, name: node.name, lat, lon, state: mine ? (connected ? "connected" : "chosen") : "idle" });
+    const code = node.country!;
+    let group = byCountry.get(code);
+    if (!group) byCountry.set(code, (group = { at, names: [], mine: null }));
+    group.names.push(node.name);
+    if (user?.node === node.id) group.mine = node.name;
+    pointOf.set(node.id, `country:${code}`);
   }
-  const placed = new Set(points.map((p) => p.id));
+  const points: GlobePoint[] = [];
+  for (const [code, { at, names, mine }] of byCountry) {
+    // The country, and how many servers are in it where there are several.
+    const country = countryName(code, locale);
+    const name = names.length === 1 ? country : `${country} ${names.length}`;
+    points.push({
+      id: `country:${code}`,
+      name,
+      lat: at[0],
+      lon: at[1],
+      state: mine !== null ? (connected ? "connected" : "chosen") : "idle",
+      color: countryByCode(code)?.color ?? null,
+    });
+  }
   const seen = new Set<string>();
   const links: GlobeLink[] = [];
-  const add = (from: string, to: string, kind: GlobeLink["kind"]) => {
+  const add = (fromNode: string, toNode: string, kind: GlobeLink["kind"]) => {
+    const from = pointOf.get(fromNode);
+    const to = pointOf.get(toNode);
+    // Within one country there is no arc to draw.
+    if (!from || !to || from === to) return;
     const key = `${kind}:${from}:${to}`;
-    if (from === to || !placed.has(from) || !placed.has(to) || seen.has(key)) return;
+    if (seen.has(key)) return;
     seen.add(key);
     links.push({ from, to, kind });
   };
   for (const c of session.connectors) add(c.a.node, c.b.node, "connector");
   // Exits through a connector are that connector's arc already.
   for (const r of session.routings) for (const e of r.exits) if (e.node) add(r.node, e.node, "routing");
+  if (device) {
+    const server = points.find((p) => p.state !== "idle");
+    points.push({
+      id: DEVICE_ID,
+      name: device.name,
+      lat: device.at.lat,
+      lon: device.at.lon,
+      state: connected && server ? "connected" : "chosen",
+      color: countryAt(device.at.lat, device.at.lon)?.color ?? null,
+      device: true,
+    });
+    if (server) links.push({ from: DEVICE_ID, to: server.id, kind: "tunnel", live: connected });
+  }
   return { points, links };
 }
 
@@ -100,14 +132,12 @@ function paletteOf(el: Element): GlobePalette {
   return {
     ocean: v("--md-outline"),
     land: v("--md-on-surface-variant"),
-    link: v("--md-primary"),
-    routing: v("--md-tertiary"),
-    node: v("--md-primary"),
+    node: v("--country-none"),
     chosen: v("--md-primary"),
     connected: v("--app-success"),
     label: v("--md-on-surface"),
     labelBg: v("--md-surface-container-low"),
-    countryColors: COUNTRY_COLORS[isDark(v("--md-surface")) ? "dark" : "light"],
+    countryColors: Array.from({ length: COUNTRY_COLOR_COUNT }, (_, i) => v(`--country-${i}`)),
   };
 }
 
@@ -116,7 +146,7 @@ const clampTilt = (lat: number) => Math.max(-MAX_TILT, Math.min(MAX_TILT, lat));
 
 /** What is over the globe on the page, which the servers' names stay clear of. */
 const OVERLAYS =
-  ".top-app-bar > *, .home-fold > :not(.conn-hero):not(.globe-window), .conn-hero > *, .home > :not(.home-fold), .globe-window > *";
+  ".top-app-bar > *, .home-fold > :not(.conn-hero):not(.globe-window), .conn-hero > *, .home > .home-sheet, .globe-window > *";
 
 /** Where the globe is on the canvas, from the page's layout. */
 interface Layout {
@@ -151,18 +181,26 @@ export function useNodeGlobe({ active, user }: { active: boolean; user: UserItem
   /** Logged in: the canvas is there (the effects that need it run again when it comes). */
   const shown = session !== null;
   const connected = phase === "connected" && tunnel.state === "on" && tunnel.user === user?.id;
+  const position = useDevicePosition(shown);
+  const deviceName = t("home.map.device");
   const scene = useMemo<Scene>(
-    () => (session ? sceneOf(session, user, connected) : { points: [], links: [] }),
-    [session, user, connected],
+    () =>
+      session
+        ? sceneOf(session, user, connected, position ? { at: position, name: deviceName } : null, t.locale)
+        : { points: [], links: [] },
+    [session, user, connected, position, deviceName, t.locale],
   );
   const still = useMediaQuery("(prefers-reduced-motion: reduce)");
   const wide = useMediaQuery("(min-width: 600px)");
 
-  // Where to look: at the server in use, else the middle of them all, as close as shows them all.
-  const focus = scene.points.find((p) => p.state !== "idle");
+  // Where to look: between this device and the server in use (the tunnel in the middle), else at
+  // the server, else the middle of them all; as close as shows them all.
+  const focus = scene.points.find((p) => !p.device && p.state !== "idle");
+  const here = scene.points.find((p) => p.device);
+  const center = focus && here ? (midpoint(here, focus) ?? focus) : focus;
   // Only where they are matters: a reload with the same servers keeps the view as it is.
   const homeKey = `${focus?.id ?? ""}|${scene.points.map((p) => `${p.lat},${p.lon}`).join(";")}`;
-  const home = useMemo<GlobeView>(() => viewOf(scene.points, focus), [homeKey]);
+  const home = useMemo<GlobeView>(() => viewOf(scene.points, center), [homeKey]);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const windowRef = useRef<HTMLDivElement>(null);
@@ -234,14 +272,20 @@ export function useNodeGlobe({ active, user }: { active: boolean; user: UserItem
       const idle = points.length === 0 && !still && !dragging;
       if (idle) v.lon = wrapLon(v.lon + (IDLE_SPIN * dt) / 1000);
 
-      const animated = !still && (links.length > 0 || points.some((p) => p.state === "connected"));
+      // A tunnel not yet up is drawn still.
+      const animated =
+        !still && (links.some((l) => l.kind !== "tunnel" || l.live) || points.some((p) => p.state === "connected"));
 
       // The globe's middle is in the middle of the room left for it, as laid out before any
       // scrolling: it stays put behind the content as that scrolls. As big as the page allows,
       // bleeding off the sides of a narrow one.
       const box = canvas.getBoundingClientRect();
       const page = canvas.closest(".page");
-      const scrolled = page?.querySelector(".page-scroll")?.scrollTop ?? 0;
+      // On a phone the room stays put as the page scrolls (it is pinned while the sheet comes up
+      // over it), so where it is now is where it was laid out.
+      const fold = windowRef.current?.closest(".home-fold");
+      const pinned = fold ? getComputedStyle(fold).position === "sticky" : false;
+      const scrolled = pinned ? 0 : (page?.querySelector(".page-scroll")?.scrollTop ?? 0);
       const free = windowRef.current?.getBoundingClientRect();
       let layout: Layout = { cx: width / 2, cy: height / 2, radius: Math.min(width, height) * 0.44 };
       if (free && free.height > 0) {
@@ -456,7 +500,7 @@ export function useNodeGlobe({ active, user }: { active: boolean; user: UserItem
     kickRef.current();
   };
 
-  const names = new Map((session?.nodes ?? []).map((n) => [n.id, n.name]));
+  const names = new Map(scene.points.map((p) => [p.id, p.name]));
   const description = [
     t("home.map.label"),
     scene.points.map((p) => p.name).join(", "),

@@ -12,6 +12,7 @@ use crate::ipcheck::{self, IpReport};
 use crate::net::{self, Fetch};
 use crate::remote::ServerUrl;
 use crate::tunnel::check::Probe;
+use crate::trace;
 use crate::tunnel::Tunnel;
 use crate::view::Session;
 use crate::{App, CmdResult};
@@ -112,6 +113,59 @@ pub(crate) async fn ping_connections(
     Ok(pings)
 }
 
+// ---- route ----------------------------------------------------------------------------------
+
+/// Where this device connects to `node`: a protocol user's server on it; else its machine
+/// (known to admins only).
+fn route_target(s: &Session, node: &str) -> Option<trace::Target> {
+    let n = s.snapshot.nodes.iter().find(|n| n.id == node)?;
+    let machine = n.connection.as_ref().and_then(|c| match c.kind {
+        NodeKind::Ssh => Some((c.host.clone(), c.port)),
+        NodeKind::Local => ServerUrl::parse(&s.server.url)
+            .ok()
+            .map(|url| (url.host, url.port)),
+    });
+    // The account's own subscriptions first: what this device would connect through.
+    let me = &s.snapshot.me.account.id;
+    let user = s
+        .snapshot
+        .users
+        .iter()
+        .filter(|u| u.node == node)
+        .min_by_key(|u| u.account.as_ref() != Some(me));
+    match user {
+        Some(u) => {
+            let (host, port) = u.config.server();
+            Some(trace::Target {
+                host: host.to_string(),
+                port,
+                fallback: machine,
+            })
+        }
+        None => machine.map(|(host, port)| trace::Target {
+            host,
+            port,
+            fallback: None,
+        }),
+    }
+}
+
+/// The route from this device to `node`: the routers on the way, their round trips, and
+/// roughly where they are.
+#[tauri::command]
+pub(crate) async fn trace_route(
+    app: AppHandle,
+    state: State<'_, App>,
+    tunnel: State<'_, Tunnel>,
+    node: String,
+) -> CmdResult<trace::Route> {
+    let target = state
+        .session(|s| route_target(s, &node))?
+        .ok_or_else(|| tr!("this device has no address of that server"))?;
+    let probe = tunnel.probe().await;
+    Ok(trace::trace(&probe, target, trace::Context::new(&app)).await?)
+}
+
 // ---- speed test -----------------------------------------------------------------------------
 
 /// A speed test: round-trip, download and upload rates, and how much was moved.
@@ -149,6 +203,7 @@ fn report(
     upload_mbps: Option<f64>,
     bytes: u64,
 ) {
+    // korsai-ignore[silent-error]: live progress for the window, which may be closed meanwhile; the command's result carries the outcome (the speed test's final numbers)
     let _ = app.emit(
         SPEED_TEST_EVENT,
         SpeedReading {
@@ -317,6 +372,7 @@ pub(crate) async fn ip_check(
 ) -> CmdResult<Vec<IpReport>> {
     let probe = tunnel.probe().await;
     let update = move |reports: &[IpReport]| {
+        // korsai-ignore[silent-error]: live progress for the window, which may be closed meanwhile; the command's result carries the outcome (every report the IP check made)
         let _ = app.emit(IP_CHECK_EVENT, IpCheckEvent { run, reports });
     };
     Ok(ipcheck::check(&probe, update).await?)

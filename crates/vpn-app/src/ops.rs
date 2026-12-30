@@ -148,6 +148,7 @@ fn is_archive_url(url: &str) -> bool {
 impl DeployOptions {
     /// Problems that make the options unusable: checked by the form, and again before
     /// deploying.
+    // korsai-ignore[stringly-error]: its callers put the message on the deploy form or the operation's error as is; none tells failures apart
     pub fn validate(&self) -> Result<(), String> {
         if self.port == 0 {
             return Err(tr!("port must be 1-65535"));

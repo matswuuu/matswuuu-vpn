@@ -3,7 +3,7 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type AppLogs, type AppUpdateStatus } from "../api";
-import { BackLevel, useBack } from "../back";
+import { android, BackLevel, useBack } from "../back";
 import { useApp } from "../context";
 import { CodeView } from "../CodeView";
 import { LOCALE_NAMES, useT } from "../i18n";
@@ -50,6 +50,7 @@ const bare = (tag: string) => tag.replace(/^v/, "");
 export function SettingsPage({ hidden }: { hidden: boolean }) {
   const t = useT();
   const { settings, update } = useSettings();
+  const { init } = useApp();
   const version = useAppVersion();
   const appUpdate = useAppUpdate().status;
   const latest = appUpdate?.latest ? bare(appUpdate.latest) : null;
@@ -98,6 +99,26 @@ export function SettingsPage({ hidden }: { hidden: boolean }) {
               onChange={(language) => update({ language })}
             />
           </FormSection>
+          {init.tunnelSupport.amneziawg && (
+            <FormSection title={t("settings.connection")}>
+              <SwitchItem
+                text={t("settings.awgPortHopping")}
+                supporting={t("settings.awgPortHoppingSupporting")}
+                checked={settings.awgPortHopping}
+                onChange={(awgPortHopping) => update({ awgPortHopping })}
+              />
+            </FormSection>
+          )}
+          {android && (
+            <FormSection title={t("settings.notification")}>
+              <SwitchItem
+                text={t("settings.notificationDetails")}
+                supporting={t("settings.notificationDetailsSupporting")}
+                checked={settings.notificationDetails}
+                onChange={(notificationDetails) => update({ notificationDetails })}
+              />
+            </FormSection>
+          )}
           <FormSection title={t("settings.updates")}>
             <SwitchItem
               text={t("settings.autoUpdate")}

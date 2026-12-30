@@ -38,14 +38,6 @@ impl CommandOutput {
         lines[lines.len().saturating_sub(20)..].join("\n")
     }
 
-    pub fn fail(code: i32, stderr: impl Into<String>) -> Self {
-        Self {
-            status: code,
-            stdout: String::new(),
-            stderr: stderr.into(),
-        }
-    }
-
     /// `self` if the command succeeded, otherwise a [`BackendError::CommandFailed`] naming
     /// `program` with the [`error_text`](Self::error_text).
     pub fn check(self, program: impl Into<String>) -> Result<Self, BackendError> {
@@ -104,7 +96,7 @@ pub trait CommandRunner: Send + Sync {
 
     /// File contents, or `None` if it does not exist.
     async fn read_file(&self, path: &Path) -> Result<Option<Vec<u8>>, BackendError> {
-        match std::fs::read(path) {
+        match tokio::fs::read(path).await {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
@@ -120,44 +112,21 @@ pub trait CommandRunner: Send + Sync {
         data: &[u8],
         perms_from: &Path,
     ) -> Result<(), BackendError> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let reference = std::fs::metadata(perms_from).ok();
-        let _ = std::fs::remove_file(path);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path)?;
-        file.write_all(data)?;
-        drop(file);
-        #[cfg(unix)]
-        if let Some(reference) = reference {
-            use std::os::unix::fs::MetadataExt;
-            let created = std::fs::metadata(path)?;
-            if (created.uid(), created.gid()) != (reference.uid(), reference.gid()) {
-                std::os::unix::fs::chown(path, Some(reference.uid()), Some(reference.gid()))?;
-            }
-            std::fs::set_permissions(path, reference.permissions())?;
-        }
-        #[cfg(not(unix))]
-        if let Some(reference) = reference {
-            std::fs::set_permissions(path, reference.permissions())?;
-        }
+        let (path, data, perms_from) =
+            (path.to_path_buf(), data.to_vec(), perms_from.to_path_buf());
+        tokio::task::spawn_blocking(move || write_file_blocking(&path, &data, &perms_from))
+            .await
+            .map_err(std::io::Error::other)??;
         Ok(())
     }
 
     async fn rename(&self, from: &Path, to: &Path) -> Result<(), BackendError> {
-        Ok(std::fs::rename(from, to)?)
+        Ok(tokio::fs::rename(from, to).await?)
     }
 
     /// Remove `path`; a missing file is not an error.
     async fn remove_file(&self, path: &Path) -> Result<(), BackendError> {
-        match std::fs::remove_file(path) {
+        match tokio::fs::remove_file(path).await {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
@@ -165,8 +134,48 @@ pub trait CommandRunner: Send + Sync {
 
     /// `path` with symlinks resolved, or `path` itself if it cannot be resolved.
     async fn canonicalize(&self, path: &Path) -> PathBuf {
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        tokio::fs::canonicalize(path)
+            .await
+            // korsai-ignore[silent-error]: the documented contract: a path that can't be resolved (one not created yet) is used as given, and whatever then reads or writes it reports its own error
+            .unwrap_or_else(|_| path.to_path_buf())
     }
+}
+
+/// [`CommandRunner::write_file`] on the local filesystem, run on a blocking thread.
+fn write_file_blocking(path: &Path, data: &[u8], perms_from: &Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let reference = std::fs::metadata(perms_from).ok();
+    // Removed first so the file is created anew below, with the mode and owner set there.
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(data)?;
+    drop(file);
+    #[cfg(unix)]
+    if let Some(reference) = reference {
+        use std::os::unix::fs::MetadataExt;
+        let created = std::fs::metadata(path)?;
+        if (created.uid(), created.gid()) != (reference.uid(), reference.gid()) {
+            std::os::unix::fs::chown(path, Some(reference.uid()), Some(reference.gid()))?;
+        }
+        std::fs::set_permissions(path, reference.permissions())?;
+    }
+    #[cfg(not(unix))]
+    if let Some(reference) = reference {
+        std::fs::set_permissions(path, reference.permissions())?;
+    }
+    Ok(())
 }
 
 pub struct SystemRunner;

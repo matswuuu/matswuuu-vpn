@@ -1,6 +1,13 @@
 <resources>
   <string name="vpn_channel">VPN-подключение</string>
   <string name="vpn_connected">Подключено</string>
+  <string name="vpn_disconnect">Отключить</string>
+  <string name="vpn_connect">Подключить</string>
+  <string name="vpn_speed">↓ %1$s/с  ↑ %2$s/с</string>
+  <string name="vpn_summary">%1$s · %2$s</string>
+  <string name="vpn_protocol">Протокол: %1$s</string>
+  <string name="vpn_speed_line">Скорость: %1$s</string>
+  <string name="vpn_traffic">Трафик: %1$s (↓ %2$s · ↑ %3$s)</string>
   <string name="vpn_setup_failed">не удалось настроить VPN: %1$s</string>
   <string name="vpn_setup_failed_plain">не удалось настроить VPN</string>
   <string name="vpn_start_failed">не удалось запустить службу VPN: %1$s</string>

@@ -6,12 +6,12 @@ use super::provider::provider_of;
 use super::provision::minutes;
 use crate::api::CloudServerStatus;
 use crate::http::Shared;
-pub(super) fn spawn_delete(s: &Shared, id: String) {
+pub(crate) fn spawn_delete(s: &Shared, id: String) {
     let s = s.clone();
     tokio::spawn(vpn_i18n::scoped(async move {
         if let Err(message) = delete(&s, &id).await {
             eprintln!("vpn-server: deleting server {id} failed: {message}");
-            let _ = s
+            let kept = s
                 .mutate(|st| {
                     if let Some(v) = st.cloud_server_mut(&id) {
                         v.server.status = CloudServerStatus::Failed;
@@ -22,6 +22,12 @@ pub(super) fn spawn_delete(s: &Shared, id: String) {
                     Ok(())
                 })
                 .await;
+            if let Err(e) = kept {
+                eprintln!(
+                    "vpn-server: server {id}: keeping that deleting it failed: {}",
+                    e.body.message
+                );
+            }
         }
     }));
 }

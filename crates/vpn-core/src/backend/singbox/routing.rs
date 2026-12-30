@@ -389,10 +389,12 @@ fn validate_outbound_tag(s: &str, what: &str) -> Result<String, BackendError> {
 
 /// `s` rendered as a `domain_suffix` entry; [`RoutingPlan::validate`] has checked it.
 fn render_domain_suffix(s: &str) -> String {
+    // korsai-ignore[silent-error]: `apply` runs `RoutingPlan::validate` first, which rejects every `domain_suffix` / `available_only_inside` entry this would fail on, so the fallback is never taken
     normalize_domain_suffix(s, "domain suffix").unwrap_or_else(|_| s.trim().to_string())
 }
 
 fn render_domain_keyword(s: &str) -> String {
+    // korsai-ignore[silent-error]: `apply` runs `RoutingPlan::validate` first, which rejects every `domain_keyword` entry this would fail on, so the fallback is never taken
     normalize_domain_keyword(s, "domain keyword").unwrap_or_else(|_| s.trim().to_string())
 }
 
@@ -1035,7 +1037,7 @@ fn is_endpoint(item: &Value) -> bool {
 }
 
 /// Whether the config has an outbound or endpoint tagged `tag` (rules and groups name both).
-fn has_target(root: &Map<String, Value>, tag: &str) -> bool {
+pub(super) fn has_target(root: &Map<String, Value>, tag: &str) -> bool {
     ["outbounds", "endpoints"].iter().any(|key| {
         root.get(*key)
             .and_then(Value::as_array)

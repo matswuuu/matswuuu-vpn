@@ -26,7 +26,6 @@ import {
   providerFilled,
   providerHelp,
   providerLabel,
-  sizeChoices,
 } from "../forms";
 import { useForm, type FieldSetter } from "../hooks";
 import { useT, type MessageKey, type Translate } from "../i18n";
@@ -51,6 +50,7 @@ import {
   type Detail,
   type MenuItem,
 } from "../m3/components";
+import { MachineField, NO_MACHINE } from "../dialogs/MachinePicker";
 import { CoreVersions } from "./CoreVersions";
 
 const DEPLOY_DEFAULTS: DeployForm = {
@@ -338,7 +338,7 @@ function DeployForm({ active }: { active: boolean }) {
 const CLOUD_DEPLOY_DEFAULTS: CloudDeployForm = {
   provider: EMPTY_PROVIDER,
   name: "vpn-server",
-  size: "minimal",
+  machine: NO_MACHINE,
   firewall: "tcp 443",
   sshSources: "",
   keepProvider: true,
@@ -353,7 +353,7 @@ const CLOUD_DEPLOY_DEFAULTS: CloudDeployForm = {
 /** Rent a server from a cloud provider, protected on its first boot, and set up vpn-server on it. */
 function CloudDeployFormView({ active }: { active: boolean }) {
   const t = useT();
-  const { busy, run, show, init } = useApp();
+  const { busy, run, show } = useApp();
   const [form, set] = useForm(CLOUD_DEPLOY_DEFAULTS);
   const setProvider: FieldSetter<ProviderForm> = useCallback(
     (key, value) => set("provider", { ...form.provider, [key]: value }),
@@ -361,6 +361,20 @@ function CloudDeployFormView({ active }: { active: boolean }) {
   );
   const kind = form.provider.kind;
   const filled = providerFilled(form.provider);
+  // What the machine types depend on: another account (or region) lists them again.
+  const p = form.provider;
+  const machineSource = JSON.stringify([
+    kind,
+    p.region,
+    p.tenancy,
+    p.user,
+    p.fingerprint,
+    p.privateKey,
+    p.compartment,
+    p.availabilityDomain,
+    p.accessKeyId,
+    p.secretAccessKey,
+  ]);
 
   const deploy = () => {
     const submitted = { ...form };
@@ -380,7 +394,13 @@ function CloudDeployFormView({ active }: { active: boolean }) {
         supporting={t("workspace.create.serverSupporting")}
       >
         <TextField label={t("workspace.create.name")} value={form.name} onChange={(v) => set("name", v)} placeholder="vpn-server" />
-        <Select label={t("workspace.create.size")} value={form.size} options={sizeChoices(init.cloudSizes[kind])} onChange={(v) => set("size", v)} />
+        <MachineField
+          value={form.machine}
+          onChange={(m) => set("machine", m)}
+          load={() => api.deployMachines(form.provider)}
+          source={machineSource}
+          blocked={filled ? undefined : t("forms.machine.needAccount")}
+        />
         <FirewallField value={form.firewall} onChange={(v) => set("firewall", v)} label={t("workspace.create.openPorts")} />
       </FormSection>
       <ServerSection form={form} set={set} active={active}>
@@ -392,7 +412,7 @@ function CloudDeployFormView({ active }: { active: boolean }) {
         />
       </ServerSection>
       <Actions>
-        <Button variant="filled" disabled={busy || !filled || !sourceReady(t, form)} onClick={deploy}>
+        <Button variant="filled" disabled={busy || !filled || !form.machine.name || !sourceReady(t, form)} onClick={deploy}>
           {t("workspace.create.button")}
         </Button>
       </Actions>

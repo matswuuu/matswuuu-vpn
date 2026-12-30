@@ -88,11 +88,20 @@ async fn install(
         .await?;
     let saved = entry.clone();
     let routed_install = routed.is_some();
+    // What a pool's node is installed with again on its next server.
+    let kept = InstallSpec {
+        instance: entry.instance.clone(),
+        config_path: entry.config_path.clone(),
+        install: spec.install.clone(),
+    };
     let (is_entry, is_exit) = s
         .mutate(|st| {
             // First, so forgetting the connectors below prunes its connector exits.
             if let Some((_, routing, _)) = routed {
                 crate::routing::save(st, routing);
+            }
+            if let Some(pool) = st.pool_of_node_mut(&id) {
+                pool.keep_install(&saved.id, kept);
             }
             let node = st.node_mut(&id).or_404("node")?;
             let same = |p: &NodeProtocol| p.id == saved.id || p.same_install(&saved);
@@ -111,6 +120,8 @@ async fn install(
         })
         .await?;
     drop(guard);
+    // On a pool's node, the accounts with access to it are subscribed to the protocol.
+    crate::pool::subscribe_soon(&s, Some(&id));
     let this = Some((id.clone(), Some(entry.id.clone())));
     if is_exit || (is_entry && !routed_install) {
         // An exit's connectors are gone (its users stay, but apply again to be sure); an entry

@@ -47,6 +47,7 @@ impl SshMachine {
     }
 
     /// Problems that make the login unusable, for the form.
+    // korsai-ignore[stringly-error]: its callers, the deploy and migrate forms, put the message on the form as is; none tells failures apart
     pub fn validate(&self) -> Result<(), String> {
         let host = self.host.trim();
         if host.is_empty() || host.chars().any(char::is_whitespace) || host.starts_with('-') {
@@ -128,6 +129,18 @@ pub struct Store {
     /// Android: the VPN connected through last, for the home-screen widget.
     #[serde(default)]
     pub last_tunnel: Option<LastTunnel>,
+    /// Android: the VPN's notification only says it is connected, without the server, the
+    /// protocol, the speed and the traffic. Set from the UI's settings, kept here for when the
+    /// app is started by something other than its UI (the widget).
+    #[serde(default)]
+    // korsai-ignore[field-leak]: a lone saved preference, tied to no other field: the app sets and reads it as is
+    pub plain_notification: bool,
+    /// AmneziaWG sends from a new UDP port every few datagrams (port hopping). Set from the
+    /// UI's settings, kept here for when the app is started by something other than its UI
+    /// (the widget).
+    #[serde(default)]
+    // korsai-ignore[field-leak]: a lone saved preference, tied to no other field: the app sets and reads it as is
+    pub awg_port_hopping: bool,
     /// Older versions kept several logins, and the id of the one open: read once, to keep
     /// one of them (see [`Store::keep_one_login`]), and never written.
     #[serde(default, skip_serializing)]
@@ -144,6 +157,7 @@ fn endpoint(url: &str) -> Option<String> {
 }
 
 impl Store {
+    // korsai-ignore[stringly-error]: its one caller, `App::load`, logs the message and shows it once as the load error; nothing tells failures apart
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -186,6 +200,7 @@ impl Store {
     }
 
     /// Write atomically, readable by the owner only: the file holds API keys.
+    // korsai-ignore[stringly-error]: its one caller, `App::save`, passes the message on to be shown as the command's error; nothing tells failures apart
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let err = |e: std::io::Error| vpn_i18n::tr!("saving {}: {e}", path.display());
         if let Some(dir) = path.parent() {
@@ -193,6 +208,7 @@ impl Store {
         }
         let data = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         let tmp = path.with_extension("json.tmp");
+        // korsai-ignore[silent-error]: clears a temp file left by a crashed save; if it can't be removed, `create_private` (`create_new`) below fails and that error is returned
         let _ = std::fs::remove_file(&tmp);
         {
             use std::io::Write;

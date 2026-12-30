@@ -97,13 +97,13 @@ fn templates() -> BTreeMap<String, String> {
 }
 
 fn ids(t: &str) -> BTreeSet<String> {
-    vpn_i18n::identities(t).into_iter().collect()
+    crate::identities(t).into_iter().collect()
 }
 
 #[test]
 fn ru_catalog_is_complete() {
     let used = templates();
-    let ru: BTreeMap<_, _> = vpn_i18n::ru_entries().collect();
+    let ru: BTreeMap<_, _> = crate::ru_entries().collect();
     let mut problems = Vec::new();
     for (t, file) in &used {
         match ru.get(t.as_str()) {

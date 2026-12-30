@@ -1,6 +1,6 @@
 use serde::Serialize;
 use vpn_api::Protocol;
-use vpn_server::api::{MapPosition, ServerSize};
+use vpn_server::api::MapPosition;
 
 use crate::cloud::DnsProviderForm;
 use crate::forms::{LocalConnectorForm, RoutingForm};
@@ -237,13 +237,112 @@ pub struct ConnectorEnd {
 pub struct CloudView {
     pub providers: Vec<ProviderItem>,
     pub servers: Vec<CloudServerItem>,
+    /// Nodes that move to a new server once their address is blocked.
+    pub pools: Vec<PoolItem>,
 }
 
+/// A node on rented servers, one at a time, moved to a new one once the vpn-server finds the
+/// address of its server blocked. The map draws it as a box holding its node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SizeItem {
-    pub size: ServerSize,
-    pub label: String,
+pub struct PoolItem {
+    pub id: String,
+    pub name: String,
+    /// The provider account's id.
+    pub provider: String,
+    /// `Oracle Cloud`, `AWS`.
+    pub provider_kind: String,
+    /// `Starting`, `Active`, `Replacing`, `Failed`, in the app's language.
+    pub status: String,
+    /// Renting its first server: it has no node yet.
+    pub starting: bool,
+    /// Setting up a new server for its node, which still runs on the old one.
+    pub replacing: bool,
+    /// Setting servers up failed several times in a row; it replaces nothing until asked.
+    pub failed: bool,
+    /// Still changing by itself: worth reloading.
+    pub busy: bool,
+    /// What is going on, or what went wrong.
+    pub message: Option<String>,
+    /// `oci · VM.Standard.E2.1.Micro · every 30 min · moved 2 times`.
+    pub subtitle: String,
+    /// The machine type of its next servers.
+    pub machine: String,
+    /// Its node, once its first server is ready.
+    pub node: Option<String>,
+    /// The cloud server its node runs on.
+    pub server: Option<String>,
+    /// That server's address.
+    pub ip: Option<String>,
+    /// The cloud server being set up for it.
+    pub pending: Option<String>,
+    pub check_minutes: u32,
+    /// Replaces a blocked server by itself.
+    pub auto: bool,
+    /// How many times its node moved to a new server.
+    pub replaced: u32,
+    /// A check of its address runs now.
+    pub checking: bool,
+    pub last_check: Option<PoolCheckItem>,
+}
+
+/// The last check of a pool's address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolCheckItem {
+    /// Unix time.
+    pub at: u64,
+    pub ip: String,
+    pub blocked: bool,
+    /// Why the check could not tell.
+    pub error: Option<String>,
+    /// What was found, one line each.
+    pub findings: Vec<String>,
+}
+
+/// A machine type to choose for a new cloud server, as the picker lists it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineItem {
+    /// `VM.Standard.E4.Flex`, `t3.micro`.
+    pub name: String,
+    /// `2 vCPU · 1 GB`; a flexible shape's range: `1-64 OCPU · 1-1024 GB`.
+    pub specs: String,
+    /// The processor, network and architecture, where known.
+    pub details: String,
+    /// In the provider's free tier.
+    pub free: bool,
+    /// A flexible shape, whose OCPUs and memory are chosen.
+    pub flex: Option<FlexItem>,
+    /// Pay-as-you-go, where the provider publishes it.
+    pub price: Option<PriceItem>,
+}
+
+/// What a flexible shape takes, and its smallest size (the default).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlexItem {
+    pub min_ocpus: u32,
+    pub max_ocpus: u32,
+    pub min_memory_gb: u32,
+    pub max_memory_gb: u32,
+    pub min_memory_per_ocpu_gb: f64,
+    pub max_memory_per_ocpu_gb: f64,
+    pub ocpus: u32,
+    pub memory_gb: u32,
+}
+
+/// Per hour: `hour`, plus `ocpu_hour` per OCPU and `gb_hour` per GB of a flexible shape.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriceItem {
+    /// ISO 4217: `USD`.
+    pub currency: String,
+    pub hour: f64,
+    pub ocpu_hour: f64,
+    pub gb_hour: f64,
+    /// Hours in a month, for monthly prices.
+    pub hours_per_month: f64,
 }
 
 /// A cloud provider account.
@@ -255,7 +354,6 @@ pub struct ProviderItem {
     /// `Oracle Cloud`, `AWS`.
     pub kind: String,
     pub subtitle: String,
-    pub sizes: Vec<SizeItem>,
     /// Servers rented from it.
     pub servers: usize,
     /// The editor's fields; secrets are never sent back, so they are empty.
@@ -294,6 +392,10 @@ pub struct CloudServerItem {
     pub network_rules: bool,
     /// Its DNS record, until it is a node (then the node has it).
     pub dns: Option<DnsItem>,
+    /// The pool it was rented for; the map shows it inside the pool.
+    pub pool: Option<String>,
+    /// Its pool found its address blocked.
+    pub blocked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -317,6 +419,8 @@ pub struct NodeItem {
     pub usage: u64,
     /// The cloud server it is, if it was rented from a provider.
     pub cloud: Option<String>,
+    /// The pool it belongs to: the map draws it inside the pool, not as a node of its own.
+    pub pool: Option<String>,
     /// Its DNS record; admins only.
     pub dns: Option<DnsItem>,
     /// Its country (ISO 3166-1 alpha-2): set by hand, else detected on the node.
@@ -325,7 +429,8 @@ pub struct NodeItem {
     pub country_override: Option<String>,
     /// The country the node reported.
     pub detected_country: Option<String>,
-    /// Where its card is on the network map, kept on the vpn-server; admins only.
+    /// Where its card is on the network map, kept on the vpn-server: the same for every
+    /// account, moved by admins.
     pub position: Option<MapPosition>,
 }
 

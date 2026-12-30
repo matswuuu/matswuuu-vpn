@@ -97,6 +97,7 @@ fn running_exe() -> Result<PathBuf, String> {
 }
 
 /// How this copy was installed, or why it can't update itself.
+// korsai-ignore[stringly-error]: the message is only shown, as the update status's `unsupported`; callers branch on `Ok`/`Err` alone
 pub fn detect() -> Result<Method, String> {
     if cfg!(debug_assertions) {
         return Err(tr!(
@@ -203,6 +204,7 @@ fn detect_platform() -> Result<Method, String> {
 }
 
 /// Put the downloaded `file` in place, for the methods that [`Apply::Restart`]. Blocking.
+// korsai-ignore[stringly-error]: its one caller, `Updater::fetch_and_install`, puts the message in the update status and the log; nothing tells failures apart
 pub fn install_in_place(method: &Method, file: &Path) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if let Method::AppImage(path) = method {
@@ -234,6 +236,7 @@ fn replace_appimage(path: &Path, file: &Path) -> Result<(), String> {
     // within one swaps it in at once.
     let new = sibling(path, ".", ".new");
     let fail = |e: std::io::Error| {
+        // korsai-ignore[silent-error]: removes the partial copy on the way out; the error that matters, `e`, is returned
         let _ = std::fs::remove_file(&new);
         tr!("replacing {}: {e}", path.display())
     };
@@ -354,6 +357,7 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
 
 /// Start the app again from `method`'s place, detached from this process (which exits next).
 #[cfg(desktop)]
+// korsai-ignore[stringly-error]: its one caller, `Updater::finish`, returns the message to the `apply_app_update` command, which shows it; nothing tells failures apart
 pub fn relaunch(method: &Method) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let mut command = match method {
@@ -380,6 +384,7 @@ pub fn relaunch(method: &Method) -> Result<(), String> {
 
 /// Linux: install the downloaded .deb with administrator rights; asks for a password.
 #[cfg(target_os = "linux")]
+// korsai-ignore[stringly-error]: its one caller, `Updater::finish`, returns the message to the `apply_app_update` command, which shows it; nothing tells failures apart
 pub async fn install_deb(file: &Path) -> Result<(), String> {
     const SCRIPT: &str = r#"if command -v apt-get >/dev/null 2>&1; then
   DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades "$1"

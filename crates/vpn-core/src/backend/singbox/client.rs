@@ -119,14 +119,7 @@ impl SingBoxClientConfig {
     }
 
     /// The outbound another sing-box uses to connect as this user, tagged `tag` (e.g. an
-    /// entry node's `exit-<name>`).
-    pub fn outbound(&self, tag: &str) -> Value {
-        let mut outbound = link::outbound(self);
-        outbound["tag"] = Value::from(tag);
-        outbound
-    }
-
-    /// Checked `outbound`, with the same render-side validation as `try_client_json`.
+    /// entry node's `exit-<name>`), with the same render-side validation as `try_client_json`.
     pub fn try_outbound(&self, tag: &str) -> Result<Value, BackendError> {
         let mut outbound = link::try_outbound(self)?;
         outbound["tag"] = Value::from(tag);
@@ -270,7 +263,7 @@ mod tests {
     fn xray_users_become_sing_box_outbounds() {
         let c = SingBoxClientConfig::from_xray(&xray_user(xray::Transport::Tcp)).unwrap();
         assert_eq!(
-            c.outbound("exit-b"),
+            c.try_outbound("exit-b").unwrap(),
             json!({
                 "type": "vless",
                 "tag": "exit-b",
@@ -294,7 +287,8 @@ mod tests {
         });
         let out = SingBoxClientConfig::from_xray(&xhttp)
             .unwrap()
-            .outbound("exit-b");
+            .try_outbound("exit-b")
+            .unwrap();
         assert_eq!(out["transport"]["type"], "xhttp");
         assert_eq!(out["transport"]["path"], "/p");
         assert_eq!(out["transport"]["mode"], "stream-one");

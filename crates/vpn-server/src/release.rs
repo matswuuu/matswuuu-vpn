@@ -76,6 +76,7 @@ struct GhAsset {
 
 /// The releases with a vpn-server build, in the order of the answer of the GitHub API's
 /// `GET /repos/{REPO}/releases` (newest first). Drafts and odd tags are left out.
+// korsai-ignore[stringly-error]: its callers (the server's update check, the app's release list) only show or log the message; none tells failures apart
 pub fn parse_releases(json: &[u8]) -> Result<Vec<Release>, String> {
     let releases: Vec<GhRelease> = serde_json::from_slice(json)
         .map_err(|e| vpn_i18n::tr!("unexpected answer from GitHub: {e}"))?;

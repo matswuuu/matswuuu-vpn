@@ -16,6 +16,7 @@ use crate::view::Shown;
 use crate::{lock, App, CmdResult, Done};
 /// Install vpn-server on a machine over SSH, then log in to it as its admin.
 #[tauri::command]
+// korsai-ignore[blocking-in-async]: the blocking part is `Store::save` writing state.json (a few KB, in the app's own data folder) under the store lock, which keeps concurrent saves in order; moving it off this thread would need an ordered async save
 pub(crate) async fn deploy(
     app: AppHandle,
     state: State<'_, App>,
@@ -121,14 +122,16 @@ pub(crate) async fn wait_until_up(deployed: &ops::Deployed) -> Result<(Client, S
             Ok(s) => return Ok((client, s)),
             // A server still starting refuses connections; one that times out is behind a
             // firewall, and waiting longer won't change that.
-            Err(RemoteError::Other(e)) if attempt < 15 && timeouts < 2 => {
+            Err(e @ (RemoteError::Other(_) | RemoteError::TimedOut { .. }))
+                if attempt < 15 && timeouts < 2 =>
+            {
                 attempt += 1;
-                if timed_out(&e) {
+                if matches!(e, RemoteError::TimedOut { .. }) {
                     timeouts += 1;
                 }
                 tokio::time::sleep(Duration::from_millis(700)).await;
             }
-            Err(RemoteError::Other(e)) if timed_out(&e) => {
+            Err(e @ RemoteError::TimedOut { .. }) => {
                 let port = ServerUrl::parse(&deployed.url).map_or(0, |u| u.port);
                 return Err(OpError::Failed(tr!(
                     "{e}: vpn-server runs, but a firewall drops connections to TCP port {port}. \
@@ -141,14 +144,10 @@ pub(crate) async fn wait_until_up(deployed: &ops::Deployed) -> Result<(Client, S
     }
 }
 
-/// Whether connecting failed by timing out (ours, or the system's `ETIMEDOUT`).
-pub(crate) fn timed_out(error: &str) -> bool {
-    error.to_ascii_lowercase().contains("timed out")
-}
-
 /// Rent a server from a cloud provider, protected on its first boot, install vpn-server on it
 /// over SSH, and log in to it. Shows the server's SSH key (its admin user's, shown only once).
 #[tauri::command]
+// korsai-ignore[blocking-in-async]: the blocking part is `Store::save` writing state.json (a few KB, in the app's own data folder) under the store lock, which keeps concurrent saves in order; moving it off this thread would need an ordered async save
 pub(crate) async fn deploy_cloud(
     app: AppHandle,
     state: State<'_, App>,
@@ -161,7 +160,7 @@ pub(crate) async fn deploy_cloud(
         + u32::from(form.keep_provider);
     let progress = Progress::to_window(app, steps);
     let rented = cloud::rent(&plan.rent, &progress).await?;
-    let ip = rented.public_ip.clone();
+    let ip = &rented.public_ip;
     let machine = SshMachine {
         host: ip.clone(),
         port: plan.rent.ssh_port,
@@ -190,11 +189,11 @@ pub(crate) async fn deploy_cloud(
             .into());
         }
     };
-    let name = plan.rent.name.clone();
+    let name = &plan.rent.name;
     let shown = Shown::ssh_key(
-        &name,
+        name,
         &rented.key.private,
-        Some((&machine.user, &ip, machine.port)),
+        Some((&machine.user, ip, machine.port)),
     );
     let node = form.add_node.then(|| NodeSpec {
         name: name.clone(),
@@ -247,7 +246,7 @@ pub(crate) async fn deploy_cloud(
                 .import_cloud_server(&CloudServerImport {
                     provider: provider.id,
                     name: s.name.clone(),
-                    size: s.size,
+                    machine: plan.rent.machine.clone(),
                     provider_data: rented.data.clone(),
                     public_ip: s.public_ip.clone(),
                     ssh_port: s.ssh_port,

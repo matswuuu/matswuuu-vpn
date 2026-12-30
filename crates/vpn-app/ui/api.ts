@@ -196,13 +196,102 @@ export interface RoutingExitItem {
 export interface CloudView {
   providers: ProviderItem[];
   servers: CloudServerItem[];
+  /** Nodes that move to a new server once their address is blocked. */
+  pools: PoolItem[];
 }
 
-export type ServerSize = "minimal" | "small" | "medium" | "high";
+/**
+ * A node on rented servers, one at a time, moved to a new one once the vpn-server finds the
+ * address of its server blocked. The map draws it as a box holding its node.
+ */
+export interface PoolItem {
+  id: string;
+  name: string;
+  provider: string;
+  /** `Oracle Cloud`, `AWS`. */
+  providerKind: string;
+  /** `Starting`, `Active`, `Moving`, `Failed`, in the app's language. */
+  status: string;
+  /** Renting its first server: it has no node yet. */
+  starting: boolean;
+  /** Setting up a new server for its node, which still runs on the old one. */
+  replacing: boolean;
+  /** Setting servers up failed several times in a row; it replaces nothing until asked. */
+  failed: boolean;
+  /** Still changing by itself: worth reloading. */
+  busy: boolean;
+  /** What is going on, or what went wrong. */
+  message: string | null;
+  subtitle: string;
+  /** The machine type of its next servers. */
+  machine: string;
+  /** Its node, once its first server is ready. */
+  node: string | null;
+  /** The cloud server its node runs on. */
+  server: string | null;
+  /** That server's address. */
+  ip: string | null;
+  /** The cloud server being set up for it. */
+  pending: string | null;
+  checkMinutes: number;
+  /** Replaces a blocked server by itself. */
+  auto: boolean;
+  /** How many times its node moved to a new server. */
+  replaced: number;
+  /** A check of its address runs now. */
+  checking: boolean;
+  lastCheck: PoolCheckItem | null;
+}
 
-export interface SizeItem {
-  size: ServerSize;
-  label: string;
+/** The last check of a pool's address. */
+export interface PoolCheckItem {
+  /** Unix time. */
+  at: number;
+  ip: string;
+  blocked: boolean;
+  /** Why the check could not tell. */
+  error: string | null;
+  /** What was found, one line each. */
+  findings: string[];
+}
+
+/** A machine type to choose for a new cloud server (an OCI shape, an EC2 instance type). */
+export interface MachineItem {
+  /** `VM.Standard.E4.Flex`, `t3.micro`. */
+  name: string;
+  /** `2 vCPU · 1 GB`; a flexible shape's range: `1-64 OCPU · 1-1024 GB`. */
+  specs: string;
+  /** The processor, network and architecture, where known. */
+  details: string;
+  /** In the provider's free tier. */
+  free: boolean;
+  /** A flexible shape, whose OCPUs and memory are chosen. */
+  flex: FlexItem | null;
+  /** Pay-as-you-go, where the provider publishes it. */
+  price: PriceItem | null;
+}
+
+/** What a flexible shape takes, and its smallest size (the default). */
+export interface FlexItem {
+  minOcpus: number;
+  maxOcpus: number;
+  minMemoryGb: number;
+  maxMemoryGb: number;
+  minMemoryPerOcpuGb: number;
+  maxMemoryPerOcpuGb: number;
+  ocpus: number;
+  memoryGb: number;
+}
+
+/** Per hour: `hour`, plus `ocpuHour` per OCPU and `gbHour` per GB of a flexible shape. */
+export interface PriceItem {
+  /** ISO 4217: `USD`. */
+  currency: string;
+  hour: number;
+  ocpuHour: number;
+  gbHour: number;
+  /** Hours in a month, for monthly prices. */
+  hoursPerMonth: number;
 }
 
 /** A cloud provider account. */
@@ -212,7 +301,6 @@ export interface ProviderItem {
   /** `Oracle Cloud`, `AWS`. */
   kind: string;
   subtitle: string;
-  sizes: SizeItem[];
   servers: number;
   /** The editor's fields; secrets are never sent back, so they are empty. */
   form: ProviderForm;
@@ -246,6 +334,10 @@ export interface CloudServerItem {
   networkRules: boolean;
   /** Its DNS record, until it is a node (then the node has it). */
   dns: DnsItem | null;
+  /** The pool it was rented for; the map shows it inside the pool. */
+  pool: string | null;
+  /** Its pool found its address blocked. */
+  blocked: boolean;
 }
 
 export interface NodeItem {
@@ -263,6 +355,8 @@ export interface NodeItem {
   usage: number;
   /** The cloud server it is, if it was rented from a provider. */
   cloud: string | null;
+  /** The pool it belongs to: the map draws it inside the pool, not as a node of its own. */
+  pool: string | null;
   /** Its DNS record; admins only. */
   dns: DnsItem | null;
   /** ISO 3166-1 alpha-2: set by hand, else detected on the node. */
@@ -271,7 +365,7 @@ export interface NodeItem {
   countryOverride: string | null;
   /** The country the node reported. */
   detectedCountry: string | null;
-  /** Where its card is on the network map, kept on the vpn-server; admins only. */
+  /** Where its card is on the network map, kept on the vpn-server: the same for every account, moved by admins. */
   position: MapPosition | null;
 }
 
@@ -363,6 +457,45 @@ export interface SpeedTest {
   uploadBytes: number;
   /** What failed, if something did. */
   error: string | null;
+}
+
+/** Where an address is, roughly (routers' places are often where their network is registered). */
+export interface RoutePlace {
+  lat: number;
+  lon: number;
+  /** ISO 3166-1 alpha-2. */
+  country: string | null;
+  city: string | null;
+  isp: string | null;
+  /** `AS13335`. */
+  asn: string | null;
+}
+
+/** One step of the route to a node (see `traceRoute`). */
+export interface RouteHop {
+  /** How many routers away it is; null for the node when only a TCP connect reached it. */
+  ttl: number | null;
+  /** Who answered; null when nothing did. */
+  ip: string | null;
+  /** Each answer's round trip, in milliseconds, the fastest first. */
+  ms: number[];
+  /** The node itself. */
+  node: boolean;
+  /** An address of a local network (the home router, the provider's NAT): it has no place. */
+  private: boolean;
+  place: RoutePlace | null;
+}
+
+/** The route from this device to a node: the routers on the way, and how long each takes to answer. */
+export interface RouteTrace {
+  /** What was traced to, as this device connects to it, and the address it is. */
+  host: string;
+  ip: string;
+  hops: RouteHop[];
+  /** The node answered: the last hop is it. */
+  reached: boolean;
+  /** What could not be found out, if anything. */
+  notes: string[];
 }
 
 /** A live reading of a running speed test (see `onSpeedTest`). */
@@ -523,8 +656,6 @@ export interface InitData {
   loadError: string | null;
   tunnel: TunnelStatus;
   tunnelSupport: TunnelSupport;
-  /** The sizes of a new server at each kind of cloud provider, for setting up a vpn-server there. */
-  cloudSizes: Record<ProviderKind, SizeItem[]>;
 }
 
 // ---- forms ----------------------------------------------------------------------------------
@@ -605,11 +736,18 @@ export interface ProviderForm {
   bootVolumeGb: string;
 }
 
+/** The machine type of a new server: its name, and a flexible shape's OCPUs and memory (else empty). */
+export interface MachineForm {
+  name: string;
+  ocpus: string;
+  memoryGb: string;
+}
+
 /** A new server rented through the vpn-server, which adds it as a node. */
 export interface CloudServerForm {
   provider: string;
   name: string;
-  size: ServerSize;
+  machine: MachineForm;
   user: string;
   sshPort: string;
   sshSources: string;
@@ -618,6 +756,20 @@ export interface CloudServerForm {
   /** Register a DNS name for the server. */
   dns: boolean;
   dnsName: string;
+}
+
+/** A new pool: a node on servers the vpn-server rents, moved off any whose address is blocked. */
+export interface PoolForm {
+  provider: string;
+  /** The node's name; its servers are `<name>-<n>`. */
+  name: string;
+  machine: MachineForm;
+  user: string;
+  sshSources: string;
+  /** Rules besides SSH, one per line, for every server of the pool. */
+  firewall: string;
+  /** Minutes between checks of the address; empty for the default (30). */
+  checkMinutes: string;
 }
 
 export type DnsKind = "cloudflare" | "namecheap";
@@ -655,7 +807,7 @@ export interface FirewallForm {
 export interface CloudDeployForm {
   provider: ProviderForm;
   name: string;
-  size: ServerSize;
+  machine: MachineForm;
   firewall: string;
   sshSources: string;
   /** Save the account on the new vpn-server, to rent nodes there. */
@@ -813,6 +965,10 @@ export const api = {
   init: () => invoke<InitData>("init"),
   /** The language messages from the Rust side (and the server) are worded in; the view in it. */
   setLocale: (locale: string) => invoke<AppView>("set_locale", { locale }),
+  /** Android: whether the VPN's notification shows the connection's details (the setting). */
+  setNotificationDetails: (show: boolean) => invoke<null>("set_notification_details", { show }),
+  /** AmneziaWG: whether to hop UDP ports (the setting), from the next connection on. */
+  setAwgPortHopping: (on: boolean) => invoke<null>("set_awg_port_hopping", { on }),
 
   /** Log in to a vpn-server, in place of the saved login. */
   login: (url: string, key: string) => invoke<Done<null>>("login", { url, key }),
@@ -858,11 +1014,26 @@ export const api = {
   refresh: () => invoke<AppView>("refresh"),
   saveProvider: (id: string | null, form: ProviderForm) => invoke<Done<string>>("save_provider", { id, form }),
   deleteProvider: (id: string) => invoke<Done<null>>("delete_provider", { id }),
+  /** The machine types of cloud account `id` (as the vpn-server lists them), cheapest first. */
+  cloudMachines: (id: string) => invoke<MachineItem[]>("cloud_machines", { id }),
+  /** The machine types at the account as filled in, asked of the provider itself; cheapest first. */
+  deployMachines: (provider: ProviderForm) => invoke<MachineItem[]>("deploy_machines", { provider }),
   /** Rent a server through the vpn-server; shows its SSH key. */
   createCloudServer: (form: CloudServerForm) => invoke<Done<Shown>>("create_cloud_server", { form }),
   /** Delete a cloud server at its provider, or with `forget` only forget it. */
   deleteCloudServer: (id: string, forget: boolean) => invoke<Done<null>>("delete_cloud_server", { id, forget }),
   setFirewall: (id: string, form: FirewallForm) => invoke<Done<null>>("set_firewall", { id, form }),
+  /** Create a pool; its first server becomes its node in a few minutes. Returns its id. */
+  createPool: (form: PoolForm) => invoke<Done<string>>("create_pool", { form }),
+  /** Change how a pool checks its address and whether it moves off a blocked server by itself. */
+  updatePool: (id: string, settings: { auto?: boolean; checkMinutes?: string }) =>
+    invoke<Done<null>>("update_pool", { id, auto: settings.auto ?? null, checkMinutes: settings.checkMinutes ?? null }),
+  /** Delete a pool with its node and servers, or with `forget` only forget it. */
+  deletePool: (id: string, forget: boolean) => invoke<Done<null>>("delete_pool", { id, forget }),
+  /** Check the address of a pool's server now, from the vpn-server. */
+  checkPool: (id: string) => invoke<Done<null>>("check_pool", { id }),
+  /** Move a pool's node to a new server now, blocked or not. */
+  replacePoolServer: (id: string) => invoke<Done<null>>("replace_pool_server", { id }),
   saveDnsProvider: (form: DnsProviderForm) => invoke<Done<null>>("save_dns_provider", { form }),
   deleteDnsProvider: () => invoke<Done<null>>("delete_dns_provider"),
 
@@ -930,6 +1101,11 @@ export const api = {
   disconnect: () => invoke<TunnelStatus>("disconnect"),
   /** Ping the servers of these protocol users (the best of a few TCP round-trips each). */
   pingConnections: (ids: string[]) => invoke<ConnectionPing[]>("ping_connections", { ids }),
+  /**
+   * The route from this device to a node: the routers its packets pass, each one's round trip,
+   * and roughly where they are. Takes a few seconds.
+   */
+  traceRoute: (node: string) => invoke<RouteTrace>("trace_route", { node }),
   /** Measure ping, download and upload over this device's route, through the VPN when connected. */
   speedTest: () => invoke<SpeedTest>("speed_test"),
   /**

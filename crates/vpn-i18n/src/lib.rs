@@ -22,6 +22,8 @@ pub use vpn_i18n_macros::{text, tr};
 #[cfg(test)]
 extern crate self as vpn_i18n;
 
+#[cfg(test)]
+mod catalog_tests;
 mod ru;
 
 /// A language messages are translated to.
@@ -33,8 +35,6 @@ pub enum Locale {
 }
 
 impl Locale {
-    pub const ALL: [Self; 2] = [Self::En, Self::Ru];
-
     /// Its BCP 47 tag, as `Accept-Language` and the UI write it.
     pub fn tag(self) -> &'static str {
         match self {
@@ -150,8 +150,8 @@ pub fn translation(locale: Locale, template: &str) -> Option<&'static str> {
 }
 
 /// Every `ru` catalog entry: for the catalog's test.
-#[doc(hidden)]
-pub fn ru_entries() -> impl Iterator<Item = (&'static str, &'static str)> {
+#[cfg(test)]
+pub(crate) fn ru_entries() -> impl Iterator<Item = (&'static str, &'static str)> {
     ru::CATALOG.iter().flat_map(|c| c.iter().copied())
 }
 
@@ -266,11 +266,6 @@ impl Text {
     /// It in the current language.
     pub fn render(&self) -> String {
         render_in(current(), &self.template, &self.args)
-    }
-
-    /// It in `locale`.
-    pub fn render_in(&self, locale: Locale) -> String {
-        render_in(locale, &self.template, &self.args)
     }
 }
 

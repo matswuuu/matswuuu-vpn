@@ -268,10 +268,6 @@ impl Default for NaiveProxyServerSettings {
 }
 
 impl NaiveProxyServerSettings {
-    pub fn from_value(config: Value) -> Result<Self, BackendError> {
-        serde_json::from_value(config).map_err(|e| config_err(tr!("naiveproxy settings: {e}")))
-    }
-
     pub fn from_json(bytes: &[u8]) -> Result<Self, BackendError> {
         serde_json::from_slice(bytes).map_err(|e| config_err(tr!("naiveproxy settings: {e}")))
     }

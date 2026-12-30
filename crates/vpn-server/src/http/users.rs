@@ -136,7 +136,9 @@ async fn add_user(
                 config,
                 usage: 0,
             };
-            let recorded = s.mutate(|st| record_new_user(st, user.clone())).await;
+            let recorded = s
+                .mutate(|st| record_new_user(st, user.clone(), &request))
+                .await;
             if recorded.is_err() {
                 // Take the credential back off the node: nobody may hold it.
                 if let Err(e) = nodes::remove_user(conn, &node, &protocol, &user.name).await {
@@ -179,8 +181,9 @@ fn reset_options(request: &mut AddUserRequest) {
     }
 }
 
-/// Record `user`, just added to its node, unless its node or protocol is gone by now.
-fn record_new_user(st: &mut State, user: ProtocolUser) -> ApiResult<()> {
+/// Record `user`, just added to its node with `request`, unless its node or protocol is gone
+/// by now.
+pub(crate) fn record_new_user(st: &mut State, user: ProtocolUser, request: &AddUserRequest) -> ApiResult<()> {
     if st
         .node(&user.node)
         .and_then(|n| n.protocol(&user.protocol))
@@ -198,6 +201,10 @@ fn record_new_user(st: &mut State, user: ProtocolUser) -> ApiResult<()> {
         )));
     }
     let id = user.id.clone();
+    // A pool's node adds it again on its next server, the same way.
+    if let Some(pool) = st.pool_of_node_mut(&user.node) {
+        pool.keep_user(&id, request.clone());
+    }
     st.record_user(user);
     // Its account's devices can connect through it straight away.
     st.add_direct_connector(&id);

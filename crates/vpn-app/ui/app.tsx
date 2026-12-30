@@ -32,6 +32,7 @@ import {
 } from "./context";
 import { useTauriEvent } from "./hooks";
 import { useT, type MessageKey } from "./i18n";
+import { useSettings } from "./settings";
 import { Button, EmptyState, Navigation, Snackbar, Spinner, useLayout, type Destination } from "./m3/components";
 import { UpdateSnackbar } from "./update";
 import { AccountEditor } from "./dialogs/AccountEditor";
@@ -70,7 +71,7 @@ const DESTINATIONS: Record<PageName, Omit<Destination<PageName>, "label"> & { la
  * most five, as a navigation bar holds.
  */
 function pagesFor(session: SessionView | null): PageName[] {
-  const server: PageName[] = !session ? [] : session.admin ? ["network", "accounts"] : ["subscriptions"];
+  const server: PageName[] = !session ? [] : ["network", session.admin ? "accounts" : "subscriptions"];
   return ["home", ...server, "speedtest", "settings"];
 }
 
@@ -124,6 +125,11 @@ export function App() {
 function Shell({ init }: { init: InitData }) {
   const t = useT();
   const { wide, navigation } = useLayout();
+  // The Rust side shows the VPN's notification (also when connected from the widget).
+  const { notificationDetails, awgPortHopping } = useSettings().settings;
+  useEffect(() => void api.setNotificationDetails(notificationDetails).catch(() => {}), [notificationDetails]);
+  // The Rust side starts AmneziaWG (also from the widget).
+  useEffect(() => void api.setAwgPortHopping(awgPortHopping).catch(() => {}), [awgPortHopping]);
   const [view, setView] = useState<AppView>(init.view);
   const [page, setPage] = useState<PageName>("home");
   const [homeSub, setHomeSub] = useState<HomeSubPage | null>(null);
@@ -401,7 +407,7 @@ function Shell({ init }: { init: InitData }) {
     />
   );
   // Above the navigation bar, and above the FAB of the Network and Accounts pages.
-  const fab = page === "network" || page === "accounts";
+  const fab = (page === "network" && !!view.session?.admin) || page === "accounts";
   const snackbarBottom = `calc(env(safe-area-inset-bottom) + ${(wide ? 0 : 80) + 16 + (fab ? 72 : 0)}px)`;
 
   return (

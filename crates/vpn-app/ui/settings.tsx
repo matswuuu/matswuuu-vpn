@@ -24,9 +24,25 @@ export interface AppSettings {
   theme: ThemeSetting;
   /** Download and install new versions of this app as soon as they are out (see update.tsx). */
   autoUpdate: boolean;
+  /**
+   * Android: the VPN's notification shows the server, the protocol, the speed and the traffic;
+   * otherwise only that it is connected. The Rust side keeps it too (for the widget).
+   */
+  notificationDetails: boolean;
+  /**
+   * AmneziaWG sends from a new UDP port every few packets, for networks that drop a UDP flow
+   * after its first packets. The Rust side keeps it too (for the widget).
+   */
+  awgPortHopping: boolean;
 }
 
-const DEFAULTS: AppSettings = { language: "system", theme: "system", autoUpdate: true };
+const DEFAULTS: AppSettings = {
+  language: "system",
+  theme: "system",
+  autoUpdate: true,
+  notificationDetails: true,
+  awgPortHopping: false,
+};
 
 const STORAGE_KEY = "vpn-app.settings";
 
@@ -46,6 +62,9 @@ function load(): AppSettings {
       language: isLanguage(saved?.language) ? saved.language : DEFAULTS.language,
       theme: isTheme(saved?.theme) ? saved.theme : DEFAULTS.theme,
       autoUpdate: typeof saved?.autoUpdate === "boolean" ? saved.autoUpdate : DEFAULTS.autoUpdate,
+      notificationDetails:
+        typeof saved?.notificationDetails === "boolean" ? saved.notificationDetails : DEFAULTS.notificationDetails,
+      awgPortHopping: typeof saved?.awgPortHopping === "boolean" ? saved.awgPortHopping : DEFAULTS.awgPortHopping,
     };
   } catch {
     return DEFAULTS;

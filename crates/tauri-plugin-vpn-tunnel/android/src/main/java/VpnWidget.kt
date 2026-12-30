@@ -88,6 +88,7 @@ class VpnWidget : AppWidgetProvider() {
       prefs(context).edit().putString(KEY_LABEL, label).putString(KEY_LOCALE, locale).apply()
       render(context)
       VpnTile.refresh(context)
+      NotificationActions.stateChanged(context, label, state, locale)
     }
 
     /** What the widget (and [VpnTile]) shows now. */

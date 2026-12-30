@@ -137,7 +137,7 @@ impl SshSession {
             }
         };
 
-        let user = login.user.trim().to_string();
+        let user = login.user.trim();
         let ok = match login.auth {
             SshAuth::Key {
                 private_key,
@@ -153,21 +153,21 @@ impl SshSession {
                     .flatten();
                 let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
                 handle
-                    .authenticate_publickey(user.clone(), key)
+                    .authenticate_publickey(user, key)
                     .await
                     .map_err(|e| other(&endpoint, e))?
                     .success()
             }
             SshAuth::Password { password } => {
                 let result = handle
-                    .authenticate_password(user.clone(), password.clone())
+                    .authenticate_password(user, password.clone())
                     .await
                     .map_err(|e| other(&endpoint, e))?;
                 match result {
                     AuthResult::Success => true,
                     // Many servers only take passwords through PAM's keyboard-interactive.
                     AuthResult::Failure { .. } => {
-                        keyboard_interactive(&mut handle, &user, password).await?
+                        keyboard_interactive(&mut handle, user, password).await?
                     }
                 }
             }
@@ -181,6 +181,7 @@ impl SshSession {
     }
 
     pub async fn close(&self) {
+        // korsai-ignore[silent-error]: closing is best effort: a failed goodbye message only means the connection is already gone, which is what closing wants
         let _ = self
             .handle
             .disconnect(Disconnect::ByApplication, "", "en")

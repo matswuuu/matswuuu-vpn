@@ -17,6 +17,10 @@ export const network = {
   "network.hintChooseOutput": "Choose an output for {place}. Esc cancels.",
   "network.hintNarrow": "Tap a node to manage it. Drag output → input to connect.",
   "network.hintWide": "Click a node to manage it. Drag output → input to connect. Ctrl + scroll zooms.",
+  // For accounts that aren't admins: they only connect this device.
+  "network.hintUserNarrow": "Drag from This device to a protocol's input to connect through it.",
+  "network.hintUserWide": "Drag from This device to a protocol's input to connect through it. Ctrl + scroll zooms.",
+  "network.hintZoom": "Ctrl + scroll zooms.",
 
   // Node cards.
   "network.thisServer": "This server",
@@ -53,11 +57,12 @@ export const network = {
   "network.device.manage": "Manage how this device connects",
   "network.device.connections": { one: "{count} connection", other: "{count} connections" },
   "network.device.outputLabel": "Output of this device",
-  "network.device.outputTitle": "Connect to a protocol you have a subscription on",
-  "network.device.hintChoose": "Choose the input of a protocol you have a subscription on. Esc cancels.",
+  "network.device.outputTitle": "Connect to a protocol (you are subscribed to it if you aren't yet)",
+  "network.device.hintChoose":
+    "Choose the input of a protocol; you are subscribed to it if you aren't yet. Esc cancels.",
   "network.device.connection": "Connection of this device",
   "network.device.menuHint":
-    "The ways this account's devices connect; Home lists them. Draw from This device to a protocol you have a subscription on, or add one here.",
+    "The ways this account's devices connect; Home lists them. Draw from This device to a protocol (you are subscribed to it if you aren't yet), or add one here.",
   "network.device.none": "None yet: add one for Home to connect through.",
   "network.device.edit": "Edit {name}",
   "network.device.editOnMap": "Change on the network map",
@@ -85,4 +90,45 @@ export const network = {
   "network.device.removeText":
     "Remove {name}? Your devices can't connect through it any more; the subscriptions stay.",
   "network.device.removing": "Removing {name}…",
+
+  // Pools: a node the vpn-server moves to a new server whenever its address is blocked.
+  "network.pool.label": "Pool {name}",
+  "network.pool.manageLabel": "Manage pool {name}",
+  "network.pool.justNow": "just now",
+  "network.pool.minutesAgo": "{count} min ago",
+  "network.pool.hoursAgo": "{count} h ago",
+  "network.pool.daysAgo": { one: "{count} day ago", other: "{count} days ago" },
+  "network.pool.checking": "Checking the address…",
+  "network.pool.starting": "Starting on {server}: {status}",
+  "network.pool.moving": "Moving to {server}: {status}",
+  "network.pool.failed": "Setting up servers failed",
+  "network.pool.checkFailed": "Check failed {when}",
+  "network.pool.blocked": "Blocked · checked {when}",
+  "network.pool.clear": "Not blocked · checked {when}",
+  "network.pool.manage": "Manage",
+  "network.pool.about":
+    "Only this vpn-server decides whether the address is blocked: by Russia's block lists and by probes from its own network. The devices using the node have no say.",
+  "network.pool.firstServer": "Its first server, {name}",
+  "network.pool.nextServer": "Its next server, {name}",
+  "network.pool.checkNow": "Check now",
+  "network.pool.moveNow": "Move now",
+  "network.pool.openNode": "Node",
+  "network.pool.server": "Current server",
+  "network.pool.blockedTag": "Blocked",
+  "network.pool.notBlocked": "Not blocked",
+  "network.pool.couldNotTell": "Could not tell",
+  "network.pool.lastCheck": "Last check",
+  "network.pool.notChecked": "Not checked yet.",
+  "network.pool.settings": "Settings",
+  "network.pool.auto": "Move off a blocked server by itself",
+  "network.pool.autoSupporting": "Off, it only checks; move it with “Move now”",
+  "network.pool.checkingBusy": "Asking the vpn-server to check {name}…",
+  "network.pool.movingBusy": "Renting a new server for {name}…",
+  "network.pool.saving": "Saving pool {name}…",
+  "network.pool.deleteTitle": "Delete pool",
+  "network.pool.deleteText":
+    "Delete pool {name}? Its node goes, with its protocols and subscriptions, and its servers are deleted at {provider}.",
+  "network.pool.orForget": "Or only forget the pool: its node and server stay, as an ordinary node and cloud server.",
+  "network.pool.forgetting": "Forgetting pool {name}…",
+  "network.pool.deleting": "Deleting pool {name}…",
 } as const;

@@ -1,6 +1,6 @@
 use tauri::{AppHandle, State};
 
-use crate::startup::{cloud_sizes, templates, InitData};
+use crate::startup::{templates, InitData};
 use crate::tunnel::{self, Tunnel};
 use crate::view::AppView;
 use crate::{lock, widget_changed, App};
@@ -16,6 +16,21 @@ pub(crate) fn set_locale(app: AppHandle, state: State<'_, App>, locale: &str) ->
     state.view()
 }
 
+/// Android: whether the VPN's notification shows the connection's server, protocol, speed and
+/// traffic (the UI's setting); otherwise it only says it is connected. A connection that is
+/// up follows within a second.
+#[tauri::command]
+pub(crate) fn set_notification_details(state: State<'_, App>, show: bool) {
+    state.remember_plain_notification(!show);
+}
+
+/// AmneziaWG: whether to send from a new UDP port every few datagrams (the UI's setting), for
+/// networks that drop a UDP flow after its first packets. From the next connection on.
+#[tauri::command]
+pub(crate) fn set_awg_port_hopping(state: State<'_, App>, on: bool) {
+    state.remember_awg_port_hopping(on);
+}
+
 #[tauri::command]
 pub(crate) fn init(state: State<'_, App>, tunnel: State<'_, Tunnel>) -> InitData {
     InitData {
@@ -28,6 +43,5 @@ pub(crate) fn init(state: State<'_, App>, tunnel: State<'_, Tunnel>) -> InitData
         load_error: lock(&state.load_error).take(),
         tunnel: tunnel.status(),
         tunnel_support: tunnel::support(),
-        cloud_sizes: cloud_sizes(),
     }
 }

@@ -60,6 +60,18 @@
   --app-warning-container: #ffdf9e;
   --app-on-warning-container: #261a00;
 
+  /* Countries' colors, by their map color (`Country.color`, 0 to 6; no two neighbors share
+     one): on the globe and the network map. Deeper on a light theme, lighter on a dark one.
+     A country that isn't on the map is gray. */
+  --country-0: #e8590c;
+  --country-1: #2f9e44;
+  --country-2: #1c7ed6;
+  --country-3: #d6336c;
+  --country-4: #f08c00;
+  --country-5: #7048e8;
+  --country-6: #0c8599;
+  --country-none: var(--md-outline);
+
   /* State layer opacities. */
   --md-hover: 0.08;
   --md-focus: 0.1;
@@ -146,6 +158,13 @@
   --app-on-success-container: #c4ecd0;
   --app-warning-container: #5b4300;
   --app-on-warning-container: #ffdf9e;
+  --country-0: #ff922b;
+  --country-1: #69db7c;
+  --country-2: #74c0fc;
+  --country-3: #f783ac;
+  --country-4: #ffd43b;
+  --country-5: #b197fc;
+  --country-6: #66d9e8;
 }
 
 /* ---- base ------------------------------------------------------------------------------ */
@@ -1525,7 +1544,8 @@ button {
   width: min(560px, 100%);
 }
 
-/* Colors of the connector types. */
+/* Colors of the connector types: their labels and swatches. The arrows themselves go from one
+   end's country color to the other's (`--edge` set on each, to its gradient). */
 .kind-socks5 {
   --edge: var(--md-primary);
 }
@@ -1647,9 +1667,12 @@ button {
   gap: 12px;
   padding: 0 14px;
   border-bottom: 1px solid var(--md-outline-variant);
+}
+/* Heads that open and move their card (not, for non-admins, the nodes'). */
+.graph-node-head[data-node-head] {
   cursor: grab;
 }
-.graph-node-head:hover {
+.graph-node-head[data-node-head]:hover {
   background: color-mix(in srgb, var(--md-on-surface) 6%, transparent);
 }
 .graph-node-head:focus-visible {
@@ -1673,6 +1696,13 @@ button {
   background: var(--md-primary-container);
   color: var(--md-on-primary-container);
 }
+/* A node in its country's color (`--node`, gray where that isn't known): the card itself, a
+   tint of it so its text stays readable, its outline, and its ports that arrows start or end
+   at (see `.graph-port.connected`). */
+.graph-node.country {
+  background: color-mix(in srgb, var(--node) 18%, var(--graph-card));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--node) 55%, transparent), var(--md-elevation-1);
+}
 /* This device: a small card that is all header, with one output, where local connectors
    start. */
 .graph-device {
@@ -1695,6 +1725,81 @@ button {
 .graph-device.active .graph-node-icon {
   background: var(--md-primary);
   color: var(--md-on-primary);
+}
+/* A pool: a frame round its node's card (drawn under it) in the node's color. Its head, above
+   the card, is the handle to move both and opens the pool; its status is colored by how the
+   pool is (`.success`, `.warning` while it checks or sets up a server, `.error` when blocked or
+   failed). The frame is dashed, and its icon turns, while it sets something up. */
+.graph-pool {
+  position: absolute;
+  box-sizing: border-box;
+  border-radius: calc(var(--md-shape-md) + 8px);
+  border: 1.5px solid color-mix(in srgb, var(--node) 50%, var(--md-outline-variant));
+  background: color-mix(in srgb, var(--node) 7%, transparent);
+  color: var(--md-on-surface);
+}
+.graph-pool.busy {
+  border-style: dashed;
+}
+.graph-pool.error {
+  border-color: var(--md-error);
+}
+.graph-pool-head {
+  box-sizing: border-box;
+  height: 50px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px 0 12px;
+  border-radius: calc(var(--md-shape-md) + 8px) calc(var(--md-shape-md) + 8px) 0 0;
+  cursor: grab;
+}
+.graph-pool-head:hover {
+  background: color-mix(in srgb, var(--md-on-surface) 6%, transparent);
+}
+.graph-pool-head:focus-visible {
+  outline: 2px solid var(--md-primary);
+  outline-offset: -2px;
+}
+.graph.panning .graph-pool-head {
+  cursor: grabbing;
+}
+.graph-pool .graph-node-icon {
+  border-radius: 50%;
+  background: var(--md-tertiary-container);
+  color: var(--md-on-tertiary-container);
+}
+.graph-pool.busy .graph-node-icon > * {
+  animation: spinner-rotate 2.4s linear infinite;
+}
+.graph-pool .graph-node-title {
+  flex: 1;
+}
+.graph-pool-status {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--md-shape-full);
+}
+.graph-pool.success .graph-pool-status {
+  background: var(--app-success-container);
+  color: var(--app-on-success-container);
+}
+.graph-pool.warning .graph-pool-status {
+  background: var(--app-warning-container);
+  color: var(--app-on-warning-container);
+}
+.graph-pool.error .graph-pool-status {
+  background: var(--md-error-container);
+  color: var(--md-on-error-container);
+}
+@media (prefers-reduced-motion: reduce) {
+  .graph-pool.busy .graph-node-icon > * {
+    animation: none;
+  }
+}
+/* The node in a pool's frame: it sits flat in it. */
+.graph-node.in-pool {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--node) 55%, transparent);
 }
 .graph-node-title {
   display: flex;
@@ -1772,10 +1877,10 @@ button {
   right: -7px;
 }
 .graph-port.connected {
-  border-color: var(--md-primary);
+  border-color: var(--node, var(--md-primary));
 }
 .graph-port.out.connected {
-  background: var(--md-primary);
+  background: var(--node, var(--md-primary));
 }
 .graph-port:hover,
 .graph-port.source,
@@ -2397,35 +2502,80 @@ button {
   --conn-on-container: var(--md-on-error-container);
 }
 
-/* The page: the connection, and the server under it. */
+/* The page: the connection, then what it goes through and the server under it, in a sheet. */
 .home {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 16px;
   min-width: 0;
 }
-/* The IP and the connection. On a phone they take the whole visible height (the scroller is
-   the size container), so the server card starts just below the fold. */
+/* The top of the page, for scroll snapping (see the phone layout below). */
+.home-snap {
+  position: absolute;
+  /* Over the content's top padding: the very top. */
+  top: -8px;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+/* The IP and the connection. */
 .home-fold {
   display: flex;
   flex-direction: column;
   gap: 16px;
   min-width: 0;
 }
+/* What the connection goes through (the head), then the server's card. `--peek` (set by
+   HomePage.tsx) is the height from the sheet's top to the end of its head. */
+.home-sheet {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.home-sheet-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+}
+.home-sheet-handle {
+  display: none;
+}
+
+/* On a phone the IP and the connection fill the screen above the sheet's head, which is pinned
+   to the bottom; they stay put while the sheet is pulled up over them (scrolling down) to show
+   the server. The page snaps to the sheet let down or pulled up (a sheet taller than the
+   screen then scrolls freely). Without a
+   z-index or filter on the sheet: the connection list it opens is fixed to the screen. */
 @media (max-width: 599px) {
   .page-scroll:has(> .page-content > .home) {
     container-type: size;
+    scroll-snap-type: y mandatory;
+  }
+  .page-content:has(> .home) {
+    padding-bottom: 0;
+  }
+  .home {
+    gap: 0;
+  }
+  .home-snap {
+    scroll-snap-align: start;
   }
   .home-fold {
-    /* The viewport less the content's top padding and a bottom margin of the same gap as
-       between cards, so the next card begins right at the bottom edge. */
-    min-height: calc(100cqh - 8px - 16px);
+    position: sticky;
+    top: 8px;
+    /* The viewport less the content's top padding, the sheet's head and the gap under it. */
+    min-height: calc(100cqh - 8px - var(--peek, 72px) - 16px);
+    padding-bottom: 16px;
   }
   .home-fold > .conn-hero {
     flex: 1;
   }
-  /* The button and status sit centered in the room left; what it connects through is pinned
-     to the bottom of the card. */
+  /* The button and status sit centered in the room left. */
   .home-fold .conn-toggle-wrap {
     --conn-size: clamp(176px, min(76cqw, 42cqh), 320px);
     width: var(--conn-size);
@@ -2442,6 +2592,45 @@ button {
   }
   .home-fold .conn-status {
     margin-bottom: auto;
+  }
+  /* A standard bottom sheet (https://m3.material.io/components/bottom-sheets), edge to edge. */
+  .home-sheet {
+    margin: 0 calc(-1 * var(--page-margin));
+    padding: 16px var(--page-margin);
+    border-radius: var(--md-shape-xl) var(--md-shape-xl) 0 0;
+    background: var(--md-surface-container-low);
+    box-shadow: 0 -1px 4px var(--md-shadow);
+    /* Its top at the top of the page; a short sheet stops at the end of the page before that. */
+    scroll-snap-align: start;
+  }
+  .home-sheet.has-body {
+    padding-top: 0;
+  }
+  /* The drag handle: a tap pulls the sheet up or lets it down. */
+  .home-sheet-handle {
+    display: grid;
+    place-items: center;
+    width: 100%;
+    height: 36px;
+    margin-bottom: -12px;
+    padding: 0;
+    border: none;
+    background: none;
+    cursor: pointer;
+  }
+  .home-sheet-handle > span {
+    width: 32px;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--md-on-surface-variant);
+    opacity: 0.4;
+  }
+  .home-sheet-handle:focus-visible {
+    outline: none;
+  }
+  .home-sheet-handle:focus-visible > span {
+    outline: 3px solid var(--md-secondary);
+    outline-offset: 4px;
   }
 }
 
@@ -2465,10 +2654,16 @@ button {
 }
 .page.has-backdrop > .top-app-bar > *,
 .page.has-backdrop .page-content > :not(.home),
-.home.on-globe > :not(.home-fold),
+.home.on-globe > .home-sheet > *,
 .home.on-globe > .home-fold > :not(.conn-hero):not(.globe-window),
 .home.on-globe .conn-hero > * {
   pointer-events: auto;
+}
+/* A phone's sheet is solid: the whole of it takes the pointer, and swipes on it scroll. */
+@media (max-width: 599px) {
+  .home.on-globe > .home-sheet {
+    pointer-events: auto;
+  }
 }
 .page.has-backdrop > .top-app-bar {
   background: transparent;
@@ -2551,12 +2746,16 @@ button {
 }
 
 /* What is over the globe fills the screen, pinned to its top and bottom, with the globe's room
-   between; the server's card is below the fold. */
+   between; the server's card is below the fold. On a large screen that is the viewport less the
+   content's top padding, the sheet's head and a gap either side of it, so the server's card
+   begins right at the bottom edge (on a phone, see the sheet above). */
 .page-scroll:has(> .page-content > .home.on-globe) {
   container-type: size;
 }
-.home.on-globe > .home-fold {
-  min-height: calc(100cqh - 8px - 16px);
+@media (min-width: 600px) {
+  .home.on-globe > .home-fold {
+    min-height: calc(100cqh - 8px - var(--peek, 72px) - 32px);
+  }
 }
 .globe-window {
   position: relative;
@@ -2605,6 +2804,22 @@ button {
 }
 .home.on-globe .list-button.filled {
   background: color-mix(in srgb, var(--md-surface-container-high) 84%, transparent);
+}
+/* On a phone's sheet (solid) the server's card is the sheet's content, not a card on it. */
+@media (max-width: 599px) {
+  /* The server's card is the sheet's content, not a card on it. */
+  .home > .home-sheet > .card {
+    padding: 0;
+    border: none;
+    background: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .home > .home-sheet .list-button.filled {
+    background: var(--md-surface-container-high);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
 }
 
 /* The status, the button, and what it connects through: straight on the page, no card behind. */
@@ -3076,6 +3291,27 @@ button {
   gap: 0;
 }
 
+/* ---- machine types of a new cloud server (MachinePicker) ------------------------------------ */
+
+/* What a machine costs, at the end of its row: per month above per day and per hour. */
+.machine-price {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-end;
+  color: var(--md-on-surface-variant);
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+}
+.machine-price .label-large {
+  color: var(--md-on-surface);
+}
+.picker-item.selected .machine-price,
+.picker-item.selected .machine-price .label-large,
+.picker-item.selected .body-small {
+  color: inherit;
+}
+
 /* ---- the IP address the internet sees (IpInfo) ---------------------------------------------- */
 
 .ip-details {
@@ -3117,5 +3353,89 @@ button {
   color: var(--md-on-surface-variant);
 }
 .ip-service .ip-error {
+  color: var(--md-error);
+}
+
+/* ---- The route to a server (RouteDialog) ------------------------------------------------- */
+
+/* The globe with the route, as tall as the window allows. */
+.route-globe {
+  display: flex;
+  flex: none;
+  height: clamp(240px, 46vh, 440px);
+  margin: 0 -8px 8px;
+  border-radius: var(--md-shape-lg);
+  overflow: hidden;
+}
+/* The steps, down from this device, on a line through their numbers. */
+.route-hops {
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+}
+.route-hop {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 56px;
+  padding: 6px 4px;
+}
+.route-hop::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(4px + 14px - 1px);
+  width: 2px;
+  background: var(--md-outline-variant);
+}
+.route-hop:first-child::before {
+  top: 50%;
+}
+.route-hop:last-child::before {
+  bottom: 50%;
+}
+.route-hop-ttl {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--md-surface-container-highest);
+  color: var(--md-on-surface-variant);
+  font-variant-numeric: tabular-nums;
+}
+.route-hop.node .route-hop-ttl {
+  background: var(--app-success);
+  color: var(--md-surface);
+}
+.route-hop.silent .list-text {
+  color: var(--md-on-surface-variant);
+}
+.route-hop .list-text {
+  min-width: 0;
+}
+.route-hop .list-supporting {
+  overflow-wrap: anywhere;
+}
+.route-hop-ms {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-end;
+  margin-inline-start: auto;
+  font-variant-numeric: tabular-nums;
+}
+.route-hop-ms .body-small {
+  color: var(--md-on-surface-variant);
+}
+.route-hop-ms .slow {
+  color: var(--md-error);
+  font-weight: 500;
+}
+.route-error {
   color: var(--md-error);
 }

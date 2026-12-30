@@ -34,6 +34,7 @@ pub(crate) async fn save_local_connector(
 }
 
 #[tauri::command]
+// korsai-ignore[blocking-in-async]: the blocking part is `Store::save` writing state.json (a few KB, in the app's own data folder) under the store lock, which keeps concurrent saves in order; moving it off this thread would need an ordered async save
 pub(crate) async fn delete_local_connector(
     state: State<'_, App>,
     id: String,
@@ -52,6 +53,7 @@ pub(crate) async fn delete_local_connector(
 /// Connect this device through the account's local connector `id`: through its one protocol
 /// user, or with split routing through its exits. Replaces the connection there is.
 #[tauri::command]
+// korsai-ignore[blocking-in-async]: the blocking part is `Store::save` in `remember_tunnel`, which saves only on Android (`cfg!(target_os = "android")`): state.json there, a few KB in the app's own data folder
 pub(crate) async fn connect_local(
     app: AppHandle,
     state: State<'_, App>,

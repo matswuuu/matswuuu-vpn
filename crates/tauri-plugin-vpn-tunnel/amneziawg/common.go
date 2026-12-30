@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 )
 
@@ -39,6 +40,27 @@ func readBlock(r *bufio.Reader) string {
 		}
 	}
 	return block.String()
+}
+
+// With port hopping, have the bind nudge the server through the peer's keepalives (the
+// settings' public_key).
+func nudgeThroughPeer(bind conn.Bind, dev *device.Device, settings string) {
+	hb, ok := bind.(*hopBind)
+	if !ok {
+		return
+	}
+	for _, line := range strings.Split(settings, "\n") {
+		if v, found := strings.CutPrefix(line, "public_key="); found {
+			var key device.NoisePublicKey
+			if key.FromHex(v) != nil {
+				return
+			}
+			if peer := dev.LookupPeer(key); peer != nil {
+				hb.setNudge(peer.SendKeepalive)
+			}
+			return
+		}
+	}
 }
 
 // Whether a handshake with the peer has completed.

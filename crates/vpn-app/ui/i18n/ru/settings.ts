@@ -25,6 +25,14 @@ export const settings: Messages<typeof en> = {
   "settings.logsClearTitle": "Очистить журнал?",
   "settings.logsClearText": "Всё, что приложение записало в журнал, будет удалено с этого устройства.",
   "settings.logsClearing": "Очистка журнала…",
+  "settings.connection": "Подключение",
+  "settings.awgPortHopping": "Смена портов AmneziaWG",
+  "settings.awgPortHoppingSupporting":
+    "Отправлять с нового UDP-порта каждые несколько пакетов. Включите, если AmneziaWG подключается, но в какой-то сети ничего не грузится: там соединения с зарубежными серверами замирают после первых пакетов. Действует со следующего подключения",
+  "settings.notification": "Уведомление",
+  "settings.notificationDetails": "Сведения о подключении",
+  "settings.notificationDetailsSupporting":
+    "Показывать сервер, протокол, скорость и трафик в уведомлении во время подключения; если выключено, оно только сообщает, что VPN подключён",
   "settings.updates": "Обновления",
   "settings.autoUpdate": "Обновлять автоматически",
   "settings.autoUpdateSupporting": "Загружать и устанавливать новые версии приложения, как только они выходят",

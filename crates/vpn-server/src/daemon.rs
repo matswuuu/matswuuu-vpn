@@ -45,6 +45,7 @@ pub struct InitResult {
 
 /// Set up the data directory: config, self-signed certificate and the first admin. Safe to
 /// run again: existing settings stay unless given, and keys only change when asked.
+// korsai-ignore[stringly-error]: `vpn-server init` prints the message and exits with failure; the only other callers, the app's tests, unwrap it; no caller tells failures apart
 pub fn init(data: &DataDir, options: &InitOptions) -> Result<InitResult, String> {
     let admin = ADMIN_NAME;
     std::fs::create_dir_all(&data.0)
@@ -52,7 +53,9 @@ pub fn init(data: &DataDir, options: &InitOptions) -> Result<InitResult, String>
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&data.0, std::fs::Permissions::from_mode(0o700));
+        if let Err(e) = std::fs::set_permissions(&data.0, std::fs::Permissions::from_mode(0o700)) {
+            eprintln!("vpn-server: making {} private: {e}", data.0.display());
+        }
     }
 
     let mut config = ServerConfig::load(&data.config())?.unwrap_or_default();
@@ -153,6 +156,8 @@ fn ensure_self_signed(
 }
 
 /// Run the server until it is stopped.
+// korsai-ignore[blocking-in-async]: the reported calls stat the ACME certificate and key in the local data directory (`tls_files`), once at startup before anything is served
+// korsai-ignore[stringly-error]: `vpn-server serve` prints the message and exits with failure (the app's tests only spawn it); no caller tells failures apart
 pub async fn serve(data: DataDir) -> Result<(), String> {
     let config_path = data.config();
     let config = ServerConfig::load(&config_path)?.ok_or_else(|| {
@@ -165,7 +170,7 @@ pub async fn serve(data: DataDir) -> Result<(), String> {
     let server = Arc::new(Server::new(
         data.state(),
         config.public_url.clone(),
-        Arc::new(RealConnector),
+        Box::new(RealConnector),
     )?);
     // Servers being created or deleted at a cloud provider when the server last stopped.
     crate::cloud::routes::resume(&server);
@@ -173,6 +178,10 @@ pub async fn serve(data: DataDir) -> Result<(), String> {
     crate::update::spawn_checks(server.clone());
     // Traffic of protocol users: counted for limits and their usage.
     crate::traffic::spawn(server.clone());
+    // The block lists: kept up to date for block checks.
+    crate::blockcheck::spawn(server.clone());
+    // Pools: their addresses checked when due, blocked servers replaced.
+    crate::pool::spawn(server.clone());
 
     let acme = match &config.tls {
         Tls::Acme(acme) => {

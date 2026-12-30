@@ -1,11 +1,11 @@
 use vpn_api::{AddUserResponse, Protocol};
 use vpn_i18n::tr;
 use vpn_server::api::{
-    CloudServer, CloudServerStatus, ConnectorType, DnsConfig, DnsRecord, Node, NodeKind,
-    NodeProtocol, ProtocolUser, Provider, ServerSize, SizeInfo,
+    CloudServer, CloudServerStatus, ConnectorType, DnsConfig, DnsRecord, MachineType, Node,
+    NodeKind, NodeProtocol, Pool, PoolStatus, ProtocolUser, Provider, HOURS_PER_MONTH,
 };
 
-use crate::cloud::{format_rules, DnsProviderForm, ProviderForm};
+use crate::cloud::{format_rules, DnsProviderForm, ProviderForm, ProviderKind};
 
 use super::types::*;
 /// A protocol user's title: `user · label`.
@@ -71,24 +71,54 @@ pub fn connector_kind(kind: ConnectorType) -> &'static str {
     kind.name()
 }
 
-pub(super) fn size_name(size: ServerSize) -> String {
-    match size {
-        ServerSize::Minimal => tr!("Minimal"),
-        ServerSize::Small => tr!("Small"),
-        ServerSize::Medium => tr!("Medium"),
-        ServerSize::High => tr!("High"),
-    }
+/// The machine types of a provider of `kind` as the picker lists them, in their order.
+pub fn machine_items(kind: ProviderKind, types: &[MachineType]) -> Vec<MachineItem> {
+    types.iter().map(|t| machine_item(kind, t)).collect()
 }
 
-/// The sizes as the UI lists them: `Minimal: VM.Standard.E2.1.Micro (1 OCPU, 1 GB)`.
-pub fn size_items(sizes: &[SizeInfo]) -> Vec<SizeItem> {
-    sizes
-        .iter()
-        .map(|s| SizeItem {
-            size: s.size,
-            label: format!("{}: {}", size_name(s.size), s.description),
-        })
-        .collect()
+fn machine_item(kind: ProviderKind, t: &MachineType) -> MachineItem {
+    let (cpus, memory) = (t.cpus, t.memory_gb);
+    let specs = match (&t.flex, kind) {
+        (Some(f), _) => tr!(
+            "{}-{} OCPU · {}-{} GB",
+            f.min_ocpus,
+            f.max_ocpus,
+            f.min_memory_gb,
+            f.max_memory_gb
+        ),
+        (None, ProviderKind::Oracle) => tr!("{cpus} OCPU · {memory} GB"),
+        (None, ProviderKind::Aws) => tr!("{cpus} vCPU · {memory} GB"),
+    };
+    let details = [&t.processor, &t.network, &t.arch]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    MachineItem {
+        name: t.name.clone(),
+        specs,
+        details,
+        free: t.free,
+        flex: t.flex.as_ref().map(|f| FlexItem {
+            min_ocpus: f.min_ocpus,
+            max_ocpus: f.max_ocpus,
+            min_memory_gb: f.min_memory_gb,
+            max_memory_gb: f.max_memory_gb,
+            min_memory_per_ocpu_gb: f.min_memory_per_ocpu_gb,
+            max_memory_per_ocpu_gb: f.max_memory_per_ocpu_gb,
+            // The type's default: its smallest size.
+            ocpus: f.min_ocpus,
+            memory_gb: memory.ceil() as u32,
+        }),
+        price: t.price.as_ref().map(|p| PriceItem {
+            currency: p.currency.clone(),
+            hour: p.hour,
+            ocpu_hour: p.ocpu_hour,
+            gb_hour: p.gb_hour,
+            hours_per_month: HOURS_PER_MONTH,
+        }),
+    }
 }
 
 pub(super) fn provider_item(p: &Provider, servers: usize) -> ProviderItem {
@@ -101,7 +131,6 @@ pub(super) fn provider_item(p: &Provider, servers: usize) -> ProviderItem {
             p.config.label(),
             p.config.region()
         ),
-        sizes: size_items(&p.sizes),
         servers,
         form: ProviderForm::of(&p.name, &p.config),
     }
@@ -173,7 +202,9 @@ pub(super) fn cloud_server_item(
     local: bool,
 ) -> CloudServerItem {
     let mut parts = vec![provider.map_or_else(|| "?".to_string(), |p| p.name.clone())];
-    parts.push(size_name(s.size).to_lowercase());
+    if let Some(m) = &s.machine {
+        parts.push(m.describe());
+    }
     if let Some(ip) = &s.public_ip {
         parts.push(format!("{}@{}", s.user, vpn_api::endpoint(ip, s.ssh_port)));
     }
@@ -207,13 +238,75 @@ pub(super) fn cloud_server_item(
         ssh_sources: s.ssh_sources.join(", "),
         network_rules: provider.is_some_and(|p| p.network_rules),
         dns: s.dns.as_ref().map(dns_item),
+        pool: s.pool.clone(),
+        blocked: s.blocked,
     }
 }
 
+pub(super) fn pool_status_label(status: PoolStatus) -> String {
+    match status {
+        PoolStatus::Starting => tr!("Starting"),
+        PoolStatus::Active => tr!("Active"),
+        PoolStatus::Replacing => tr!("Moving"),
+        PoolStatus::Failed => tr!("Failed"),
+    }
+}
+
+/// Pool `p`, renting from `provider`; its node runs on cloud server `server`.
+pub(super) fn pool_item(
+    p: &Pool,
+    provider: Option<&Provider>,
+    server: Option<&CloudServer>,
+) -> PoolItem {
+    let machine = p.machine.describe();
+    let mut parts = vec![
+        provider.map_or_else(|| "?".to_string(), |p| p.name.clone()),
+        machine.clone(),
+        tr!("checked every {} min", p.check_minutes),
+    ];
+    if p.replaced > 0 {
+        parts.push(tr!("moved {} times", p.replaced));
+    }
+    if !p.auto {
+        parts.push(tr!("moves only when asked"));
+    }
+    PoolItem {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        provider: p.provider.clone(),
+        provider_kind: provider.map_or_else(|| tr!("Cloud"), |p| p.config.label().into()),
+        status: pool_status_label(p.status),
+        starting: p.status == PoolStatus::Starting,
+        replacing: p.status == PoolStatus::Replacing,
+        failed: p.status == PoolStatus::Failed,
+        busy: p.checking || matches!(p.status, PoolStatus::Starting | PoolStatus::Replacing),
+        message: p.message.clone(),
+        subtitle: parts.join(" · "),
+        machine,
+        node: p.node.clone(),
+        server: p.server.clone(),
+        ip: server.and_then(|s| s.public_ip.clone()),
+        pending: p.pending.clone(),
+        check_minutes: p.check_minutes,
+        auto: p.auto,
+        replaced: p.replaced,
+        checking: p.checking,
+        last_check: p.last_check.as_ref().map(|c| PoolCheckItem {
+            at: c.at,
+            ip: c.ip.clone(),
+            blocked: c.blocked,
+            error: c.error.clone(),
+            findings: c.findings.clone(),
+        }),
+    }
+}
+
+/// Node `n`, which is cloud server `cloud` and belongs to pool `pool`, if it does.
 pub(super) fn node_item(
     n: &Node,
     all_users: &[ProtocolUser],
     cloud: Option<&CloudServer>,
+    pool: Option<&Pool>,
 ) -> NodeItem {
     let users_on = |protocol: Option<&str>| {
         all_users
@@ -249,6 +342,7 @@ pub(super) fn node_item(
         limit: n.limit,
         usage: n.usage,
         cloud: cloud.map(|c| c.id.clone()),
+        pool: pool.map(|p| p.id.clone()),
         protocols: n
             .protocols
             .iter()

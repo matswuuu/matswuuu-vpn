@@ -2,14 +2,19 @@
 // the protocol that sends traffic on (its output, on the right) to the one that receives it
 // (its input, on the left). Dragging from a port to another one connects them; clicking a node
 // opens its menu, to manage it and install protocols. Split routings are dashed arrows from a
-// sing-box entry to each exit node, labelled with the exit's country.
+// sing-box entry to each exit node, labelled with the exit's country. A pool's node sits in a
+// frame of the pool's: its head says how the pool is and opens its menu; the node keeps its own
+// ports, so it connects like any other.
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
@@ -38,8 +43,10 @@ import {
 import { RoutingEditor } from "../dialogs/RoutingEditor";
 import { Actions, Button, EmptyState, ExtendedFab, Icon, IconButton, Page, useLayout } from "../m3/components";
 import { useT } from "../i18n";
+import { countryColor } from "../globe/countries";
 import { useInstallState } from "./InstallPanel";
 import { CloudDeleteDialog, NodeMenu, PendingServer, ProvidersDialog, useCloudPolling } from "./NodeTools";
+import { PoolCard, PoolMenu, poolLine, poolTone } from "./PoolTools";
 
 // ---- geometry, in map units (CSS pixels at 100%) --------------------------------------------
 
@@ -85,6 +92,24 @@ const samePort = (a: Port | null, b: Port | null) =>
   !!a && !!b && a.node === b.node && a.protocol === b.protocol && a.side === b.side;
 
 const nodeHeight = (n: NodeItem) => HEAD_H + Math.max(1, n.protocols.length) * ROW_H + PAD_B;
+
+/** A pool's frame round its node: its head above the node's card, and a margin round the rest. */
+const POOL_HEAD_H = 60;
+const POOL_PAD = 10;
+
+/** How far a node's room on the map reaches past its card: a pool's frame, if it is in one. */
+function frameOf(n: NodeItem) {
+  return n.pool ? { top: POOL_HEAD_H, side: POOL_PAD, bottom: POOL_PAD } : { top: 0, side: 0, bottom: 0 };
+}
+
+/** The height of a node's room on the map: its card and its pool's frame. */
+const roomHeight = (n: NodeItem) => {
+  const f = frameOf(n);
+  return f.top + nodeHeight(n) + f.bottom;
+};
+
+/** Where the room of a node placed at `at` ends below. */
+const roomBottom = (n: NodeItem, at: Point) => at.y + nodeHeight(n) + frameOf(n).bottom;
 
 /** Where a port is on the map, if its node and protocol still exist. */
 function portPoint(nodes: NodeItem[], positions: Positions, port: Port): Point | null {
@@ -132,7 +157,7 @@ function autoLayout(nodes: NodeItem[], connectors: Arrow[]): Positions {
   }
   const columns: NodeItem[][] = [];
   for (const n of nodes) (columns[layer.get(n.id)!] ??= []).push(n);
-  const height = (col: NodeItem[]) => col.reduce((h, n) => h + nodeHeight(n) + ROW_GAP, -ROW_GAP);
+  const height = (col: NodeItem[]) => col.reduce((h, n) => h + roomHeight(n) + ROW_GAP, -ROW_GAP);
   const tallest = Math.max(0, ...columns.filter(Boolean).map(height));
   const out: Positions = {};
   let x = 0;
@@ -140,8 +165,8 @@ function autoLayout(nodes: NodeItem[], connectors: Arrow[]): Positions {
     if (!col) continue;
     let y = (tallest - height(col)) / 2;
     for (const n of col) {
-      out[n.id] = { x, y };
-      y += nodeHeight(n) + ROW_GAP;
+      out[n.id] = { x, y: y + frameOf(n).top };
+      y += roomHeight(n) + ROW_GAP;
     }
     x += NODE_W + COL_GAP;
   }
@@ -152,15 +177,16 @@ function autoLayout(nodes: NodeItem[], connectors: Arrow[]): Positions {
 function placeAll(nodes: NodeItem[], connectors: Arrow[], saved: Positions): Positions {
   const placed = nodes.filter((n) => saved[n.id]);
   if (placed.length === 0) return autoLayout(nodes, connectors);
-  const bottom = Math.max(...placed.map((n) => saved[n.id]!.y + nodeHeight(n))) + ROW_GAP;
+  const bottom = Math.max(...placed.map((n) => roomBottom(n, saved[n.id]!))) + ROW_GAP;
   let x = Math.min(...placed.map((n) => saved[n.id]!.x));
   const out: Positions = {};
   for (const n of nodes) {
     const at = saved[n.id];
     if (at) out[n.id] = at;
     else {
-      out[n.id] = { x, y: bottom };
-      x += NODE_W + ROW_GAP;
+      const f = frameOf(n);
+      out[n.id] = { x: x + f.side, y: bottom + f.top };
+      x += NODE_W + 2 * f.side + ROW_GAP;
     }
   }
   return out;
@@ -169,7 +195,8 @@ function placeAll(nodes: NodeItem[], connectors: Arrow[], saved: Positions): Pos
 function bounds(nodes: NodeItem[], positions: Positions) {
   const boxes = nodes.flatMap((n) => {
     const p = positions[n.id];
-    return p ? [{ x0: p.x, y0: p.y, x1: p.x + NODE_W, y1: p.y + nodeHeight(n) }] : [];
+    const f = frameOf(n);
+    return p ? [{ x0: p.x - f.side, y0: p.y - f.top, x1: p.x + NODE_W + f.side, y1: roomBottom(n, p) }] : [];
   });
   const device = positions[DEVICE];
   if (device) boxes.push({ x0: device.x, y0: device.y, x1: device.x + DEVICE_W, y1: device.y + DEVICE_H });
@@ -187,6 +214,7 @@ function bounds(nodes: NodeItem[], positions: Positions) {
 interface Edge {
   connector: ConnectorItem;
   d: string;
+  start: Point;
   /** Where the label goes. */
   mid: Point;
   end: Point;
@@ -216,6 +244,19 @@ function route(a: Point, b: Point, offset: number, below: number): { d: string; 
   };
 }
 
+/**
+ * An arrow's colors: from its start's country color to its end's, across the map (the arrow's
+ * strokes and head are painted with it, as `url(#id)`).
+ */
+function EdgeGradient({ id, start, end, from, to }: { id: string; start: Point; end: Point; from: string; to: string }) {
+  return (
+    <linearGradient id={id} gradientUnits="userSpaceOnUse" x1={start.x} y1={start.y} x2={end.x} y2={end.y}>
+      <stop offset="0" style={{ stopColor: from }} />
+      <stop offset="1" style={{ stopColor: to }} />
+    </linearGradient>
+  );
+}
+
 /** The arrowhead at input `b`, just outside its port. */
 const arrowHead = (b: Point) => `M${b.x - 19},${b.y - 6} L${b.x - 8},${b.y} L${b.x - 19},${b.y + 6} Z`;
 
@@ -232,12 +273,9 @@ function edgesOf(nodes: NodeItem[], positions: Positions, connectors: ConnectorI
     const index = seen.get(key) ?? 0;
     seen.set(key, index + 1);
     const offset = (index - ((count.get(key) ?? 1) - 1) / 2) * 28;
-    const bottom = (id: string) => {
-      const n = nodes.find((n) => n.id === id)!;
-      return positions[id]!.y + nodeHeight(n);
-    };
+    const bottom = (id: string) => roomBottom(nodes.find((n) => n.id === id)!, positions[id]!);
     const { d, mid } = route(a, b, offset, Math.max(bottom(c.a.node), bottom(c.b.node)));
-    return [{ connector: c, d, mid, end: b }];
+    return [{ connector: c, d, mid, start: a, end: b }];
   });
 }
 
@@ -249,6 +287,7 @@ interface RouteEdge {
   /** The exit is `route.final`. */
   isDefault: boolean;
   d: string;
+  start: Point;
   mid: Point;
   end: Point;
 }
@@ -256,7 +295,7 @@ interface RouteEdge {
 function routeEdgesOf(nodes: NodeItem[], positions: Positions, routings: RoutingItem[]): RouteEdge[] {
   const bottom = (id: string) => {
     const n = nodes.find((n) => n.id === id);
-    return n && positions[id] ? positions[id].y + nodeHeight(n) : 0;
+    return n && positions[id] ? roomBottom(n, positions[id]) : 0;
   };
   return routings.flatMap((r) =>
     r.exits.flatMap((exit) => {
@@ -267,7 +306,7 @@ function routeEdgesOf(nodes: NodeItem[], positions: Positions, routings: Routing
       // Offset, so it doesn't hide a connector between the same two protocols.
       const { d, mid } = route(a, b, 14, Math.max(bottom(r.node), bottom(exit.node)));
       return [
-        { key: `${r.node}/${r.protocol}>${exit.tag}`, routing: r, exit, isDefault: r.finalTag === exit.tag, d, mid, end: b },
+        { key: `${r.node}/${r.protocol}>${exit.tag}`, routing: r, exit, isDefault: r.finalTag === exit.tag, d, mid, start: a, end: b },
       ];
     }),
   );
@@ -279,6 +318,7 @@ interface LocalEdge {
   connector: LocalConnectorItem;
   exit: LocalExitItem;
   d: string;
+  start: Point;
   mid: Point;
   end: Point;
 }
@@ -299,9 +339,9 @@ function localEdgesOf(nodes: NodeItem[], positions: Positions, locals: LocalConn
     const index = seen.get(target(exit)) ?? 0;
     seen.set(target(exit), index + 1);
     const offset = (index - ((count.get(target(exit)) ?? 1) - 1) / 2) * 24;
-    const below = Math.max(positions[DEVICE]!.y + DEVICE_H, positions[n.id]!.y + nodeHeight(n));
+    const below = Math.max(positions[DEVICE]!.y + DEVICE_H, roomBottom(n, positions[n.id]!));
     const { d, mid } = route(a, b, offset, below);
-    return [{ key: `${c.id}>${exit.user}`, connector: c, exit, d, mid, end: b }];
+    return [{ key: `${c.id}>${exit.user}`, connector: c, exit, d, mid, start: a, end: b }];
   });
 }
 
@@ -370,12 +410,14 @@ function storeLocal(server: string, positions: Positions) {
 }
 
 /**
- * Node places on the map of one vpn-server, kept on the server so every admin's app shows
- * the same map. `move` only shows a place (while dragging); `save` also keeps it.
+ * Node places on the map of one vpn-server, kept on the server so every account's app shows
+ * the same map. `move` only shows a place (while dragging); `save` also keeps it. Only admins
+ * move nodes: for others (`editable` false) the server's places are all there is.
  */
 function usePositions(
   server: string,
   nodes: NodeItem[],
+  editable: boolean,
 ): { positions: Positions; move: (p: Positions) => void; save: (p: Positions) => void } {
   const { setView, attempt } = useApp();
   const stored = useMemo(() => {
@@ -392,10 +434,10 @@ function usePositions(
   if (opened !== server) {
     // A server opened: show the places kept on this device while it has none.
     setOpened(server);
-    const local = storedNone ? loadLocal(server) : {};
+    const local = storedNone && editable ? loadLocal(server) : {};
     setDraft(Object.keys(local).length > 0 ? { server, positions: local, offer: true } : null);
   }
-  const positions = draft?.server === server ? draft.positions : stored;
+  const positions = editable && draft?.server === server ? draft.positions : stored;
 
   // Counts moves and saves, so a save done after another move leaves that one shown.
   const edits = useRef(0);
@@ -423,12 +465,12 @@ function usePositions(
 
   const offer = draft?.offer && draft.server === server ? draft.positions : null;
   useEffect(() => {
-    if (offer) save(offer);
-  }, [offer, save]);
+    if (offer && editable) save(offer);
+  }, [offer, editable, save]);
   // The server's places win over ones left on this device.
   useEffect(() => {
-    if (!storedNone) storeLocal(server, {});
-  }, [server, storedNone]);
+    if (!storedNone && editable) storeLocal(server, {});
+  }, [server, storedNone, editable]);
 
   return { positions, move, save };
 }
@@ -437,7 +479,7 @@ function usePositions(
 
 type Drag =
   | { kind: "pan"; start: Point; origin: Point; moved: boolean; edge: string | null }
-  | { kind: "node"; id: string; grab: Point; start: Point; base: Positions; moved: boolean; last?: Positions }
+  | { kind: "node"; id: string; pool?: string; grab: Point; start: Point; base: Positions; moved: boolean; last?: Positions }
   | { kind: "link"; from: Port; start: Point; moved: boolean; over: Port | null }
   | { kind: "pinch"; k: number; dist: number; anchor: Point };
 
@@ -478,14 +520,26 @@ export function NetworkPage({ hidden }: { hidden: boolean }) {
   const [providers, setProviders] = useState(false);
   // Kept here so the form survives closing the menu and switching nodes.
   const install = useInstallState();
+  // The pool whose menu is open.
+  const [poolMenu, setPoolMenu] = useState<string | null>(null);
   const cloud = session?.cloud ?? null;
-  useCloudPolling(!hidden && (cloud?.servers.some((s) => s.busy) ?? false));
+  useCloudPolling(!hidden && ((cloud?.servers.some((s) => s.busy) || cloud?.pools.some((p) => p.busy)) ?? false));
   const closeMenu = useCallback(() => setMenu(null), []);
+  const closePoolMenu = useCallback(() => setPoolMenu(null), []);
   if (!session) return <Page title={t("nav.network")} hidden={hidden} />;
 
-  // Cloud servers that are no node (yet): starting, failed, being deleted.
-  const pending = (cloud?.servers ?? []).filter((s) => !session.nodes.some((n) => n.id === s.node));
-  const pendingCards = pending.map((s) => <PendingServer key={s.id} server={s} onDelete={() => setDeleting(s)} />);
+  const pools = cloud?.pools ?? [];
+  // Cloud servers that are no node (yet): starting, failed, being deleted. A pool's servers
+  // show in the pool.
+  const pending = (cloud?.servers ?? []).filter(
+    (s) => !session.nodes.some((n) => n.id === s.node) && !pools.some((p) => p.id === s.pool),
+  );
+  // Pools without a node on the map: renting their first server, or failed to.
+  const homeless = pools.filter((p) => !session.nodes.some((n) => n.id === p.node));
+  const pendingCards = [
+    ...homeless.map((p) => <PoolCard key={p.id} pool={p} onOpen={() => setPoolMenu(p.id)} />),
+    ...pending.map((s) => <PendingServer key={s.id} server={s} onDelete={() => setDeleting(s)} />),
+  ];
   const hasProviders = !!session.dns || !!cloud;
 
   return (
@@ -494,16 +548,22 @@ export function NetworkPage({ hidden }: { hidden: boolean }) {
       hidden={hidden}
       fill
       fab={
-        <ExtendedFab icon="add" onClick={() => editNode(null)}>
-          {t("network.addNode")}
-        </ExtendedFab>
+        session.admin ? (
+          <ExtendedFab icon="add" onClick={() => editNode(null)}>
+            {t("network.addNode")}
+          </ExtendedFab>
+        ) : undefined
       }
     >
       {session.nodes.length === 0 ? (
         <div className="graph-empty">
           <div className="graph-empty-content">
             <EmptyState icon="hub">
-              {cloud ? t("network.emptyCloud") : t("network.empty")}
+              {!session.admin
+                ? t("accounts.subs.noAccess")
+                : cloud
+                  ? t("network.emptyCloud")
+                  : t("network.empty")}
             </EmptyState>
             {pendingCards}
             {hasProviders && (
@@ -521,10 +581,21 @@ export function NetworkPage({ hidden }: { hidden: boolean }) {
           hidden={hidden}
           pending={pendingCards}
           onOpenNode={setMenu}
+          onOpenPool={setPoolMenu}
           onProviders={hasProviders ? () => setProviders(true) : undefined}
         />
       )}
       {menu && <NodeMenu nodeId={menu} install={install} onDeleteCloud={setDeleting} onClose={closeMenu} />}
+      {poolMenu && (
+        <PoolMenu
+          poolId={poolMenu}
+          onOpenNode={(id) => {
+            setPoolMenu(null);
+            setMenu(id);
+          }}
+          onClose={closePoolMenu}
+        />
+      )}
       {providers && <ProvidersDialog onClose={() => setProviders(false)} />}
       {deleting && <CloudDeleteDialog server={deleting} onClose={() => setDeleting(null)} />}
     </Page>
@@ -536,6 +607,7 @@ function NetworkMap({
   hidden,
   pending: pendingServers,
   onOpenNode,
+  onOpenPool,
   onProviders,
 }: {
   session: SessionView;
@@ -543,16 +615,23 @@ function NetworkMap({
   /** Cards of the cloud servers being set up, shown over the map. */
   pending: ReactNode[];
   onOpenNode: (id: string) => void;
+  onOpenPool: (id: string) => void;
   onProviders?: () => void;
 }) {
   const t = useT();
-  const { view: appView, confirmRun, busy, tunnel } = useApp();
+  const { view: appView, run, confirmRun, busy, tunnel } = useApp();
   const { narrow } = useLayout();
   const { nodes, connectors, routings } = session;
+  // Admins only: the frames their nodes sit in.
+  const pools = session.cloud?.pools ?? [];
+  const cloudServers = session.cloud?.servers ?? [];
+  // Admins manage the nodes, move them and connect them; other accounts see the nodes they may
+  // use where the admins put them, and connect this device to them.
+  const admin = session.admin;
   // No device on servers too old to keep local connectors.
   const locals = session.localConnectors;
   const server = (appView.remote?.active ? appView.remote.id : null) ?? session.name;
-  const { positions: saved, move, save } = usePositions(server, nodes);
+  const { positions: saved, move, save } = usePositions(server, nodes, admin);
   const [devicePlace, moveDevice, saveDevice] = useDevicePosition(server);
   const links = useMemo(() => [...connectors, ...routingLinks(routings)], [connectors, routings]);
   const nodePositions = useMemo(() => placeAll(nodes, links, saved), [nodes, links, saved]);
@@ -567,6 +646,12 @@ function NetworkMap({
   const edges = useMemo(() => edgesOf(nodes, positions, connectors), [nodes, positions, connectors]);
   const routeEdges = useMemo(() => routeEdgesOf(nodes, positions, routings), [nodes, positions, routings]);
   const localEdges = useMemo(() => localEdgesOf(nodes, positions, locals ?? []), [nodes, positions, locals]);
+  // Each node in its country's color (gray where that isn't known, as for this device); arrows
+  // go from one end's color to the other's, by gradients with ids unique to this map.
+  const nodeColors = useMemo(() => new Map(nodes.map((n) => [n.id, countryColor(n.country)])), [nodes]);
+  const colorOf = (id: string | null) => (id && nodeColors.get(id)) || countryColor(null);
+  const uid = `edge${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const edgeStyle = (gradient: string) => ({ "--edge": `url(#${gradient})` }) as CSSProperties;
   // The device's menu, a local connector being edited, and the one whose panel is open.
   const [deviceMenu, setDeviceMenu] = useState(false);
   const [localDraft, setLocalDraft] = useState<LocalConnectorDraft | null>(null);
@@ -575,12 +660,23 @@ function NetworkMap({
   /** The account's subscription on `protocol` of `node`, which the device can connect through. */
   const ownUser = (node: string, protocol: string) =>
     session.users.find((u) => u.account === session.accountId && u.node === node && u.protocol === protocol);
-  /** What `a` and `b` would link: a connector between nodes, or the device to a subscription. */
-  const linkable = (a: Port, b: Port): boolean => {
-    if (ends(a, b)) return true;
-    const input = deviceInput(a, b);
-    return !!input && !!ownUser(input.node, input.protocol);
+  /** The node and protocol of input `port`, if they are still there. */
+  const protocolAt = (port: Port) => {
+    const node = nodes.find((n) => n.id === port.node);
+    const protocol = node?.protocols.find((p) => p.id === port.protocol);
+    return node && protocol ? { node, protocol } : null;
   };
+  /**
+   * What `a` and `b` would link: a connector between nodes, or the device to a protocol's input
+   * (through the account's subscription there, added first when it has none).
+   */
+  const linkable = (a: Port, b: Port): boolean => {
+    if (admin && ends(a, b)) return true;
+    const input = deviceInput(a, b);
+    return !!input && !!protocolAt(input);
+  };
+  /** Whether a link may start at `port`: for non-admins only the device's, to an input. */
+  const canStart = (port: Port) => admin || port.node === DEVICE || port.side === "in";
   // The split routing being edited, from its arrow's label.
   const [routing, setRouting] = useState<{ node: NodeItem; protocol: ProtocolItem } | null>(null);
   const editRouting = (r: RoutingItem) => {
@@ -692,23 +788,47 @@ function NetworkMap({
   // ---- connecting ----
 
   /**
+   * Subscribe the account to the protocol at `input`, then start a local connector through the
+   * new subscription.
+   */
+  const subscribeAndWire = async (input: Port) => {
+    const at = protocolAt(input);
+    if (!at || busy) return;
+    // The new subscription, found in the view the command returns.
+    const added: { id: string | null } = { id: null };
+    const r = await run(t("accounts.subs.busy", { node: at.node.name, protocol: at.protocol.label }), async () => {
+      const done = await api.subscribe(input.node, input.protocol);
+      added.id =
+        done.view.session?.users.find(
+          (u) => u.account === session.accountId && u.node === input.node && u.protocol === input.protocol,
+        )?.id ?? null;
+      return done;
+    });
+    if (r.ok && added.id) setLocalDraft({ connector: null, add: added.id });
+  };
+
+  /**
    * Connect `a` and `b` if they are an output and an input: a connector between nodes, or the
-   * device to a subscription of the account (a local connector). Says whether they were.
+   * device to a protocol of a node (a local connector through the account's subscription there,
+   * subscribing first when it has none). Says whether they were.
    */
   const connect = (a: Port, b: Port): boolean => {
     const input = deviceInput(a, b);
-    const user = input && ownUser(input.node, input.protocol);
-    if (user) {
-      setLocalDraft({ connector: null, add: user.id });
+    if (input) {
+      const user = ownUser(input.node, input.protocol);
+      if (user) setLocalDraft({ connector: null, add: user.id });
+      else if (protocolAt(input)) void subscribeAndWire(input);
+      else return false;
       return true;
     }
-    const d = ends(a, b);
+    const d = admin ? ends(a, b) : null;
     if (d) setDraft(d);
     return !!d;
   };
 
   /** A port clicked (or pressed with the keyboard) instead of dragged. */
   const choosePort = (port: Port) => {
+    if (!canStart(port)) return;
     setSelected(null);
     if (pending && !samePort(pending, port) && connect(pending, port)) setPending(null);
     else setPending(samePort(pending, port) ? null : port);
@@ -719,8 +839,10 @@ function NetworkMap({
   const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
     const target = e.target as Element;
-    const port = portOf(target);
-    if (!port && target.closest("button, .graph-toolbar, .graph-side")) return;
+    // A port nothing can start from pans, like the card it is on.
+    const found = portOf(target);
+    const port = found && canStart(found) ? found : null;
+    if (!port && target.closest("button:not([data-port]), .graph-toolbar, .graph-side")) return;
     const at = local(e);
     pointers.current.set(e.pointerId, at);
     canvas.current!.setPointerCapture(e.pointerId);
@@ -738,13 +860,15 @@ function NetworkMap({
       drag.current = { kind: "link", from: port, start: at, moved: false, over: null };
       return;
     }
+    // A pool's head moves its node too, and opens the pool.
     const head = target.closest<HTMLElement>("[data-node-head]");
     const id = head?.dataset.nodeHead;
+    const pool = head?.dataset.pool;
     const p = id ? latest.current.positions[id] : undefined;
     if (id && p) {
       const m = toMap(at);
       const base = latest.current.nodePositions;
-      drag.current = { kind: "node", id, grab: { x: m.x - p.x, y: m.y - p.y }, start: at, base, moved: false };
+      drag.current = { kind: "node", id, pool, grab: { x: m.x - p.x, y: m.y - p.y }, start: at, base, moved: false };
       return;
     }
     const edge = target.closest<SVGElement>("[data-edge]")?.dataset.edge ?? null;
@@ -815,6 +939,7 @@ function NetworkMap({
       if (d.kind === "node") {
         setPending(null);
         if (d.id === DEVICE) setDeviceMenu(true);
+        else if (d.pool) onOpenPool(d.pool);
         else onOpenNode(d.id);
       } else if (!d.edge) setPending(null);
     }
@@ -874,9 +999,13 @@ function NetworkMap({
     ? pending.node === DEVICE
       ? t("network.device.hintChoose")
       : t(pending.side === "out" ? "network.hintChooseInput" : "network.hintChooseOutput", { place: place(pending) })
-    : narrow
-      ? t("network.hintNarrow")
-      : t("network.hintWide");
+    : admin
+      ? t(narrow ? "network.hintNarrow" : "network.hintWide")
+      : locals
+        ? t(narrow ? "network.hintUserNarrow" : "network.hintUserWide")
+        : narrow
+          ? null
+          : t("network.hintZoom");
 
   return (
     <>
@@ -896,23 +1025,40 @@ function NetworkMap({
           viewBox={`${svgBox.x} ${svgBox.y} ${svgBox.w} ${svgBox.h}`}
           aria-hidden="true"
         >
-          {edges.map(({ connector: c, d, end }) => (
-            <g key={c.id} className={cx("graph-edge", `kind-${c.kind}`, c.id === selected && "selected")} data-edge={c.id}>
+          <defs>
+            {edges.map(({ connector: c, start, end }, i) => (
+              <EdgeGradient key={c.id} id={`${uid}-c${i}`} start={start} end={end} from={colorOf(c.a.node)} to={colorOf(c.b.node)} />
+            ))}
+            {routeEdges.map((e, i) => (
+              <EdgeGradient key={e.key} id={`${uid}-r${i}`} start={e.start} end={e.end} from={colorOf(e.routing.node)} to={colorOf(e.exit.node)} />
+            ))}
+            {localEdges.map((e, i) => (
+              <EdgeGradient key={e.key} id={`${uid}-l${i}`} start={e.start} end={e.end} from={colorOf(DEVICE)} to={colorOf(e.exit.node)} />
+            ))}
+          </defs>
+          {edges.map(({ connector: c, d, end }, i) => (
+            <g
+              key={c.id}
+              className={cx("graph-edge", `kind-${c.kind}`, c.id === selected && "selected")}
+              style={edgeStyle(`${uid}-c${i}`)}
+              data-edge={c.id}
+            >
               <path className="hit" d={d} />
               <path className="line" d={d} />
               <path className="flow" d={d} />
               <path className="arrow" d={arrowHead(end)} />
             </g>
           ))}
-          {routeEdges.map((e) => (
-            <g key={e.key} className={cx("graph-edge", "kind-routing", e.isDefault && "default")}>
+          {routeEdges.map((e, i) => (
+            <g key={e.key} className={cx("graph-edge", "kind-routing", e.isDefault && "default")} style={edgeStyle(`${uid}-r${i}`)}>
               <path className="line" d={e.d} />
               <path className="arrow" d={arrowHead(e.end)} />
             </g>
           ))}
-          {localEdges.map((e) => (
+          {localEdges.map((e, i) => (
             <g
               key={e.key}
+              style={edgeStyle(`${uid}-l${i}`)}
               className={cx(
                 "graph-edge",
                 "kind-local",
@@ -931,28 +1077,84 @@ function NetworkMap({
         </svg>
 
         {nodes.map((n) => {
+          const pool = pools.find((p) => p.id === n.pool);
+          const at = positions[n.id];
+          if (!pool || !at) return null;
+          const moving = cloudServers.find((s) => s.id === pool.pending) ?? null;
+          return (
+            <section
+              key={`pool-${pool.id}`}
+              className={cx("graph-pool", pool.busy && "busy", poolTone(pool))}
+              style={
+                {
+                  left: at.x - POOL_PAD,
+                  top: at.y - POOL_HEAD_H,
+                  width: NODE_W + 2 * POOL_PAD,
+                  height: roomHeight(n),
+                  "--node": colorOf(n.id),
+                } as CSSProperties
+              }
+              aria-label={t("network.pool.label", { name: pool.name })}
+            >
+              <div
+                className="graph-pool-head"
+                data-node-head={n.id}
+                data-pool={pool.id}
+                role="button"
+                tabIndex={0}
+                title={pool.message ?? pool.subtitle}
+                aria-label={t("network.pool.manageLabel", { name: pool.name })}
+                onKeyDown={(e: ReactKeyboardEvent) => {
+                  if (e.key !== "Enter" && e.key !== " ") return;
+                  e.preventDefault();
+                  onOpenPool(pool.id);
+                }}
+              >
+                <span className="graph-node-icon">
+                  <Icon name="sync" small />
+                </span>
+                <span className="graph-node-title">
+                  <span className="title-small">{pool.name}</span>
+                  <span className="label-medium">{poolLine(t, pool, moving)}</span>
+                </span>
+                <span className="graph-pool-status label-small">{pool.status}</span>
+              </div>
+            </section>
+          );
+        })}
+
+        {nodes.map((n) => {
           const at = positions[n.id]!;
-          const where = n.local ? t("network.thisServer") : n.cloud ? t("network.cloudServer") : (n.connection?.host ?? "");
+          const where = n.local
+            ? t("network.thisServer")
+            : n.pool
+              ? (n.connection?.host ?? t("network.cloudServer"))
+              : n.cloud
+                ? t("network.cloudServer")
+                : (n.connection?.host ?? "");
           const tag = [n.country, where].filter(Boolean).join(" · ");
           return (
             <section
               key={n.id}
-              className={cx("graph-node", n.local && "local")}
-              style={{ left: at.x, top: at.y, width: NODE_W }}
+              className={cx("graph-node", "country", n.local && "local", n.pool && "in-pool")}
+              style={{ left: at.x, top: at.y, width: NODE_W, "--node": colorOf(n.id) } as CSSProperties}
               aria-label={t("network.nodeLabel", { name: n.name })}
             >
               <div
                 className="graph-node-head"
-                data-node-head={n.id}
                 title={t("network.nodeHeadTitle", { subtitle: n.subtitle })}
-                role="button"
-                tabIndex={0}
-                aria-label={t("network.manageNode", { name: n.name })}
-                onKeyDown={(e) => {
-                  if (e.key !== "Enter" && e.key !== " ") return;
-                  e.preventDefault();
-                  onOpenNode(n.id);
-                }}
+                // Only admins open, and move, nodes.
+                {...(admin && {
+                  "data-node-head": n.id,
+                  role: "button",
+                  tabIndex: 0,
+                  "aria-label": t("network.manageNode", { name: n.name }),
+                  onKeyDown: (e: ReactKeyboardEvent) => {
+                    if (e.key !== "Enter" && e.key !== " ") return;
+                    e.preventDefault();
+                    onOpenNode(n.id);
+                  },
+                })}
               >
                 <span className="graph-node-icon">
                   <Icon name={n.cloud ? "cloud" : "dns"} small />
@@ -999,7 +1201,8 @@ function NetworkMap({
                         {users}
                       </span>
                     )}
-                    {port("out")}
+                    {/* Only admins connect nodes: others only see where this device goes in. */}
+                    {admin && port("out")}
                   </div>
                 );
               })}
@@ -1119,7 +1322,7 @@ function NetworkMap({
         <IconButton icon="add" label={t("network.zoomIn")} onClick={() => zoomAt(1.25)} />
         <IconButton icon="remove" label={t("network.zoomOut")} onClick={() => zoomAt(0.8)} />
         <IconButton icon="fitScreen" label={t("network.fit")} onClick={() => void fit()} />
-        <IconButton icon="autoArrange" label={t("network.arrange")} onClick={arrange} />
+        {admin && <IconButton icon="autoArrange" label={t("network.arrange")} onClick={arrange} />}
         {onProviders && <IconButton icon="cloud" label={t("network.providers")} onClick={onProviders} />}
       </div>
 
@@ -1162,7 +1365,7 @@ function NetworkMap({
       )}
       </div>
       )}
-      {!selectedEdge && !selectedConnector && (
+      {!selectedEdge && !selectedConnector && hint && (
         <p className={cx("graph-hint body-small", pending && "active")} aria-live="polite">
           {hint}
         </p>

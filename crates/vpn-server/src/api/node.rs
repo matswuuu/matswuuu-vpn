@@ -98,7 +98,8 @@ pub struct Node {
     /// The country the node itself reported (see `POST /nodes/{id}/detect-country`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_country: Option<String>,
-    /// Where its card is on the network map; admins only. `None` until it is moved there.
+    /// Where its card is on the network map, the same for every account (only admins move
+    /// it). `None` until it is moved there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<MapPosition>,
     /// Total bytes allowed on it, shared by every account using it; `None` is unlimited.

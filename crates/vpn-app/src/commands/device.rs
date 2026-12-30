@@ -17,6 +17,7 @@ pub(crate) fn tunnel_status(tunnel: State<'_, Tunnel>) -> TunnelStatus {
 /// Connect this device through a protocol user: all its traffic goes through the user's
 /// server. Replaces the connection there is.
 #[tauri::command]
+// korsai-ignore[blocking-in-async]: the blocking part is `Store::save` in `remember_tunnel`, which saves only on Android (`cfg!(target_os = "android")`): state.json there, a few KB in the app's own data folder
 pub(crate) async fn connect(
     app: AppHandle,
     state: State<'_, App>,

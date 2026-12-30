@@ -26,25 +26,6 @@ pub struct Socks5Auth {
     pub pass: String,
 }
 
-impl Socks5 {
-    pub fn new(address: impl Into<String>, port: u16) -> Self {
-        Self {
-            address: address.into(),
-            port,
-            auth: None,
-            udp: true,
-        }
-    }
-
-    pub fn with_auth(mut self, user: impl Into<String>, pass: impl Into<String>) -> Self {
-        self.auth = Some(Socks5Auth {
-            user: user.into(),
-            pass: pass.into(),
-        });
-        self
-    }
-}
-
 impl Bound for Socks5 {
     fn kind(&self) -> &'static str {
         "socks5"

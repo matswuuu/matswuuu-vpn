@@ -46,6 +46,7 @@ impl Progress {
     pub fn to_window(app: AppHandle, total: u32) -> Self {
         Self::new(
             move |e| {
+                // korsai-ignore[silent-error]: live progress for the window, which may be closed meanwhile; the command's result carries the outcome (success or the error)
                 let _ = app.emit(PROGRESS_EVENT, e);
             },
             total,

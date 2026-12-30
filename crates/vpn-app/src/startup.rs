@@ -1,10 +1,9 @@
 use serde::Serialize;
 use vpn_api::{ConnectorType, TemplateKind};
 
-use crate::cloud::ProviderKind;
 use crate::templates;
 use crate::tunnel::{TunnelStatus, TunnelSupport};
-use crate::view::{self, AppView, SizeItem};
+use crate::view::AppView;
 // ---- start --------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,25 +46,6 @@ pub struct InitData {
     /// This device's VPN connection.
     pub tunnel: TunnelStatus,
     pub tunnel_support: TunnelSupport,
-    /// What the sizes of a new server are at each kind of cloud provider, for setting up a
-    /// vpn-server there.
-    pub cloud_sizes: CloudSizes,
-}
-
-/// The sizes of a new server at each kind of cloud provider, with its default machine types.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudSizes {
-    pub oracle: Vec<SizeItem>,
-    pub aws: Vec<SizeItem>,
-}
-
-pub(crate) fn cloud_sizes() -> CloudSizes {
-    let sizes = |kind: ProviderKind| view::size_items(&vpn_server::cloud::sizes(&kind.blank()));
-    CloudSizes {
-        oracle: sizes(ProviderKind::Oracle),
-        aws: sizes(ProviderKind::Aws),
-    }
 }
 
 pub(crate) fn templates() -> Templates {

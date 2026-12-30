@@ -24,10 +24,39 @@ export const home = {
   "home.address": "Address",
   "home.traffic": "Your traffic",
   "home.protocol": "Protocol",
+  "home.showServer": "Show server details",
+  "home.hideServer": "Hide server details",
 
   // The globe with the servers.
   "home.map.label": "A globe with your servers and the links between them",
   "home.map.drag": "Drag to turn the globe",
+  // Where this device is on it (its location), linked to the server it connects through.
+  "home.map.device": "This device",
+
+  // The route from this device to a server: the routers on the way, with their round trips.
+  "home.route.open": "Trace the route",
+  "home.route.title": "Route to {name}",
+  "home.route.tracing": "Tracing the route…",
+  "home.route.again": "Trace again",
+  "home.route.label": "A globe with the route from this device to {name}",
+  "home.route.steps": "Steps of the route",
+  "home.route.summary": {
+    one: "{count} step, {ms} to {host} and back",
+    other: "{count} steps, {ms} to {host} and back",
+  },
+  "home.route.unreached": "{host} didn't answer: the route is shown as far as it got.",
+  "home.route.failed": "Couldn't trace the route: {error}",
+  "home.route.local": "Local network",
+  "home.route.noAnswer": "No answer",
+  "home.route.noAnswerText": "This router doesn't answer traces",
+  "home.route.unknownPlace": "Unknown place",
+  "home.route.overTcp": "over TCP",
+  "home.route.ms": "{ms} ms",
+  // How much a step adds to the round trip of the one before it.
+  "home.route.added": "+{ms}",
+  "home.route.slowest": "The slowest step",
+  "home.route.approximate":
+    "Times are round trips from this device. Where routers are comes from their addresses, so it is only rough.",
 
   // The IP address the internet sees.
   "home.ip.title": "Your IP address",

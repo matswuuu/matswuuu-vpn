@@ -20,6 +20,7 @@ pub struct Oracle {
 }
 
 impl Oracle {
+    // korsai-ignore[stringly-error]: the message (why the API key can't be used) goes through `Providers::provider` to an HTTP 500 body via `ApiErr::internal` or to the app's error for renting a server; no caller tells failures apart
     pub fn new(config: OracleConfig) -> Result<Self, String> {
         let key = signing_key(&config.private_key)?;
         let key_id = format!("{}/{}/{}", config.tenancy, config.user, config.fingerprint);

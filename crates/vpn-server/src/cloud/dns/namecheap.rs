@@ -28,6 +28,7 @@ const TTL_MAX: u32 = 60000;
 /// Read-change-write of a domain's records, one at a time.
 static EDITS: Mutex<()> = Mutex::const_new(());
 
+// korsai-ignore[stringly-error]: through `dns::validate_config` the message goes as is to whoever entered the config (an HTTP 400 body, the app's DNS provider form); no caller tells failures apart
 pub fn validate(config: &NamecheapConfig) -> Result<(), String> {
     let plain = |s: &str| !s.trim().is_empty() && !s.contains(char::is_whitespace);
     if !plain(&config.api_user) {

@@ -20,6 +20,7 @@ use vpn_i18n::tr;
 use vpn_server::api::version_newer;
 use vpn_server::cores::{Core, CoreVersion};
 use vpn_server::release::{download_url, is_valid_tag, REPO};
+use vpn_server::util::now;
 
 pub use install::Apply;
 use install::Method;
@@ -118,19 +119,26 @@ pub struct Updater {
     busy: tokio::sync::Mutex<()>,
 }
 
-fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+/// The update `json` (a [`PENDING`] file) says is waiting, if it is newer than this version;
+/// whether its file is there is up to the caller.
+fn parse_pending(json: &[u8]) -> Option<Pending> {
+    let pending: Pending = serde_json::from_slice(json).ok()?;
+    let fresh = is_valid_tag(&pending.tag)
+        && version_newer(&pending.tag, OWN_VERSION)
+        && !pending.file.contains(['/', '\\']);
+    fresh.then_some(pending)
 }
 
 fn read_pending(dir: &Path) -> Option<Pending> {
-    let pending: Pending = serde_json::from_slice(&std::fs::read(dir.join(PENDING)).ok()?).ok()?;
-    let fresh = is_valid_tag(&pending.tag)
-        && version_newer(&pending.tag, OWN_VERSION)
-        && !pending.file.contains(['/', '\\'])
-        && dir.join(&pending.file).is_file();
-    fresh.then_some(pending)
+    let pending = parse_pending(&std::fs::read(dir.join(PENDING)).ok()?)?;
+    dir.join(&pending.file).is_file().then_some(pending)
+}
+
+/// [`read_pending`] for async code.
+async fn read_pending_async(dir: &Path) -> Option<Pending> {
+    let pending = parse_pending(&tokio::fs::read(dir.join(PENDING)).await.ok()?)?;
+    let file = tokio::fs::metadata(dir.join(&pending.file)).await;
+    file.is_ok_and(|m| m.is_file()).then_some(pending)
 }
 
 /// Remove every download in `dir` but `keep`.
@@ -145,6 +153,7 @@ fn clear_downloads(dir: &Path, keep: Option<&str>) {
             continue;
         }
         let path = entry.path();
+        // korsai-ignore[silent-error]: removing old downloads is cleanup; what is left is tried again on the next start (`Updater::new`) or download
         let _ = if path.is_dir() {
             std::fs::remove_dir_all(&path)
         } else {
@@ -169,6 +178,7 @@ impl Updater {
         });
         clear_downloads(&dir, pending.as_ref().map(|p| p.file.as_str()));
         if pending.is_none() {
+            // korsai-ignore[silent-error]: tidies the folder away only when it is empty; it may be missing or still hold a download that could not be removed
             let _ = std::fs::remove_dir(&dir);
         }
         Self {
@@ -213,6 +223,7 @@ impl Updater {
 
     fn change(&self, app: &AppHandle, f: impl FnOnce(&mut Inner)) {
         f(&mut lock(&self.inner));
+        // korsai-ignore[silent-error]: a live update for the window, which may be closed; the commands also return the status, and the next change sends it again
         let _ = app.emit(APP_UPDATE_EVENT, self.status());
     }
 
@@ -296,6 +307,7 @@ impl Updater {
         let Ok(_busy) = self.busy.try_lock() else {
             return self.status();
         };
+        // korsai-ignore[silent-error]: `refresh` logs a failure and keeps it as the status's `error`, which this returns
         let _ = self.refresh(app).await;
         self.status()
     }
@@ -349,8 +361,9 @@ impl Updater {
         let Ok(_busy) = self.busy.try_lock() else {
             return self.status();
         };
-        let Ok(method) = self.method.clone() else {
+        let Ok(method) = &self.method else {
             // Can't update itself: it can still tell there is a new version.
+            // korsai-ignore[silent-error]: `refresh` logs a failure and keeps it as the status's `error`, which this returns
             let _ = self.refresh(app).await;
             return self.status();
         };
@@ -380,7 +393,7 @@ impl Updater {
                 total: None,
             };
         });
-        match self.fetch_and_install(app, &method, &tag, &name).await {
+        match self.fetch_and_install(app, method, &tag, &name).await {
             Ok(apply) => {
                 crate::logs::info(&format!("downloaded matswuuu-vpn {tag}"));
                 self.change(app, |i| i.phase = Phase::Ready { tag, apply });
@@ -388,13 +401,14 @@ impl Updater {
             Err(e) => {
                 // An update installed or downloaded earlier is still ready, unless this download
                 // already removed it.
-                let back = match before {
+                let removed = matches!(
+                    before,
                     Phase::Ready {
                         apply: Apply::Install,
                         ..
-                    } if read_pending(&self.dir).is_none() => Phase::Idle,
-                    other => other,
-                };
+                    }
+                ) && read_pending_async(&self.dir).await.is_none();
+                let back = if removed { Phase::Idle } else { before };
                 self.fail(app, back, e);
             }
         }
@@ -411,11 +425,16 @@ impl Updater {
         let sums = download::fetch(&download_url(tag, "SHA256SUMS.txt"), &[]).await?;
         let sum = download::listed_sum(&String::from_utf8_lossy(&sums), name)
             .ok_or_else(|| tr!("{name} is not in the release's SHA256SUMS.txt"))?;
-        std::fs::create_dir_all(&self.dir)
+        tokio::fs::create_dir_all(&self.dir)
+            .await
             .map_err(|e| tr!("writing {}: {e}", self.dir.display()))?;
         // A new download replaces one waiting to be installed.
-        let _ = std::fs::remove_file(self.dir.join(PENDING));
-        clear_downloads(&self.dir, None);
+        // korsai-ignore[silent-error]: usually there is none; one left behind names a file `clear_downloads` removes next, which `read_pending` then ignores (also after the installed download below, removed as cleanup)
+        let _ = tokio::fs::remove_file(self.dir.join(PENDING)).await;
+        let dir = self.dir.clone();
+        tokio::task::spawn_blocking(move || clear_downloads(&dir, None))
+            .await
+            .map_err(|e| e.to_string())?;
         let file = self.dir.join(name);
         let last = Mutex::new((std::time::Instant::now(), 0_u64));
         download::to_file(&download_url(tag, name), &file, &sum, |received, total| {
@@ -453,7 +472,7 @@ impl Updater {
                         .await
                         .map_err(|e| e.to_string())
                         .and_then(|r| r);
-                let _ = std::fs::remove_file(&file);
+                let _ = tokio::fs::remove_file(&file).await;
                 installed?;
             }
             Apply::Install => {
@@ -463,7 +482,8 @@ impl Updater {
                     kind: method.kind().to_string(),
                 };
                 let json = serde_json::to_vec(&pending).map_err(|e| e.to_string())?;
-                std::fs::write(self.dir.join(PENDING), json)
+                tokio::fs::write(self.dir.join(PENDING), json)
+                    .await
                     .map_err(|e| tr!("writing {}: {e}", self.dir.display()))?;
             }
         }
@@ -472,6 +492,7 @@ impl Updater {
 
     /// Finish the update that is ready: install it if it still needs that, and start the new
     /// version (the app exits). The connection is closed first.
+    // korsai-ignore[stringly-error]: its one caller, the `apply_app_update` command, hands the message to the UI as is; nothing tells failures apart
     pub async fn apply(&self, app: &AppHandle) -> Result<(), String> {
         let _busy = self
             .busy
@@ -518,7 +539,10 @@ impl Updater {
                 });
                 return Err(e);
             }
-            clear_downloads(&self.dir, None);
+            let dir = self.dir.clone();
+            tokio::task::spawn_blocking(move || clear_downloads(&dir, None))
+                .await
+                .map_err(|e| e.to_string())?;
         }
         #[cfg(windows)]
         if matches!(method, Method::WindowsInstaller(_)) {

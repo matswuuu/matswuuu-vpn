@@ -109,7 +109,7 @@ pub struct NodeRecord {
     /// Country the node reported when asked from the node itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_country: Option<String>,
-    /// Where its card is on the network map, shared by every admin's app.
+    /// Where its card is on the network map, shared by every account's app (admins move it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<api::MapPosition>,
     /// Total bytes allowed on it, shared by every account using it; `None` is unlimited.
@@ -177,7 +177,7 @@ impl NodeRecord {
             country: self.effective_country().map(str::to_string),
             country_override: self.country.clone().filter(|_| admin),
             detected_country: self.detected_country.clone(),
-            position: self.position.filter(|_| admin),
+            position: self.position,
             limit: self.limit,
             usage: self.used,
         }
@@ -214,6 +214,100 @@ impl CloudServerRecord {
     /// Take its DNS record away, for [`State::dns_cleanup`] if it was made.
     pub fn take_dns(&mut self) -> Option<DnsCleanup> {
         DnsCleanup::of(self.server.dns.take(), std::mem::take(&mut self.dns_data))
+    }
+}
+
+/// A pool (see [`api::PoolSpec`]), with what it takes to set its node up again on a new
+/// server: how each protocol was installed, each subscription added and each connector with
+/// an end on the node installed, as asked through the API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolRecord {
+    #[serde(flatten)]
+    pub pool: api::Pool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installs: Vec<PoolInstall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<PoolUser>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connectors: Vec<PoolConnector>,
+    /// Checks in a row that found the address dropped by the DPI (a probe can miss once).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub strikes: u32,
+    /// Servers in a row that could not take over.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failures: u32,
+    /// A check was asked for (`POST /pools/{id}/check`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_asked: bool,
+    /// Servers rented for it so far, which number their names.
+    #[serde(default)]
+    pub launched: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// How protocol `protocol` ([`NodeProtocol::id`]) of a pool's node was installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolInstall {
+    pub protocol: String,
+    pub spec: api::InstallSpec,
+}
+
+/// How subscription `user` ([`ProtocolUser::id`]) on a pool's node was added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolUser {
+    pub user: String,
+    pub request: vpn_api::AddUserRequest,
+}
+
+/// How connector `connector` ([`InstalledConnector::id`]), with an end on a pool's node, was
+/// installed: its settings, secrets included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolConnector {
+    pub connector: String,
+    pub spec: api::ConnectorSpec,
+}
+
+impl PoolRecord {
+    pub fn install_of(&self, protocol: &str) -> Option<&api::InstallSpec> {
+        self.installs
+            .iter()
+            .find(|i| i.protocol == protocol)
+            .map(|i| &i.spec)
+    }
+
+    pub fn request_of(&self, user: &str) -> Option<&vpn_api::AddUserRequest> {
+        self.users
+            .iter()
+            .find(|u| u.user == user)
+            .map(|u| &u.request)
+    }
+
+    /// Keep how `protocol` was installed, in place of what was kept for it.
+    pub fn keep_install(&mut self, protocol: &str, spec: api::InstallSpec) {
+        self.installs.retain(|i| i.protocol != protocol);
+        self.installs.push(PoolInstall {
+            protocol: protocol.to_string(),
+            spec,
+        });
+    }
+
+    pub fn keep_user(&mut self, user: &str, request: vpn_api::AddUserRequest) {
+        self.users.retain(|u| u.user != user);
+        self.users.push(PoolUser {
+            user: user.to_string(),
+            request,
+        });
+    }
+
+    pub fn keep_connector(&mut self, connector: &str, spec: api::ConnectorSpec) {
+        self.connectors.retain(|c| c.connector != connector);
+        self.connectors.push(PoolConnector {
+            connector: connector.to_string(),
+            spec,
+        });
     }
 }
 
@@ -299,13 +393,18 @@ pub struct State {
     /// deleted afterwards stays deleted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub direct_connectors_added: bool,
+    /// Nodes that move to a new cloud server once theirs is blocked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<PoolRecord>,
 }
 
 impl State {
+    // korsai-ignore[stringly-error]: the message (the file's path and the I/O or JSON error) is only shown: printed by the `vpn-server` CLI or the app, logged, or sent as an HTTP 500 body through `ApiErr::internal`; no caller tells failures apart
     pub fn load(path: &Path) -> Result<Self, String> {
         Ok(load_json(path)?.unwrap_or_default())
     }
 
+    // korsai-ignore[stringly-error]: the message (the file's path and the I/O or JSON error) is only shown: printed by the `vpn-server` CLI or the app, logged, or sent as an HTTP 500 body through `ApiErr::internal`; no caller tells failures apart
     pub fn save(&self, path: &Path) -> Result<(), String> {
         save_json(path, self)
     }
@@ -431,9 +530,9 @@ impl State {
             return false;
         };
         user.usage = user.usage.saturating_add(delta);
-        let node_id = user.node.clone();
+        let node_id = &user.node;
         let account_id = user.account.clone();
-        if let Some(n) = self.nodes.iter_mut().find(|n| n.id == node_id) {
+        if let Some(n) = self.nodes.iter_mut().find(|n| &n.id == node_id) {
             n.used = n.used.saturating_add(delta);
         }
         if let Some(a) = account_id.and_then(|id| self.accounts.iter_mut().find(|a| a.id == id)) {
@@ -449,9 +548,9 @@ impl State {
                 continue;
             };
             let used = std::mem::take(&mut user.usage);
-            let node = user.node.clone();
+            let node = &user.node;
             let account = user.account.clone();
-            if let Some(n) = self.nodes.iter_mut().find(|n| n.id == node) {
+            if let Some(n) = self.nodes.iter_mut().find(|n| &n.id == node) {
                 n.used = n.used.saturating_sub(used);
             }
             if let Some(a) = account.and_then(|id| self.accounts.iter_mut().find(|a| a.id == id)) {
@@ -500,6 +599,52 @@ impl State {
 
     pub fn cloud_server_mut(&mut self, id: &str) -> Option<&mut CloudServerRecord> {
         self.cloud_servers.iter_mut().find(|v| v.server.id == id)
+    }
+
+    pub fn pool(&self, id: &str) -> Option<&PoolRecord> {
+        self.pools.iter().find(|p| p.pool.id == id)
+    }
+
+    pub fn pool_mut(&mut self, id: &str) -> Option<&mut PoolRecord> {
+        self.pools.iter_mut().find(|p| p.pool.id == id)
+    }
+
+    /// The pool whose node is `node`.
+    pub fn pool_of_node(&self, node: &str) -> Option<&PoolRecord> {
+        self.pools
+            .iter()
+            .find(|p| p.pool.node.as_deref() == Some(node))
+    }
+
+    pub fn pool_of_node_mut(&mut self, node: &str) -> Option<&mut PoolRecord> {
+        self.pools
+            .iter_mut()
+            .find(|p| p.pool.node.as_deref() == Some(node))
+    }
+
+    /// The pool that runs on cloud server `server`, or is setting it up to take over.
+    pub fn pool_using(&self, server: &str) -> Option<&PoolRecord> {
+        self.pools.iter().find(|p| {
+            p.pool.server.as_deref() == Some(server) || p.pool.pending.as_deref() == Some(server)
+        })
+    }
+
+    /// Drop from the pools what they kept for what is gone: protocols no longer on their
+    /// node, subscriptions removed, connectors forgotten or replaced.
+    pub fn prune_pools(&mut self) {
+        let (nodes, users, connectors) = (&self.nodes, &self.users, &self.connectors);
+        for p in &mut self.pools {
+            let node = p.pool.node.as_deref().and_then(|id| nodes.iter().find(|n| n.id == id));
+            p.installs
+                .retain(|i| node.is_some_and(|n| n.protocol(&i.protocol).is_some()));
+            p.users.retain(|u| {
+                users
+                    .iter()
+                    .any(|x| x.id == u.user && node.is_some_and(|n| n.id == x.node))
+            });
+            p.connectors
+                .retain(|c| connectors.iter().any(|x| x.id == c.connector));
+        }
     }
 
     /// How many nodes and cloud servers have a DNS record.
@@ -802,6 +947,7 @@ pub fn trimmed(s: Option<&str>) -> Option<&str> {
 }
 
 /// The JSON file at `path`; `None` if there is none.
+// korsai-ignore[stringly-error]: the message (the file's path and the I/O or JSON error) is only shown: printed by the `vpn-server` CLI or the app, logged, or sent as an HTTP 500 body through `ApiErr::internal`; no caller tells failures apart
 pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -813,18 +959,21 @@ pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> 
 }
 
 /// Write `value` as JSON with [`write_private`].
+// korsai-ignore[stringly-error]: the message (the file's path and the I/O or JSON error) is only shown: printed by the `vpn-server` CLI or the app, logged, or sent as an HTTP 500 body through `ApiErr::internal`; no caller tells failures apart
 pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let data = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
     write_private(path, &data)
 }
 
 /// Write `data` to `path` atomically, readable by the owner only.
+// korsai-ignore[stringly-error]: the message (the file's path and the I/O or JSON error) is only shown: printed by the `vpn-server` CLI or the app, logged, or sent as an HTTP 500 body through `ApiErr::internal`; no caller tells failures apart
 pub fn write_private(path: &Path, data: &[u8]) -> Result<(), String> {
     let err = |e: std::io::Error| vpn_i18n::tr!("writing {}: {e}", path.display(), e = e);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(err)?;
     }
     let tmp = path.with_extension("tmp");
+    // korsai-ignore[silent-error]: clears what an interrupted write left; usually there is nothing (NotFound), and if it can't be removed, `create_new` below fails and that error is returned
     let _ = std::fs::remove_file(&tmp);
     {
         use std::io::Write;

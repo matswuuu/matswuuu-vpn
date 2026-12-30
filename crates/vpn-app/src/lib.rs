@@ -9,6 +9,7 @@
 
 mod app;
 mod app_update;
+mod blockcheck;
 mod cloud;
 mod commands;
 mod cores;
@@ -25,6 +26,7 @@ mod run;
 mod startup;
 pub mod store;
 mod templates;
+mod trace;
 pub mod tunnel;
 mod view;
 #[cfg(target_os = "android")]

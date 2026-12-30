@@ -44,6 +44,7 @@ pub(crate) async fn reset_account_usage(
 
 /// Issue a new API key for `account`. For one's own account the saved login switches to it.
 #[tauri::command]
+// korsai-ignore[blocking-in-async]: the blocking part is `Store::save` writing state.json (a few KB, in the app's own data folder) under the store lock, which keeps concurrent saves in order; moving it off this thread would need an ordered async save
 pub(crate) async fn new_key(state: State<'_, App>, account: String) -> CmdResult<Done<Shown>> {
     let (name, mine, url) = state.account(&account, |s, a| {
         (

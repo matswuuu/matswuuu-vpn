@@ -2,7 +2,6 @@
 //! with their SHA-256 checked. Follows redirects (release files are served from another host).
 
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Empty};
@@ -10,7 +9,6 @@ use hyper::body::{Bytes, Incoming};
 use hyper::{header, Request, Response};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
-use rustls::RootCertStore;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use vpn_i18n::tr;
@@ -21,23 +19,6 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 5;
 /// API answers and checksum files are small; anything bigger is not what was asked for.
 const MAX_SMALL: usize = 4 << 20;
-
-fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
-    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    if let Some(c) = CONFIG.get() {
-        return Ok(c.clone());
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let roots = RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| tr!("TLS setup: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
-}
 
 /// `https://host/path` as its host and path.
 fn split_url(url: &str) -> Result<(String, String), String> {
@@ -65,7 +46,7 @@ async fn open(url: &str, headers: &[(&str, &str)]) -> Result<Response<Incoming>,
         .map_err(|_| tr!("{host}: connection timed out"))?
         .map_err(|e| err(&e))?;
         let name = ServerName::try_from(host.clone()).map_err(|e| err(&e))?;
-        let tls = tokio_rustls::TlsConnector::from(tls_config()?)
+        let tls = tokio_rustls::TlsConnector::from(vpn_server::util::tls_config()?)
             .connect(name, tcp)
             .await
             .map_err(|e| err(&e))?;
@@ -74,6 +55,7 @@ async fn open(url: &str, headers: &[(&str, &str)]) -> Result<Response<Incoming>,
             .map_err(|e| err(&e))?;
         // Drives the connection; ends once the answer is read and the sender dropped.
         tokio::spawn(async move {
+            // korsai-ignore[silent-error]: a failed connection also fails `send_request` or the body read waiting on it, which return the error
             let _ = conn.await;
         });
         let mut request = Request::get(path.as_str())
@@ -128,6 +110,7 @@ async fn next_chunk(body: &mut Incoming) -> Result<Option<Bytes>, String> {
 }
 
 /// The whole (small) answer to GET `url`.
+// korsai-ignore[stringly-error]: its callers in `app_update` only add context and put the message in the update status and the log; none tells failures apart
 pub async fn fetch(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
     let mut body = open(url, headers).await?.into_body();
     let mut out = Vec::new();
@@ -142,6 +125,7 @@ pub async fn fetch(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, Strin
 
 /// Download `url` to `dest`, which only appears once complete and with SHA-256 `sha256` (hex).
 /// `progress` gets the bytes received so far and the total, when the server says it.
+// korsai-ignore[stringly-error]: its one caller, `Updater::fetch_and_install`, puts the message in the update status and the log; nothing tells failures apart
 pub async fn to_file(
     url: &str,
     dest: &Path,
@@ -183,10 +167,12 @@ pub async fn to_file(
     .await;
     drop(file);
     if let Err(e) = result {
-        let _ = std::fs::remove_file(&part);
+        let _ = tokio::fs::remove_file(&part).await;
         return Err(e);
     }
-    std::fs::rename(&part, dest).map_err(|e| tr!("writing {}: {e}", dest.display()))
+    tokio::fs::rename(&part, dest)
+        .await
+        .map_err(|e| tr!("writing {}: {e}", dest.display()))
 }
 
 fn hex(bytes: &[u8]) -> String {

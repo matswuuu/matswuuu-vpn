@@ -72,7 +72,6 @@ export const workspace: Messages<typeof en> = {
   "workspace.create.server": "Сервер",
   "workspace.create.serverSupporting": "При первой загрузке сервер защищает себя, прежде чем на него можно будет войти: SSH только по ключам, на случайном порту, под новым пользователем-администратором; файрвол, отбрасывающий всё, кроме SSH, порта API и портов ниже; fail2ban. Он сообщает свой ключ хоста SSH в консоли, которую приложение читает через провайдера, поэтому приложение доверяет ему без вопросов. Создание и установка занимают 5–15 минут.",
   "workspace.create.name": "Имя",
-  "workspace.create.size": "Размер",
   "workspace.create.openPorts": "Открытые порты (помимо API)",
   "workspace.create.keepProvider": "Хранить облачный аккаунт на сервере",
   "workspace.create.keepProviderSupporting":

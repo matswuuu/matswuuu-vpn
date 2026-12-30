@@ -30,8 +30,8 @@ pub fn exit_outbound(config: &AddUserResponse, tag: &str) -> Result<Value, ApiEr
             ))
             .into());
         }
-        AddUserResponse::SingBox(c) => c.outbound(tag),
-        AddUserResponse::Xray(c) => SingBoxClientConfig::from_xray(c)?.outbound(tag),
+        AddUserResponse::SingBox(c) => c.try_outbound(tag)?,
+        AddUserResponse::Xray(c) => SingBoxClientConfig::from_xray(c)?.try_outbound(tag)?,
         AddUserResponse::AmneziaWg(c) => c.singbox_endpoint(tag)?,
         AddUserResponse::NaiveProxy(_) => {
             return Err(BackendError::Unsupported(tr!(

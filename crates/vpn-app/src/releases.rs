@@ -43,6 +43,7 @@ fn parse(json: &[u8]) -> Result<Vec<ServerRelease>, String> {
 }
 
 /// The releases with a vpn-server build, newest first.
+// korsai-ignore[stringly-error]: its one caller, the `server_releases` command, returns the message to the UI as is; nothing tells failures apart
 pub async fn server_releases() -> Result<Vec<ServerRelease>, String> {
     let fail = |e: &dyn std::fmt::Display| vpn_i18n::tr!("listing the releases of {REPO}: {e}");
     let request = Request::get(format!("/repos/{REPO}/releases?per_page=50"))

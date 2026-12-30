@@ -19,6 +19,7 @@ server = [
     "cloud",
     "vpn-api/russh",
     "dep:axum",
+    "dep:vpn-blockcheck",
     "dep:axum-server",
     "dep:clap",
     "dep:instant-acme",
@@ -50,6 +51,8 @@ cloud = [
 # Answers in the caller's language (`Accept-Language`); kept statuses render when read.
 vpn-i18n = { workspace = true, features = ["tokio", "serde"] }
 vpn-api.workspace = true
+# Block checks of domains and addresses (the lists, and probes from the server's network).
+vpn-blockcheck = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 

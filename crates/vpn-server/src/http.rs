@@ -15,9 +15,11 @@ mod traffic;
 mod users;
 
 pub use auth::Caller;
+pub(crate) use connectors::apply as apply_connector;
 pub use error::ApiErr;
 pub(crate) use error::{protocol_of, ApiResult, OrNotFound};
 pub(crate) use helpers::sorted_unique;
 pub(crate) use nodes::check_node_spec;
+pub(crate) use users::record_new_user;
 pub use routes::{router, subscription_router};
 pub use server::{Server, Shared};

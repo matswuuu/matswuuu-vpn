@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -22,10 +22,10 @@ pub struct Server {
     state_path: PathBuf,
     public_url: Option<String>,
     loaded: Mutex<Loaded>,
-    pub(crate) connector: Arc<dyn Connector>,
+    pub(crate) connector: Box<dyn Connector>,
     /// Operations on one node run one at a time: each reads, changes and writes its config.
     node_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
-    pub(crate) providers: Arc<dyn Providers>,
+    pub(crate) providers: Box<dyn Providers>,
     pub(crate) cloud_timings: Timings,
     /// Removes the server from its machine once it moved away.
     pub(crate) self_removal: Arc<dyn crate::migration::SelfRemoval>,
@@ -33,20 +33,35 @@ pub struct Server {
     pub(crate) updater: Arc<dyn crate::update::Updater>,
     pub(crate) update: StdMutex<crate::update::Runtime>,
     /// Reads the protocol users' byte counters from the nodes.
-    pub(crate) traffic: Arc<dyn crate::traffic::TrafficMeter>,
+    pub(crate) traffic: Box<dyn crate::traffic::TrafficMeter>,
+    /// Checks domains and addresses against the block lists and from this machine's network.
+    block_checker: Arc<vpn_blockcheck::BlockChecker>,
+    /// Whether a pool's address is blocked, by `block_checker`; tests put in a fake.
+    blocks: Box<dyn crate::pool::AddressCheck>,
+    /// Pools whose steps run now (see [`crate::pool::spawn_step`]), with whether to run again.
+    // korsai-ignore[field-leak]: the pool module's own bookkeeping of which pools run a step: no other field of `Server` depends on it or constrains it
+    pub(crate) pool_runs: Mutex<HashMap<String, bool>>,
 }
 
 pub type Shared = Arc<Server>;
+
+/// The data directory of the state file at `state_path`: its directory.
+fn data_dir_of(state_path: &std::path::Path) -> PathBuf {
+    state_path
+        .parent()
+        .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
+}
 
 fn mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 impl Server {
+    // korsai-ignore[stringly-error]: the message (the state file's path and the I/O or JSON error) goes from `daemon::serve` to the `vpn-server` CLI, which prints it; tests unwrap it; no caller tells failures apart
     pub fn new(
         state_path: PathBuf,
         public_url: Option<String>,
-        connector: Arc<dyn Connector>,
+        connector: Box<dyn Connector>,
     ) -> Result<Self, String> {
         let mut state = State::load(&state_path)?;
         // Subscriptions from before direct connectors get theirs, once; a server that moved
@@ -55,6 +70,10 @@ impl Server {
         if state.migration.is_none() && state.add_direct_connectors() && state_path.exists() {
             state.save(&state_path)?;
         }
+        let block_checker = Arc::new(vpn_blockcheck::BlockChecker::new(
+            data_dir_of(&state_path).join("blocklists"),
+        ));
+        let blocks = Box::new(crate::pool::BlockLists(block_checker.clone()));
         Ok(Self {
             loaded: Mutex::new(Loaded {
                 state,
@@ -64,17 +83,37 @@ impl Server {
             public_url,
             connector,
             node_locks: StdMutex::new(HashMap::new()),
-            providers: Arc::new(RealProviders),
+            providers: Box::new(RealProviders),
             cloud_timings: Timings::default(),
             self_removal: Arc::new(crate::migration::SystemdSelfRemoval),
             updater: crate::update::real(),
             update: StdMutex::default(),
-            traffic: Arc::new(crate::traffic::BackendMeter),
+            traffic: Box::new(crate::traffic::BackendMeter),
+            block_checker,
+            blocks,
+            pool_runs: Mutex::default(),
         })
     }
 
-    /// Install updates with `updater` (tests use a fake).
-    pub fn with_updater(mut self, updater: Arc<dyn crate::update::Updater>) -> Self {
+    /// Tell blocked addresses with `blocks`: tests put in a fake.
+    #[cfg(test)]
+    pub(crate) fn with_address_check(mut self, blocks: Box<dyn crate::pool::AddressCheck>) -> Self {
+        self.blocks = blocks;
+        self
+    }
+
+    /// Whether `ip` is blocked, as this server sees it: by the block lists and from its own
+    /// network (see [`crate::pool::AddressCheck`]).
+    pub(crate) async fn check_address(
+        &self,
+        ip: &str,
+    ) -> Result<crate::pool::AddressVerdict, String> {
+        self.blocks.check(ip).await
+    }
+
+    /// Install updates with `updater`: tests put in a fake.
+    #[cfg(test)]
+    pub(crate) fn with_updater(mut self, updater: Arc<dyn crate::update::Updater>) -> Self {
         self.updater = updater;
         self
     }
@@ -85,21 +124,38 @@ impl Server {
         f()
     }
 
-    /// Remove the server from its machine with `removal` (tests use a fake).
-    pub fn with_self_removal(mut self, removal: Arc<dyn crate::migration::SelfRemoval>) -> Self {
+    /// Remove the server from its machine with `removal`: tests put in a fake.
+    #[cfg(test)]
+    pub(crate) fn with_self_removal(
+        mut self,
+        removal: Arc<dyn crate::migration::SelfRemoval>,
+    ) -> Self {
         self.self_removal = removal;
         self
     }
 
     /// The data directory: where the state file is.
     pub(crate) fn data_dir(&self) -> PathBuf {
-        self.state_path
-            .parent()
-            .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
+        data_dir_of(&self.state_path)
     }
 
-    /// Use `providers` for cloud providers (tests use fakes), waiting as `timings` say.
-    pub fn with_providers(mut self, providers: Arc<dyn Providers>, timings: Timings) -> Self {
+    /// Bring the block lists up to date if older than `max_age` (see [`crate::blockcheck`]),
+    /// and when they were downloaded.
+    pub(crate) async fn refresh_block_lists(
+        &self,
+        max_age: Duration,
+    ) -> Result<Option<SystemTime>, String> {
+        self.block_checker.refresh(max_age).await?;
+        Ok(self.block_checker.lists_updated())
+    }
+
+    /// Use `providers` for cloud providers, waiting as `timings` say: tests put in fakes.
+    #[cfg(test)]
+    pub(crate) fn with_providers(
+        mut self,
+        providers: Box<dyn Providers>,
+        timings: Timings,
+    ) -> Self {
         self.providers = providers;
         self.cloud_timings = timings;
         self
@@ -114,6 +170,7 @@ impl Server {
         Ok(())
     }
 
+    // korsai-ignore[blocking-in-async]: the only blocking call is `mtime`, one `stat` of the local state file (re-reading it only when `vpn-server init` changed it)
     pub(crate) async fn read<T>(&self, f: impl FnOnce(&State) -> T) -> ApiResult<T> {
         let mut loaded = self.loaded.lock().await;
         self.reload_if_changed(&mut loaded)?;
@@ -121,7 +178,9 @@ impl Server {
     }
 
     /// Change the state and save it; nothing changes if `f` fails or saving does. Local
-    /// connectors lose what `f` removed (see [`State::prune_local_connectors`]), whatever it was.
+    /// connectors and pools lose what `f` removed (see [`State::prune_local_connectors`] and
+    /// [`State::prune_pools`]), whatever it was.
+    // korsai-ignore[blocking-in-async]: the reported blocking call is `mtime`, one `stat` of the local state file the change was just saved to
     pub(crate) async fn mutate<T>(
         &self,
         f: impl FnOnce(&mut State) -> ApiResult<T>,
@@ -131,6 +190,7 @@ impl Server {
         let mut next = loaded.state.clone();
         let out = f(&mut next)?;
         next.prune_local_connectors();
+        next.prune_pools();
         next.save(&self.state_path).map_err(ApiErr::internal)?;
         loaded.modified = mtime(&self.state_path);
         loaded.state = next;

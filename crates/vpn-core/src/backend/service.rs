@@ -184,6 +184,7 @@ pub(crate) async fn replace_file<R: CommandRunner + ?Sized>(
     }
     .await;
     if result.is_err() {
+        // korsai-ignore[silent-error]: removing the temp file after a failed check or rename is cleanup; the error returned is that failure, and `target` is untouched either way
         let _ = runner.remove_file(tmp).await;
     }
     result

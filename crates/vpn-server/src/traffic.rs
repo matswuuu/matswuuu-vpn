@@ -18,7 +18,7 @@ use vpn_api::runner::CommandRunner;
 use vpn_api::Protocol;
 
 use crate::api::NodeProtocol;
-use crate::http::{ApiErr, Server, Shared};
+use crate::http::{ApiErr, Shared};
 use crate::nodes::{self, NodeConn, NodeError};
 use crate::state::NodeRecord;
 
@@ -165,6 +165,7 @@ async fn xray_counters(
     let Some(config) = runner.read_file(&path).await? else {
         return Ok(Vec::new());
     };
+    // korsai-ignore[silent-error]: a config that is not JSON doesn't run xray, so there is no stats API to ask; and xray's byte counters are totals since it started and `State::record_traffic` counts the difference to the last total, so a round that reads none loses no traffic: the next round counts it
     let Ok(config) = serde_json::from_slice::<Value>(&config) else {
         return Ok(Vec::new());
     };
@@ -217,6 +218,7 @@ fn stats_api(config: &Value) -> Option<String> {
 
 /// `xray api statsquery` output: `user>>>NAME>>>traffic>>>uplink|downlink` stats.
 fn parse_xray_stats(text: &str) -> Vec<(String, u64, u64)> {
+    // korsai-ignore[silent-error]: output that is not JSON has no counters to read; xray's byte counters are totals since it started and `State::record_traffic` counts the difference to the last total, so a round that reads none loses no traffic: the next round counts it
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
@@ -318,9 +320,10 @@ pub fn spawn(server: Shared) {
     });
 }
 
-impl Server {
-    /// Use `meter` to read traffic counters (tests use a fake).
-    pub fn with_traffic_meter(mut self, meter: std::sync::Arc<dyn TrafficMeter>) -> Self {
+#[cfg(test)]
+impl crate::http::Server {
+    /// Use `meter` to read traffic counters: tests put in a fake.
+    pub(crate) fn with_traffic_meter(mut self, meter: Box<dyn TrafficMeter>) -> Self {
         self.traffic = meter;
         self
     }

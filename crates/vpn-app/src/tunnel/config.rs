@@ -62,6 +62,10 @@ impl LocalSocks {
     }
 
     /// `socks5://user:pass@127.0.0.1:port`; user and password are hex, so need no escaping.
+    #[allow(
+        dead_code,
+        reason = "used by the Android build, tunnel/mobile.rs (tun2proxy's SOCKS proxy)"
+    )]
     pub fn url(&self) -> String {
         format!(
             "socks5://{}:{}@127.0.0.1:{}",
@@ -109,10 +113,6 @@ fn xray_tunnel(c: &XrayClientConfig, inbound: Value) -> Value {
     v
 }
 
-fn sniffing() -> Value {
-    json!({ "enabled": true, "destOverride": ["http", "tls", "quic"] })
-}
-
 /// xray serving `socks` (UDP too) for the user's outbound.
 pub fn xray_socks(c: &XrayClientConfig, socks: &LocalSocks) -> Value {
     xray_tunnel(
@@ -128,13 +128,17 @@ pub fn xray_socks(c: &XrayClientConfig, socks: &LocalSocks) -> Value {
                 "udp": true,
                 "ip": "127.0.0.1",
             },
-            "sniffing": sniffing(),
+            "sniffing": vpn_api::lint::sniffing(),
         }),
     )
 }
 
 /// xray reading packets from a TUN whose fd it gets through the `xray.tun.fd` environment
 /// variable (iOS: NetworkExtension's utun).
+#[allow(
+    dead_code,
+    reason = "used by the iOS build, tunnel/mobile.rs (xray reads the utun)"
+)]
 pub fn xray_tun(c: &XrayClientConfig) -> Value {
     xray_tunnel(
         c,
@@ -143,7 +147,7 @@ pub fn xray_tun(c: &XrayClientConfig) -> Value {
             "port": 0,
             "protocol": "tun",
             "settings": { "name": "xray0", "mtu": TUN_MTU },
-            "sniffing": sniffing(),
+            "sniffing": vpn_api::lint::sniffing(),
         }),
     )
 }
@@ -155,6 +159,11 @@ fn checked_fingerprint(fp: String) -> Result<String, String> {
     Ok(fp)
 }
 
+#[allow(
+    dead_code,
+    reason = "used, with `checked_fingerprint`, by the iOS build, tunnel/mobile.rs (only xray runs there)"
+)]
+// korsai-ignore[stringly-error]: the message ends up as the connection's error (the helper's `Failed`, or what `Tunnel::connect` returns), shown to the user as is; nothing tells failures apart
 pub fn xray_from_singbox(c: &SingBoxClientConfig) -> Result<XrayClientConfig, String> {
     let (inbound_protocol, secret, flow) = match &c.credentials {
         Credentials::Vless { uuid, flow } => (InboundProtocol::Vless, uuid.clone(), flow.clone()),
@@ -253,6 +262,7 @@ pub struct AwgTun {
 }
 
 #[cfg_attr(target_os = "ios", allow(dead_code))]
+// korsai-ignore[stringly-error]: the message ends up as the connection's error (the helper's `Failed`, or what `Tunnel::connect` returns), shown to the user as is; nothing tells failures apart
 pub fn awg_tun(c: &AmneziaWgClientConfig) -> Result<AwgTun, String> {
     let mut tun = AwgTun {
         address4: None,
@@ -296,6 +306,127 @@ fn cidr(s: &str) -> Option<(IpAddr, u8)> {
         None => max,
     };
     Some((ip, prefix))
+}
+
+/// The routes of a TUN that takes everything but the LAN (Android), from `routes` (empty: all
+/// traffic): each default route (`0.0.0.0/0`, `::/0`) becomes the ranges of its family outside
+/// [`PRIVATE_CIDRS`], so private addresses go to the network the device is on, as on desktop.
+/// Routes narrower than that are the user's choice and stay. `inside`: addresses (`ip` or
+/// `ip/prefix`; others are skipped) that must still reach the tunnel when private, such as
+/// an AmneziaWG server's tunnel subnet and DNS server; they're added back as routes of their
+/// own. Loopback isn't left out: it never goes into a VPN, and `::1/128` would cost a hundred
+/// routes.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn lan_bypass_routes(routes: &[String], inside: &[String]) -> Vec<String> {
+    let defaults = ["0.0.0.0/0".to_string(), "::/0".to_string()];
+    let routes = if routes.is_empty() { &defaults[..] } else { routes };
+    let private: Vec<Range> = PRIVATE_CIDRS
+        .iter()
+        .filter_map(|c| cidr(c))
+        .filter(|(ip, _)| !ip.is_loopback())
+        .map(Range::new)
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    let push = |route: String, out: &mut Vec<String>| {
+        if !out.contains(&route) {
+            out.push(route);
+        }
+    };
+    let mut replaced = Vec::new();
+    for route in routes {
+        match cidr(route) {
+            Some((ip, 0)) => {
+                let root = Range::new((ip, 0));
+                let excluded: Vec<Range> =
+                    private.iter().filter(|r| r.width == root.width).copied().collect();
+                let mut ranges = Vec::new();
+                complement(root, &excluded, &mut ranges);
+                for r in ranges {
+                    push(r.to_string(), &mut out);
+                }
+                replaced.push(root.width);
+            }
+            _ => push(route.clone(), &mut out),
+        }
+    }
+    for address in inside {
+        let Some(range) = cidr(address).map(Range::new) else {
+            continue;
+        };
+        if replaced.contains(&range.width) && private.iter().any(|p| p.overlaps(&range)) {
+            push(range.to_string(), &mut out);
+        }
+    }
+    out
+}
+
+/// An IPv4 or IPv6 range as bits: `base` (the network, in the low `width` bits) and `prefix`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Range {
+    base: u128,
+    prefix: u8,
+    width: u8,
+}
+
+impl Range {
+    fn new((ip, prefix): (IpAddr, u8)) -> Self {
+        let (bits, width) = match ip {
+            IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32),
+            IpAddr::V6(v6) => (u128::from(v6), 128),
+        };
+        Range {
+            base: bits & mask(prefix, width),
+            prefix,
+            width,
+        }
+    }
+
+    /// Whether the two share an address (one holds the other: they're prefixes).
+    fn overlaps(&self, other: &Range) -> bool {
+        let m = mask(self.prefix.min(other.prefix), self.width);
+        self.width == other.width && self.base & m == other.base & m
+    }
+
+    /// Whether `other` holds all of this one.
+    fn within(&self, other: &Range) -> bool {
+        other.prefix <= self.prefix && self.overlaps(other)
+    }
+}
+
+impl std::fmt::Display for Range {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ip = if self.width == 32 {
+            // The base of a 32-bit range fits in 32 bits.
+            IpAddr::from(std::net::Ipv4Addr::from(self.base as u32))
+        } else {
+            IpAddr::from(std::net::Ipv6Addr::from(self.base))
+        };
+        write!(f, "{ip}/{}", self.prefix)
+    }
+}
+
+/// The first `prefix` bits of a `width`-bit address.
+fn mask(prefix: u8, width: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        (u128::MAX << (128 - u32::from(prefix))) >> (128 - u32::from(width))
+    }
+}
+
+/// The fewest ranges that cover `range` except `excluded`, into `out`, in address order.
+fn complement(range: Range, excluded: &[Range], out: &mut Vec<Range>) {
+    if !excluded.iter().any(|e| e.overlaps(&range)) {
+        out.push(range);
+    } else if !excluded.iter().any(|e| range.within(e)) && range.prefix < range.width {
+        let half = |bit: u128| Range {
+            base: range.base | bit,
+            prefix: range.prefix + 1,
+            width: range.width,
+        };
+        complement(half(0), excluded, out);
+        complement(half(1 << (range.width - range.prefix - 1)), excluded, out);
+    }
 }
 
 /// How a `.conf` obfuscation parameter is written for amneziawg-go's UAPI.
@@ -364,6 +495,7 @@ fn key_hex(key: &str, what: &str) -> Result<String, String> {
 /// The settings amneziawg-go's device takes (the UAPI `set` format, without `set=1` and the
 /// closing blank line) for connecting through `c`, whose server address is already an IP.
 #[cfg_attr(target_os = "ios", allow(dead_code))]
+// korsai-ignore[stringly-error]: the message ends up as the connection's error (the helper's `Failed`, or what `Tunnel::connect` returns), shown to the user as is; nothing tells failures apart
 pub fn awg_uapi(c: &AmneziaWgClientConfig) -> Result<String, String> {
     let mut out = String::new();
     let mut put = |key: &str, value: &str| -> Result<(), String> {
@@ -420,10 +552,23 @@ pub fn awg_uapi(c: &AmneziaWgClientConfig) -> Result<String, String> {
     Ok(out)
 }
 
+/// Datagrams, sent and received, per UDP port with AmneziaWG port hopping on (`hop.go` in the
+/// amneziawg program). Some networks let a UDP flow to a foreign host carry about 25 and then
+/// drop it; on one, 2-5 kept up with the line (1.2-1.6 MB/s) and 12 or more lost so many
+/// replies still on their way to the previous port that downloads crawled.
+#[cfg(any(desktop, target_os = "android"))]
+pub(crate) const AWG_HOP_PACKETS: u32 = 4;
+
 /// The desktop AmneziaWG program's own settings (the block before [`awg_uapi`]'s): where to
-/// serve `socks`, and the tunnel's addresses, DNS servers and MTU.
+/// serve `socks`, the tunnel's addresses, DNS servers and MTU, and with `hop`, the datagrams
+/// per UDP port (port hopping).
 #[cfg_attr(not(desktop), allow(dead_code))]
-pub fn awg_local(c: &AmneziaWgClientConfig, socks: &LocalSocks) -> Result<String, String> {
+// korsai-ignore[stringly-error]: the message ends up as the connection's error (the helper's `Failed`, or what `Tunnel::connect` returns), shown to the user as is; nothing tells failures apart
+pub fn awg_local(
+    c: &AmneziaWgClientConfig,
+    socks: &LocalSocks,
+    hop: Option<u32>,
+) -> Result<String, String> {
     use std::fmt::Write;
     let tun = awg_tun(c)?;
     let mut out = format!(
@@ -446,6 +591,9 @@ pub fn awg_local(c: &AmneziaWgClientConfig, socks: &LocalSocks) -> Result<String
         let _ = writeln!(out, "dns={ip}");
     }
     let _ = writeln!(out, "mtu={}", tun.mtu);
+    if let Some(hop) = hop {
+        let _ = writeln!(out, "hop_packets={hop}");
+    }
     Ok(out)
 }
 
@@ -453,6 +601,7 @@ pub fn awg_local(c: &AmneziaWgClientConfig, socks: &LocalSocks) -> Result<String
 /// around the tunnel (as it would with awg-quick), and so does DNS, whose server may be
 /// among it.
 #[cfg_attr(not(desktop), allow(dead_code))]
+// korsai-ignore[stringly-error]: the message ends up as the connection's error (the helper's `Failed`, or what `Tunnel::connect` returns), shown to the user as is; nothing tells failures apart
 pub fn awg_split(singbox: &mut Value, c: &AmneziaWgClientConfig) -> Result<(), String> {
     let routes = awg_tun(c)?.routes;
     let everything = ["0.0.0.0/0", "::/0"]
@@ -479,6 +628,7 @@ pub fn awg_split(singbox: &mut Value, c: &AmneziaWgClientConfig) -> Result<(), S
 /// which makes clients fall back to IPv4. Call after [`awg_split`], so IPv6 it routes around
 /// the tunnel still goes there.
 #[cfg_attr(not(desktop), allow(dead_code))]
+// korsai-ignore[stringly-error]: the message ends up as the connection's error (the helper's `Failed`, or what `Tunnel::connect` returns), shown to the user as is; nothing tells failures apart
 pub fn awg_ipv4_only(singbox: &mut Value, c: &AmneziaWgClientConfig) -> Result<(), String> {
     let tun = awg_tun(c)?;
     let ipv6_into_tunnel = tun.routes.iter().any(|r| {
@@ -534,6 +684,10 @@ pub fn socks_outbound(socks: &LocalSocks) -> Value {
 }
 
 /// sing-box serving `socks` for the user's outbound.
+#[allow(
+    dead_code,
+    reason = "used by the Android build, tunnel/mobile.rs (sing-box serving the SOCKS inbound)"
+)]
 pub fn singbox_socks(c: &SingBoxClientConfig, socks: &LocalSocks) -> Value {
     json!({
         "log": { "level": "warn" },
@@ -788,17 +942,115 @@ allowed_ip=::/0
     }
 
     #[test]
+    fn lan_bypass_routes_leave_private_ranges_out() {
+        let routes = lan_bypass_routes(&[], &[]);
+        let v4: Vec<&str> = routes.iter().map(String::as_str).filter(|r| !r.contains(':')).collect();
+        assert_eq!(
+            v4,
+            [
+                "0.0.0.0/5",
+                "8.0.0.0/7",
+                "11.0.0.0/8",
+                "12.0.0.0/6",
+                "16.0.0.0/4",
+                "32.0.0.0/3",
+                "64.0.0.0/3",
+                "96.0.0.0/6",
+                "100.0.0.0/10",
+                "100.128.0.0/9",
+                "101.0.0.0/8",
+                "102.0.0.0/7",
+                "104.0.0.0/5",
+                "112.0.0.0/4",
+                "128.0.0.0/3",
+                "160.0.0.0/5",
+                "168.0.0.0/8",
+                "169.0.0.0/9",
+                "169.128.0.0/10",
+                "169.192.0.0/11",
+                "169.224.0.0/12",
+                "169.240.0.0/13",
+                "169.248.0.0/14",
+                "169.252.0.0/15",
+                "169.255.0.0/16",
+                "170.0.0.0/7",
+                "172.0.0.0/12",
+                "172.32.0.0/11",
+                "172.64.0.0/10",
+                "172.128.0.0/9",
+                "173.0.0.0/8",
+                "174.0.0.0/7",
+                "176.0.0.0/4",
+                "192.0.0.0/9",
+                "192.128.0.0/11",
+                "192.160.0.0/13",
+                "192.169.0.0/16",
+                "192.170.0.0/15",
+                "192.172.0.0/14",
+                "192.176.0.0/12",
+                "192.192.0.0/10",
+                "193.0.0.0/8",
+                "194.0.0.0/7",
+                "196.0.0.0/6",
+                "200.0.0.0/5",
+                "208.0.0.0/4",
+                "240.0.0.0/4",
+            ]
+        );
+        let v6: Vec<&str> = routes.iter().map(String::as_str).filter(|r| r.contains(':')).collect();
+        assert_eq!(
+            v6,
+            [
+                "::/1",
+                "8000::/2",
+                "c000::/3",
+                "e000::/4",
+                "f000::/5",
+                "f800::/6",
+                "fe00::/9",
+                "fec0::/10",
+            ]
+        );
+    }
+
+    #[test]
+    fn lan_bypass_routes_keep_the_tunnels_own_addresses_and_narrow_routes() {
+        let all = ["0.0.0.0/0".to_string()];
+        let inside = [
+            "10.8.0.2/24".to_string(),
+            "10.8.0.1".to_string(),
+            "1.1.1.1".to_string(),
+            "dns.example".to_string(),
+            "fd00::2/128".to_string(),
+        ];
+        let routes = lan_bypass_routes(&all, &inside);
+        assert!(routes.contains(&"10.8.0.0/24".to_string()));
+        assert!(routes.contains(&"10.8.0.1/32".to_string()));
+        // Public: the default's replacement already covers it. IPv6: not replaced, so no
+        // IPv6 goes into the tunnel.
+        assert!(!routes.iter().any(|r| r == "1.1.1.1/32" || r.contains(':')));
+
+        let narrow = ["10.0.0.0/8".to_string(), "192.0.2.1/32".to_string()];
+        assert_eq!(lan_bypass_routes(&narrow, &inside), narrow);
+    }
+
+    #[test]
     fn awg_local_has_the_socks_and_the_tunnel() {
         let mut c = awg_user();
         c.tunnel_address = "10.8.0.2/32, fd00::2/128".into();
         c.dns = vec!["9.9.9.9".into(), "dns.example".into()];
         assert_eq!(
-            awg_local(&c, &socks()).unwrap(),
+            awg_local(&c, &socks(), None).unwrap(),
             "socks=127.0.0.1:10808\nusername=u\npassword=p\naddress=10.8.0.2\n\
              address=fd00::2\ndns=9.9.9.9\nmtu=1380\n"
         );
+        assert!(awg_local(&c, &socks(), Some(4))
+            .unwrap()
+            .ends_with("\nmtu=1380\nhop_packets=4\n"));
         c.dns = vec!["dns.example".into()];
-        assert!(awg_local(&c, &socks()).unwrap().contains("\ndns=1.1.1.1\n"));
+        assert!(awg_local(&c, &socks(), None)
+            .unwrap()
+            .contains("\ndns=1.1.1.1\n"));
     }
 
     #[test]

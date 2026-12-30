@@ -78,6 +78,9 @@ export const nodes = {
 
   // A node's menu.
   "nodes.menu.thisServer": "This server",
+  "nodes.menu.inPool": "Pool {name}",
+  "nodes.menu.poolHint":
+    "This node belongs to pool {name}: it moves to a new server whenever its address is blocked. It goes with the pool: delete the pool from its head on the map.",
   "nodes.menu.deleteTitle": "Delete node",
   "nodes.menu.deleteText": "Forget the node {name} on the vpn-server? Nothing changes on the node itself.",
   "nodes.menu.deleteTextUsers": {

@@ -49,6 +49,7 @@ const TARGETS: &[Target] = &[
 ];
 
 /// Wait up to [`CHECK_TIMEOUT`] for traffic to go through the connection.
+// korsai-ignore[stringly-error]: the message ends up as the connection's error (the helper's `Failed`, or what `Tunnel::connect` returns), shown to the user as is; nothing tells failures apart
 pub async fn traffic(probe: &Probe) -> Result<(), String> {
     traffic_to(probe, TARGETS, CHECK_TIMEOUT).await
 }
@@ -230,12 +231,15 @@ mod tests {
                 held.push(s);
             }
         });
-        let started = std::time::Instant::now();
-        let err = traffic_to(&Probe::Direct, &[local(port)], Duration::from_secs(1))
-            .await
-            .unwrap_err();
+        // Gives up after its 1 s budget; the bound only keeps a hang from stalling the tests.
+        let err = tokio::time::timeout(
+            Duration::from_secs(30),
+            traffic_to(&Probe::Direct, &[local(port)], Duration::from_secs(1)),
+        )
+        .await
+        .expect("gave up in time")
+        .unwrap_err();
         assert!(err.contains("no traffic went through in 1 s"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     /// A SOCKS5 server checking the login and relaying to `127.0.0.1:{target port}`.

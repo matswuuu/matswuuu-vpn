@@ -53,8 +53,9 @@ impl Running {
 /// helper itself) exits: `Err` when it failed or the user said no.
 type Launch = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
+// korsai-ignore[stringly-error]: the message ends up as the connection's error (the helper's `Failed`, or what `Tunnel::connect` returns), shown to the user as is; nothing tells failures apart
 pub async fn start(
-    _app: &AppHandle,
+    app: &AppHandle,
     config: TunnelConfig,
     exclude: Vec<IpAddr>,
     progress: &(dyn Fn(&str) + Sync),
@@ -68,12 +69,17 @@ pub async fn start(
 
     let waiting = tr!("Waiting for permission to change the network settings…");
     progress(&waiting);
-    let mut launch = launch(&[
+    let args = [
         HELPER_ARG.into(),
         port.to_string(),
         token.clone(),
         vpn_i18n::current().tag().into(),
-    ])?;
+    ];
+    // Off the async threads: finding the programs looks at files.
+    let (launched, dev_cores) = tokio::task::spawn_blocking(move || (launch(&args), dev_cores()))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut launch = launched?;
     let stream = tokio::select! {
         accepted = listener.accept() => accepted.map_err(|e| e.to_string())?.0,
         launched = &mut launch => return Err(match launched {
@@ -97,7 +103,8 @@ pub async fn start(
         let request = HelperRequest {
             config,
             exclude,
-            dev_cores: dev_cores(),
+            dev_cores,
+            awg_hop: super::awg_hop_packets(app),
         };
         send(
             &mut write,
@@ -143,6 +150,7 @@ pub async fn start(
             on_end(Some(why));
         } else {
             // Stopping: wait for the helper to take everything down.
+            // korsai-ignore[silent-error]: if `Stop` can't be sent or the helper doesn't confirm in time, its connection still closes with this task, and the helper stops its cores when it does; the elevating process is only reaped
             let _ = send(&mut write, &ToHelper::Stop).await;
             let _ = tokio::time::timeout(Duration::from_secs(15), async {
                 while let Ok(Some(msg)) = read_msg::<FromHelper, _>(&mut lines).await {

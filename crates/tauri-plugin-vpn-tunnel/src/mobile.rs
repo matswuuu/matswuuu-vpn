@@ -4,7 +4,7 @@ use tauri::{AppHandle, Manager, Runtime};
 
 use crate::{Prepared, StartArgs, Started, Status};
 #[cfg(target_os = "android")]
-use crate::{Protected, WidgetArgs};
+use crate::{NotificationArgs, Protected, WidgetArgs};
 
 #[cfg(target_os = "android")]
 const PLUGIN_IDENTIFIER: &str = "dev.matswuuu.vpn.tunnel";
@@ -55,15 +55,15 @@ impl<R: Runtime> VpnTunnel<R> {
         self.call("status", ()).await
     }
 
-    /// Android: keep the socket `fd` (of this process) out of the VPN, so it reaches the
-    /// internet directly. `Ok(false)`: no VPN is running, or the system refused.
+    /// Android: keep the sockets `fds` (of this process) out of the VPN, so they reach the
+    /// internet directly. `Ok(false)`: no VPN is running, or the system refused any of them.
     #[cfg(target_os = "android")]
-    pub async fn protect(&self, fd: i32) -> Result<bool, String> {
+    pub async fn protect(&self, fds: &[i32]) -> Result<bool, String> {
         #[derive(serde::Serialize)]
-        struct Args {
-            fd: i32,
+        struct Args<'a> {
+            fds: &'a [i32],
         }
-        self.call::<Protected>("protect", Args { fd })
+        self.call::<Protected>("protect", Args { fds })
             .await
             .map(|p| p.protected)
     }
@@ -72,6 +72,14 @@ impl<R: Runtime> VpnTunnel<R> {
     #[cfg(target_os = "android")]
     pub async fn update_widget(&self, args: &WidgetArgs) -> Result<(), String> {
         self.call::<serde_json::Value>("updateWidget", args)
+            .await
+            .map(drop)
+    }
+
+    /// Android: show `args` in the VPN's notification (while the VPN is up; else nothing).
+    #[cfg(target_os = "android")]
+    pub async fn update_notification(&self, args: &NotificationArgs) -> Result<(), String> {
+        self.call::<serde_json::Value>("updateNotification", args)
             .await
             .map(drop)
     }

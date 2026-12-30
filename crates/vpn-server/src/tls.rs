@@ -9,6 +9,7 @@ use crate::state::write_private;
 
 /// Create a self-signed certificate for `hosts` (plus `localhost`) at `cert` and `key`.
 /// Clients pin its fingerprint, so it never needs renewing.
+// korsai-ignore[stringly-error]: its callers, `daemon::init` and `daemon::serve`, pass the message on to the `vpn-server` CLI, which prints it; no caller tells failures apart
 pub fn generate_self_signed(hosts: &[String], cert: &Path, key: &Path) -> Result<(), String> {
     let mut names: Vec<String> = hosts
         .iter()
@@ -24,6 +25,7 @@ pub fn generate_self_signed(hosts: &[String], cert: &Path, key: &Path) -> Result
 }
 
 /// Fingerprint of the first certificate in a PEM file, as clients show and pin it.
+// korsai-ignore[stringly-error]: `vpn-server fingerprint` and `daemon::init` (for `vpn-server init`) only print the message; no caller tells failures apart
 pub fn fingerprint_of(cert: &Path) -> Result<String, String> {
     let der = CertificateDer::from_pem_file(cert)
         .map_err(|e| vpn_i18n::tr!("reading {}: {e}", cert.display(), e = e))?;

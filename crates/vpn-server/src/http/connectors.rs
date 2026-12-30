@@ -52,6 +52,50 @@ async fn install_connector(
     Json(spec): Json<ConnectorSpec>,
 ) -> ApiResult<Json<ConnectorResult>> {
     caller.admin()?;
+    let applied = apply(&s, &spec).await?;
+    s.mutate(|st| {
+        let id = secrets::new_id();
+        st.record_connector(InstalledConnector {
+            id: id.clone(),
+            name: applied.name.clone(),
+            kind: spec.kind,
+            a: spec.a.clone(),
+            b: spec.b.clone(),
+            port: applied.port,
+        });
+        // A pool's node gets it again on its next server.
+        for node in [&spec.a.node, &spec.b.node] {
+            if let Some(pool) = st.pool_of_node_mut(node) {
+                pool.keep_connector(&id, spec.clone());
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    drop(applied.guards);
+    // It may have replaced a connector a split routing goes through.
+    crate::routing::reconcile_soon(&s, None);
+    Ok(Json(ConnectorResult {
+        id: applied.name,
+        steps: applied.steps,
+    }))
+}
+
+/// A connector applied on its nodes.
+pub(crate) struct Applied {
+    /// Its settings' `id`.
+    pub name: String,
+    /// The port B listens on, for the types that have one.
+    pub port: Option<u16>,
+    /// What was applied where, in order.
+    pub steps: Vec<String>,
+    /// Both nodes stay locked until these go.
+    pub guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// Apply connector `spec` on its nodes, as they are now: B gets the inbound, then A the
+/// outbound (or one protocol gets both). Every node is connected before anything changes.
+pub(crate) async fn apply(s: &Shared, spec: &ConnectorSpec) -> ApiResult<Applied> {
     let bytes = serde_json::to_vec(&spec.settings).map_err(|e| ApiErr::internal(e.to_string()))?;
     let settings = ConnectorSettings::from_json(spec.kind, &bytes)
         .map_err(|e| ApiErr::bad_request(e.to_string()))?;
@@ -125,26 +169,12 @@ async fn install_connector(
     for (_, conn) in conns {
         conn.close().await;
     }
-    let steps = result?;
-    s.mutate(|st| {
-        st.record_connector(InstalledConnector {
-            id: secrets::new_id(),
-            name: connector.id.clone(),
-            kind: spec.kind,
-            a: spec.a.clone(),
-            b: spec.b.clone(),
-            port: settings.port(),
-        });
-        Ok(())
+    Ok(Applied {
+        name: connector.id.clone(),
+        port: settings.port(),
+        steps: result?,
+        guards,
     })
-    .await?;
-    drop(guards);
-    // It may have replaced a connector a split routing goes through.
-    crate::routing::reconcile_soon(&s, None);
-    Ok(Json(ConnectorResult {
-        id: connector.id.clone(),
-        steps,
-    }))
 }
 
 /// How a connector step reports `side`.

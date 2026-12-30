@@ -13,7 +13,7 @@ use crate::backend::connector::{
 };
 use crate::backend::json::{array_mut, has_str, object_mut};
 use crate::backend::region_constants::{REGION_DOMAIN_SUFFIXES, REGION_GEOIP, REGION_GEOSITE};
-use crate::backend::singbox::routing::remote_rule_set;
+use crate::backend::singbox::routing::{has_target, remote_rule_set};
 use crate::error::{config_err, BackendError};
 use crate::ssh::bare_host;
 
@@ -210,14 +210,6 @@ fn insert_rules(root: &mut Map<String, Value>, rules: Vec<Value>) -> Result<(), 
         all.insert(at + i, rule);
     }
     Ok(())
-}
-
-fn has_target(root: &Map<String, Value>, tag: &str) -> bool {
-    ["outbounds", "endpoints"].iter().any(|key| {
-        root.get(*key)
-            .and_then(Value::as_array)
-            .is_some_and(|items| items.iter().any(|o| has_str(o, "tag", tag)))
-    })
 }
 
 /// Render the WARP end (an outbound for an existing interface, a WireGuard endpoint

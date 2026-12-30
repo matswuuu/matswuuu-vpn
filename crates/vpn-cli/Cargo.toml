@@ -13,7 +13,7 @@ clap.workspace = true
 # `std`: `QrError` implements `std::error::Error`, for `?`.
 qrcode = { workspace = true, features = ["std"] }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true

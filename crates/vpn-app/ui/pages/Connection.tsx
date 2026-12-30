@@ -1,4 +1,4 @@
-// This device's VPN connection: the Home page's status and button with what it connects
+// This device's VPN connection: the Home page's status and button, what it connects
 // through, the details of where it connects, and a slim banner for the other pages.
 import { useState, type ReactNode } from "react";
 import {
@@ -6,6 +6,7 @@ import {
   canConnectLocal,
   type LocalConnectorItem,
   type LocalExitItem,
+  type NodeItem,
   type SessionView,
   type TunnelStatus,
   type UserItem,
@@ -16,7 +17,7 @@ import { useElapsed } from "../dialogs/common";
 import { ConnectionPicker, LocalConnectionPicker, PlaceAvatar, pingText } from "../dialogs/ConnectionPicker";
 import { useT } from "../i18n";
 import { usePings, type Pings } from "../ping";
-import { Button, Icon, ListButton, Spinner, type Detail } from "../m3/components";
+import { Button, Icon, IconButton, ListButton, Spinner, type Detail } from "../m3/components";
 import { protocolIcon } from "../m3/icons";
 
 const LAST_USER = "connect.user";
@@ -57,8 +58,8 @@ export interface ConnectionChoice {
   locals: LocalConnectorItem[];
   /**
    * Home offers only local connectors ("This device" on the Network page), never the account's
-   * subscriptions: for admins, on a server that has them. Other accounts have no Network page,
-   * and older servers no local connectors, so they keep picking a subscription.
+   * subscriptions: for admins, on a server that has them. Other accounts, and older servers
+   * without local connectors, keep picking a subscription.
    */
   localOnly: boolean;
   /** The local connector in use or chosen, when there are any. */
@@ -117,33 +118,17 @@ export function useConnectionChoice(): ConnectionChoice {
 }
 
 /**
- * The Home page's main part, in order of what matters: the state, the button that connects or
- * disconnects, and what it connects through (or what to do when there is nothing to).
+ * The Home page's main part, in order of what matters: the state and the button that connects or
+ * disconnects. What it connects through is `ConnectionThrough`, at the bottom of the screen.
  */
-export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; onSub: (sub: HomeSubPage) => void }) {
+export function ConnectionHero({ choice }: { choice: ConnectionChoice }) {
   const t = useT();
-  const {
-    view,
-    tunnel,
-    connect,
-    connectLocal,
-    disconnect,
-    init,
-    attempt,
-    phase,
-    tunnelError,
-    dismissTunnelError,
-    navigate,
-    busy,
-  } = useApp();
+  const { view, tunnel, connect, connectLocal, disconnect, phase, tunnelError, dismissTunnelError } = useApp();
   const session = view.session;
-  const [picking, setPicking] = useState(false);
   const connectedFor = useConnectedFor(tunnel);
-  const { locals, localOnly, local, candidates, user, choose, pings, pinging, ping } = choice;
-  const active = tunnel.state !== "off" ? tunnel.user : null;
+  const { local, user, choose } = choice;
 
   const on = tunnel.state !== "off";
-  const transient = isTransient(phase);
   const press = () => {
     if (on) disconnect();
     else if (local) {
@@ -153,23 +138,6 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
       choose(user.id);
       connect(user);
     }
-  };
-
-  /** Open the connection list, measuring the pings it is sorted by again. */
-  const openPicker = () => {
-    setPicking(true);
-    void attempt(ping);
-  };
-  const pick = (u: UserItem) => {
-    setPicking(false);
-    choose(u.id);
-    // The same connection again changes nothing; another one connects (or switches to it).
-    if (!(on && u.id === active)) connect(u);
-  };
-  const pickLocal = (c: LocalConnectorItem) => {
-    setPicking(false);
-    choose(c.id);
-    if (!(on && c.id === active)) connectLocal(c);
   };
 
   const toggleLabel = !on
@@ -201,6 +169,74 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
       </p>
     );
   }
+
+  // Not logged in to any server (and no tunnel left running): nothing to connect, so no button or state.
+  const loggedOut = !session && !view.remote && !on;
+
+  return (
+    <section className="conn-hero" data-phase={phase} aria-label={t("home.status")}>
+      {!loggedOut && (
+        <>
+          <div className="conn-toggle-wrap">
+            <svg className="conn-ring" viewBox="0 0 100 100" aria-hidden="true">
+              <circle className="track" cx="50" cy="50" r="48" />
+              <circle className="arc" cx="50" cy="50" r="48" pathLength={300} />
+            </svg>
+            <button
+              type="button"
+              className="conn-toggle state-layer"
+              disabled={on ? phase === "disconnecting" : !local && !user}
+              aria-label={toggleLabel}
+              title={toggleLabel}
+              onClick={press}
+            >
+              <Icon name="power" />
+            </button>
+          </div>
+          <div className="conn-status">
+            <h2 className="conn-status-title headline-small" aria-live="polite">
+              <PhaseIcon phase={phase} />
+              <span>{t(PHASE_TEXT[phase])}</span>
+            </h2>
+            {supporting}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+/**
+ * What the connection goes through: a button opening the list to choose another from, or what
+ * to do when there is nothing to connect through.
+ */
+export function ConnectionThrough({ choice, onSub }: { choice: ConnectionChoice; onSub: (sub: HomeSubPage) => void }) {
+  const t = useT();
+  const { view, tunnel, connect, connectLocal, init, attempt, phase, navigate, busy } = useApp();
+  const session = view.session;
+  const [picking, setPicking] = useState(false);
+  const { locals, localOnly, local, candidates, user, choose, pings, pinging, ping } = choice;
+  const active = tunnel.state !== "off" ? tunnel.user : null;
+
+  const on = tunnel.state !== "off";
+  const transient = isTransient(phase);
+
+  /** Open the connection list, measuring the pings it is sorted by again. */
+  const openPicker = () => {
+    setPicking(true);
+    void attempt(ping);
+  };
+  const pick = (u: UserItem) => {
+    setPicking(false);
+    choose(u.id);
+    // The same connection again changes nothing; another one connects (or switches to it).
+    if (!(on && u.id === active)) connect(u);
+  };
+  const pickLocal = (c: LocalConnectorItem) => {
+    setPicking(false);
+    choose(c.id);
+    if (!(on && c.id === active)) connectLocal(c);
+  };
 
   // What it connects through; when nothing can, what to do about it.
   let through: ReactNode;
@@ -301,38 +337,8 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
     );
   }
 
-  // Not logged in to any server (and no tunnel left running): nothing to connect, so no button or state.
-  const loggedOut = !session && !view.remote && !on;
-
   return (
-    <section className="conn-hero" data-phase={phase} aria-label={t("home.status")}>
-      {!loggedOut && (
-        <>
-          <div className="conn-toggle-wrap">
-            <svg className="conn-ring" viewBox="0 0 100 100" aria-hidden="true">
-              <circle className="track" cx="50" cy="50" r="48" />
-              <circle className="arc" cx="50" cy="50" r="48" pathLength={300} />
-            </svg>
-            <button
-              type="button"
-              className="conn-toggle state-layer"
-              disabled={on ? phase === "disconnecting" : !local && !user}
-              aria-label={toggleLabel}
-              title={toggleLabel}
-              onClick={press}
-            >
-              <Icon name="power" />
-            </button>
-          </div>
-          <div className="conn-status">
-            <h2 className="conn-status-title headline-small" aria-live="polite">
-              <PhaseIcon phase={phase} />
-              <span>{t(PHASE_TEXT[phase])}</span>
-            </h2>
-            {supporting}
-          </div>
-        </>
-      )}
+    <>
       {through}
       {picking && locals.length > 0 && (
         <LocalConnectionPicker
@@ -342,7 +348,7 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
           pinging={pinging}
           current={local?.id ?? null}
           onPick={pickLocal}
-          onEdit={session?.admin ? () => navigate("network") : undefined}
+          onEdit={() => navigate("network")}
           onRefresh={() => void attempt(ping)}
           onClose={() => setPicking(false)}
         />
@@ -358,7 +364,7 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
           onClose={() => setPicking(false)}
         />
       )}
-    </section>
+    </>
   );
 }
 
@@ -367,7 +373,7 @@ export function ConnectionHero({ choice, onSub }: { choice: ConnectionChoice; on
  * then the account's traffic. Shown in
  * the server's card on the Home page; none while not logged in or with nothing to connect through.
  */
-export function useServerDetails(choice: ConnectionChoice): Detail[] {
+export function useServerDetails(choice: ConnectionChoice, onRoute: (node: NodeItem) => void): Detail[] {
   const t = useT();
   const { view, tunnel } = useApp();
   const session = view.session;
@@ -382,6 +388,7 @@ export function useServerDetails(choice: ConnectionChoice): Detail[] {
       icon: "locationOn",
       label: t("home.location"),
       value: node ? [node.name, country].filter(Boolean).join(" · ") : tunnel.state !== "off" ? tunnel.label : "",
+      action: node ? <IconButton icon="route" label={t("home.route.open")} onClick={() => onRoute(node)} /> : undefined,
     },
     host ? { icon: "dns", label: t("home.address"), value: host } : null,
     choice.local?.mode === "split"

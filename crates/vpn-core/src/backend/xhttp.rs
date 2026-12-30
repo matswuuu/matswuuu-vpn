@@ -50,16 +50,6 @@ impl Serialize for RangeU32 {
 }
 
 impl RangeU32 {
-    /// `min..=max`; `min <= max`. `0` is only allowed where the field itself permits it.
-    pub fn new(min: u32, max: u32) -> Result<Self, BackendError> {
-        if min > max {
-            return Err(config_err(tr!(
-                "reversed range {min}-{max}: min must not exceed max"
-            )));
-        }
-        Ok(Self { min, max })
-    }
-
     /// Fixed `n` (min == max).
     pub fn fixed(n: u32) -> Self {
         Self { min: n, max: n }
@@ -462,10 +452,6 @@ impl XHttpTuning {
             }
         }
         Ok(())
-    }
-
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
     }
 }
 

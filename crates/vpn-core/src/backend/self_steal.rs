@@ -722,6 +722,7 @@ fn parse_addresses(output: &str) -> (BTreeSet<IpAddr>, BTreeSet<IpAddr>) {
         let (Some(kind), Some(addr)) = (fields.next(), fields.next()) else {
             continue;
         };
+        // korsai-ignore[silent-error]: a field that is no IP address (e.g. a `public` line from an odd cdn-cgi/trace answer) is no address of the domain or the server, so it is skipped
         let Ok(addr) = addr.parse::<IpAddr>() else {
             continue;
         };

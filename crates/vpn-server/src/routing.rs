@@ -507,6 +507,7 @@ pub(crate) fn build_plan(
 
 /// Identifies a plan, to tell whether it changed since it was applied.
 pub(crate) fn plan_hash(plan: &RoutingPlan) -> String {
+    // korsai-ignore[silent-error]: `RoutingPlan` derives `Serialize` over strings, numbers, vectors and enums (no maps with non-string keys, no custom serializers), so `to_vec` cannot fail
     let bytes = serde_json::to_vec(plan).unwrap_or_default();
     Sha256::digest(&bytes)
         .iter()
@@ -728,7 +729,7 @@ async fn reconcile(s: &Shared, force: Touched) {
                 "vpn-server: split routing on {node}/{protocol}: {}",
                 e.body.message
             );
-            let _ = s
+            let kept = s
                 .mutate(|st| {
                     if let Some(r) = st
                         .routings
@@ -740,6 +741,12 @@ async fn reconcile(s: &Shared, force: Touched) {
                     Ok(())
                 })
                 .await;
+            if let Err(kept) = kept {
+                eprintln!(
+                    "vpn-server: split routing on {node}/{protocol}: keeping its error failed: {}",
+                    kept.body.message
+                );
+            }
         }
     }
 }

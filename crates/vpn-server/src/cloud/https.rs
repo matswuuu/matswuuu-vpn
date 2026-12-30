@@ -2,7 +2,6 @@
 //! against the Mozilla roots (`webpki-roots`).
 
 use std::fmt::Write;
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full};
@@ -10,7 +9,6 @@ use hyper::body::Bytes;
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
-use rustls::RootCertStore;
 use vpn_i18n::tr;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -40,24 +38,8 @@ impl Response {
     }
 }
 
-pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
-    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    if let Some(c) = CONFIG.get() {
-        return Ok(c.clone());
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let roots = RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| tr!("TLS setup: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
-}
-
 /// Send `method` to `https://<host><path>` with `headers` and `body`.
+// korsai-ignore[stringly-error]: callers only wrap the message (`OciError::local`, `AwsError::local`) or pass it on with `?` into messages shown to people or logged; none tells failures apart, retries look at the answer's status instead
 pub async fn send(
     method: Method,
     host: &str,
@@ -83,7 +65,7 @@ async fn exchange(
         .map_err(|_| tr!("{host}: connection timed out"))?
         .map_err(|e| err(&e))?;
     let name = ServerName::try_from(host.to_string()).map_err(|e| err(&e))?;
-    let tls = tokio_rustls::TlsConnector::from(tls_config()?)
+    let tls = tokio_rustls::TlsConnector::from(crate::util::tls_config()?)
         .connect(name, tcp)
         .await
         .map_err(|e| err(&e))?;
@@ -91,6 +73,7 @@ async fn exchange(
         .await
         .map_err(|e| err(&e))?;
     tokio::spawn(async move {
+        // korsai-ignore[silent-error]: this only drives the connection; when it fails, `send_request` below fails too and that error is returned
         let _ = conn.await;
     });
     let mut request = Request::builder()

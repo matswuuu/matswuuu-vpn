@@ -73,7 +73,6 @@ export const workspace = {
   "workspace.create.server": "Server",
   "workspace.create.serverSupporting": "On its first boot the server protects itself before anything can log in: SSH with keys only, on a random port, as a new admin user; a firewall that drops everything but SSH, the API port and the ports below; fail2ban. It reports its SSH host key on its console, which the app reads through the provider, so the app trusts it without asking. Creating it and setting it up takes 5–15 minutes.",
   "workspace.create.name": "Name",
-  "workspace.create.size": "Size",
   "workspace.create.openPorts": "Open ports (besides the API)",
   "workspace.create.keepProvider": "Keep the cloud account on the server",
   "workspace.create.keepProviderSupporting":

@@ -40,7 +40,13 @@ impl App {
             Ok(store) => (store, None),
             Err(e) => {
                 let backup = store_path.with_extension("json.broken");
-                let _ = std::fs::rename(&store_path, &backup);
+                if let Err(moving) = std::fs::rename(&store_path, &backup) {
+                    // The next save overwrites it then.
+                    crate::logs::error(&format!(
+                        "could not move the unreadable saved state to {}: {moving}",
+                        backup.display()
+                    ));
+                }
                 (
                     Store::default(),
                     Some(tr!(
@@ -219,6 +225,7 @@ impl App {
         Ok((value, reload))
     }
 
+    // korsai-ignore[blocking-in-async]: the blocking part is `Store::save` writing state.json (a few KB, in the app's own data folder) under the store lock, which keeps concurrent saves in order; moving it off this thread would need an ordered async save
     pub(crate) async fn login(&self, remote: RemoteServer) -> CmdResult<Done<()>> {
         let client = Client::new(&remote.url, &remote.key, &lock(&self.store).known_certs)?;
         let snapshot = client.snapshot().await?;
@@ -273,6 +280,41 @@ impl App {
             store.locale = tag;
             changed
         });
+    }
+
+    /// Whether the VPN's notification leaves out the connection's details (the UI's setting).
+    pub(crate) fn remember_plain_notification(&self, plain: bool) {
+        self.change_store(|store| {
+            let changed = store.plain_notification != plain;
+            store.plain_notification = plain;
+            changed
+        });
+    }
+
+    /// Whether AmneziaWG hops UDP ports (the UI's setting), from the next connection on.
+    pub(crate) fn remember_awg_port_hopping(&self, on: bool) {
+        self.change_store(|store| {
+            let changed = store.awg_port_hopping != on;
+            store.awg_port_hopping = on;
+            changed
+        });
+    }
+
+    /// Whether AmneziaWG connections hop UDP ports.
+    #[cfg(any(desktop, target_os = "android"))]
+    pub(crate) fn awg_port_hopping(&self) -> bool {
+        lock(&self.store).awg_port_hopping
+    }
+
+    /// Android: what the VPN's notification is shown with now: whether with the connection's
+    /// details, and the UI's language (empty for the device's).
+    #[cfg(target_os = "android")]
+    pub(crate) fn notification_settings(&self) -> (bool, String) {
+        let store = lock(&self.store);
+        (
+            !store.plain_notification,
+            store.locale.clone().unwrap_or_default(),
+        )
     }
 
     /// Android: `last` is the VPN connected through last, for the widget.

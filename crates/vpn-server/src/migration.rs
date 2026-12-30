@@ -88,6 +88,18 @@ async fn export(AxState(s): AxState<Shared>, caller: Caller) -> ApiResult<Json<M
                 v.server.name
             )));
         }
+        let moving = st.pools.iter().find(|p| {
+            matches!(
+                p.pool.status,
+                crate::api::PoolStatus::Starting | crate::api::PoolStatus::Replacing
+            )
+        });
+        if let Some(p) = moving {
+            return Err(ApiErr::conflict(vpn_i18n::tr!(
+                "pool {:?} is setting up a server: move the server once it is done",
+                p.pool.name
+            )));
+        }
         st.migration = Some(Migration {
             state: MigrationState::Migrating,
             started: now(),
@@ -129,6 +141,7 @@ fn is_fresh(st: &State) -> bool {
         && st.connectors.is_empty()
         && st.routings.is_empty()
         && st.local_connectors.is_empty()
+        && st.pools.is_empty()
 }
 
 /// Turn the old machine's `local` nodes (normally one) into what `mode` says; one note each.
@@ -463,6 +476,7 @@ fn deletable_data_dir(dir: &Path) -> Result<PathBuf, String> {
 impl SelfRemoval for SystemdSelfRemoval {
     fn schedule(&self, data_dir: &Path) -> Result<Vec<String>, String> {
         use std::process::Command;
+        // korsai-ignore[silent-error]: no readable /proc/self/cgroup means no systemd unit to find, which the error just below reports ("doesn't run as a systemd service here")
         let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
         let unit = service_unit(&cgroup).ok_or_else(|| {
             vpn_i18n::tr!(

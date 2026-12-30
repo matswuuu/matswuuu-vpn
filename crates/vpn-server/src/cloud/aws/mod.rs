@@ -13,12 +13,14 @@ mod client;
 mod config;
 mod error;
 mod instance;
+mod machines;
 mod network;
 mod sign;
 mod xml;
 
 pub use client::Aws;
-pub use config::{describe, instance_type, validate};
+pub use config::validate;
+pub(crate) use config::validate_machine;
 
 /// EC2 API version.
 const API_VERSION: &str = "2016-11-15";
@@ -45,7 +47,7 @@ fn canonical_owner(region: &str) -> &'static str {
 mod tests {
     use super::network::permissions;
     use super::*;
-    use crate::api::{AwsConfig, FirewallProtocol, FirewallRule, PerSize, ServerSize};
+    use crate::api::{AwsConfig, FirewallProtocol, FirewallRule, Machine};
 
     fn config() -> AwsConfig {
         AwsConfig {
@@ -56,7 +58,6 @@ mod tests {
             availability_zone: None,
             image: None,
             ubuntu_version: None,
-            instance_types: PerSize::default(),
             boot_volume_gb: None,
         }
     }
@@ -110,13 +111,6 @@ mod tests {
                 boot_volume_gb: Some(4),
                 ..config()
             },
-            AwsConfig {
-                instance_types: PerSize {
-                    high: Some("big one".into()),
-                    ..PerSize::default()
-                },
-                ..config()
-            },
         ];
         for c in bad {
             assert!(validate(&c).is_err(), "{c:?}");
@@ -124,21 +118,22 @@ mod tests {
     }
 
     #[test]
-    fn sizes_map_to_instance_types() {
-        let mut c = config();
-        assert_eq!(instance_type(&c, ServerSize::Minimal), "t3.micro");
-        assert_eq!(
-            describe(&instance_type(&c, ServerSize::Minimal)),
-            "t3.micro (2 vCPU, 1 GB)"
-        );
-        assert_eq!(
-            describe(&instance_type(&c, ServerSize::High)),
-            "t3.xlarge (4 vCPU, 16 GB)"
-        );
-        assert_eq!(describe("t4g.nano"), "t4g.nano (2 vCPU, 0.5 GB)");
-        assert_eq!(describe("c7i.large"), "c7i.large");
-        c.instance_types.minimal = Some("t4g.micro".into());
-        assert_eq!(instance_type(&c, ServerSize::Minimal), "t4g.micro");
+    fn instance_types_are_named() {
+        let machine = |name: &str, ocpus| Machine {
+            name: name.into(),
+            ocpus,
+            memory_gb: None,
+        };
+        validate_machine(&machine("t4g.micro", None)).unwrap();
+        validate_machine(&machine("c7i-flex.large", None)).unwrap();
+        for bad in [
+            machine("big one", None),
+            machine("t3", None),
+            machine("T3.micro", None),
+            machine("t3.micro", Some(1)),
+        ] {
+            assert!(validate_machine(&bad).is_err(), "{bad:?}");
+        }
         assert_eq!(canonical_owner("eu-central-1"), "099720109477");
         assert_eq!(canonical_owner("cn-north-1"), "837727238323");
     }

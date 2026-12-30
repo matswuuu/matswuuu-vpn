@@ -1,8 +1,9 @@
 use tauri::{AppHandle, State};
 use vpn_i18n::tr;
+use vpn_server::cloud::{Providers, RealProviders};
 
-use crate::cloud::{CloudServerForm, DnsProviderForm, FirewallForm, ProviderForm};
-use crate::view::{AppView, Shown};
+use crate::cloud::{CloudServerForm, DnsProviderForm, FirewallForm, ProviderForm, ProviderKind};
+use crate::view::{machine_items, AppView, MachineItem, Shown};
 use crate::{App, CmdResult, Done};
 // ---- cloud accounts and servers -----------------------------------------------------------
 
@@ -22,7 +23,7 @@ pub(crate) async fn save_provider(
     id: Option<String>,
     form: ProviderForm,
 ) -> CmdResult<Done<String>> {
-    // What the form doesn't edit (the machine types per size) is kept from the stored account.
+    // The stored account keeps its secrets where the form leaves them empty.
     let stored = match &id {
         None => None,
         Some(id) => Some(
@@ -48,6 +49,36 @@ pub(crate) async fn save_provider(
         })
         .await?;
     Ok(state.done(provider.id, tr!("cloud account {name:?} saved"), error))
+}
+
+/// The machine types a new server at cloud account `id` can have, cheapest first, as the
+/// vpn-server lists them.
+#[tauri::command]
+pub(crate) async fn cloud_machines(
+    state: State<'_, App>,
+    id: String,
+) -> CmdResult<Vec<MachineItem>> {
+    let kind = state
+        .session(|s| {
+            s.snapshot
+                .cloud
+                .as_ref()
+                .and_then(|c| c.providers.iter().find(|p| p.id == id))
+                .map(|p| ProviderKind::of(&p.config))
+        })?
+        .ok_or_else(|| tr!("that cloud account is gone"))?;
+    let (client, _) = state.client()?;
+    let types = client.machine_types(&id).await?;
+    Ok(machine_items(kind, &types))
+}
+
+/// The machine types a server for a new vpn-server can have at the account as filled in
+/// (asked of the provider straight away: there is no vpn-server yet), cheapest first.
+#[tauri::command]
+pub(crate) async fn deploy_machines(provider: ProviderForm) -> CmdResult<Vec<MachineItem>> {
+    let config = provider.config(None)?;
+    let types = RealProviders.provider(&config)?.machine_types().await?;
+    Ok(machine_items(provider.kind, &types))
 }
 
 #[tauri::command]

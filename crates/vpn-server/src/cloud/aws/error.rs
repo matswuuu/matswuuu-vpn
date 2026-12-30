@@ -31,6 +31,20 @@ impl AwsError {
         self.code == code
     }
 
+    /// Whether AWS asked to slow down or was briefly unavailable: trying again may work.
+    pub(super) fn busy(&self) -> bool {
+        matches!(self.status, 500 | 502 | 503 | 504)
+            || matches!(
+                self.code.as_str(),
+                "RequestLimitExceeded"
+                    | "Throttling"
+                    | "ThrottlingException"
+                    | "InternalError"
+                    | "InternalErrorException"
+                    | "Unavailable"
+            )
+    }
+
     /// Whether the availability zone can't launch the instance type (now): another zone may.
     pub(super) fn zone_capacity(&self) -> bool {
         matches!(

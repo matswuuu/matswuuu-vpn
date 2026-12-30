@@ -1,14 +1,15 @@
 //! Cloud providers: renting servers, protecting them on their first boot, and keeping their
 //! firewall (the provider's network rules and the server's own) in line.
 //!
-//! A [`CloudProvider`] does what only the provider can: create and delete a server, report its
-//! state and address, apply network rules in front of it, and show its serial console. The
-//! rest is the same everywhere: the first-boot script ([`bootstrap`]) sets up the admin user,
-//! SSH, the firewall and fail2ban, and reports the SSH host key on the console, so this server
-//! can pin it before it ever connects.
+//! A [`CloudProvider`] does what only the provider can: list the machine types it rents out,
+//! create and delete a server, report its state and address, apply network rules in front of
+//! it, and show its serial console. The rest is the same everywhere: the first-boot script
+//! ([`bootstrap`]) sets up the admin user, SSH, the firewall and fail2ban, and reports the SSH
+//! host key on the console, so this server can pin it before it ever connects.
 
 pub mod aws;
 pub mod bootstrap;
+mod cache;
 mod clock;
 pub mod dns;
 pub(crate) mod https;
@@ -16,17 +17,16 @@ pub mod oracle;
 #[cfg(feature = "server")]
 pub mod routes;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::ssh_key::LineEnding;
-use russh::keys::{HashAlg, PrivateKey};
+use russh::keys::PrivateKey;
 use vpn_i18n::tr;
 
 use crate::api::{
-    CloudServer, DnsConfig, FirewallProtocol, FirewallRule, ProviderConfig, ServerSize, SizeInfo,
+    CloudServer, DnsConfig, FirewallProtocol, FirewallRule, Machine, MachineType, ProviderConfig,
 };
 
 /// What a new server should be.
@@ -35,7 +35,8 @@ pub struct CreateRequest<'a> {
     /// This server's id for it; providers tag their resources with it.
     pub id: &'a str,
     pub name: &'a str,
-    pub size: ServerSize,
+    /// Checked by [`validate_machine`].
+    pub machine: &'a Machine,
     /// The first-boot script ([`bootstrap::user_data`]).
     pub user_data: &'a str,
     /// Every rule that lets traffic in, SSH included ([`ingress_rules`]).
@@ -63,6 +64,10 @@ pub struct InstanceState {
 /// server: the provider's ids for what it created.
 #[async_trait]
 pub trait CloudProvider: Send + Sync {
+    /// The machine types new servers can have, cheapest first, with their prices where the
+    /// provider publishes them (those without a price last).
+    async fn machine_types(&self) -> Result<Vec<MachineType>, String>;
+
     /// Create the server (and whatever it needs, like its security group) and start it.
     async fn create(&self, request: &CreateRequest<'_>) -> Result<serde_json::Value, String>;
 
@@ -91,11 +96,11 @@ pub trait CloudProvider: Send + Sync {
 
 /// Builds providers from their configs; tests swap in fakes.
 pub trait Providers: Send + Sync + 'static {
-    fn provider(&self, config: &ProviderConfig) -> Result<Arc<dyn CloudProvider>, String>;
+    fn provider(&self, config: &ProviderConfig) -> Result<Box<dyn CloudProvider>, String>;
 
     /// The DNS provider of `config`.
-    fn dns(&self, config: &DnsConfig) -> Result<Arc<dyn dns::DnsProvider>, String> {
-        dns::provider(config)
+    fn dns(&self, config: &DnsConfig) -> Result<Box<dyn dns::DnsProvider>, String> {
+        Ok(dns::provider(config))
     }
 }
 
@@ -103,26 +108,47 @@ pub trait Providers: Send + Sync + 'static {
 pub struct RealProviders;
 
 impl Providers for RealProviders {
-    fn provider(&self, config: &ProviderConfig) -> Result<Arc<dyn CloudProvider>, String> {
+    fn provider(&self, config: &ProviderConfig) -> Result<Box<dyn CloudProvider>, String> {
         match config {
-            ProviderConfig::Oracle(c) => Ok(Arc::new(oracle::Oracle::new(c.clone())?)),
-            ProviderConfig::Aws(c) => Ok(Arc::new(aws::Aws::new(c.clone()))),
+            ProviderConfig::Oracle(c) => Ok(Box::new(oracle::Oracle::new(c.clone())?)),
+            ProviderConfig::Aws(c) => Ok(Box::new(aws::Aws::new(c.clone()))),
         }
     }
 }
 
-/// What the sizes are at the provider of `config`.
-pub fn sizes(config: &ProviderConfig) -> Vec<SizeInfo> {
-    ServerSize::ALL
-        .into_iter()
-        .map(|size| SizeInfo {
-            size,
-            description: match config {
-                ProviderConfig::Oracle(c) => oracle::shape(c, size).describe(),
-                ProviderConfig::Aws(c) => aws::describe(&aws::instance_type(c, size)),
-            },
-        })
-        .collect()
+/// Check the machine of a new server at the provider of `config`: a name its machine types
+/// could have, and the OCPUs and memory exactly where a flexible shape needs them. Whether the
+/// provider has it is up to the provider.
+// korsai-ignore[stringly-error]: the message goes as is to whoever chose the machine (an HTTP 400 body, the app's form); no caller tells failures apart, as with `validate_config`
+pub fn validate_machine(config: &ProviderConfig, machine: &Machine) -> Result<(), String> {
+    let name = &machine.name;
+    let named = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    if !named {
+        return Err(tr!("choose a machine type"));
+    }
+    match config {
+        ProviderConfig::Oracle(_) => oracle::validate_machine(machine),
+        ProviderConfig::Aws(_) => aws::validate_machine(machine),
+    }
+}
+
+/// Machine types sorted for choosing: cheapest first (flexible shapes by their default size),
+/// those without a price last, by name.
+pub(crate) fn sort_machine_types(types: &mut [MachineType]) {
+    let cost = |t: &MachineType| {
+        t.price
+            .as_ref()
+            .map_or(f64::INFINITY, |p| p.hourly(t.cpus, t.memory_gb))
+    };
+    types.sort_by(|a, b| {
+        cost(a)
+            .total_cmp(&cost(b))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }
 
 /// Whether the provider of `config` has network rules of its own.
@@ -133,6 +159,7 @@ pub fn has_network_rules(config: &ProviderConfig) -> bool {
 }
 
 /// Check a provider config before it is stored.
+// korsai-ignore[stringly-error]: the message goes as is to whoever entered the config (an HTTP 400 body from the provider routes, the app's provider form); no caller tells failures apart
 pub fn validate_config(config: &ProviderConfig) -> Result<(), String> {
     match config {
         ProviderConfig::Oracle(c) => oracle::validate(c),
@@ -188,6 +215,7 @@ pub struct KeyPair {
     pub public: String,
 }
 
+// korsai-ignore[stringly-error]: the message (an SSH key encoding failure) only ends up shown: an HTTP 500 body through `ApiErr::internal`, or the app's error for renting a server; no caller tells failures apart
 pub fn new_ssh_key(comment: &str) -> Result<KeyPair, String> {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).map_err(|e| tr!("the random number generator failed: {e}"))?;
@@ -203,12 +231,6 @@ pub fn new_ssh_key(comment: &str) -> Result<KeyPair, String> {
         .to_openssh()
         .map_err(|e| tr!("encoding the SSH key: {e}"))?;
     Ok(KeyPair { private, public })
-}
-
-/// SHA-256 fingerprint of an OpenSSH public key line, as `SHA256:...`.
-pub fn public_key_fingerprint(public: &str) -> Option<String> {
-    let key = russh::keys::PublicKey::from_openssh(public).ok()?;
-    Some(key.fingerprint(HashAlg::Sha256).to_string())
 }
 
 /// Prefix of the lines the first-boot script writes to the console.
@@ -253,12 +275,14 @@ impl ConsoleReport {
 /// scanned parts.
 pub fn random_ssh_port() -> u16 {
     let mut b = [0u8; 2];
+    // korsai-ignore[silent-error]: getrandom fails only without an OS random source; the port is then 20000, still in range and working, and `new_ssh_key`, which both callers run right after, reports that failure
     let _ = getrandom::fill(&mut b);
     20000 + (u16::from_le_bytes(b) % 41000)
 }
 
 /// Valid admin user names: what `useradd` takes everywhere, and not one that is already a
 /// system account on the images.
+// korsai-ignore[stringly-error]: the message goes as is to whoever chose the user name (an HTTP 400 body from the server routes, the app's form); no caller tells failures apart
 pub fn validate_admin_user(user: &str) -> Result<(), String> {
     let ok = !user.is_empty()
         && user.len() <= 32
@@ -289,14 +313,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keys_are_openssh_and_fingerprinted() {
+    fn keys_are_openssh() {
         let a = new_ssh_key("me@vpn").unwrap();
         let b = new_ssh_key("me@vpn").unwrap();
         assert_ne!(a.private, b.private);
         assert!(a.private.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
         assert!(a.public.starts_with("ssh-ed25519 ") && a.public.ends_with(" me@vpn"));
-        let fp = public_key_fingerprint(&a.public).unwrap();
-        assert!(fp.starts_with("SHA256:"));
         // russh can log in with it.
         russh::keys::decode_secret_key(&a.private, None).unwrap();
     }

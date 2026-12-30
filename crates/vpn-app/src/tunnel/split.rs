@@ -71,6 +71,7 @@ pub struct SplitExit {
 
 /// The [`RoutingPlan`] for `split`: each exit's user as a sing-box outbound (AmneziaWG users
 /// as a `wireguard` endpoint), with no Region gateway.
+// korsai-ignore[stringly-error]: the message ends up as the connection's error (the helper's `Failed`, or what `Tunnel::connect` returns), shown to the user as is; nothing tells failures apart
 pub fn split_plan(split: &SplitConfig) -> Result<RoutingPlan, String> {
     if split.exits.is_empty() {
         return Err(tr!("split routing needs at least one exit"));
@@ -167,6 +168,7 @@ fn split_config(inbound: Value, split: &SplitConfig) -> Result<Value, String> {
 /// `split` says. `exclude`: the exits' addresses, routed around the TUN. DNS queries are
 /// answered by sing-box: Region names by the device's resolver, the rest over DoH through the
 /// default exit. `interface`: the TUN's name (macOS picks a `utunN` itself).
+// korsai-ignore[stringly-error]: the message ends up as the connection's error (the helper's `Failed`, or what `Tunnel::connect` returns), shown to the user as is; nothing tells failures apart
 pub fn singbox_split_tun(
     split: &SplitConfig,
     exclude: &[IpAddr],
@@ -178,6 +180,7 @@ pub fn singbox_split_tun(
 /// sing-box serving `socks` (Android, for tun2proxy) and routing it as `split` says.
 /// tun2proxy sends DNS over TCP to the TUN's DNS server; sing-box answers it like the TUN's.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+// korsai-ignore[stringly-error]: the message ends up as the connection's error (the helper's `Failed`, or what `Tunnel::connect` returns), shown to the user as is; nothing tells failures apart
 pub fn singbox_split_socks(split: &SplitConfig, socks: &LocalSocks) -> Result<Value, String> {
     split_config(
         json!({

@@ -30,11 +30,19 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_vpn_tunnel::init())
+        // The Home page's globe shows where this device is (`navigator.geolocation`): the
+        // webview may ask for it, and the system still asks the user (Android's runtime
+        // permission, Windows' and macOS' location settings). Anything else as the webview decides.
+        .on_permission_request(|_, kind| match kind {
+            tauri::webview::PermissionKind::Geolocation => tauri::webview::PermissionResponse::Allow,
+            _ => tauri::webview::PermissionResponse::Default,
+        })
         .setup(|app| {
             use tauri::Manager;
             let dir = data_dir(app)?;
             crate::logs::init(&dir);
             app.manage(crate::app_update::Updater::new(&dir));
+            app.manage(crate::blockcheck::BlockCheck::new(&dir));
             app.manage(App::load(dir));
             app.manage(Tunnel::default());
             #[cfg(target_os = "android")]
@@ -43,6 +51,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             set_locale,
+            set_notification_details,
+            set_awg_port_hopping,
             init,
             login,
             open_server,
@@ -61,10 +71,17 @@ pub fn run() {
             trust,
             refresh,
             save_provider,
+            cloud_machines,
+            deploy_machines,
             delete_provider,
             create_cloud_server,
             delete_cloud_server,
             set_firewall,
+            create_pool,
+            update_pool,
+            delete_pool,
+            check_pool,
+            replace_pool_server,
             save_dns_provider,
             delete_dns_provider,
             save_node,
@@ -105,6 +122,7 @@ pub fn run() {
             connect_local,
             disconnect,
             ping_connections,
+            trace_route,
             speed_test,
             ip_check,
             app_logs,
@@ -139,6 +157,7 @@ fn on_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
             }
         }
         // A tap on the home-screen widget.
+        tauri::RunEvent::Exit => crate::logs::flush(),
         tauri::RunEvent::Opened { urls } => widget::opened(app, &urls),
         tauri::RunEvent::ActivityRequested { activity_id, .. } => {
             let Some(config) = app.config().app.windows.first() else {
@@ -156,4 +175,8 @@ fn on_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
 }
 
 #[cfg(not(target_os = "android"))]
-fn on_event(_app: &tauri::AppHandle, _event: tauri::RunEvent) {}
+fn on_event(_app: &tauri::AppHandle, event: tauri::RunEvent) {
+    if let tauri::RunEvent::Exit = event {
+        crate::logs::flush();
+    }
+}

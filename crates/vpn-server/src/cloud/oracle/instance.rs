@@ -10,11 +10,10 @@ use vpn_i18n::tr;
 use super::super::https::query;
 use super::super::{CloudProvider, CreateRequest, InstanceState, Phase};
 use super::client::{id_of, Oracle};
-use super::config::shape;
 use super::error::{text, OciError, OciResult};
 use super::network::nsg_rules;
 use super::{CORE, DEFAULT_UBUNTU, TAG};
-use crate::api::FirewallRule;
+use crate::api::{FirewallRule, MachineType};
 impl Oracle {
     async fn image(&self, shape: &str) -> OciResult<String> {
         if let Some(image) = &self.config.image {
@@ -88,8 +87,8 @@ impl Oracle {
         subnet: &str,
         nsg: &str,
     ) -> OciResult<String> {
-        let shape = shape(&self.config, request.size);
-        let image = self.image(&shape.shape).await?;
+        let shape = request.machine;
+        let image = self.image(&shape.name).await?;
         let mut source = json!({ "sourceType": "image", "imageId": image });
         if let Some(gb) = self.config.boot_volume_gb {
             source["bootVolumeSizeInGBs"] = json!(gb);
@@ -97,7 +96,7 @@ impl Oracle {
         let mut body = json!({
             "compartmentId": self.compartment(),
             "displayName": request.name,
-            "shape": shape.shape,
+            "shape": shape.name,
             "sourceDetails": source,
             "createVnicDetails": {
                 "subnetId": subnet, "assignPublicIp": true, "nsgIds": [nsg],
@@ -108,8 +107,9 @@ impl Oracle {
             "instanceOptions": { "areLegacyImdsEndpointsDisabled": true },
             "freeformTags": { TAG: request.id },
         });
-        if shape.is_flex() {
-            body["shapeConfig"] = json!({ "ocpus": shape.ocpus, "memoryInGBs": shape.memory_gb });
+        // A flexible shape's size ([`super::validate_machine`] checked it is given).
+        if let (Some(ocpus), Some(memory)) = (shape.ocpus, shape.memory_gb) {
+            body["shapeConfig"] = json!({ "ocpus": ocpus, "memoryInGBs": memory });
         }
         // Capacity differs between availability domains: try each until one takes it.
         let mut errors = Vec::new();
@@ -123,7 +123,7 @@ impl Oracle {
         }
         Err(OciError::local(tr!(
             "no availability domain could launch {}: {}",
-            shape.shape,
+            shape.name,
             errors.join("; ")
         )))
     }
@@ -192,6 +192,7 @@ impl Oracle {
                             .await?;
                         // The content comes as text; older API versions sent a JSON string.
                         return Ok(serde_json::from_slice::<String>(&data.body)
+                            // korsai-ignore[silent-error]: not a JSON string means the current API's plain text, which `text()` gives; nothing failed
                             .unwrap_or_else(|_| data.text()));
                     }
                     Some("FAILED") => {
@@ -253,6 +254,10 @@ impl Data {
 
 #[async_trait]
 impl CloudProvider for Oracle {
+    async fn machine_types(&self) -> Result<Vec<MachineType>, String> {
+        self.machine_types_inner().await.map_err(text)
+    }
+
     async fn create(&self, request: &CreateRequest<'_>) -> Result<Value, String> {
         self.create_inner(request).await.map_err(text)
     }

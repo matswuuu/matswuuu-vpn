@@ -3,6 +3,8 @@
 //! entry) instead of written into the config by hand. An AmneziaWG exit becomes a
 //! sing-box-extended `wireguard` endpoint with its `amnezia` options.
 
+use std::error::Error;
+use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -252,6 +254,26 @@ fn entry_name(target: &Target) -> String {
     }
 }
 
+/// Exit `tag`'s user can't be an outbound of the entry; the message is the cause's, prefixed
+/// with the exit.
+#[derive(Debug)]
+struct ExitError {
+    tag: String,
+    source: vpn_api::ApiError,
+}
+
+impl fmt::Display for ExitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "exit {}: {}", self.tag, self.source)
+    }
+}
+
+impl Error for ExitError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// The routing exit for `spec`: a protocol user on the exit server (kept from the entry's
 /// current outbound when that still points there), or a connector on the entry.
 async fn exit(
@@ -347,7 +369,7 @@ async fn exit(
             Err(e) => {
                 let remove = RemoveUserRequest { protocol, user };
                 let _ = manager.remove_user(&remove).await;
-                return Err(format!("exit {tag}: {e}").into());
+                return Err(ExitError { tag, source: e }.into());
             }
         }
     };
@@ -392,8 +414,9 @@ fn plan(args: &InstallSplitArgs, exits: Vec<RoutingExit>) -> RoutingPlan {
 pub async fn install_split(config: ManagerConfig, args: &InstallSplitArgs) -> CliResult<()> {
     let settings = match &args.settings {
         Some(path) => {
-            let bytes =
-                std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|e| format!("reading {}: {e}", path.display()))?;
             Some(
                 SingBoxServerSettings::from_json(&bytes)
                     .map_err(|e| format!("{}: {e}", path.display()))?,

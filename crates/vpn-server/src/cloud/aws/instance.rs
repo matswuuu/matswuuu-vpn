@@ -11,12 +11,11 @@ use vpn_i18n::tr;
 
 use super::super::{CloudProvider, CreateRequest, InstanceState, Phase};
 use super::client::{required, Aws, Params};
-use super::config::{instance_type, is_burstable};
 use super::error::{text, AwsError, AwsResult};
 use super::network::Placement;
 use super::xml::Element;
 use super::{canonical_owner, DEFAULT_UBUNTU, USER_DATA_MAX};
-use crate::api::FirewallRule;
+use crate::api::{FirewallRule, MachineType};
 
 /// An AMI to launch.
 struct Image {
@@ -25,31 +24,46 @@ struct Image {
     root_device: String,
 }
 
+/// What launching an instance type takes to know of it.
+struct TypeInfo {
+    /// `x86_64` or `arm64`.
+    arch: &'static str,
+    /// Whether it runs on CPU credits (`t2`, `t3`, `t4g`, ...).
+    burstable: bool,
+}
+
 impl Aws {
-    /// `x86_64` or `arm64`: what `instance_type` runs.
-    async fn architecture(&self, instance_type: &str) -> AwsResult<&'static str> {
+    /// What `instance_type` runs, and how.
+    async fn type_info(&self, instance_type: &str) -> AwsResult<TypeInfo> {
         let mut params = Params::default();
         params.set("InstanceType.1", instance_type);
         let found = self.call("DescribeInstanceTypes", &params).await?;
-        let archs: Vec<&str> = found
-            .items("instanceTypeSet")
+        let item = found.items("instanceTypeSet").next();
+        let archs: Vec<&str> = item
+            .into_iter()
             .flat_map(|t| t.items("processorInfo/supportedArchitectures"))
             .map(|a| a.text.trim())
             .collect();
-        if archs.contains(&"x86_64") {
-            Ok("x86_64")
+        let arch = if archs.contains(&"x86_64") {
+            "x86_64"
         } else if archs.contains(&"arm64") {
-            Ok("arm64")
+            "arm64"
         } else {
-            Err(AwsError::local(tr!(
+            return Err(AwsError::local(tr!(
                 "{instance_type} is no x86_64 or arm64 instance type in {}",
                 self.config.region
-            )))
-        }
+            )));
+        };
+        Ok(TypeInfo {
+            arch,
+            burstable: item.and_then(|t| t.text_at("burstablePerformanceSupported"))
+                == Some("true"),
+        })
     }
 
-    /// The configured image, or the newest Canonical Ubuntu one for `instance_type`.
-    async fn image(&self, instance_type: &str) -> AwsResult<Image> {
+    /// The configured image, or the newest Canonical Ubuntu one for `instance_type`, which
+    /// runs `arch`.
+    async fn image(&self, instance_type: &str, arch: &str) -> AwsResult<Image> {
         let mut params = Params::default();
         let version = self
             .config
@@ -59,7 +73,6 @@ impl Aws {
         if let Some(image) = &self.config.image {
             params.set("ImageId.1", image);
         } else {
-            let arch = self.architecture(instance_type).await?;
             let deb_arch = if arch == "arm64" { "arm64" } else { "amd64" };
             params
                 .set("Owner.1", canonical_owner(&self.config.region))
@@ -112,12 +125,13 @@ impl Aws {
         placements: &[Placement],
         group: &str,
     ) -> AwsResult<String> {
-        let instance_type = instance_type(&self.config, request.size);
-        let image = self.image(&instance_type).await?;
+        let instance_type = &request.machine.name;
+        let info = self.type_info(instance_type).await?;
+        let image = self.image(instance_type, info.arch).await?;
         let mut params = Params::default();
         params
             .set("ImageId", &image.id)
-            .set("InstanceType", &instance_type)
+            .set("InstanceType", instance_type)
             .set("MinCount", 1)
             .set("MaxCount", 1)
             // Only the first-boot script: no key pair for the image's default user.
@@ -138,7 +152,7 @@ impl Aws {
                 .set("BlockDeviceMapping.1.Ebs.VolumeType", "gp3")
                 .set("BlockDeviceMapping.1.Ebs.DeleteOnTermination", true);
         }
-        if is_burstable(&instance_type) {
+        if info.burstable {
             // Not `unlimited` (the default of t3 and newer), which bills CPU beyond the credits.
             params.set("CreditSpecification.CpuCredits", "standard");
         }
@@ -282,6 +296,10 @@ impl Aws {
 
 #[async_trait]
 impl CloudProvider for Aws {
+    async fn machine_types(&self) -> Result<Vec<MachineType>, String> {
+        self.machine_types_inner().await.map_err(text)
+    }
+
     async fn create(&self, request: &CreateRequest<'_>) -> Result<Value, String> {
         self.create_inner(request).await.map_err(text)
     }

@@ -25,21 +25,37 @@ export interface GlobePoint {
   lon: number;
   /** What this device connects through: `connected` while it does, `chosen` until then. */
   state: "idle" | "chosen" | "connected";
+  /** Its country's map color (see `Country.color`); null where the country isn't on the map. */
+  color: number | null;
+  /**
+   * This device rather than a server: marked as where it is, in its `state`'s color (`chosen`
+   * while not connected), whatever the country.
+   */
+  device?: boolean;
 }
 
-/** Traffic from one server to another: a connector, or a split routing's exit. */
+/**
+ * Traffic from one point to another: a connector, a split routing's exit, or this device's
+ * tunnel to the server it connects through (`live` while connected: traffic moves on it).
+ */
 export interface GlobeLink {
   from: string;
   to: string;
-  kind: "connector" | "routing";
+  kind: "connector" | "routing" | "tunnel";
+  live?: boolean;
+  /**
+   * One packet crosses it in a part of a repeating cycle, from `start` to `end` (0 to 1), rather
+   * than packets crossing it all the time: links one after another show a packet going along
+   * them, taking as long on each as it does.
+   */
+  flow?: { start: number; end: number; cycle: number };
 }
 
 /** The colors, from the theme. */
 export interface GlobePalette {
   ocean: string;
   land: string;
-  link: string;
-  routing: string;
+  /** A server whose country isn't on the map. */
   node: string;
   chosen: string;
   connected: string;
@@ -349,11 +365,11 @@ export function drawGlobe(ctx: CanvasRenderingContext2D, f: GlobeFrame): void {
   }
 
   // Where each server is on screen, if on the side seen.
-  const shown = new Map<string, { px: number; py: number; seen: boolean; v: Vec }>();
+  const shown = new Map<string, { px: number; py: number; seen: boolean; v: Vec; fill: string }>();
   for (const p of f.points) {
     const v = toVec(p.lat, p.lon);
     const [x, y, z] = turn(...v);
-    shown.set(p.id, { px: cx + x * R, py: cy - y * R, seen: z > 0.02, v });
+    shown.set(p.id, { px: cx + x * R, py: cy - y * R, seen: z > 0.02, v, fill: fillOf(p, palette) });
   }
 
   // Links: great-circle arcs rising above the surface, hidden where the Earth is in front.
@@ -369,7 +385,17 @@ export function drawGlobe(ctx: CanvasRenderingContext2D, f: GlobeFrame): void {
     const lift = 0.06 + 0.22 * (omega / Math.PI);
     const steps = Math.max(24, Math.ceil((omega * R) / 3));
     const routing = link.kind === "routing";
-    const color = routing ? palette.routing : palette.link;
+    // The tunnel waits, still and dashed, until it is connected.
+    const waiting = link.kind === "tunnel" && !link.live;
+    // From one end's country color to the other's, across the screen (a gradient between the
+    // same two points paints nothing, so a link seen end-on is in the first one's color); the
+    // tunnel in the device's color.
+    let color: string | CanvasGradient = a.fill;
+    if (link.kind !== "tunnel" && a.fill !== b.fill && Math.hypot(b.px - a.px, b.py - a.py) > 1) {
+      color = ctx.createLinearGradient(a.px, a.py, b.px, b.py);
+      color.addColorStop(0, a.fill);
+      color.addColorStop(1, b.fill);
+    }
     const pts: { px: number; py: number; seen: boolean }[] = [];
     const s = Math.sin(omega);
     for (let i = 0; i <= steps; i++) {
@@ -394,24 +420,23 @@ export function drawGlobe(ctx: CanvasRenderingContext2D, f: GlobeFrame): void {
       open = true;
     }
     ctx.strokeStyle = color;
-    // A soft glow under the line; split routing dotted, connectors solid.
-    ctx.globalAlpha = 0.14;
+    // A soft glow under the line; split routing dotted, a tunnel not yet up dashed, the rest solid.
+    ctx.globalAlpha = waiting ? 0.08 : 0.14;
     ctx.lineWidth = 6;
     ctx.setLineDash([]);
     ctx.stroke(path);
-    ctx.globalAlpha = 0.9;
+    ctx.globalAlpha = waiting ? 0.7 : 0.9;
     ctx.lineWidth = routing ? 2.2 : 1.6;
-    ctx.setLineDash(routing ? [0.1, 5] : []);
+    ctx.setLineDash(routing ? [0.1, 5] : waiting ? [5, 5] : []);
     ctx.stroke(path);
     ctx.setLineDash([]);
 
     // Traffic: a dot or two with a fading tail, going from one end to the other.
-    if (f.time !== null) {
-      const packets = omega > 0.6 ? 2 : 1;
+    if (f.time !== null && !waiting) {
       const tail = Math.max(3, Math.round(steps * 0.08));
       ctx.fillStyle = color;
-      for (let k = 0; k < packets; k++) {
-        const t = (f.time / (1600 + omega * 900) + phase(link.from + link.to + link.kind) + k / packets) % 1;
+      /** A packet `t` of the way along, its tail behind it. */
+      const packet = (t: number) => {
         const head = Math.round(t * steps);
         for (let j = tail; j >= 0; j--) {
           const p = pts[head - j];
@@ -421,6 +446,15 @@ export function drawGlobe(ctx: CanvasRenderingContext2D, f: GlobeFrame): void {
           ctx.arc(p.px, p.py, j === 0 ? 3 : 2.2 * (1 - j / (tail + 1)) + 0.6, 0, Math.PI * 2);
           ctx.fill();
         }
+      };
+      if (link.flow) {
+        const { start, end, cycle } = link.flow;
+        const t = ((f.time % cycle) / cycle - start) / Math.max(1e-6, end - start);
+        if (t >= 0 && t <= 1) packet(t);
+      } else {
+        const packets = omega > 0.6 ? 2 : 1;
+        for (let k = 0; k < packets; k++)
+          packet((f.time / (1600 + omega * 900) + phase(link.from + link.to + link.kind) + k / packets) % 1);
       }
       ctx.globalAlpha = 1;
     }
@@ -432,7 +466,35 @@ export function drawGlobe(ctx: CanvasRenderingContext2D, f: GlobeFrame): void {
   for (const p of order) {
     const s = shown.get(p.id)!;
     if (!s.seen) continue;
-    const color = p.state === "connected" ? palette.connected : p.state === "chosen" ? palette.chosen : palette.node;
+    // This device: a dot in its state's color with a hole, on a wide soft halo (it is only
+    // roughly there).
+    if (p.device) {
+      const r = 5;
+      ctx.globalAlpha = 0.16;
+      ctx.fillStyle = s.fill;
+      ctx.beginPath();
+      ctx.arc(s.px, s.py, r * 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = palette.labelBg;
+      ctx.beginPath();
+      ctx.arc(s.px, s.py, r + 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = s.fill;
+      ctx.beginPath();
+      ctx.arc(s.px, s.py, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = palette.labelBg;
+      ctx.beginPath();
+      ctx.arc(s.px, s.py, r * 0.4, 0, Math.PI * 2);
+      ctx.fill();
+      marks.push({ p, px: s.px, py: s.py, r: r + 2, color: s.fill });
+      continue;
+    }
+    // The dot in its country's color (as hovered), gray where that isn't known; the one in use
+    // keeps its state's color for its ring, pulses and name.
+    const fill = s.fill;
+    const color = p.state === "connected" ? palette.connected : p.state === "chosen" ? palette.chosen : fill;
     const mine = p.state !== "idle";
     const r = mine ? 5.5 : 4;
     // While connected, rings go out of it.
@@ -449,7 +511,7 @@ export function drawGlobe(ctx: CanvasRenderingContext2D, f: GlobeFrame): void {
     }
     // A glow, a ring for the one in use, and the dot on a halo of the background.
     ctx.globalAlpha = mine ? 0.22 : 0.16;
-    ctx.fillStyle = color;
+    ctx.fillStyle = fill;
     ctx.beginPath();
     ctx.arc(s.px, s.py, r * 2.4, 0, Math.PI * 2);
     ctx.fill();
@@ -466,13 +528,22 @@ export function drawGlobe(ctx: CanvasRenderingContext2D, f: GlobeFrame): void {
     ctx.beginPath();
     ctx.arc(s.px, s.py, r + 1.5, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = color;
+    ctx.fillStyle = fill;
     ctx.beginPath();
     ctx.arc(s.px, s.py, r, 0, Math.PI * 2);
     ctx.fill();
     marks.push({ p, px: s.px, py: s.py, r: mine ? r + 5.5 : r + 1.5, color });
   }
   drawLabels(ctx, f, marks);
+}
+
+/**
+ * A server's color: its country's map color (as hovered), gray where that isn't known. This
+ * device's: its state's.
+ */
+function fillOf(p: GlobePoint, palette: GlobePalette): string {
+  if (p.device) return p.state === "connected" ? palette.connected : palette.chosen;
+  return p.color === null ? palette.node : palette.countryColors[p.color % palette.countryColors.length]!;
 }
 
 interface Mark {
@@ -534,9 +605,13 @@ export const MAX_ZOOM = 4;
 
 /**
  * The view that shows these points: looking at `center` if given, else at their middle, and as
- * close as still shows them all.
+ * close as still shows them all, up to `closest`.
  */
-export function viewOf(points: { lat: number; lon: number }[], center?: { lat: number; lon: number }): GlobeView {
+export function viewOf(
+  points: { lat: number; lon: number }[],
+  center?: { lat: number; lon: number },
+  closest = 1.15,
+): GlobeView {
   if (points.length === 0) return { lat: 25, lon: 20, zoom: MIN_ZOOM };
   let at = center;
   if (!at) {
@@ -558,7 +633,17 @@ export function viewOf(points: { lat: number; lon: number }[], center?: { lat: n
     const [x, y, z] = project(p.lat, p.lon, view);
     far = Math.max(far, z < 0.2 ? 1 : Math.hypot(x, y));
   }
-  // Never so close that the Earth stops looking round: closer is a pinch or a click away.
+  // By default never so close that the Earth stops looking round: closer is a pinch or a click away.
   const zoom = points.length === 1 ? 1.15 : 0.55 / Math.max(far, 0.05);
-  return { ...view, zoom: Math.max(MIN_ZOOM, Math.min(1.15, zoom)) };
+  return { ...view, zoom: Math.max(MIN_ZOOM, Math.min(closest, zoom)) };
+}
+
+/** Halfway between two points along the great circle; null for (nearly) opposite ones. */
+export function midpoint(a: { lat: number; lon: number }, b: { lat: number; lon: number }): { lat: number; lon: number } | null {
+  const u = toVec(a.lat, a.lon);
+  const v = toVec(b.lat, b.lon);
+  const sum: Vec = [u[0] + v[0], u[1] + v[1], u[2] + v[2]];
+  if (Math.hypot(...sum) < 1e-3) return null;
+  const [lat, lon] = toLatLon(normalize(sum));
+  return { lat, lon };
 }

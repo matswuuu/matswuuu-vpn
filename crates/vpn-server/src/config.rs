@@ -119,6 +119,7 @@ impl AcmeConfig {
     }
 
     /// The names can get a certificate with HTTP-01 challenges.
+    // korsai-ignore[stringly-error]: `daemon::init` and `daemon::serve` pass the message on as is to whoever set up ACME (printed by the `vpn-server` CLI, shown by the app); no caller tells failures apart
     pub fn check(&self) -> Result<(), String> {
         if self.domains.is_empty() {
             return Err(vpn_i18n::tr!(
@@ -167,10 +168,12 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    // korsai-ignore[stringly-error]: the message (the file's path and the I/O or JSON error) is only shown: `daemon::init` and `daemon::serve` pass it on to the `vpn-server` CLI, which prints it, or to the app; no caller tells failures apart
     pub fn load(path: &Path) -> Result<Option<Self>, String> {
         load_json(path)
     }
 
+    // korsai-ignore[stringly-error]: the message (the file's path and the I/O or JSON error) is only shown: `daemon::init` and `daemon::serve` pass it on to the `vpn-server` CLI, which prints it, or to the app; no caller tells failures apart
     pub fn save(&self, path: &Path) -> Result<(), String> {
         save_json(path, self)
     }

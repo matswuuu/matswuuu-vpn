@@ -1,6 +1,6 @@
 // Form parts that several pages and dialogs share.
 import { useState } from "react";
-import type { AuthKind, NodeItem, ProtocolItem, ProviderForm, ProviderKind, SizeItem, Template } from "./api";
+import type { AuthKind, NodeItem, ProtocolItem, ProviderForm, ProviderKind, Template } from "./api";
 import type { FieldSetter } from "./hooks";
 import { useT, type MessageKey, type Translate } from "./i18n";
 import { Button, SegmentedButton, Select, SwitchItem, TextArea, TextField, type Choice } from "./m3/components";
@@ -385,8 +385,6 @@ function AwsKey({ form, set, editing }: KeyFieldsProps) {
     </>
   );
 }
-
-export const sizeChoices = (sizes: SizeItem[]) => sizes.map((s) => ({ value: s.size, label: s.label }));
 
 /** The rules that let traffic in besides SSH. */
 export function FirewallField({ value, onChange, label }: { value: string; onChange: (v: string) => void; label?: string }) {

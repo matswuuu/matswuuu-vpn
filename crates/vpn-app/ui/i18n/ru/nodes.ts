@@ -91,6 +91,9 @@ export const nodes: Messages<typeof en> = {
 
   // A node's menu.
   "nodes.menu.thisServer": "Этот сервер",
+  "nodes.menu.inPool": "Пул {name}",
+  "nodes.menu.poolHint":
+    "Этот узел принадлежит пулу {name}: он переезжает на новый сервер всякий раз, когда его адрес блокируют. Он удаляется вместе с пулом: удалите пул через его заголовок на карте.",
   "nodes.menu.deleteTitle": "Удалить узел",
   "nodes.menu.deleteText": "Забыть узел {name} на vpn-server? На самом узле ничего не изменится.",
   "nodes.menu.deleteTextUsers": {

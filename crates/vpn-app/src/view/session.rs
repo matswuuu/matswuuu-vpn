@@ -11,7 +11,7 @@ use crate::remote::{ServerUrl, Snapshot};
 use crate::store::RemoteServer;
 
 use super::build::{
-    cloud_server_item, connector_kind, dns_provider_item, node_item, provider_item,
+    cloud_server_item, connector_kind, dns_provider_item, node_item, pool_item, provider_item,
     traffic_summary, user_subtitle,
 };
 use super::types::*;
@@ -76,7 +76,12 @@ impl Session {
                             .iter()
                             .find(|s| s.node.as_deref() == Some(n.id.as_str()))
                     });
-                    node_item(n, &snap.users, cloud)
+                    let pool = snap.cloud.as_ref().and_then(|c| {
+                        c.pools
+                            .iter()
+                            .find(|p| p.node.as_deref() == Some(n.id.as_str()))
+                    });
+                    node_item(n, &snap.users, cloud, pool)
                 })
                 .collect(),
             cloud: snap.cloud.as_ref().map(|c| CloudView {
@@ -102,6 +107,18 @@ impl Session {
                                         .is_some_and(|c| c.kind == NodeKind::Local)
                                 });
                         cloud_server_item(s, provider, local)
+                    })
+                    .collect(),
+                pools: c
+                    .pools
+                    .iter()
+                    .map(|p| {
+                        let provider = c.providers.iter().find(|v| v.id == p.provider);
+                        let server = p
+                            .server
+                            .as_deref()
+                            .and_then(|id| c.servers.iter().find(|s| s.id == id));
+                        pool_item(p, provider, server)
                     })
                     .collect(),
             }),

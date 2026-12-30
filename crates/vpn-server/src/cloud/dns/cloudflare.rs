@@ -14,6 +14,7 @@ use crate::cloud::https::{self, enc};
 const HOST: &str = "api.cloudflare.com";
 const BASE: &str = "/client/v4";
 
+// korsai-ignore[stringly-error]: through `dns::validate_config` the message goes as is to whoever entered the config (an HTTP 400 body, the app's DNS provider form); no caller tells failures apart
 pub fn validate(config: &CloudflareConfig) -> Result<(), String> {
     let token = config.api_token.trim();
     if token.is_empty() || token.contains(char::is_whitespace) {
@@ -66,7 +67,12 @@ impl Cloudflare {
             None => Vec::new(),
         };
         let response = https::send(method, HOST, &format!("{BASE}{path}"), &headers, body).await?;
-        let value: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        let value: Value = match serde_json::from_slice(&response.body) {
+            Ok(value) => value,
+            // A failure without JSON is reported below with its status and text.
+            Err(_) if !response.success() => Value::Null,
+            Err(e) => return Err(tr!("Cloudflare answered {}: {}", response.status, e)),
+        };
         let result = if response.success() && value["success"] != false {
             Ok(value["result"].clone())
         } else {

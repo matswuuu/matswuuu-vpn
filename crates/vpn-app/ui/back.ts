@@ -18,7 +18,8 @@ interface Entry {
 const entries = new Set<Entry>();
 let counter = 0;
 
-const android = "__TAURI_INTERNALS__" in window && /Android/i.test(navigator.userAgent);
+/** Running in the Android app. */
+export const android = "__TAURI_INTERNALS__" in window && /Android/i.test(navigator.userAgent);
 
 /** Handled by the highest level, and within it by the one registered last (a dialog opened over another). */
 function back() {

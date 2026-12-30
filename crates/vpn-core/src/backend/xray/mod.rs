@@ -30,8 +30,8 @@ pub use client::{ClientSecurity, XrayClientConfig};
 pub(crate) use link::xhttp_extra;
 pub(crate) use settings::OutboundEndpoints;
 pub use settings::{
-    render_xhttp_tuning_server, Flow, InboundProtocol, InboundSettings, RealitySettings, Security,
-    TlsSettings, Transport, XHttpMode, XrayClientOptions, VISION_FLOW,
+    Flow, InboundProtocol, InboundSettings, RealitySettings, Security, TlsSettings, Transport,
+    XHttpMode, XrayClientOptions, VISION_FLOW,
 };
 use template::USERS;
 pub use template::{
