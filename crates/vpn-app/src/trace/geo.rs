@@ -44,8 +44,16 @@ pub async fn locate(probe: &Probe, ips: &[IpAddr]) -> Result<HashMap<IpAddr, Pla
     let mut places = HashMap::new();
     for chunk in unique.chunks(BATCH) {
         let body = serde_json::to_vec(chunk).map_err(|e| e.to_string())?;
-        let (status, answer) =
-            net::post(probe, HOST, 80, PATH, Bytes::from(body), DEADLINE, ANSWER_LIMIT).await?;
+        let (status, answer) = net::post(
+            probe,
+            HOST,
+            80,
+            PATH,
+            Bytes::from(body),
+            DEADLINE,
+            ANSWER_LIMIT,
+        )
+        .await?;
         if status != 200 {
             return Err(tr!("{host} answered {status}", host = HOST));
         }
@@ -74,9 +82,7 @@ struct Found {
 fn parse(answer: &str) -> Result<HashMap<IpAddr, Place>, String> {
     let list: Vec<Found> =
         serde_json::from_str(answer).map_err(|e| tr!("unreadable answer: {e}"))?;
-    let text = |v: Option<String>| {
-        v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-    };
+    let text = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     Ok(list
         .into_iter()
         .filter(|f| f.status == "success")

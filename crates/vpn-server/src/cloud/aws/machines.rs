@@ -5,7 +5,7 @@
 //! [Price List Query API]: https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/using-price-list-query-api.html
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -22,6 +22,13 @@ use crate::api::{MachineType, Price};
 /// Prices change rarely; the types a region offers a little more often.
 static PRICES: Cache<Prices> = Cache::new(Duration::from_secs(24 * 60 * 60));
 static TYPES: Cache<Vec<MachineType>> = Cache::new(Duration::from_secs(60 * 60));
+
+/// How long listing the types waits for the prices before going without them.
+const PRICE_WAIT: Duration = Duration::from_secs(10);
+
+/// By region, held while its prices are being fetched.
+static FETCHING: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>> =
+    Mutex::new(BTreeMap::new());
 
 /// At most this many pages of either list (100 each; a region has about a thousand types).
 const PAGES: usize = 50;
@@ -228,17 +235,46 @@ impl Aws {
         Ok(prices)
     }
 
-    /// The region's instance types, with prices if the account may read them.
-    pub(super) async fn machine_types_inner(&self) -> AwsResult<Vec<MachineType>> {
+    /// The region's prices if they come within [`PRICE_WAIT`]. The price list is long (a page
+    /// at a time, every product with all its terms), so it is fetched in the background, once
+    /// per region at a time, and kept: what isn't there in time is there on the next listing.
+    async fn prices_in_time(&self) -> Option<Arc<Prices>> {
         let region = &self.config.region;
-        let key = format!("{}|{region}", self.config.access_key_id);
+        if let Some(prices) = PRICES.fresh(region) {
+            return Some(prices);
+        }
+        let lock = {
+            let mut fetching = FETCHING.lock().ok()?;
+            fetching.entry(region.clone()).or_default().clone()
+        };
+        // Whoever takes the lock first fetches, holding it until the prices are kept; the
+        // others wait on it.
+        if let Ok(guard) = lock.clone().try_lock_owned() {
+            let aws = Self::new(self.config.clone());
+            tokio::spawn(async move {
+                let _guard = guard;
+                if let Err(e) = PRICES.get(&aws.config.region, || aws.fetch_prices()).await {
+                    eprintln!("vpn-server: AWS prices in {}: {e}", aws.config.region);
+                }
+            });
+        }
+        tokio::time::timeout(PRICE_WAIT, async {
+            let _guard = lock.lock().await;
+            PRICES.fresh(region)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// The region's instance types, with prices if the account may read them (and they come
+    /// in time).
+    pub(super) async fn machine_types_inner(&self) -> AwsResult<Vec<MachineType>> {
+        let key = format!("{}|{}", self.config.access_key_id, self.config.region);
         let (types, prices) = tokio::join!(
             TYPES.get(&key, || self.fetch_types()),
-            PRICES.get(region, || self.fetch_prices()),
+            self.prices_in_time(),
         );
-        let prices: Option<Arc<Prices>> = prices
-            .inspect_err(|e| eprintln!("vpn-server: AWS prices in {region}: {e}"))
-            .ok();
         let mut types: Vec<MachineType> = types?
             .iter()
             .map(|t| MachineType {

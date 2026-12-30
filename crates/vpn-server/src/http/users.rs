@@ -183,7 +183,11 @@ fn reset_options(request: &mut AddUserRequest) {
 
 /// Record `user`, just added to its node with `request`, unless its node or protocol is gone
 /// by now.
-pub(crate) fn record_new_user(st: &mut State, user: ProtocolUser, request: &AddUserRequest) -> ApiResult<()> {
+pub(crate) fn record_new_user(
+    st: &mut State,
+    user: ProtocolUser,
+    request: &AddUserRequest,
+) -> ApiResult<()> {
     if st
         .node(&user.node)
         .and_then(|n| n.protocol(&user.protocol))

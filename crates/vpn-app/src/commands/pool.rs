@@ -15,7 +15,10 @@ pub(crate) async fn create_pool(
     form: PoolForm,
 ) -> CmdResult<Done<String>> {
     let spec = form.spec()?;
-    let what = tr!("Ordering the first server of {:?} from the cloud provider", spec.name);
+    let what = tr!(
+        "Ordering the first server of {:?} from the cloud provider",
+        spec.name
+    );
     let (pool, error) = state
         .remote_steps(app, what, |c| async move { c.create_pool(&spec).await })
         .await?;
@@ -80,10 +83,7 @@ pub(crate) async fn check_pool(state: State<'_, App>, id: String) -> CmdResult<D
 
 /// Move pool `id`'s node to a new server now, blocked or not.
 #[tauri::command]
-pub(crate) async fn replace_pool_server(
-    state: State<'_, App>,
-    id: String,
-) -> CmdResult<Done<()>> {
+pub(crate) async fn replace_pool_server(state: State<'_, App>, id: String) -> CmdResult<Done<()>> {
     let (_, error) = state
         .remote(|c| async move { c.replace_pool_server(&id).await })
         .await?;

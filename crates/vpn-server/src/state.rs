@@ -634,7 +634,11 @@ impl State {
     pub fn prune_pools(&mut self) {
         let (nodes, users, connectors) = (&self.nodes, &self.users, &self.connectors);
         for p in &mut self.pools {
-            let node = p.pool.node.as_deref().and_then(|id| nodes.iter().find(|n| n.id == id));
+            let node = p
+                .pool
+                .node
+                .as_deref()
+                .and_then(|id| nodes.iter().find(|n| n.id == id));
             p.installs
                 .retain(|i| node.is_some_and(|n| n.protocol(&i.protocol).is_some()));
             p.users.retain(|u| {

@@ -71,9 +71,12 @@ pub(crate) fn spawn(s: Shared) {
             // A server that moved away leaves its pools to the new one.
             if let Ok(Some(ids)) = s
                 .read(|st| {
-                    st.migration
-                        .is_none()
-                        .then(|| st.pools.iter().map(|p| p.pool.id.clone()).collect::<Vec<_>>())
+                    st.migration.is_none().then(|| {
+                        st.pools
+                            .iter()
+                            .map(|p| p.pool.id.clone())
+                            .collect::<Vec<_>>()
+                    })
                 })
                 .await
             {
@@ -318,9 +321,7 @@ async fn check_now(
         .mutate(|st| {
             let p = st.pool_mut(&id).or_404("pool")?;
             if p.pool.server.is_none() {
-                return Err(ApiErr::conflict(tr!(
-                    "the pool has no server to check yet"
-                )));
+                return Err(ApiErr::conflict(tr!("the pool has no server to check yet")));
             }
             p.check_asked = true;
             Ok(p.pool.clone())
@@ -467,7 +468,12 @@ async fn step(s: &Shared, id: &str) {
     let Ok(Some((p, pending))) = s
         .read(|st| {
             let p = st.pool(id).filter(|_| st.migration.is_none())?.clone();
-            let pending = p.pool.pending.as_deref().and_then(|v| st.cloud_server(v)).cloned();
+            let pending = p
+                .pool
+                .pending
+                .as_deref()
+                .and_then(|v| st.cloud_server(v))
+                .cloned();
             Some((p, pending))
         })
         .await
@@ -604,8 +610,7 @@ fn due(p: &PoolRecord, now: u64) -> bool {
         return false;
     }
     p.check_asked
-        || p
-            .pool
+        || p.pool
             .last_check
             .as_ref()
             .is_none_or(|c| now >= c.at + u64::from(p.pool.check_minutes) * 60)
@@ -638,15 +643,13 @@ async fn check(s: &Shared, p: &PoolRecord) {
     let ip = s
         .read(|st| {
             let server = p.pool.server.as_deref().and_then(|v| st.cloud_server(v));
-            server
-                .and_then(|v| v.server.public_ip.clone())
-                .or_else(|| {
-                    p.pool
-                        .node
-                        .as_deref()
-                        .and_then(|n| st.node(n))
-                        .map(|n| n.host.clone())
-                })
+            server.and_then(|v| v.server.public_ip.clone()).or_else(|| {
+                p.pool
+                    .node
+                    .as_deref()
+                    .and_then(|n| st.node(n))
+                    .map(|n| n.host.clone())
+            })
         })
         .await;
     let Ok(Some(ip)) = ip else {

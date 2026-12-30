@@ -2807,6 +2807,16 @@ button {
 }
 /* On a phone's sheet (solid) the server's card is the sheet's content, not a card on it. */
 @media (max-width: 599px) {
+  /* Home's bar is empty (no back button, no actions): without it the address sits at the very
+     top, and the globe and the connection get its room. */
+  .page:has(> .page-scroll > .page-content > .home) > .top-app-bar:empty {
+    display: none;
+  }
+  /* The globe takes only the room left, so the sheet's head (what the connection goes through)
+     always shows in full at the bottom, however short the screen. */
+  .home.on-globe > .home-fold > .globe-window {
+    min-height: 0;
+  }
   /* The server's card is the sheet's content, not a card on it. */
   .home > .home-sheet > .card {
     padding: 0;

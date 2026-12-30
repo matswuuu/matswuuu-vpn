@@ -16,7 +16,14 @@ const UNREACHABLE: u8 = 3;
 fn echo_request(id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
     let (id, seq) = (id.to_be_bytes(), seq.to_be_bytes());
     let sum = checksum(&[&[ECHO_REQUEST, 0, 0, 0][..], &id, &seq, payload].concat());
-    [&[ECHO_REQUEST, 0][..], &sum.to_be_bytes(), &id, &seq, payload].concat()
+    [
+        &[ECHO_REQUEST, 0][..],
+        &sum.to_be_bytes(),
+        &id,
+        &seq,
+        payload,
+    ]
+    .concat()
 }
 
 /// The Internet checksum (RFC 1071).
@@ -174,7 +181,11 @@ mod socket {
             if now >= deadline {
                 break;
             }
-            let until = if rounds_sent < TRIES { next_round.min(deadline) } else { deadline };
+            let until = if rounds_sent < TRIES {
+                next_round.min(deadline)
+            } else {
+                deadline
+            };
             let timeout = i32::try_from(until.saturating_duration_since(now).as_millis())
                 .unwrap_or(i32::MAX)
                 .max(1);

@@ -34,7 +34,9 @@ pub fn run() {
         // webview may ask for it, and the system still asks the user (Android's runtime
         // permission, Windows' and macOS' location settings). Anything else as the webview decides.
         .on_permission_request(|_, kind| match kind {
-            tauri::webview::PermissionKind::Geolocation => tauri::webview::PermissionResponse::Allow,
+            tauri::webview::PermissionKind::Geolocation => {
+                tauri::webview::PermissionResponse::Allow
+            }
             _ => tauri::webview::PermissionResponse::Default,
         })
         .setup(|app| {

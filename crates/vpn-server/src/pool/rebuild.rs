@@ -118,7 +118,10 @@ fn drop_old_address(request: &mut AddUserRequest, old: &str) {
         AddUserRequest::AmneziaWg { options, .. } => &mut options.address,
         AddUserRequest::NaiveProxy { options, .. } => &mut options.address,
     };
-    if address.as_deref().is_some_and(|a| vpn_api::bare_host(a) == old) {
+    if address
+        .as_deref()
+        .is_some_and(|a| vpn_api::bare_host(a) == old)
+    {
         *address = None;
     }
 }
@@ -192,9 +195,10 @@ pub(super) async fn take_over(
                 else {
                     continue;
                 };
-                let mut request = p.request_of(&user.id).cloned().unwrap_or_else(|| {
-                    AddUserRequest::new(protocol.protocol, user.name.clone())
-                });
+                let mut request = p
+                    .request_of(&user.id)
+                    .cloned()
+                    .unwrap_or_else(|| AddUserRequest::new(protocol.protocol, user.name.clone()));
                 user.name.clone_into(request.user_mut());
                 drop_old_address(&mut request, vpn_api::bare_host(&node.host));
                 let config = nodes::add_user(conn, &target, protocol, &request)
@@ -280,7 +284,12 @@ pub(super) async fn take_over(
     for (id, spec) in connectors {
         if let Err(e) = crate::http::apply_connector(s, &spec).await {
             let name = s
-                .read(|st| st.connectors.iter().find(|c| c.id == id).map(|c| c.name.clone()))
+                .read(|st| {
+                    st.connectors
+                        .iter()
+                        .find(|c| c.id == id)
+                        .map(|c| c.name.clone())
+                })
                 .await
                 .ok()
                 .flatten()

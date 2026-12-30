@@ -28,8 +28,7 @@ use vpn_server::api::{
     MigrationImported, MigrationUninstall, MigrationUninstalled, NewAccount, NewCloudServer,
     NewKey, NewProtocolUser, Node, NodeSpec, Pool, PoolSettings, PoolSpec, ProtocolConfig,
     ProtocolInstalled, ProtocolUninstalled, ProtocolUser, Provider, ProviderSpec, Routing,
-    RoutingSpec, UpdateRequest,
-    UpdateSettings, UpdateStarted, UpdateStatus, API_PREFIX,
+    RoutingSpec, UpdateRequest, UpdateSettings, UpdateStarted, UpdateStatus, API_PREFIX,
 };
 use vpn_server::util::fingerprint;
 
@@ -797,7 +796,11 @@ impl Client {
             .map_err(|e| missing_endpoint(e, &tr!("replace blocked servers")))
     }
 
-    pub async fn update_pool(&self, id: &str, settings: &PoolSettings) -> Result<Pool, RemoteError> {
+    pub async fn update_pool(
+        &self,
+        id: &str,
+        settings: &PoolSettings,
+    ) -> Result<Pool, RemoteError> {
         self.put(&format!("/pools/{id}"), settings).await
     }
 

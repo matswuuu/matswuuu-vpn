@@ -572,9 +572,9 @@ mod android {
         };
         // Room for a full batch; u64s for cmsghdr's alignment.
         // SAFETY: arithmetic only.
-        let space = unsafe {
-            libc::CMSG_SPACE((PROTECT_BATCH * std::mem::size_of::<RawFd>()) as u32)
-        } as usize;
+        let space =
+            unsafe { libc::CMSG_SPACE((PROTECT_BATCH * std::mem::size_of::<RawFd>()) as u32) }
+                as usize;
         let mut control = vec![0u64; space.div_ceil(8)];
         // SAFETY: an all-zero msghdr is a valid, empty one.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };

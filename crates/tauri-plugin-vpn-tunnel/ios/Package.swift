@@ -4,6 +4,8 @@ import PackageDescription
 
 let package = Package(
   name: "tauri-plugin-vpn-tunnel",
+  // Required by SwiftPM because the target ships localized resources (en.lproj, ru.lproj).
+  defaultLocalization: "en",
   platforms: [
     .macOS(.v10_13),
     .iOS(.v15),

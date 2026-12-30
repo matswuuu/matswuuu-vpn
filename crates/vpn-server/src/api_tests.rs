@@ -3738,7 +3738,10 @@ async fn pools_move_their_node_off_blocked_servers() {
     assert_eq!(status, StatusCode::CREATED, "{carol}");
     let carol_id = carol["account"]["id"].as_str().unwrap().to_string();
     // Access to a pool's node subscribes her to its protocols by itself.
-    let auto = wait_users(&api, &carol_id, |u| u.as_array().is_some_and(|u| u.len() == 1)).await;
+    let auto = wait_users(&api, &carol_id, |u| {
+        u.as_array().is_some_and(|u| u.len() == 1)
+    })
+    .await;
     assert_eq!(auto[0]["node"], node.as_str(), "{auto}");
     assert_eq!(auto[0]["protocol"], protocol.as_str());
     assert_eq!(auto[0]["config"]["address"], "198.51.100.10");
@@ -3771,9 +3774,7 @@ async fn pools_move_their_node_off_blocked_servers() {
     assert_eq!(status, StatusCode::OK, "{connector}");
 
     // A check that finds nothing changes nothing.
-    let (status, _) = api
-        .admin("POST", &format!("/pools/{id}/check"), None)
-        .await;
+    let (status, _) = api.admin("POST", &format!("/pools/{id}/check"), None).await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let checked = pool["last_check"]["at"].as_u64().unwrap();
     let pool = wait_pool(&api, &id, |p| {
@@ -3828,7 +3829,10 @@ async fn pools_move_their_node_off_blocked_servers() {
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    let auto = wait_users(&api, &dave_id, |u| u.as_array().is_some_and(|u| u.len() == 1)).await;
+    let auto = wait_users(&api, &dave_id, |u| {
+        u.as_array().is_some_and(|u| u.len() == 1)
+    })
+    .await;
     assert_eq!(auto[0]["config"]["address"], "198.51.100.20", "{auto}");
 
     // A new server whose address is blocked already is let go; the next one takes over.
@@ -3857,9 +3861,16 @@ async fn pools_move_their_node_off_blocked_servers() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{pool}");
-    assert_eq!((pool["auto"].as_bool(), pool["check_minutes"].as_u64()), (Some(false), Some(60)));
+    assert_eq!(
+        (pool["auto"].as_bool(), pool["check_minutes"].as_u64()),
+        (Some(false), Some(60))
+    );
     let (status, _) = api
-        .admin("PUT", &format!("/pools/{id}"), Some(json!({ "check_minutes": 2 })))
+        .admin(
+            "PUT",
+            &format!("/pools/{id}"),
+            Some(json!({ "check_minutes": 2 })),
+        )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 

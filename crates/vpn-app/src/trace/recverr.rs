@@ -74,7 +74,12 @@ fn open(target: IpAddr) -> io::Result<Vec<Probe>> {
                     set_option(fd, libc::IPPROTO_IP, libc::IP_RECVERR, 1)?;
                 }
                 IpAddr::V6(_) => {
-                    set_option(fd, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS, i32::from(ttl))?;
+                    set_option(
+                        fd,
+                        libc::IPPROTO_IPV6,
+                        libc::IPV6_UNICAST_HOPS,
+                        i32::from(ttl),
+                    )?;
                     set_option(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVERR, 1)?;
                 }
             }
@@ -132,7 +137,8 @@ fn run(mut probes: Vec<Probe>, target: IpAddr) -> io::Result<Vec<Answer>> {
                 if probe.round != rounds_sent {
                     continue;
                 }
-                let port = BASE_PORT + u16::from(probe.round) * u16::from(MAX_HOPS) + u16::from(probe.ttl);
+                let port =
+                    BASE_PORT + u16::from(probe.round) * u16::from(MAX_HOPS) + u16::from(probe.ttl);
                 match probe.socket.send_to(PAYLOAD, SocketAddr::new(target, port)) {
                     Ok(_) => {
                         probe.sent = Some(Instant::now());
@@ -151,18 +157,17 @@ fn run(mut probes: Vec<Probe>, target: IpAddr) -> io::Result<Vec<Answer>> {
         if now >= deadline {
             break;
         }
-        let until = if rounds_sent < TRIES { next_round.min(deadline) } else { deadline };
+        let until = if rounds_sent < TRIES {
+            next_round.min(deadline)
+        } else {
+            deadline
+        };
         let timeout = i32::try_from(until.saturating_duration_since(now).as_millis())
             .unwrap_or(i32::MAX)
             .max(1);
         // SAFETY: `polled` is a live, mutable array of `polled.len()` pollfds.
-        let ready = unsafe {
-            libc::poll(
-                polled.as_mut_ptr(),
-                polled.len() as libc::nfds_t,
-                timeout,
-            )
-        };
+        let ready =
+            unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, timeout) };
         if ready < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -340,12 +345,24 @@ mod tests {
     fn reads_the_router_of_a_time_exceeded() {
         let mut v4 = vec![198, 51, 100, 1];
         v4.extend_from_slice(&[0; 8]);
-        let q = parse_extended_err(&extended_err(ORIGIN_ICMP, ICMP_TIME_EXCEEDED, libc::AF_INET, &v4)).unwrap();
+        let q = parse_extended_err(&extended_err(
+            ORIGIN_ICMP,
+            ICMP_TIME_EXCEEDED,
+            libc::AF_INET,
+            &v4,
+        ))
+        .unwrap();
         assert_eq!(q.hop(), Some("198.51.100.1".parse().unwrap()));
 
         let mut v6 = vec![0; 4];
         v6.extend_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
-        let q = parse_extended_err(&extended_err(ORIGIN_ICMP6, ICMP6_TIME_EXCEEDED, libc::AF_INET6, &v6)).unwrap();
+        let q = parse_extended_err(&extended_err(
+            ORIGIN_ICMP6,
+            ICMP6_TIME_EXCEEDED,
+            libc::AF_INET6,
+            &v6,
+        ))
+        .unwrap();
         assert_eq!(q.hop(), Some("2001:db8::1".parse().unwrap()));
     }
 
@@ -361,8 +378,15 @@ mod tests {
     async fn traces_the_loopback() {
         let target: IpAddr = "127.0.0.1".parse().unwrap();
         let probes = open(target).unwrap();
-        let answers = tokio::task::spawn_blocking(move || run(probes, target)).await.unwrap().unwrap();
-        let first = answers.iter().filter(|a| a.from == target).map(|a| a.ttl).min();
+        let answers = tokio::task::spawn_blocking(move || run(probes, target))
+            .await
+            .unwrap()
+            .unwrap();
+        let first = answers
+            .iter()
+            .filter(|a| a.from == target)
+            .map(|a| a.ttl)
+            .min();
         assert_eq!(first, Some(1));
     }
 }

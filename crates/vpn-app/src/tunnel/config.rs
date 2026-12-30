@@ -319,7 +319,11 @@ fn cidr(s: &str) -> Option<(IpAddr, u8)> {
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn lan_bypass_routes(routes: &[String], inside: &[String]) -> Vec<String> {
     let defaults = ["0.0.0.0/0".to_string(), "::/0".to_string()];
-    let routes = if routes.is_empty() { &defaults[..] } else { routes };
+    let routes = if routes.is_empty() {
+        &defaults[..]
+    } else {
+        routes
+    };
     let private: Vec<Range> = PRIVATE_CIDRS
         .iter()
         .filter_map(|c| cidr(c))
@@ -337,8 +341,11 @@ pub fn lan_bypass_routes(routes: &[String], inside: &[String]) -> Vec<String> {
         match cidr(route) {
             Some((ip, 0)) => {
                 let root = Range::new((ip, 0));
-                let excluded: Vec<Range> =
-                    private.iter().filter(|r| r.width == root.width).copied().collect();
+                let excluded: Vec<Range> = private
+                    .iter()
+                    .filter(|r| r.width == root.width)
+                    .copied()
+                    .collect();
                 let mut ranges = Vec::new();
                 complement(root, &excluded, &mut ranges);
                 for r in ranges {
@@ -374,7 +381,7 @@ impl Range {
             IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32),
             IpAddr::V6(v6) => (u128::from(v6), 128),
         };
-        Range {
+        Self {
             base: bits & mask(prefix, width),
             prefix,
             width,
@@ -382,13 +389,13 @@ impl Range {
     }
 
     /// Whether the two share an address (one holds the other: they're prefixes).
-    fn overlaps(&self, other: &Range) -> bool {
+    fn overlaps(&self, other: &Self) -> bool {
         let m = mask(self.prefix.min(other.prefix), self.width);
         self.width == other.width && self.base & m == other.base & m
     }
 
     /// Whether `other` holds all of this one.
-    fn within(&self, other: &Range) -> bool {
+    fn within(&self, other: &Self) -> bool {
         other.prefix <= self.prefix && self.overlaps(other)
     }
 }
@@ -944,7 +951,11 @@ allowed_ip=::/0
     #[test]
     fn lan_bypass_routes_leave_private_ranges_out() {
         let routes = lan_bypass_routes(&[], &[]);
-        let v4: Vec<&str> = routes.iter().map(String::as_str).filter(|r| !r.contains(':')).collect();
+        let v4: Vec<&str> = routes
+            .iter()
+            .map(String::as_str)
+            .filter(|r| !r.contains(':'))
+            .collect();
         assert_eq!(
             v4,
             [
@@ -997,7 +1008,11 @@ allowed_ip=::/0
                 "240.0.0.0/4",
             ]
         );
-        let v6: Vec<&str> = routes.iter().map(String::as_str).filter(|r| r.contains(':')).collect();
+        let v6: Vec<&str> = routes
+            .iter()
+            .map(String::as_str)
+            .filter(|r| r.contains(':'))
+            .collect();
         assert_eq!(
             v6,
             [

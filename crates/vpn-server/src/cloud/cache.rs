@@ -36,7 +36,8 @@ impl<T> Cache<T> {
         Ok(value)
     }
 
-    fn fresh(&self, key: &str) -> Option<Arc<T>> {
+    /// The kept value of `key`, while it is fresh.
+    pub(crate) fn fresh(&self, key: &str) -> Option<Arc<T>> {
         // Nothing under the lock panics; were it poisoned anyway, fetching again is right.
         let entries = self.entries.lock().ok()?;
         let (at, value) = entries.get(key)?;

@@ -199,7 +199,10 @@ mod android {
     /// tun2proxy's totals, over every connection this process made (it never resets them).
     static PROXIED: Counters = Counters::new();
 
-    unsafe extern "C" fn proxied(status: *const tun2proxy::TrafficStatus, _: *mut std::ffi::c_void) {
+    unsafe extern "C" fn proxied(
+        status: *const tun2proxy::TrafficStatus,
+        _: *mut std::ffi::c_void,
+    ) {
         // SAFETY: tun2proxy passes its totals, valid for the call.
         if let Some(status) = unsafe { status.as_ref() } {
             // tun2proxy's tx is what it read from the TUN: sent.
@@ -234,7 +237,9 @@ mod android {
                     );
                 }
             });
-            Self::Proxied { base: PROXIED.get() }
+            Self::Proxied {
+                base: PROXIED.get(),
+            }
         }
 
         fn totals(&self) -> Totals {

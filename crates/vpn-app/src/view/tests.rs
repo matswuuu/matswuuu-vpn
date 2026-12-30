@@ -424,7 +424,11 @@ fn cloud_servers_in_the_view() {
     );
     assert_eq!(pool.ip.as_deref(), Some("203.0.113.10"));
     assert_eq!(
-        (pool.node.as_deref(), pool.server.as_deref(), pool.pending.as_deref()),
+        (
+            pool.node.as_deref(),
+            pool.server.as_deref(),
+            pool.pending.as_deref()
+        ),
         (Some("n1"), Some("c1"), Some("c2"))
     );
     assert!(pool.last_check.as_ref().is_some_and(|c| c.blocked));

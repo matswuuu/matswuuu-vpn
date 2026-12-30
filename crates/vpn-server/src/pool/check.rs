@@ -50,7 +50,12 @@ impl AddressCheck for BlockLists {
 /// What `report`, a check of an address, says about it.
 pub(crate) fn judge(report: &Report) -> AddressVerdict {
     let mut verdict = AddressVerdict {
-        listed: report.lists.rkn_subnets.iter().map(ToString::to_string).collect(),
+        listed: report
+            .lists
+            .rkn_subnets
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         ..Default::default()
     };
     for net in &verdict.listed {
@@ -75,7 +80,9 @@ pub(crate) fn judge(report: &Report) -> AddressVerdict {
                     .push(tr!("the traceroute past the DPI failed: {e}"));
             }
         }
-        Probe::Skipped { .. } => verdict.findings.push(tr!("not probed: not a public address")),
+        Probe::Skipped { .. } => verdict
+            .findings
+            .push(tr!("not probed: not a public address")),
     }
     for range in &report.lists.cdn_ranges {
         verdict.findings.push(tr!(

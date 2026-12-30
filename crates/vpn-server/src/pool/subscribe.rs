@@ -28,19 +28,30 @@ pub(crate) fn subscribe_soon(s: &Shared, node: Option<&str>) {
         let nodes = match node {
             Some(n) => vec![n],
             None => match s
-                .read(|st| st.pools.iter().filter_map(|p| p.pool.node.clone()).collect())
+                .read(|st| {
+                    st.pools
+                        .iter()
+                        .filter_map(|p| p.pool.node.clone())
+                        .collect()
+                })
                 .await
             {
                 Ok(nodes) => nodes,
                 Err(e) => {
-                    eprintln!("vpn-server: subscribing accounts on pools: {}", e.body.message);
+                    eprintln!(
+                        "vpn-server: subscribing accounts on pools: {}",
+                        e.body.message
+                    );
                     return;
                 }
             },
         };
         for node in nodes {
             if let Err(e) = subscribe(&s, &node).await {
-                eprintln!("vpn-server: subscribing accounts on node {node}: {}", e.body.message);
+                eprintln!(
+                    "vpn-server: subscribing accounts on node {node}: {}",
+                    e.body.message
+                );
             }
         }
     }));
@@ -65,7 +76,11 @@ fn missing(st: &State, node: &str) -> Option<(NodeRecord, Vec<Missing>)> {
         .iter()
         .filter(|a| a.nodes.iter().any(|x| x == node) && !a.limit_reached())
     {
-        for protocol in n.protocols.iter().filter(|pr| p.install_of(&pr.id).is_some()) {
+        for protocol in n
+            .protocols
+            .iter()
+            .filter(|pr| p.install_of(&pr.id).is_some())
+        {
             // Taken already: its own, or someone else's under its name.
             if st.user_named(node, &protocol.id, &account.name).is_none() {
                 missing.push(Missing {
