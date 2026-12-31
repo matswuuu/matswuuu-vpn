@@ -181,19 +181,50 @@
             buildAndTestSubdir = "crates/vpn-app";
             doCheck = false;
 
+            # npm dependencies: one fetchurl per tarball (retried, cached on its own, no hash
+            # to update), straight from package-lock.json. Optional packages built for other
+            # platforms (TypeScript 7's, rolldown's, lightningcss's and the Tauri CLI's native
+            # binaries) are left out: npm would skip them here anyway, and fetching all of
+            # them adds ~200 MB of downloads.
             npmRoot = "crates/vpn-app";
-            npmDeps = pkgs.fetchNpmDeps {
-              name = "matswuuu-vpn-app-npm-deps";
-              src = lib.fileset.toSource {
-                root = ./crates/vpn-app;
-                fileset = lib.fileset.unions [
-                  ./crates/vpn-app/package.json
-                  ./crates/vpn-app/package-lock.json
-                ];
+            npmDeps =
+              let
+                packageLock = lib.importJSON ./crates/vpn-app/package-lock.json;
+                platform = pkgs.stdenv.hostPlatform;
+                npmOs = platform.parsed.kernel.name; # "linux"
+                npmCpu =
+                  {
+                    x86_64 = "x64";
+                    aarch64 = "arm64";
+                  }
+                  .${platform.parsed.cpu.name};
+                npmLibc = if platform.isMusl then "musl" else "glibc";
+                fits = field: value: module: !(module ? ${field}) || lib.elem value module.${field};
+                foreign =
+                  module:
+                  (module.optional or false)
+                  && !(fits "os" npmOs module && fits "cpu" npmCpu module && fits "libc" npmLibc module);
+                dropped = lib.filterAttrs (_: foreign) packageLock.packages;
+                droppedNames = map (path: lib.last (lib.splitString "node_modules/" path)) (
+                  lib.attrNames dropped
+                );
+                kept = lib.mapAttrs (
+                  _: module:
+                  if module ? optionalDependencies then
+                    module
+                    // {
+                      optionalDependencies = removeAttrs module.optionalDependencies droppedNames;
+                    }
+                  else
+                    module
+                ) (removeAttrs packageLock.packages (lib.attrNames dropped));
+              in
+              pkgs.importNpmLock {
+                package = lib.importJSON ./crates/vpn-app/package.json;
+                packageLock = packageLock // {
+                  packages = kept;
+                };
               };
-              # Update with: nix run nixpkgs#prefetch-npm-deps crates/vpn-app/package-lock.json
-              hash = "sha256-PPUUsTu84NrjXyZi94FQZLcx3l/lbCJ0djrODrbBCeY=";
-            };
 
             # "Connect" runs xray, sing-box and amneziawg, bundled next to the app's binary
             # (Tauri sidecars named matswuuu-vpn-<core>-<target>); here, nixpkgs' xray,
@@ -210,7 +241,7 @@
             nativeBuildInputs = with pkgs; [
               cargo-tauri.hook
               nodejs
-              npmHooks.npmConfigHook
+              importNpmLock.npmConfigHook
               pkg-config
               wrapGAppsHook3
             ];

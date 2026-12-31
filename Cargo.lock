@@ -5653,6 +5653,8 @@ dependencies = [
 name = "tauri-plugin-vpn-tunnel"
 version = "0.0.21"
 dependencies = [
+ "jni 0.21.1",
+ "ndk-context",
  "serde",
  "serde_json",
  "tauri",

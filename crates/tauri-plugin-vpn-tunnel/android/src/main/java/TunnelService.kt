@@ -17,7 +17,7 @@ import android.text.format.Formatter
  * Establishes the VPN's TUN: all traffic, IPv4 and IPv6 (or the routes given). Unless
  * [StartArgs.excludeSelf] is off, this app's own is left out (the core the app runs is a
  * child process of it, so it reaches the server directly); otherwise the core's sockets to
- * the server must be [protect]ed ([TunnelPlugin.protect]). The fd is detached and handed
+ * the server must be [protect]ed ([TunnelBridge]). The fd is detached and handed
  * over; whoever got it closes it, which ends the VPN.
  *
  * Its notification stays while the VPN is up: once connected it shows what the VPN connects

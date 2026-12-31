@@ -11,6 +11,11 @@ tauri = { version = "2.13", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 
+# Android: calling the plugin's Kotlin side without an activity (src/bridge.rs).
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+
 [build-dependencies]
 tauri-plugin = { version = "2.8", features = ["build"] }
 

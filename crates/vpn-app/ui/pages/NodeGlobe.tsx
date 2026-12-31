@@ -4,7 +4,9 @@
 // tapped) stands out in its color, with its name. Only a picture: it changes nothing.
 //
 // With the device's location (see `../globe/position`), this device is on it too, linked to the
-// server it connects through: dashed until connected, with traffic moving on it while it is.
+// server it connects through: dashed until connected. While connected, the route its traffic
+// takes (to that server, then on through connectors and split routing's exits) is pure red, with
+// traffic moving on it, and the server it connects to is named with its ping.
 //
 // It is the page's background: the canvas fills the whole page behind its content, and the
 // globe's middle is in the room the page leaves free for it (`GlobeWindow`).
@@ -16,7 +18,7 @@ import {
   type PointerEvent,
   type RefObject,
 } from "react";
-import type { SessionView, UserItem } from "../api";
+import type { SessionView } from "../api";
 import { useApp } from "../context";
 import { useT } from "../i18n";
 import { flagUrl } from "../dialogs/ConnectionPicker";
@@ -36,7 +38,8 @@ import {
 } from "../globe/render";
 import { useDevicePosition, type DevicePosition } from "../globe/position";
 import { countryPoint } from "../globe/world";
-import { countryName } from "./Connection";
+import type { Pings } from "../ping";
+import { countryName, type ConnectionChoice } from "./Connection";
 
 const DEG = Math.PI / 180;
 /** How far the view may tilt toward a pole, in degrees. */
@@ -53,20 +56,51 @@ interface Scene {
   links: GlobeLink[];
 }
 
+/** The route this device's traffic takes while connected: pure red. */
+const ROUTE_COLOR = "#ff0000";
+
+/**
+ * Where this device connects to: a subscription's protocol on its node. One for a subscription
+ * or a simple local connector; each exit of a split one.
+ */
+interface Entry {
+  /** The protocol user, whose ping it has. */
+  user: string;
+  node: string;
+  protocol: string;
+}
+
+/** The entries of what Home connects through (see `Entry`). */
+function entriesOf(choice: ConnectionChoice): Entry[] {
+  if (choice.local) return choice.local.exits.filter((e) => e.node).map(({ user, node, protocol }) => ({ user, node, protocol }));
+  const u = choice.user;
+  return u ? [{ user: u.id, node: u.node, protocol: u.protocol }] : [];
+}
+
 /**
  * The servers on the globe, one point per country (however many servers are in it), and the
- * links between those points; this device where it is, if known, linked to the point of the
- * server it connects through.
+ * links between those points; this device where it is, if known, linked to the points of the
+ * servers it connects through. While connected, the route its traffic takes from there (on
+ * through connectors and split routing's exits, as far as this account may see them) is red,
+ * and the servers it connects to are named with their ping.
  */
 function sceneOf(
   session: SessionView,
-  user: UserItem | undefined,
+  entries: Entry[],
   connected: boolean,
+  pings: Pings,
   device: { at: DevicePosition; name: string } | null,
   locale: string,
+  msText: (ms: number) => string,
 ): Scene {
+  // Each entry server's best ping.
+  const pingOf = new Map<string, number>();
+  for (const e of entries) {
+    const ms = pings[e.user]?.ms;
+    if (ms != null) pingOf.set(e.node, Math.min(ms, pingOf.get(e.node) ?? Infinity));
+  }
   // The servers in each country, in the session's order.
-  const byCountry = new Map<string, { at: [number, number]; names: string[]; mine: string | null }>();
+  const byCountry = new Map<string, { at: [number, number]; names: string[]; mine: boolean; ms: number | null }>();
   /** Each placed server's point. */
   const pointOf = new Map<string, string>();
   for (const node of session.nodes) {
@@ -75,32 +109,73 @@ function sceneOf(
     if (!at) continue;
     const code = node.country!;
     let group = byCountry.get(code);
-    if (!group) byCountry.set(code, (group = { at, names: [], mine: null }));
+    if (!group) byCountry.set(code, (group = { at, names: [], mine: false, ms: null }));
     group.names.push(node.name);
-    if (user?.node === node.id) group.mine = node.name;
+    if (entries.some((e) => e.node === node.id)) {
+      group.mine = true;
+      const ms = pingOf.get(node.id);
+      if (ms !== undefined) group.ms = Math.min(ms, group.ms ?? Infinity);
+    }
     pointOf.set(node.id, `country:${code}`);
   }
   const points: GlobePoint[] = [];
-  for (const [code, { at, names, mine }] of byCountry) {
-    // The country, and how many servers are in it where there are several.
+  for (const [code, { at, names, mine, ms }] of byCountry) {
+    // The country, and how many servers are in it where there are several; while connected
+    // through it, its ping.
     const country = countryName(code, locale);
     const name = names.length === 1 ? country : `${country} ${names.length}`;
     points.push({
       id: `country:${code}`,
-      name,
+      name: connected && mine && ms !== null ? `${name} · ${msText(ms)}` : name,
       lat: at[0],
       lon: at[1],
-      state: mine !== null ? (connected ? "connected" : "chosen") : "idle",
+      state: mine ? (connected ? "connected" : "chosen") : "idle",
       color: countryByCode(code)?.color ?? null,
     });
   }
+
+  // The route while connected: from the entries on, through connectors and split routing's
+  // exits, protocol by protocol (a connector takes what leaves its `a` end).
+  const routeLinks: GlobeLink[] = [];
+  const onRoute = new Set<string>();
+  if (connected) {
+    const addRoute = (fromNode: string, toNode: string, kind: GlobeLink["kind"]) => {
+      const from = pointOf.get(fromNode);
+      const to = pointOf.get(toNode);
+      if (!from || !to || from === to || onRoute.has(`${from}:${to}`)) return;
+      onRoute.add(`${from}:${to}`);
+      routeLinks.push({ from, to, kind, live: true, color: ROUTE_COLOR });
+    };
+    const visited = new Set<string>();
+    const queue = entries.map(({ node, protocol }) => ({ node, protocol }));
+    for (let end = queue.shift(); end; end = queue.shift()) {
+      const key = `${end.node}/${end.protocol}`;
+      if (visited.has(key)) continue;
+      visited.add(key);
+      for (const c of session.connectors) {
+        if (c.a.node !== end.node || c.a.protocol !== end.protocol) continue;
+        addRoute(end.node, c.b.node, "connector");
+        queue.push(c.b);
+      }
+      for (const r of session.routings) {
+        if (r.node !== end.node || r.protocol !== end.protocol) continue;
+        // Exits through a connector are that connector's, above.
+        for (const e of r.exits) {
+          if (!e.node || !e.protocol) continue;
+          addRoute(end.node, e.node, "routing");
+          queue.push({ node: e.node, protocol: e.protocol });
+        }
+      }
+    }
+  }
+
   const seen = new Set<string>();
   const links: GlobeLink[] = [];
   const add = (fromNode: string, toNode: string, kind: GlobeLink["kind"]) => {
     const from = pointOf.get(fromNode);
     const to = pointOf.get(toNode);
-    // Within one country there is no arc to draw.
-    if (!from || !to || from === to) return;
+    // Within one country there is no arc to draw; one on the route is drawn as that.
+    if (!from || !to || from === to || onRoute.has(`${from}:${to}`)) return;
     const key = `${kind}:${from}:${to}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -109,18 +184,26 @@ function sceneOf(
   for (const c of session.connectors) add(c.a.node, c.b.node, "connector");
   // Exits through a connector are that connector's arc already.
   for (const r of session.routings) for (const e of r.exits) if (e.node) add(r.node, e.node, "routing");
+  links.push(...routeLinks);
   if (device) {
-    const server = points.find((p) => p.state !== "idle");
+    const servers = points.filter((p) => p.state !== "idle");
     points.push({
       id: DEVICE_ID,
       name: device.name,
       lat: device.at.lat,
       lon: device.at.lon,
-      state: connected && server ? "connected" : "chosen",
+      state: connected && servers.length > 0 ? "connected" : "chosen",
       color: countryAt(device.at.lat, device.at.lon)?.color ?? null,
       device: true,
     });
-    if (server) links.push({ from: DEVICE_ID, to: server.id, kind: "tunnel", live: connected });
+    for (const server of servers)
+      links.push({
+        from: DEVICE_ID,
+        to: server.id,
+        kind: "tunnel",
+        live: connected,
+        color: connected ? ROUTE_COLOR : undefined,
+      });
   }
   return { points, links };
 }
@@ -174,21 +257,37 @@ export interface NodeGlobe {
 }
 
 /** The Home page's globe. `active` while it is on screen: it only moves then. */
-export function useNodeGlobe({ active, user }: { active: boolean; user: UserItem | undefined }): NodeGlobe {
+export function useNodeGlobe({ active, choice }: { active: boolean; choice: ConnectionChoice }): NodeGlobe {
   const t = useT();
   const { view, tunnel, phase } = useApp();
   const session = view.session;
   /** Logged in: the canvas is there (the effects that need it run again when it comes). */
   const shown = session !== null;
-  const connected = phase === "connected" && tunnel.state === "on" && tunnel.user === user?.id;
+  // Connected through a local connector, the tunnel is that connector's; else the subscription's.
+  const connected =
+    phase === "connected" &&
+    tunnel.state === "on" &&
+    (tunnel.user === choice.local?.id || tunnel.user === choice.user?.id);
+  const entries = entriesOf(choice);
+  // Only what they are matters: they are made anew on every render.
+  const entriesKey = entries.map((e) => `${e.user}/${e.node}/${e.protocol}`).join(",");
+  const { pings } = choice;
   const position = useDevicePosition(shown);
   const deviceName = t("home.map.device");
   const scene = useMemo<Scene>(
     () =>
       session
-        ? sceneOf(session, user, connected, position ? { at: position, name: deviceName } : null, t.locale)
+        ? sceneOf(
+            session,
+            entries,
+            connected,
+            pings,
+            position ? { at: position, name: deviceName } : null,
+            t.locale,
+            (ms) => t("workspace.tunnel.ping", { ms }),
+          )
         : { points: [], links: [] },
-    [session, user, connected, position, deviceName, t.locale],
+    [session, entriesKey, connected, pings, position, deviceName, t],
   );
   const still = useMediaQuery("(prefers-reduced-motion: reduce)");
   const wide = useMediaQuery("(min-width: 600px)");

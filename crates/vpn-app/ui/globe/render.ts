@@ -49,6 +49,11 @@ export interface GlobeLink {
    * them, taking as long on each as it does.
    */
   flow?: { start: number; end: number; cycle: number };
+  /**
+   * Drawn in this color (line, glow and traffic) rather than its ends', over the links without
+   * one: the route this device's traffic takes while connected.
+   */
+  color?: string;
 }
 
 /** The colors, from the theme. */
@@ -372,10 +377,12 @@ export function drawGlobe(ctx: CanvasRenderingContext2D, f: GlobeFrame): void {
     shown.set(p.id, { px: cx + x * R, py: cy - y * R, seen: z > 0.02, v, fill: fillOf(p, palette) });
   }
 
-  // Links: great-circle arcs rising above the surface, hidden where the Earth is in front.
+  // Links: great-circle arcs rising above the surface, hidden where the Earth is in front; the
+  // ones in a color of their own (the route in use) on top.
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
-  for (const link of f.links) {
+  const links = [...f.links].sort((p, q) => (p.color ? 1 : 0) - (q.color ? 1 : 0));
+  for (const link of links) {
     const a = shown.get(link.from);
     const b = shown.get(link.to);
     if (!a || !b) continue;
@@ -389,9 +396,9 @@ export function drawGlobe(ctx: CanvasRenderingContext2D, f: GlobeFrame): void {
     const waiting = link.kind === "tunnel" && !link.live;
     // From one end's country color to the other's, across the screen (a gradient between the
     // same two points paints nothing, so a link seen end-on is in the first one's color); the
-    // tunnel in the device's color.
-    let color: string | CanvasGradient = a.fill;
-    if (link.kind !== "tunnel" && a.fill !== b.fill && Math.hypot(b.px - a.px, b.py - a.py) > 1) {
+    // tunnel in the device's color; a link with a color of its own in that.
+    let color: string | CanvasGradient = link.color ?? a.fill;
+    if (!link.color && link.kind !== "tunnel" && a.fill !== b.fill && Math.hypot(b.px - a.px, b.py - a.py) > 1) {
       color = ctx.createLinearGradient(a.px, a.py, b.px, b.py);
       color.addColorStop(0, a.fill);
       color.addColorStop(1, b.fill);
@@ -426,7 +433,7 @@ export function drawGlobe(ctx: CanvasRenderingContext2D, f: GlobeFrame): void {
     ctx.setLineDash([]);
     ctx.stroke(path);
     ctx.globalAlpha = waiting ? 0.7 : 0.9;
-    ctx.lineWidth = routing ? 2.2 : 1.6;
+    ctx.lineWidth = routing || link.color ? 2.2 : 1.6;
     ctx.setLineDash(routing ? [0.1, 5] : waiting ? [5, 5] : []);
     ctx.stroke(path);
     ctx.setLineDash([]);

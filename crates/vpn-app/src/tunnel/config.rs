@@ -719,8 +719,14 @@ pub fn singbox_socks(c: &SingBoxClientConfig, socks: &LocalSocks) -> Value {
 /// sing-box owning a TUN that takes all of the device's traffic (desktop), sending it to
 /// `proxy`. `exclude`: the server's addresses, routed around the TUN so the connection to the
 /// server can't loop into it. DNS queries, whatever server they're for, are answered through
-/// the proxy. `interface`: the TUN's name (macOS picks a `utunN` itself).
-pub fn singbox_tun(proxy: Value, exclude: &[IpAddr], interface: Option<&str>) -> Value {
+/// the proxy. The LAN stays off the TUN but for `resolvers` ([`lan_route_exclude`]).
+/// `interface`: the TUN's name (macOS picks a `utunN` itself).
+pub fn singbox_tun(
+    proxy: Value,
+    exclude: &[IpAddr],
+    resolvers: &[IpAddr],
+    interface: Option<&str>,
+) -> Value {
     json!({
         "log": { "level": "warn" },
         "dns": {
@@ -731,7 +737,7 @@ pub fn singbox_tun(proxy: Value, exclude: &[IpAddr], interface: Option<&str>) ->
             "final": "remote",
             "strategy": "prefer_ipv4",
         },
-        "inbounds": [tun_inbound(exclude, interface)],
+        "inbounds": [tun_inbound(exclude, resolvers, interface)],
         "outbounds": [proxy, { "type": "direct", "tag": "direct" }],
         "route": {
             "rules": [
@@ -746,9 +752,64 @@ pub fn singbox_tun(proxy: Value, exclude: &[IpAddr], interface: Option<&str>) ->
     })
 }
 
+/// The ranges a desktop TUN routes around so the LAN keeps working: [`PRIVATE_CIDRS`]
+/// (without loopback, which never enters it) and the limited broadcast. Without them, the
+/// specific routes sing-box puts in its table once anything is excluded cover the LAN too,
+/// and win over the LAN's own route: replies to connections from other devices (Syncthing,
+/// KDE Connect, SSH) and LAN broadcasts and multicast (their discovery) would go into the TUN
+/// and be lost. The ranges keep out the TUN's own subnets and `resolvers` (the system's DNS
+/// servers; others are skipped), so DNS queries to a LAN resolver are still answered by
+/// sing-box instead of leaving around the tunnel.
+pub fn lan_route_exclude(resolvers: &[IpAddr]) -> Vec<String> {
+    let inside: Vec<Range> = [
+        (TUN_ADDRESS4.parse().ok(), TUN_PREFIX4),
+        (TUN_ADDRESS6.parse().ok(), TUN_PREFIX6),
+    ]
+    .into_iter()
+    .filter_map(|(ip, prefix)| ip.map(|ip| Range::new((ip, prefix))))
+    .chain(resolvers.iter().map(|ip| {
+        let width = if ip.is_ipv4() { 32 } else { 128 };
+        Range::new((*ip, width))
+    }))
+    .collect();
+    let mut out = Vec::new();
+    for (ip, prefix) in PRIVATE_CIDRS.iter().filter_map(|c| cidr(c)) {
+        if ip.is_loopback() {
+            continue;
+        }
+        let mut ranges = Vec::new();
+        complement(Range::new((ip, prefix)), &inside, &mut ranges);
+        out.extend(ranges.iter().map(Range::to_string));
+    }
+    out.push("255.255.255.255/32".into());
+    out
+}
+
+/// The DNS servers of `/etc/resolv.conf` (Linux, macOS); none where there is no such file.
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn system_resolvers() -> Vec<IpAddr> {
+    std::fs::read_to_string("/etc/resolv.conf")
+        .map(|text| parse_resolv_conf(&text))
+        // korsai-ignore[silent-error]: Windows has no resolv.conf; without one no LAN resolver is kept in the TUN, which only matters for a LAN resolver and must not stop connecting
+        .unwrap_or_default()
+}
+
+/// The `nameserver` addresses of a `resolv.conf` (a scope id, `%eth0`, dropped).
+fn parse_resolv_conf(text: &str) -> Vec<IpAddr> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next()? == "nameserver").then_some(())?;
+            let address = words.next()?;
+            address.split('%').next()?.parse().ok()
+        })
+        .collect()
+}
+
 /// sing-box's TUN inbound taking all of the device's traffic (desktop), with routes around it
-/// for `exclude`, named `interface` when given.
-pub fn tun_inbound(exclude: &[IpAddr], interface: Option<&str>) -> Value {
+/// for `exclude` and the LAN ([`lan_route_exclude`], keeping `resolvers` inside), named
+/// `interface` when given.
+pub fn tun_inbound(exclude: &[IpAddr], resolvers: &[IpAddr], interface: Option<&str>) -> Value {
     let mut tun = json!({
         "type": "tun",
         "tag": "tun-in",
@@ -763,15 +824,15 @@ pub fn tun_inbound(exclude: &[IpAddr], interface: Option<&str>) -> Value {
     if let Some(name) = interface {
         tun["interface_name"] = json!(name);
     }
-    if !exclude.is_empty() {
-        tun["route_exclude_address"] = exclude
-            .iter()
-            .map(|ip| match ip {
-                IpAddr::V4(_) => format!("{ip}/32"),
-                IpAddr::V6(_) => format!("{ip}/128"),
-            })
-            .collect();
-    }
+    let mut routes_around: Vec<String> = exclude
+        .iter()
+        .map(|ip| match ip {
+            IpAddr::V4(_) => format!("{ip}/32"),
+            IpAddr::V6(_) => format!("{ip}/128"),
+        })
+        .collect();
+    routes_around.extend(lan_route_exclude(resolvers));
+    tun["route_exclude_address"] = json!(routes_around);
     tun
 }
 
@@ -1070,7 +1131,7 @@ allowed_ip=::/0
 
     #[test]
     fn awg_split_routes_the_rest_around_the_tunnel() {
-        let tun = || singbox_tun(socks_outbound(&socks()), &[], None);
+        let tun = || singbox_tun(socks_outbound(&socks()), &[], &[], None);
         let mut full = tun();
         awg_split(&mut full, &awg_user()).unwrap();
         assert_eq!(full, tun());
@@ -1088,7 +1149,7 @@ allowed_ip=::/0
 
     #[test]
     fn awg_without_ipv6_refuses_ipv6_instead_of_breaking_it() {
-        let tun = || singbox_tun(socks_outbound(&socks()), &[], None);
+        let tun = || singbox_tun(socks_outbound(&socks()), &[], &[], None);
         let v6_reject = json!({ "ip_version": 6, "action": "reject" });
 
         // IPv4 address only, ::/0 into the tunnel: IPv4-only DNS, IPv6 refused.
@@ -1257,19 +1318,65 @@ allowed_ip=::/0
             "203.0.113.10".parse().unwrap(),
             "2001:db8::1".parse().unwrap(),
         ];
-        let v = singbox_tun(socks_outbound(&socks()), &ips, Some("mvpn0"));
+        let v = singbox_tun(socks_outbound(&socks()), &ips, &[], Some("mvpn0"));
         let tun = &v["inbounds"][0];
         assert_eq!(tun["auto_route"], true);
         assert_eq!(tun["interface_name"], "mvpn0");
-        assert_eq!(
-            tun["route_exclude_address"],
-            json!(["203.0.113.10/32", "2001:db8::1/128"])
-        );
+        let mut expected = vec!["203.0.113.10/32".to_string(), "2001:db8::1/128".to_string()];
+        expected.extend(lan_route_exclude(&[]));
+        assert_eq!(tun["route_exclude_address"], json!(expected));
         assert_eq!(v["outbounds"][0]["type"], "socks");
         assert_eq!(v["outbounds"][0]["username"], "u");
-        assert!(singbox_tun(json!({}), &[], None)["inbounds"][0]
-            .get("route_exclude_address")
-            .is_none());
+        assert_eq!(
+            singbox_tun(json!({}), &[], &[], None)["inbounds"][0]["route_exclude_address"],
+            json!(lan_route_exclude(&[]))
+        );
+    }
+
+    #[test]
+    fn lan_stays_off_the_tun_but_for_its_own_subnet_and_resolvers() {
+        let has = |routes: &[String], r: &str| routes.iter().any(|x| x == r);
+        let routes = lan_route_exclude(&[]);
+        for lan in [
+            "10.0.0.0/8",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+            "100.64.0.0/10",
+            "224.0.0.0/4",
+            "255.255.255.255/32",
+            "fe80::/10",
+            "ff00::/8",
+        ] {
+            assert!(has(&routes, lan), "{lan}: {routes:?}");
+        }
+        // Loopback never enters the TUN; the TUN's own subnets must stay in it.
+        assert!(!routes
+            .iter()
+            .any(|r| r.starts_with("127.") || r == "::1/128"));
+        assert!(!has(&routes, "172.16.0.0/12"));
+        assert!(has(&routes, "172.19.0.4/30") && has(&routes, "172.18.0.0/16"));
+        assert!(!has(&routes, "fc00::/7") && has(&routes, "fc00::/8"));
+
+        // A LAN resolver stays inside (its queries are hijacked); public ones change nothing.
+        let resolvers = ["192.168.1.1".parse().unwrap(), "77.88.8.8".parse().unwrap()];
+        let routes = lan_route_exclude(&resolvers);
+        assert!(!has(&routes, "192.168.0.0/16"));
+        assert!(has(&routes, "192.168.1.0/32") && has(&routes, "192.168.1.2/31"));
+        assert!(has(&routes, "10.0.0.0/8"));
+        assert!(!routes.iter().any(|r| r.starts_with("77.")));
+    }
+
+    #[test]
+    fn resolv_conf_nameservers() {
+        let text = "# generated\nsearch lan\nnameserver 192.168.1.1\n  nameserver\tfe80::1%wlan0\n\
+                    nameserver bogus\noptions edns0\n";
+        assert_eq!(
+            parse_resolv_conf(text),
+            [
+                "192.168.1.1".parse::<IpAddr>().unwrap(),
+                "fe80::1".parse().unwrap()
+            ]
+        );
     }
 
     /// Checks every generated config with the real cores, when they're in `PATH`:
@@ -1306,11 +1413,11 @@ allowed_ip=::/0
         // with the AllowedIPs it leaves out around the tunnel.
         let mut awg = awg_user();
         awg.allowed_ips = vec!["10.0.0.0/8".into()];
-        let mut tun = singbox_tun(socks_outbound(&socks()), &[], Some("mvpn0"));
+        let mut tun = singbox_tun(socks_outbound(&socks()), &[], &[], Some("mvpn0"));
         awg_split(&mut tun, &awg).unwrap();
         check("sb-tun-awg-split.json", &tun, singbox);
         // An IPv4-only AmneziaWG tunnel taking everything: IPv6 refused.
-        let mut tun = singbox_tun(socks_outbound(&socks()), &[], Some("mvpn0"));
+        let mut tun = singbox_tun(socks_outbound(&socks()), &[], &[], Some("mvpn0"));
         awg_split(&mut tun, &awg_user()).unwrap();
         awg_ipv4_only(&mut tun, &awg_user()).unwrap();
         check("sb-tun-awg-ipv4-only.json", &tun, singbox);
@@ -1334,18 +1441,18 @@ allowed_ip=::/0
                 singbox,
             );
             let ips = ["203.0.113.20".parse().unwrap()];
-            let tun = singbox_tun(singbox_outbound(&user), &ips, Some("mvpn0"));
+            let tun = singbox_tun(singbox_outbound(&user), &ips, &[], Some("mvpn0"));
             check(&format!("sb-tun-{i}.json"), &tun, singbox);
             let as_xray = xray_from_singbox(&user).unwrap();
             check(&format!("xray-from-sb-{i}.json"), &xray_tun(&as_xray), xray);
         }
-        let tun = singbox_tun(socks_outbound(&socks()), &[], None);
+        let tun = singbox_tun(socks_outbound(&socks()), &[], &[], None);
         check("sb-tun-socks.json", &tun, singbox);
         // Split routing through exits of every kind; the AmneziaWG exit's endpoint needs
         // sing-box-extended (the bundled one), plain sing-box rejects its `amnezia` options.
         let split = super::super::split::tests::split();
         let ips = ["203.0.113.10".parse().unwrap()];
-        let tun = super::super::split::singbox_split_tun(&split, &ips, Some("mvpn0")).unwrap();
+        let tun = super::super::split::singbox_split_tun(&split, &ips, &[], Some("mvpn0")).unwrap();
         check("sb-split-tun.json", &tun, singbox);
         let socks_config = super::super::split::singbox_split_socks(&split, &socks()).unwrap();
         check("sb-split-socks.json", &socks_config, singbox);

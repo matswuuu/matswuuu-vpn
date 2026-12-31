@@ -13,12 +13,17 @@
 //!   While the app runs, their taps reach it silently ([`VpnTunnel::watch_widget`]);
 //!   otherwise they open the app with the link `matswuuu-vpn://widget/toggle`.
 //!
+//! On Android, all but asking for the VPN works with the app closed too (no activity): the
+//! connection lives on in the VPN service then.
+//!
 //! On desktop the plugin does nothing.
 
 use serde::{Deserialize, Serialize};
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::Runtime;
 
+#[cfg(target_os = "android")]
+mod bridge;
 #[cfg(mobile)]
 mod mobile;
 #[cfg(mobile)]

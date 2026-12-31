@@ -3,6 +3,8 @@ use tauri::plugin::{PluginApi, PluginHandle};
 use tauri::{AppHandle, Manager, Runtime};
 
 #[cfg(target_os = "android")]
+use crate::bridge;
+#[cfg(target_os = "android")]
 use crate::{NotificationArgs, Protected, WidgetArgs};
 use crate::{Prepared, StartArgs, Started, Status};
 
@@ -39,19 +41,46 @@ impl<R: Runtime> VpnTunnel<R> {
     }
 
     /// Ask the user to allow the app's VPN, if they haven't yet.
+    ///
+    /// Android: asking needs the app's activity; once allowed, nothing is asked, and this works
+    /// with the app closed too (connecting from the widget, the tile or the notification).
     pub async fn prepare(&self) -> Result<Prepared, String> {
+        #[cfg(target_os = "android")]
+        {
+            let quick: bridge::Quick = bridge::call("prepare", ()).await?;
+            if quick.prepared.granted && !quick.ask {
+                return Ok(quick.prepared);
+            }
+            match self.call("prepare", ()).await {
+                Ok(prepared) => Ok(prepared),
+                // No activity to ask about the notification in (the app is closed): the VPN
+                // is allowed, and the notification is asked for when the app is next open.
+                Err(_) if quick.prepared.granted => Ok(quick.prepared),
+                Err(e) => Err(e),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
         self.call("prepare", ()).await
     }
 
     pub async fn start(&self, args: &StartArgs) -> Result<Started, String> {
+        #[cfg(target_os = "android")]
+        return bridge::call("start", args).await;
+        #[cfg(not(target_os = "android"))]
         self.call("start", args).await
     }
 
     pub async fn stop(&self) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        return bridge::call("stop", ()).await;
+        #[cfg(not(target_os = "android"))]
         self.call::<serde_json::Value>("stop", ()).await.map(drop)
     }
 
     pub async fn status(&self) -> Result<Status, String> {
+        #[cfg(target_os = "android")]
+        return bridge::call("status", ()).await;
+        #[cfg(not(target_os = "android"))]
         self.call("status", ()).await
     }
 
@@ -63,7 +92,7 @@ impl<R: Runtime> VpnTunnel<R> {
         struct Args<'a> {
             fds: &'a [i32],
         }
-        self.call::<Protected>("protect", Args { fds })
+        bridge::call::<Protected>("protect", Args { fds })
             .await
             .map(|p| p.protected)
     }
@@ -71,17 +100,13 @@ impl<R: Runtime> VpnTunnel<R> {
     /// Android: show `args` on the home-screen widget.
     #[cfg(target_os = "android")]
     pub async fn update_widget(&self, args: &WidgetArgs) -> Result<(), String> {
-        self.call::<serde_json::Value>("updateWidget", args)
-            .await
-            .map(drop)
+        bridge::call("updateWidget", args).await
     }
 
     /// Android: show `args` in the VPN's notification (while the VPN is up; else nothing).
     #[cfg(target_os = "android")]
     pub async fn update_notification(&self, args: &NotificationArgs) -> Result<(), String> {
-        self.call::<serde_json::Value>("updateNotification", args)
-            .await
-            .map(drop)
+        bridge::call("updateNotification", args).await
     }
 
     /// Android: call `on_tap` for each tap on the widget (or the Quick Settings tile) made

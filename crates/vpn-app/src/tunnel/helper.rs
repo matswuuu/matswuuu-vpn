@@ -446,6 +446,7 @@ impl Cores {
         log: &mpsc::UnboundedSender<String>,
     ) -> Result<(), String> {
         let interface = (!cfg!(target_os = "macos")).then_some(TUN_NAME);
+        let resolvers = config::system_resolvers();
         let config = match &request.config {
             TunnelConfig::Single(c) => c,
             TunnelConfig::Split(split) => {
@@ -453,7 +454,12 @@ impl Cores {
                     "sing-box TUN, split routing through {n} exits",
                     n = split.exits.len()
                 );
-                let tun = super::split::singbox_split_tun(split, &request.exclude, interface)?;
+                let tun = super::split::singbox_split_tun(
+                    split,
+                    &request.exclude,
+                    &resolvers,
+                    interface,
+                )?;
                 return self.singbox(&tun, request, dir, out, log).await;
             }
         };
@@ -480,11 +486,21 @@ impl Cores {
                 let quit = || self.procs.last_mut().and_then(Proc::quit);
                 super::wait_for_port(&tr!("the core"), socks.port, quit).await?;
                 self.detail = tr!("sing-box TUN → xray");
-                config::singbox_tun(config::socks_outbound(&socks), &request.exclude, interface)
+                config::singbox_tun(
+                    config::socks_outbound(&socks),
+                    &request.exclude,
+                    &resolvers,
+                    interface,
+                )
             }
             AddUserResponse::SingBox(c) => {
                 self.detail = tr!("sing-box TUN");
-                config::singbox_tun(config::singbox_outbound(c), &request.exclude, interface)
+                config::singbox_tun(
+                    config::singbox_outbound(c),
+                    &request.exclude,
+                    &resolvers,
+                    interface,
+                )
             }
             AddUserResponse::AmneziaWg(c) => {
                 let socks = LocalSocks::new(super::free_port()?);
@@ -493,6 +509,7 @@ impl Cores {
                 let mut tun = config::singbox_tun(
                     config::socks_outbound(&socks),
                     &request.exclude,
+                    &resolvers,
                     interface,
                 );
                 config::awg_split(&mut tun, c)?;

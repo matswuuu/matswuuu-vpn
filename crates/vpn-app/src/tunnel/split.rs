@@ -167,14 +167,18 @@ fn split_config(inbound: Value, split: &SplitConfig) -> Result<Value, String> {
 /// sing-box owning a TUN that takes all of the device's traffic (desktop) and routing it as
 /// `split` says. `exclude`: the exits' addresses, routed around the TUN. DNS queries are
 /// answered by sing-box: Region names by the device's resolver, the rest over DoH through the
-/// default exit. `interface`: the TUN's name (macOS picks a `utunN` itself).
+/// default exit. The LAN stays off the TUN but for `resolvers` ([`lan_route_exclude`]).
+/// `interface`: the TUN's name (macOS picks a `utunN` itself).
+///
+/// [`lan_route_exclude`]: super::config::lan_route_exclude
 // korsai-ignore[stringly-error]: the message ends up as the connection's error (the helper's `Failed`, or what `Tunnel::connect` returns), shown to the user as is; nothing tells failures apart
 pub fn singbox_split_tun(
     split: &SplitConfig,
     exclude: &[IpAddr],
+    resolvers: &[IpAddr],
     interface: Option<&str>,
 ) -> Result<Value, String> {
-    split_config(tun_inbound(exclude, interface), split)
+    split_config(tun_inbound(exclude, resolvers, interface), split)
 }
 
 /// sing-box serving `socks` (Android, for tun2proxy) and routing it as `split` says.
@@ -342,15 +346,14 @@ pub(crate) mod tests {
             "203.0.113.10".parse().unwrap(),
             "2001:db8::1".parse().unwrap(),
         ];
-        let v = singbox_split_tun(&split(), &ips, Some("mvpn0")).unwrap();
+        let v = singbox_split_tun(&split(), &ips, &[], Some("mvpn0")).unwrap();
         let tun = &v["inbounds"][0];
         assert_eq!(tun["type"], "tun");
         assert_eq!(tun["interface_name"], "mvpn0");
         assert_eq!(tun["strict_route"], true);
-        assert_eq!(
-            tun["route_exclude_address"],
-            json!(["203.0.113.10/32", "2001:db8::1/128"])
-        );
+        let mut expected = vec!["203.0.113.10/32".to_string(), "2001:db8::1/128".to_string()];
+        expected.extend(crate::tunnel::config::lan_route_exclude(&[]));
+        assert_eq!(tun["route_exclude_address"], json!(expected));
 
         let rules = v["route"]["rules"].as_array().unwrap();
         assert_eq!(rules[0], json!({ "action": "sniff" }));
@@ -404,18 +407,18 @@ pub(crate) mod tests {
         let final_of = |default: DefaultExit| {
             let mut s = split();
             s.default = default;
-            singbox_split_tun(&s, &[], None).unwrap()["route"]["final"].clone()
+            singbox_split_tun(&s, &[], &[], None).unwrap()["route"]["final"].clone()
         };
         assert_eq!(final_of(DefaultExit::Auto), "exit-auto");
         assert_eq!(final_of(DefaultExit::Exit("exit-us".into())), "exit-us");
         assert_eq!(final_of(DefaultExit::Country("DE".into())), "exit-de");
         let mut bad = split();
         bad.default = DefaultExit::Exit("exit-gone".into());
-        assert!(singbox_split_tun(&bad, &[], None).is_err());
-        assert!(
-            singbox_split_tun(&split(), &[], None).unwrap()["inbounds"][0]
-                .get("route_exclude_address")
-                .is_none()
+        assert!(singbox_split_tun(&bad, &[], &[], None).is_err());
+        assert_eq!(
+            singbox_split_tun(&split(), &[], &[], None).unwrap()["inbounds"][0]
+                ["route_exclude_address"],
+            json!(crate::tunnel::config::lan_route_exclude(&[]))
         );
     }
 

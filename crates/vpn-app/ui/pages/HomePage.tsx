@@ -102,7 +102,7 @@ export function HomePage({
   // Checked while Home is hidden too: it stays mounted, so the address is fresh on return.
   const ip = useIpCheck();
   const back = () => onSub(null);
-  const globe = useNodeGlobe({ active: !hidden && sub === null, user: choice.user });
+  const globe = useNodeGlobe({ active: !hidden && sub === null, choice });
   const onGlobe = view.session !== null;
   // Going back does nothing while a login, setup or move runs (the busy overlay is up).
   useBack(BackLevel.subPage, back, sub !== null && !hidden);
