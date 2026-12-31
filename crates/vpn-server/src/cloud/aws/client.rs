@@ -198,8 +198,7 @@ impl Aws {
                 status: response.status,
                 // `com.amazonaws.pricing#ThrottlingException` or just the name.
                 code: field("__type")
-                    .map(|t| t.rsplit('#').next().unwrap_or_default().to_string())
-                    .unwrap_or_default(),
+                    .map_or_default(|t| t.rsplit('#').next().unwrap_or_default().to_string()),
                 message: field("message")
                     .or_else(|| field("Message"))
                     .unwrap_or_else(|| response.text().trim().to_string()),

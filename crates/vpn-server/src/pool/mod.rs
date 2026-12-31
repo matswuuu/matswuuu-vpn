@@ -282,8 +282,7 @@ async fn remove(
                 .pool
                 .node
                 .as_deref()
-                .map(|node| st.remove_node(node))
-                .unwrap_or_default();
+                .map_or_default(|node| st.remove_node(node));
             let mut deleting = Vec::new();
             let mut records = Vec::new();
             for v in &mut st.cloud_servers {

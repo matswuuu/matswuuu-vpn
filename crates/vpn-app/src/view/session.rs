@@ -321,7 +321,7 @@ impl Session {
         let (mode, subtitle, backend) = match &c.mode {
             LocalConnectorMode::Simple { user } => (
                 "simple",
-                exits.first().map(|e| e.label.clone()).unwrap_or_default(),
+                exits.first().map_or_default(|e| e.label.clone()),
                 self.user(user).map(|u| u.config.protocol()),
             ),
             LocalConnectorMode::Split(s) => {

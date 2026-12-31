@@ -789,9 +789,8 @@ pub fn lan_route_exclude(resolvers: &[IpAddr]) -> Vec<String> {
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub fn system_resolvers() -> Vec<IpAddr> {
     std::fs::read_to_string("/etc/resolv.conf")
-        .map(|text| parse_resolv_conf(&text))
-        // korsai-ignore[silent-error]: Windows has no resolv.conf; without one no LAN resolver is kept in the TUN, which only matters for a LAN resolver and must not stop connecting
-        .unwrap_or_default()
+        // Windows has no resolv.conf; without one no LAN resolver is kept in the TUN, which only matters for a LAN resolver and must not stop connecting
+        .map_or_default(|text| parse_resolv_conf(&text))
 }
 
 /// The `nameserver` addresses of a `resolv.conf` (a scope id, `%eth0`, dropped).
