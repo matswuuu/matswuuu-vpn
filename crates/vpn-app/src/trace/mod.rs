@@ -9,6 +9,9 @@
 //!
 //! The route is the one the VPN's own packets take to the node: the node's address is left out
 //! of the VPN (on Android the probes' sockets are protected from it).
+//!
+//! On from the node, to a site, the route is the node's own: the vpn-server traces it there
+//! (see `vpn_api::trace`), and [`onward`] adds it to the device's.
 
 mod geo;
 #[cfg(any(target_vendor = "apple", test))]
@@ -24,6 +27,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use serde::Serialize;
+use vpn_api::trace::HostTrace;
 use vpn_i18n::tr;
 
 pub use geo::Place;
@@ -104,13 +108,161 @@ pub struct Route {
     pub hops: Vec<Hop>,
     /// The node answered (the last hop is it).
     pub reached: bool,
-    /// What could not be found out, if anything: the routers, the node, the places.
+    /// On from the node to a site, when one was asked for and the node could trace it.
+    pub onward: Option<Onward>,
+    /// What could not be found out, if anything: the routers, the node, the site, the places.
     pub notes: Vec<String>,
 }
 
-/// Trace the route to `target`; `probe` is how the places are looked up.
+/// The route on from the node to a site, as the node traced it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Onward {
+    /// The site as asked for, and the address the node found for it.
+    pub host: String,
+    pub ip: Option<String>,
+    /// The routers from the node on; a hop's `node` marks the site itself here. Round trips are
+    /// the node's.
+    pub hops: Vec<Hop>,
+    /// The site answered (the last hop is it).
+    pub reached: bool,
+}
+
+/// A site to trace to: its host, and the port its connections go to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Site {
+    pub host: String,
+    pub port: u16,
+}
+
+/// The site `url` points to: a URL (`https://example.com/path`), or a bare host, `host:port`,
+/// or address. Its port is the URL's, else HTTP's for `http://`, else HTTPS's.
 // korsai-ignore[stringly-error]: the one caller, the trace_route command, shows the message as is
-pub async fn trace(probe: &Probe, target: Target, context: Context) -> Result<Route, String> {
+pub fn site(url: &str) -> Result<Site, String> {
+    let bad = || tr!("{url:?} is not an address of a site", url = url.trim());
+    let text = url.trim();
+    let (scheme, rest) = match text.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
+        None => (None, text),
+    };
+    let default_port = if scheme.as_deref() == Some("http") {
+        80
+    } else {
+        443
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let (host, after) = inner.split_once(']').ok_or_else(bad)?;
+        (host, after.strip_prefix(':'))
+    } else {
+        match authority.split_once(':') {
+            // One colon: `host:port`; more: an IPv6 address without brackets.
+            Some((host, port)) if !port.contains(':') => (host, Some(port)),
+            _ => (authority, None),
+        }
+    };
+    let port = match port {
+        Some(p) => p.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(bad)?,
+        None => default_port,
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let fine = !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('-')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+    if !fine || (host.contains(':') && host.parse::<IpAddr>().is_err()) {
+        return Err(bad());
+    }
+    Ok(Site { host, port })
+}
+
+/// Add the node's trace on to a site to `route`; `traced` is what the node said, or why it
+/// couldn't.
+pub fn onward(route: &mut Route, site: &Site, traced: Result<HostTrace, String>) {
+    let trace = match traced {
+        Ok(trace) => trace,
+        Err(e) => {
+            route
+                .notes
+                .push(tr!("the route on from the server could not be traced: {e}"));
+            return;
+        }
+    };
+    let target: Option<IpAddr> = trace.ip.as_deref().and_then(|ip| ip.parse().ok());
+    let mut hops: Vec<Hop> = trace
+        .hops
+        .into_iter()
+        .map(|h| {
+            let ip: Option<IpAddr> = h.ip.as_deref().and_then(|ip| ip.parse().ok());
+            Hop {
+                ttl: Some(h.ttl),
+                ip: h.ip,
+                ms: h.ms,
+                node: ip.is_some() && ip == target,
+                private: ip.is_some_and(is_local),
+                place: None,
+            }
+        })
+        .collect();
+    let mut reached = trace.reached;
+    if !reached {
+        match (trace.connect_ms, &trace.ip) {
+            (Some(ms), Some(ip)) => {
+                hops.push(Hop {
+                    ttl: None,
+                    ip: Some(ip.clone()),
+                    ms: vec![ms],
+                    node: true,
+                    private: target.is_some_and(is_local),
+                    place: None,
+                });
+                reached = true;
+            }
+            _ => route
+                .notes
+                .push(tr!("{host} did not answer the server", host = site.host)),
+        }
+    }
+    route.onward = Some(Onward {
+        host: site.host.clone(),
+        ip: trace.ip,
+        hops,
+        reached,
+    });
+}
+
+/// Where the route's routers are, as well as the service knows (all in one lookup).
+pub async fn locate(probe: &Probe, route: &mut Route) {
+    let onward = route.onward.iter().flat_map(|o| &o.hops);
+    let public: Vec<IpAddr> = route
+        .hops
+        .iter()
+        .chain(onward)
+        .filter(|h| !h.private)
+        .filter_map(|h| h.ip.as_deref()?.parse().ok())
+        .collect();
+    if public.is_empty() {
+        return;
+    }
+    match geo::locate(probe, &public).await {
+        Ok(places) => {
+            place(&mut route.hops, &places);
+            if let Some(onward) = &mut route.onward {
+                place(&mut onward.hops, &places);
+            }
+        }
+        Err(e) => route
+            .notes
+            .push(tr!("where the routers are could not be found out: {e}")),
+    }
+}
+
+/// Trace the route to `target`; where its routers are is [`locate`]'s.
+// korsai-ignore[stringly-error]: the one caller, the trace_route command, shows the message as is
+pub async fn trace(target: Target, context: Context) -> Result<Route, String> {
     let ip = resolve(vpn_api::bare_host(&target.host), target.port).await?;
     let mut notes = Vec::new();
     let (answers, ping) = tokio::join!(probe_all(ip, &context), node_ping(ip, &target));
@@ -139,22 +291,12 @@ pub async fn trace(probe: &Probe, target: Target, context: Context) -> Result<Ro
             Err(e) => notes.push(tr!("the server did not answer: {e}")),
         }
     }
-    let public: Vec<IpAddr> = hops
-        .iter()
-        .filter(|h| !h.private)
-        .filter_map(|h| h.ip.as_deref()?.parse().ok())
-        .collect();
-    if !public.is_empty() {
-        match geo::locate(probe, &public).await {
-            Ok(places) => place(&mut hops, &places),
-            Err(e) => notes.push(tr!("where the routers are could not be found out: {e}")),
-        }
-    }
     Ok(Route {
         host: target.host,
         ip: ip.to_string(),
         hops,
         reached,
+        onward: None,
         notes,
     })
 }
@@ -353,7 +495,8 @@ mod tests {
             port: 443,
             fallback: None,
         };
-        let route = trace(&Probe::Direct, target, Context {}).await.unwrap();
+        let mut route = trace(target, Context {}).await.unwrap();
+        locate(&Probe::Direct, &mut route).await;
         for hop in &route.hops {
             println!("{hop:?}");
         }
@@ -361,6 +504,83 @@ mod tests {
         assert!(route.reached);
         assert!(route.hops.len() > 1);
         assert!(route.hops.iter().any(|h| h.place.is_some()));
+    }
+
+    #[test]
+    fn sites_from_what_is_typed() {
+        let s = |url: &str| site(url).map(|s| (s.host, s.port));
+        assert_eq!(s("youtube.com"), Ok(("youtube.com".into(), 443)));
+        assert_eq!(
+            s(" https://WWW.Example.com./watch?v=1#t "),
+            Ok(("www.example.com".into(), 443))
+        );
+        assert_eq!(s("http://example.com"), Ok(("example.com".into(), 80)));
+        assert_eq!(
+            s("https://user:pw@example.com:8443/x"),
+            Ok(("example.com".into(), 8443))
+        );
+        assert_eq!(s("1.1.1.1:53"), Ok(("1.1.1.1".into(), 53)));
+        assert_eq!(
+            s("[2606:4700::1111]:80"),
+            Ok(("2606:4700::1111".into(), 80))
+        );
+        assert_eq!(s("2606:4700::1111"), Ok(("2606:4700::1111".into(), 443)));
+        for bad in [
+            "",
+            "https://",
+            "-x.com",
+            "a b.com",
+            "a;b",
+            "example.com:0",
+            "x.com:99999",
+            "[::1",
+        ] {
+            assert!(site(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_route_goes_on_to_the_site() {
+        let mut route = Route {
+            host: "node".into(),
+            ip: "203.0.113.10".into(),
+            hops: Vec::new(),
+            reached: true,
+            onward: None,
+            notes: Vec::new(),
+        };
+        let site = Site {
+            host: "example.com".into(),
+            port: 443,
+        };
+        let hop = |ttl, ip: Option<&str>, ms: Vec<f64>| vpn_api::trace::TraceHop {
+            ttl,
+            ip: ip.map(str::to_string),
+            ms,
+        };
+        // The site drops probes but takes connections: it is still reached, over TCP.
+        let traced = HostTrace {
+            host: "example.com".into(),
+            ip: Some("93.184.216.34".into()),
+            hops: vec![
+                hop(1, Some("10.0.0.1"), vec![0.4]),
+                hop(2, Some("198.51.100.1"), vec![3.0]),
+            ],
+            reached: false,
+            connect_ms: Some(9.5),
+        };
+        onward(&mut route, &site, Ok(traced));
+        let o = route.onward.as_ref().unwrap();
+        assert!(o.reached);
+        assert_eq!(o.hops.len(), 3);
+        assert!(o.hops[0].private);
+        assert!(!o.hops[1].node);
+        assert!(o.hops[2].node);
+        assert_eq!(o.hops[2].ttl, None);
+        assert!(route.notes.is_empty());
+
+        onward(&mut route, &site, Err("no python3".into()));
+        assert_eq!(route.notes.len(), 1);
     }
 
     #[test]

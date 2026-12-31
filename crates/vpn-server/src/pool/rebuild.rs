@@ -1,4 +1,4 @@
-//! Moving a pool's node to a new server. The blocked server may be out of reach from here, so
+//! Moving a pool's node to a new server. The blocked server is out of reach from here, so
 //! nothing is copied from it: what was set up on the node through this server's API is set up
 //! again from what the pool kept (each protocol's install, each subscription's request, each
 //! connector's settings), and from the split routings this server keeps. The node keeps its
@@ -49,7 +49,7 @@ fn still_pending(st: &State, pool: &str, server: &str) -> bool {
             .is_some_and(|v| v.server.status == crate::api::CloudServerStatus::Ready)
 }
 
-/// Make pool `p`'s first server, `v`, its node. `checked` is the check of its address.
+/// Make pool `p`'s first server, `v`, its node. `checked` is the check of it.
 pub(super) async fn first_node(
     s: &Shared,
     p: &PoolRecord,
@@ -126,7 +126,7 @@ fn drop_old_address(request: &mut AddUserRequest, old: &str) {
     }
 }
 
-/// Move pool `p`'s node `node_id` to its new server `v` (ready, its address checked:
+/// Move pool `p`'s node `node_id` to its new server `v` (ready, and checked:
 /// `checked`): install the node's protocols there and add its subscriptions, point the node at
 /// it, then put back the node's connectors, DNS record and split routings, and delete the old
 /// server. Until the node is pointed at `v` nothing about it changes, so a failure leaves it on

@@ -210,6 +210,16 @@ pub async fn unreachable_sites(
     Ok(vpn_api::reality_discovery::unreachable(conn.runner.as_ref(), sites).await?)
 }
 
+/// The route from the node to `host`, its round trip timed by TCP connects to `port` (see
+/// `vpn_api::trace::trace`).
+pub async fn trace(
+    conn: &NodeConn,
+    host: &str,
+    port: u16,
+) -> Result<vpn_api::trace::HostTrace, NodeError> {
+    Ok(vpn_api::trace::trace(conn.runner.as_ref(), host, port).await?)
+}
+
 /// Merge split routing `plan` into the sing-box `protocol` of `node`.
 pub async fn apply_routing(
     conn: &NodeConn,

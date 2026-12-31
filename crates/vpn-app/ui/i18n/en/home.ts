@@ -57,6 +57,21 @@ export const home = {
   "home.route.slowest": "The slowest step",
   "home.route.approximate":
     "Times are round trips from this device. Where routers are comes from their addresses, so it is only rough.",
+  // On from the server to a site, as the server traces it.
+  "home.route.site": "Site",
+  "home.route.siteHint": "Its address or a link to it, to see the route on from {name} to it too",
+  "home.route.trace": "Trace",
+  "home.route.onward.title": "From {name} to {host}",
+  "home.route.onward.label": "A globe with the route from this device through {name} to {host}",
+  "home.route.onward.steps": "Steps of the route on to {host}",
+  "home.route.onward.summary": {
+    one: "{count} step, {ms} from {name} to {host} and back",
+    other: "{count} steps, {ms} from {name} to {host} and back",
+  },
+  "home.route.onward.unreached": "{host} didn't answer the server: the route is shown as far as it got.",
+  "home.route.onward.total": "About {ms} from this device to {host} and back",
+  "home.route.onward.approximate":
+    "Times are round trips: up to {name} from this device, past it from {name}. Where routers are comes from their addresses, so it is only rough.",
 
   // The IP address the internet sees.
   "home.ip.title": "Your IP address",

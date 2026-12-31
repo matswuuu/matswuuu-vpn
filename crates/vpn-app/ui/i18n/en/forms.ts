@@ -152,7 +152,7 @@ export const forms = {
   "forms.pool.needAccount":
     "A pool is a node on servers the vpn-server rents from your cloud account (Oracle Cloud or AWS), one at a time. Add the account first.",
   "forms.pool.about":
-    "One node on servers the vpn-server rents for it, one at a time. The vpn-server checks the server's address against Russia's block lists and from its own network. Once it is blocked, the vpn-server rents a new server like it, moves the node there (its protocols, subscriptions, connectors and DNS name) and deletes the blocked one. Apps get the new address when they refresh their subscriptions.",
+    "One node on servers the vpn-server rents for it, one at a time. The vpn-server checks that it can connect to the server over SSH. Once it can't, the server counts as blocked: the vpn-server rents a new server like it, moves the node there (its protocols, subscriptions, connectors and DNS name) and deletes the blocked one. Apps get the new address when they refresh their subscriptions.",
   "forms.pool.name": "Name",
   "forms.pool.nameHint": "The node's name; its servers are called name-1, name-2…",
   "forms.pool.checkMinutes": "Check every (minutes)",

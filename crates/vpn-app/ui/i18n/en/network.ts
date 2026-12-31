@@ -107,7 +107,7 @@ export const network = {
   "network.pool.clear": "Not blocked · checked {when}",
   "network.pool.manage": "Manage",
   "network.pool.about":
-    "Only this vpn-server decides whether the address is blocked: by Russia's block lists and by probes from its own network. The devices using the node have no say.",
+    "Only this vpn-server decides whether the server is blocked: it is once the vpn-server can't connect to it over SSH, on two checks in a row. The devices using the node have no say.",
   "network.pool.firstServer": "Its first server, {name}",
   "network.pool.nextServer": "Its next server, {name}",
   "network.pool.checkNow": "Check now",

@@ -1,5 +1,6 @@
 //! Messages of server.
 pub(crate) static ENTRIES: &[(&str, &str)] = &[
+    ("host is required", "нужно указать хост"),
     (" on port {p}", " на порту {p}"),
     ("--acme-email needs --acme-domain", "--acme-email требует --acme-domain"),
     ("ACME needs at least one domain or IP address", "для ACME нужен хотя бы один домен или IP-адрес"),

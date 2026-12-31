@@ -494,8 +494,21 @@ export interface RouteTrace {
   hops: RouteHop[];
   /** The node answered: the last hop is it. */
   reached: boolean;
+  /** On from the node to a site, when one was asked for and the node could trace it. */
+  onward: RouteOnward | null;
   /** What could not be found out, if anything. */
   notes: string[];
+}
+
+/** The route on from a node to a site, as the node traced it (see `traceRoute`). */
+export interface RouteOnward {
+  /** The site as asked for, and the address the node found for it. */
+  host: string;
+  ip: string | null;
+  /** The routers from the node on; a hop's `node` marks the site itself here. Round trips are the node's. */
+  hops: RouteHop[];
+  /** The site answered: the last hop is it. */
+  reached: boolean;
 }
 
 /** A live reading of a running speed test (see `onSpeedTest`). */
@@ -1105,7 +1118,8 @@ export const api = {
    * The route from this device to a node: the routers its packets pass, each one's round trip,
    * and roughly where they are. Takes a few seconds.
    */
-  traceRoute: (node: string) => invoke<RouteTrace>("trace_route", { node }),
+  /** The route to `node`; with `url` (a site's address or URL), on from the node to it too. */
+  traceRoute: (node: string, url?: string) => invoke<RouteTrace>("trace_route", { node, url: url || null }),
   /** Measure ping, download and upload over this device's route, through the VPN when connected. */
   speedTest: () => invoke<SpeedTest>("speed_test"),
   /**

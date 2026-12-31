@@ -17,8 +17,6 @@ pub mod api;
 // The HTTP API end to end, with fakes put in through `Server`'s `#[cfg(test)]` `with_*` methods.
 #[cfg(all(test, feature = "server"))]
 mod api_tests;
-#[cfg(feature = "server")]
-mod blockcheck;
 
 #[cfg(feature = "cloud")]
 pub mod cloud;

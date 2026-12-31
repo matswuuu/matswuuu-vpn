@@ -436,7 +436,7 @@ pub struct CloudServer {
     /// [`Pool::id`](super::Pool::id) of the pool it was rented for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
-    /// Its address was found blocked (it is then replaced, if it was a pool's).
+    /// Found blocked: out of this server's SSH reach (it is then replaced, if it was a pool's).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
 }

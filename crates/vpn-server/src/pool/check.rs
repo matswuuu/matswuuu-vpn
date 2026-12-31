@@ -1,135 +1,76 @@
-//! Whether a pool's address is blocked, as this server sees it: only this server decides,
-//! never the devices that use the node.
-//!
-//! An address is blocked when it is in Roskomnadzor's list of blocked subnets, or when the
-//! traceroute past the DPI of this server's network gets no answer (the DPI drops it: TSPU).
-//! The probe only finds that where the network has a DPI (a server in Russia); elsewhere the
-//! lists decide alone. Being in a CDN's throttled ranges is reported, but doesn't count: the
-//! provider's other addresses are in the same ranges, so another server wouldn't help.
+//! Whether a pool's server is blocked, as this server sees it: only this server decides, never
+//! the devices that use the node. A server this one can't connect to over SSH is taken for
+//! blocked; one it can is not.
 
-use std::sync::Arc;
-
-use async_trait::async_trait;
-use vpn_blockcheck::{BlockChecker, Probe, Report, Verdict};
 use vpn_i18n::tr;
 
-/// What a check found about an address.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct AddressVerdict {
-    /// The blocked subnets of Roskomnadzor's list the address is in.
-    pub listed: Vec<String>,
-    /// Dropped by the DPI of this server's network.
-    pub dropped: bool,
-    /// Everything found, one line each.
-    pub findings: Vec<String>,
+use crate::api::PoolCheck;
+use crate::http::Shared;
+use crate::nodes::NodeError;
+use crate::state::NodeRecord;
+
+/// What a check of a server found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Reach {
+    /// An SSH connection opened: not blocked.
+    Reached,
+    /// No SSH connection, for this reason: blocked.
+    Unreachable(String),
 }
 
-impl AddressVerdict {
-    pub(crate) fn blocked(&self) -> bool {
-        !self.listed.is_empty() || self.dropped
-    }
-}
-
-/// Checks addresses for blocks; tests put in a fake.
-#[async_trait]
-pub(crate) trait AddressCheck: Send + Sync + 'static {
-    async fn check(&self, ip: &str) -> Result<AddressVerdict, String>;
-}
-
-/// The real check: the block lists and the probes of [`vpn_blockcheck`], from this server.
-pub(crate) struct BlockLists(pub(crate) Arc<BlockChecker>);
-
-#[async_trait]
-impl AddressCheck for BlockLists {
-    async fn check(&self, ip: &str) -> Result<AddressVerdict, String> {
-        let report = self.0.check(ip).await.map_err(|e| e.to_string())?;
-        Ok(judge(&report))
-    }
-}
-
-/// What `report`, a check of an address, says about it.
-pub(crate) fn judge(report: &Report) -> AddressVerdict {
-    let mut verdict = AddressVerdict {
-        listed: report
-            .lists
-            .rkn_subnets
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
-        ..Default::default()
-    };
-    for net in &verdict.listed {
-        verdict
-            .findings
-            .push(tr!("in Roskomnadzor's list of blocked subnets as {net}"));
-    }
-    match &report.probe {
-        Probe::Done(probe) => {
-            verdict.dropped = probe.verdicts.contains(&Verdict::TspuBlock);
-            if verdict.dropped {
-                verdict
-                    .findings
-                    .push(tr!("dropped by the DPI of this server's network"));
-            } else if probe.dpi.hop.is_none() {
-                verdict.findings.push(tr!(
-                    "no DPI found on this server's network: only the lists count"
-                ));
-            } else if let Some(e) = &probe.traceroute_error {
-                verdict
-                    .findings
-                    .push(tr!("the traceroute past the DPI failed: {e}"));
-            }
+/// Connect to `node` over SSH and close the connection again. An error means the check could
+/// not tell: there was nothing to connect with (the node has no SSH credentials).
+pub(super) async fn reach(s: &Shared, node: &NodeRecord) -> Result<Reach, String> {
+    match s.connector.connect(node).await {
+        Ok(conn) => {
+            conn.close().await;
+            Ok(Reach::Reached)
         }
-        Probe::Skipped { .. } => verdict
-            .findings
-            .push(tr!("not probed: not a public address")),
+        Err(NodeError::Connect(e)) => Ok(Reach::Unreachable(e.to_string())),
+        Err(NodeError::Failed(e)) => Err(e),
     }
-    for range in &report.lists.cdn_ranges {
-        verdict.findings.push(tr!(
-            "in {}'s range {}, which is throttled in Russia; that doesn't count, as another \
-             server there would be too",
-            range.provider,
-            range.cidr
-        ));
+}
+
+/// What a check of `ip` at `at` found, as kept on the pool.
+pub(super) fn record(ip: &str, result: &Result<Reach, String>, at: u64) -> PoolCheck {
+    let (blocked, findings, error) = match result {
+        Ok(Reach::Reached) => (false, Vec::new(), None),
+        Ok(Reach::Unreachable(e)) => (
+            true,
+            vec![tr!("this server can't connect to it over SSH: {e}")],
+            None,
+        ),
+        Err(e) => (false, Vec::new(), Some(e.clone())),
+    };
+    PoolCheck {
+        at,
+        ip: ip.to_string(),
+        blocked,
+        findings,
+        error,
     }
-    verdict
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vpn_blockcheck::{ListCheck, SkipReason, TargetKind};
-
-    fn report(subnets: &[&str], probe: Probe) -> Report {
-        Report {
-            target: "203.0.113.7".into(),
-            kind: TargetKind::Ipv4,
-            ips: vec!["203.0.113.7".parse().unwrap()],
-            reverse_lookup: Vec::new(),
-            lists: ListCheck {
-                blocked: !subnets.is_empty(),
-                rkn_domain: None,
-                rkn_subnets: subnets.iter().map(|s| s.parse().unwrap()).collect(),
-                cdn_ranges: Vec::new(),
-                asn: None,
-                lists_updated: 0,
-            },
-            probe,
-        }
-    }
 
     #[test]
-    fn listed_subnets_block_an_address() {
-        let skipped = || Probe::Skipped {
-            reason: SkipReason::NotPublic,
-        };
-        let v = judge(&report(&["203.0.113.0/24"], skipped()));
-        assert!(v.blocked() && !v.dropped);
-        assert_eq!(v.listed, ["203.0.113.0/24"]);
+    fn a_server_out_of_ssh_reach_is_blocked() {
+        let ip = "203.0.113.7";
+        let reached = record(ip, &Ok(Reach::Reached), 1);
+        assert!(!reached.blocked && reached.findings.is_empty() && reached.error.is_none());
+        let gone = record(ip, &Ok(Reach::Unreachable("timed out".into())), 1);
+        assert!(gone.blocked && gone.error.is_none());
         assert_eq!(
-            v.findings[0],
-            "in Roskomnadzor's list of blocked subnets as 203.0.113.0/24"
+            gone.findings,
+            ["this server can't connect to it over SSH: timed out"]
         );
-        assert!(!judge(&report(&[], skipped())).blocked());
+        let unknown = record(ip, &Err("node has no SSH credentials".into()), 1);
+        assert!(!unknown.blocked && unknown.findings.is_empty());
+        assert_eq!(
+            unknown.error.as_deref(),
+            Some("node has no SSH credentials")
+        );
     }
 }

@@ -2443,6 +2443,21 @@ button {
 .menu-item > .icon {
   color: var(--md-on-surface-variant);
 }
+.menu-label {
+  flex: 1;
+}
+.menu-trailing {
+  color: var(--md-on-surface-variant);
+  font-variant-numeric: tabular-nums;
+}
+.menu-item.selected {
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+}
+.menu-item.selected > .icon,
+.menu-item.selected > .menu-trailing {
+  color: inherit;
+}
 .menu-item.destructive,
 .menu-item.destructive > .icon {
   color: var(--md-error);
@@ -3300,6 +3315,47 @@ button {
 .picker-item .list-text {
   gap: 0;
 }
+/* A server's row: the row itself, then its protocol dropdown when it has several. */
+.picker-row {
+  display: flex;
+  align-items: center;
+  border-radius: var(--md-shape-lg);
+}
+.picker-row > .picker-item {
+  flex: 1;
+  min-width: 0;
+}
+.picker-row.selected {
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+}
+.picker-row.selected .body-medium,
+.picker-row.selected .conn-ping {
+  color: inherit;
+}
+.protocol-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  max-width: 9rem;
+  height: 32px;
+  margin-inline-end: 12px;
+  padding: 0 8px 0 12px;
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-shape-sm);
+  background: transparent;
+  color: inherit;
+}
+.picker-row.selected .protocol-chip {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--md-on-secondary-container) 8%, transparent);
+}
+.protocol-chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 /* ---- machine types of a new cloud server (MachinePicker) ------------------------------------ */
 
@@ -3448,4 +3504,19 @@ button {
 }
 .route-error {
   color: var(--md-error);
+}
+/* The site to trace on to, and the button that traces: side by side, the button by the field's
+   box rather than its supporting text. */
+.route-site {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.route-site > .field {
+  flex: 1;
+  min-width: 0;
+}
+.route-site > .btn {
+  flex: none;
+  margin-top: 8px;
 }

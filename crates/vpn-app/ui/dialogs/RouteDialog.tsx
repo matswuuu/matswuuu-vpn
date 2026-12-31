@@ -2,8 +2,12 @@
 // routers its packets pass where they are (roughly) and how long each takes to answer; a packet
 // goes along it, taking as long on each step as it does. Under it, every step, its round trip
 // and how much it adds. Tracing takes a few seconds; until then the globe shows where the node is.
+//
+// With a site's address typed in, the route goes on from the node to that site: the node traces
+// it (through the vpn-server), so its steps' round trips are the node's, and on the globe the
+// packet goes on from the node as long again.
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
-import { api, errorText, type NodeItem, type RouteHop, type RouteTrace } from "../api";
+import { api, errorText, type NodeItem, type RouteHop, type RouteOnward, type RouteTrace } from "../api";
 import { useT, type Translate } from "../i18n";
 import { COUNTRY_COLOR_COUNT, countryAt, countryByCode } from "../globe/countries";
 import { useDevicePosition, type DevicePosition } from "../globe/position";
@@ -18,7 +22,7 @@ import {
   type GlobeView,
 } from "../globe/render";
 import { countryPoint } from "../globe/world";
-import { Dialog, Hint, IconButton, LinearProgress, useMediaQuery } from "../m3/components";
+import { Button, Dialog, Hint, IconButton, LinearProgress, SectionTitle, TextField, useMediaQuery } from "../m3/components";
 import { countryName } from "../pages/Connection";
 import { flagUrl, PlaceAvatar } from "./ConnectionPicker";
 
@@ -33,6 +37,8 @@ const FLOW_REST = 0.18;
 const ROUTE_ZOOM = 2.6;
 /** Places closer than this, in degrees, are one stop on the globe. */
 const SAME_PLACE = 0.6;
+/** The site last traced to, typed in again next time. */
+const SITE_KEY = "route.site";
 
 interface Scene {
   points: GlobePoint[];
@@ -98,44 +104,68 @@ function sceneOf(
     return { points, links };
   }
 
-  // The stops, each with the last round trip measured there.
+  // The stops, each with the last round trip measured there: from this device, then on from
+  // the node (its round trips the node's, after the node's own).
   interface Stop {
     id: string;
     lat: number;
     lon: number;
     ms: number;
     hop: RouteHop;
-    node: boolean;
+    /** The end of its part of the route: the node, or the site. */
+    end: boolean;
+    /** Shown, rather than the place, for the end. */
+    endName: string;
+    reached: boolean;
   }
   const stops: Stop[] = [];
   const near = (a: { lat: number; lon: number }, b: { lat: number; lon: number }) =>
     Math.abs(a.lat - b.lat) < SAME_PLACE && Math.abs(a.lon - b.lon) < SAME_PLACE;
-  for (const [i, h] of route.hops.entries()) {
-    const ms = best(h);
-    if (ms === null) continue;
-    let at: { lat: number; lon: number } | null = h.place ? { lat: h.place.lat, lon: h.place.lon } : null;
-    // The node where its country is, when its address has no place.
-    if (!at && h.node && nodeAt) at = { lat: nodeAt[0], lon: nodeAt[1] };
-    if (!at) continue;
-    const last = stops[stops.length - 1];
-    if (last && near(last, at)) {
-      Object.assign(last, { ms: Math.max(last.ms, ms), hop: h, node: last.node || h.node });
-      continue;
+  const addStops = (hops: RouteHop[], key: string, after: number, endName: string, reached: boolean) => {
+    for (const [i, h] of hops.entries()) {
+      const fastest = best(h);
+      if (fastest === null) continue;
+      const ms = after + fastest;
+      let at: { lat: number; lon: number } | null = h.place ? { lat: h.place.lat, lon: h.place.lon } : null;
+      // The node where its country is, when its address has no place.
+      if (!at && h.node && key === "hop" && nodeAt) at = { lat: nodeAt[0], lon: nodeAt[1] };
+      if (!at) continue;
+      const last = stops[stops.length - 1];
+      // A site where the node is gets its own stop, over the node's.
+      const ownEnd = last?.end && h.node && !last.id.startsWith(`${key}-`);
+      if (last && near(last, at) && !ownEnd) {
+        // Still where the node is, on from it: the node stays the stop.
+        if (last.end && !h.node) continue;
+        Object.assign(last, {
+          ms: Math.max(last.ms, ms),
+          hop: h,
+          end: last.end || h.node,
+          endName: h.node ? endName : last.endName,
+          reached: h.node ? reached : last.reached,
+        });
+        continue;
+      }
+      // Still where the device is: the home and the provider's network.
+      if (!last && start && near(start, at) && !h.node) continue;
+      stops.push({ id: `${key}-${i}`, ...at, ms, hop: h, end: h.node, endName, reached });
     }
-    // Still where the device is: the home and the provider's network.
-    if (!last && start && near(start, at) && !h.node) continue;
-    stops.push({ id: `hop-${i}`, ...at, ms, hop: h, node: h.node });
+  };
+  addStops(route.hops, "hop", 0, node.name, route.reached);
+  const onward = route.onward;
+  if (onward) {
+    const nodeHop = route.reached ? route.hops[route.hops.length - 1] : undefined;
+    addStops(onward.hops, "onward", (nodeHop && best(nodeHop)) ?? 0, onward.host, onward.reached);
   }
 
   for (const s of stops) {
     const place = placeName(s.hop, t.locale);
-    const label = s.node ? node.name : (s.hop.place?.city ?? place ?? s.hop.ip ?? "");
+    const label = s.end ? s.endName : (s.hop.place?.city ?? place ?? s.hop.ip ?? "");
     points.push({
       id: s.id,
       name: `${label} · ${msText(t, s.ms)}`,
       lat: s.lat,
       lon: s.lon,
-      state: s.node ? (route.reached ? "connected" : "chosen") : "idle",
+      state: s.end ? (s.reached ? "connected" : "chosen") : "idle",
       color: s.hop.place?.country ? (countryByCode(s.hop.place.country)?.color ?? null) : null,
     });
   }
@@ -378,13 +408,16 @@ function RouteGlobe({ scene, label }: { scene: Scene; label: string }) {
   );
 }
 
-/** The steps of the route, as a list down from this device. */
-function HopList({ route, node }: { route: RouteTrace; node: NodeItem }) {
+/**
+ * The steps of the route, as a list down from where it starts (this device, or the node);
+ * `endName` names its end (the node, or the site).
+ */
+function HopList({ hops, endName, label }: { hops: RouteHop[]; endName: string; label: string }) {
   const t = useT();
   // What each answering hop adds to the one before it; the step that adds the most stands out.
   const added = new Map<RouteHop, number>();
   let before = 0;
-  for (const h of route.hops) {
+  for (const h of hops) {
     const ms = best(h);
     if (ms === null) continue;
     added.set(h, ms - before);
@@ -392,13 +425,13 @@ function HopList({ route, node }: { route: RouteTrace; node: NodeItem }) {
   }
   const slowest = [...added].reduce<[RouteHop, number] | null>((a, b) => (!a || b[1] > a[1] ? b : a), null);
   return (
-    <ol className="route-hops" aria-label={t("home.route.steps")}>
-      {route.hops.map((h, i) => {
+    <ol className="route-hops" aria-label={label}>
+      {hops.map((h, i) => {
         const ms = best(h);
         const plus = added.get(h) ?? 0;
         const slow = slowest?.[0] === h && plus >= 20;
         const title = h.node
-          ? node.name
+          ? endName
           : !h.ip
             ? t("home.route.noAnswer")
             : h.private
@@ -437,6 +470,43 @@ function HopList({ route, node }: { route: RouteTrace; node: NodeItem }) {
   );
 }
 
+/** The site last traced to, if any. */
+function savedSite(): string {
+  try {
+    return localStorage.getItem(SITE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveSite(site: string) {
+  try {
+    if (site) localStorage.setItem(SITE_KEY, site);
+    else localStorage.removeItem(SITE_KEY);
+  } catch {
+    // Not kept: typed in again next time.
+  }
+}
+
+/** How the route goes on from the node to a site: its summary, and its steps. */
+function OnwardPart({ onward, node, nodeMs }: { onward: RouteOnward; node: NodeItem; nodeMs: number | null }) {
+  const t = useT();
+  const last = onward.hops[onward.hops.length - 1];
+  const ms = onward.reached && last ? best(last) : null;
+  return (
+    <>
+      <SectionTitle>{t("home.route.onward.title", { name: node.name, host: onward.host })}</SectionTitle>
+      <Hint>
+        {ms !== null
+          ? t("home.route.onward.summary", { count: onward.hops.length, ms: msText(t, ms), name: node.name, host: onward.host })
+          : t("home.route.onward.unreached", { host: onward.host })}
+        {ms !== null && nodeMs !== null && "\n" + t("home.route.onward.total", { ms: msText(t, nodeMs + ms), host: onward.host })}
+      </Hint>
+      <HopList hops={onward.hops} endName={onward.host} label={t("home.route.onward.steps", { host: onward.host })} />
+    </>
+  );
+}
+
 /** Trace the route to `node` (as soon as it opens, and again on asking) and show it. */
 export function RouteDialog({ node, onClose }: { node: NodeItem; onClose: () => void }) {
   const t = useT();
@@ -444,14 +514,20 @@ export function RouteDialog({ node, onClose }: { node: NodeItem; onClose: () => 
   const [route, setRoute] = useState<RouteTrace | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tracing, setTracing] = useState(false);
+  // The site typed in, and the one the route shown (or being traced) goes on to.
+  const [site, setSite] = useState(savedSite);
+  const siteRef = useRef(site);
+  siteRef.current = site;
   const run = useRef(0);
 
   const trace = useCallback(async () => {
     const mine = ++run.current;
+    const url = siteRef.current.trim();
+    saveSite(url);
     setTracing(true);
     setError(null);
     try {
-      const r = await api.traceRoute(node.id);
+      const r = await api.traceRoute(node.id, url || undefined);
       if (run.current === mine) setRoute(r);
     } catch (e) {
       if (run.current === mine) setError(errorText(e));
@@ -472,6 +548,7 @@ export function RouteDialog({ node, onClose }: { node: NodeItem; onClose: () => 
   const last = route?.hops[route.hops.length - 1];
   const total = route?.reached && last ? best(last) : null;
   const hops = route?.hops.length ?? 0;
+  const onward = route?.onward ?? null;
   return (
     <Dialog
       title={t("home.route.title", { name: node.name })}
@@ -482,7 +559,31 @@ export function RouteDialog({ node, onClose }: { node: NodeItem; onClose: () => 
       headerAction={<IconButton icon="sync" label={t("home.route.again")} disabled={tracing} onClick={() => void trace()} />}
     >
       {tracing && <LinearProgress label={t("home.route.tracing")} />}
-      <RouteGlobe scene={scene} label={t("home.route.label", { name: node.name })} />
+      <div className="route-site">
+        <TextField
+          label={t("home.route.site")}
+          hint={t("home.route.siteHint", { name: node.name })}
+          placeholder="youtube.com"
+          value={site}
+          leadingIcon="language"
+          type="url"
+          inputMode="url"
+          disabled={tracing}
+          onChange={setSite}
+          onEnter={() => void trace()}
+        />
+        <Button variant="tonal" icon="route" disabled={tracing} onClick={() => void trace()}>
+          {t("home.route.trace")}
+        </Button>
+      </div>
+      <RouteGlobe
+        scene={scene}
+        label={
+          onward
+            ? t("home.route.onward.label", { name: node.name, host: onward.host })
+            : t("home.route.label", { name: node.name })
+        }
+      />
       {route && (
         <Hint>
           {total !== null
@@ -491,11 +592,14 @@ export function RouteDialog({ node, onClose }: { node: NodeItem; onClose: () => 
         </Hint>
       )}
       {error && <Hint className="route-error">{t("home.route.failed", { error })}</Hint>}
-      {route && <HopList route={route} node={node} />}
+      {route && <HopList hops={route.hops} endName={node.name} label={t("home.route.steps")} />}
+      {onward && <OnwardPart onward={onward} node={node} nodeMs={total} />}
       {route?.notes.map((n) => (
         <Hint key={n}>{n}</Hint>
       ))}
-      {route && <Hint>{t("home.route.approximate")}</Hint>}
+      {route && (
+        <Hint>{onward ? t("home.route.onward.approximate", { name: node.name }) : t("home.route.approximate")}</Hint>
+      )}
     </Dialog>
   );
 }

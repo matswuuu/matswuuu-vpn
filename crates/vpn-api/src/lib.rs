@@ -94,6 +94,8 @@ pub use vpn_core::backend::redact;
 /// domain (see [`InstallRequest::set_self_steal`] and [`VpnManager::install_self_steal_site`]).
 pub use vpn_core::backend::self_steal;
 pub use vpn_core::backend::self_steal::{CertificateFiles, SelfSteal};
+/// Tracing the route from the server to a host (a traceroute run on it).
+pub use vpn_core::backend::trace;
 /// Picking a REALITY target by probing well-known sites from the server.
 pub use vpn_core::backend::xray::discover as reality_discovery;
 /// How a [`VpnManager`] reaches the machine it manages, for front ends that bring their own

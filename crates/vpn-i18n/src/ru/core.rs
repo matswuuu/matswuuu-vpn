@@ -1,5 +1,6 @@
 //! Messages of core.
 pub(crate) static ENTRIES: &[(&str, &str)] = &[
+    ("the server has neither python3 nor traceroute to trace with", "на сервере нет ни python3, ни traceroute для трассировки"),
     ("invalid hKeepAlivePeriod: 0 would inherit a core default; omit or choose a positive period", "неверный hKeepAlivePeriod: 0 наследует значение ядра; опустите поле или выберите положительный период"),
 
     ("client config: {e}", "клиентский конфиг: {e}"),

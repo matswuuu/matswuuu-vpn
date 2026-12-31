@@ -158,6 +158,11 @@ export const workspace = {
   "workspace.tunnel.noAnswer": "No answer",
   "workspace.tunnel.pinging": "Measuring ping…",
   "workspace.tunnel.measureAgain": "Measure again",
+  "workspace.tunnel.protocols": {
+    one: "{count} protocol",
+    other: "{count} protocols",
+  },
+  "workspace.tunnel.protocolOf": "Protocol on {name}: {protocol}",
 
   // Installing a backend.
   "workspace.install.title": "Install",

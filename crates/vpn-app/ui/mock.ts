@@ -316,7 +316,7 @@ const cloud: CloudView = {
       auto: true,
       replaced: 2,
       checking: false,
-      lastCheck: { at: Math.floor(Date.now() / 1000) - 540, ip: "198.51.100.31", blocked: false, error: null, findings: ["no DPI found on this server's network: only the lists count"] },
+      lastCheck: { at: Math.floor(Date.now() / 1000) - 540, ip: "198.51.100.31", blocked: false, error: null, findings: [] },
     },
   ],
 };
@@ -959,11 +959,11 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
         ip: p.ip ?? "?",
         blocked,
         error: null,
-        findings: blocked ? [`in Roskomnadzor's list of blocked subnets as ${(p.ip ?? "0.0.0.0").replace(/\.\d+$/, ".0/24")}`] : [],
+        findings: blocked ? [`this server can't connect to it over SSH: ${p.ip ?? "?"}:22: connection timed out`] : [],
       };
       const old = cloud.servers.find((s) => s.id === p.server);
       if (old) old.blocked = blocked;
-      if (blocked && p.auto) rentForPool(p, `${p.ip} is blocked: renting a server to take over`);
+      if (blocked && p.auto) rentForPool(p, `${p.ip} can't be reached over SSH: renting a server to take over`);
       return done(null, "checking its address");
     }
     case "replace_pool_server": {
@@ -1214,7 +1214,25 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
         hop(6, "62.115.123.1", [38.2, 38.9, 40.4], { place: place(lat + 0.4, lon - 0.3, n?.country ?? "FR", city, "Arelion Sweden AB", "AS1299") }),
         hop(null, "203.0.113.10", [41], { node: true, place: place(lat, lon, n?.country ?? "FR", city, "Hetzner Online GmbH", "AS24940") }),
       ];
-      return { host: "203.0.113.10", ip: "203.0.113.10", hops, reached: true, notes: [] } satisfies RouteTrace;
+      // On from the node to a site: across the Atlantic.
+      const url = typeof a.url === "string" ? a.url.trim() : "";
+      const host = url.replace(/^[a-z]+:\/\//i, "").split(/[/?#:]/)[0]!.toLowerCase();
+      const onward = host
+        ? {
+            host,
+            ip: "203.0.113.80",
+            reached: true,
+            hops: [
+              hop(1, "10.10.0.1", [0.4, 0.5, 0.6], { private: true }),
+              hop(2, "213.239.229.1", [0.9, 1.1, 1.2], { place: place(lat + 0.1, lon, n?.country ?? "FR", city, "Hetzner Online GmbH", "AS24940") }),
+              hop(3, null, []),
+              hop(4, "62.115.140.1", [6.8, 7.0, 7.4], { place: place(51.51, -0.13, "GB", "London", "Arelion Sweden AB", "AS1299") }),
+              hop(5, "62.115.112.1", [78.1, 78.6, 79.0], { place: place(40.71, -74.01, "US", "New York", "Arelion Sweden AB", "AS1299") }),
+              hop(6, "203.0.113.80", [80.2, 80.5, 81.1], { node: true, place: place(37.39, -122.08, "US", "Mountain View", "Example LLC", "AS64500") }),
+            ],
+          }
+        : null;
+      return { host: "203.0.113.10", ip: "203.0.113.10", hops, reached: true, onward, notes: [] } satisfies RouteTrace;
     }
     case "speed_test": {
       // Live readings over time, as the real command reports them.

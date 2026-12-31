@@ -151,19 +151,48 @@ fn route_target(s: &Session, node: &str) -> Option<trace::Target> {
 }
 
 /// The route from this device to `node`: the routers on the way, their round trips, and
-/// roughly where they are.
+/// roughly where they are. With `url`, on from the node to that site too, as the node traces it
+/// (through the vpn-server), both at once.
 #[tauri::command]
 pub(crate) async fn trace_route(
     app: AppHandle,
     state: State<'_, App>,
     tunnel: State<'_, Tunnel>,
     node: String,
+    url: Option<String>,
 ) -> CmdResult<trace::Route> {
     let target = state
         .session(|s| route_target(s, &node))?
         .ok_or_else(|| tr!("this device has no address of that server"))?;
+    let site = url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(trace::site)
+        .transpose()?;
+    let client = match &site {
+        Some(_) => Some(state.client()?.0),
+        None => None,
+    };
+    let from_node = async {
+        let (Some(site), Some(client)) = (&site, &client) else {
+            return None;
+        };
+        Some(
+            client
+                .trace_from_node(&node, &site.host, site.port)
+                .await
+                .map_err(|e| e.to_string()),
+        )
+    };
+    let (route, traced) = tokio::join!(trace::trace(target, trace::Context::new(&app)), from_node);
+    let mut route = route?;
+    if let (Some(site), Some(traced)) = (&site, traced) {
+        trace::onward(&mut route, site, traced);
+    }
     let probe = tunnel.probe().await;
-    Ok(trace::trace(&probe, target, trace::Context::new(&app)).await?)
+    trace::locate(&probe, &mut route).await;
+    Ok(route)
 }
 
 // ---- speed test -----------------------------------------------------------------------------

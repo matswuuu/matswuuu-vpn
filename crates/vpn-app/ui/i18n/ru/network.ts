@@ -117,7 +117,7 @@ export const network: Messages<typeof en> = {
   "network.pool.clear": "Не заблокирован · проверен {when}",
   "network.pool.manage": "Управлять",
   "network.pool.about":
-    "Заблокирован ли адрес, решает только этот vpn-server: по спискам блокировок России и проверками из своей сети. Устройства, использующие узел, на это не влияют.",
+    "Заблокирован ли сервер, решает только этот vpn-server: сервер заблокирован, если vpn-server не может подключиться к нему по SSH две проверки подряд. Устройства, использующие узел, на это не влияют.",
   "network.pool.firstServer": "Его первый сервер, {name}",
   "network.pool.nextServer": "Его следующий сервер, {name}",
   "network.pool.checkNow": "Проверить",

@@ -6,7 +6,6 @@ mod api;
 mod app;
 mod app_update;
 mod app_view;
-mod blockcheck;
 mod core;
 mod server;
 mod server_cloud;
@@ -19,5 +18,4 @@ pub(crate) static CATALOG: &[&[(&str, &str)]] = &[
     app::ENTRIES,
     app_update::ENTRIES,
     app_view::ENTRIES,
-    blockcheck::ENTRIES,
 ];

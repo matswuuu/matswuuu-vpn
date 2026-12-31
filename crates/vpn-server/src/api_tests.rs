@@ -14,7 +14,6 @@ use crate::daemon::{self, InitOptions};
 use crate::http::{router, Server, Shared};
 use crate::migration::SelfRemoval;
 use crate::nodes::{Connector, NodeConn, NodeError};
-use crate::pool::{AddressCheck, AddressVerdict};
 use crate::state::NodeRecord;
 use crate::traffic::{Counter, TrafficMeter};
 use crate::update::Updater;
@@ -56,31 +55,6 @@ impl FakeProviders {
             .lock()
             .unwrap()
             .extend(ips.iter().map(ToString::to_string));
-    }
-}
-
-/// Addresses are blocked once the test says so: in the block list as their /24.
-#[derive(Clone, Default)]
-struct FakeBlocks(Arc<Mutex<HashMap<String, AddressVerdict>>>);
-
-impl FakeBlocks {
-    fn block(&self, ip: &str) {
-        let net = format!("{}.0/24", ip.rsplit_once('.').unwrap().0);
-        self.0.lock().unwrap().insert(
-            ip.to_string(),
-            AddressVerdict {
-                findings: vec![format!("listed as {net}")],
-                listed: vec![net],
-                dropped: false,
-            },
-        );
-    }
-}
-
-#[async_trait]
-impl AddressCheck for FakeBlocks {
-    async fn check(&self, ip: &str) -> Result<AddressVerdict, String> {
-        Ok(self.0.lock().unwrap().get(ip).cloned().unwrap_or_default())
     }
 }
 
@@ -210,11 +184,28 @@ const PICKY_KEY: &str = "SHA256:picky";
 /// Host whose first command answers the country probe: it is in Finland.
 const FINNISH_HOST: &str = "203.0.113.77";
 
-struct FakeConnector;
+/// Connects to every node, but those on hosts the test blocked (see [`FakeConnector::block`]).
+#[derive(Clone, Default)]
+struct FakeConnector {
+    blocked: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeConnector {
+    /// SSH to `host` times out from now on, as if it was blocked.
+    fn block(&self, host: &str) {
+        self.blocked.lock().unwrap().push(host.to_string());
+    }
+}
 
 #[async_trait]
 impl Connector for FakeConnector {
     async fn connect(&self, node: &NodeRecord) -> Result<NodeConn, NodeError> {
+        if self.blocked.lock().unwrap().contains(&node.host) {
+            return Err(NodeError::Connect(ConnectError::Other(format!(
+                "{}:{}: connection timed out",
+                node.host, node.port
+            ))));
+        }
         if node.host == PICKY_HOST && node.host_key.as_deref() != Some(PICKY_KEY) {
             return Err(NodeError::Connect(ConnectError::UnknownHostKey {
                 endpoint: format!("{PICKY_HOST}:22"),
@@ -323,7 +314,7 @@ struct Api {
     removal: FakeSelfRemoval,
     updater: FakeUpdater,
     meter: FakeMeter,
-    blocks: FakeBlocks,
+    connector: FakeConnector,
 }
 
 impl Api {
@@ -429,10 +420,11 @@ fn open_api(dir: &Path, admin_key: String, providers: FakeProviders) -> Api {
     let data = DataDir(dir.join("data"));
     let fast = Duration::from_millis(5);
     let long = Duration::from_secs(10);
+    let connector = FakeConnector::default();
     let server = Server::new(
         data.state(),
         Some("https://vpn.example.com:8443".into()),
-        Box::new(FakeConnector),
+        Box::new(connector.clone()),
     )
     .unwrap()
     .with_providers(
@@ -448,12 +440,10 @@ fn open_api(dir: &Path, admin_key: String, providers: FakeProviders) -> Api {
     let removal = FakeSelfRemoval::default();
     let updater = FakeUpdater::default();
     let meter = FakeMeter::default();
-    let blocks = FakeBlocks::default();
     let server = server
         .with_self_removal(Arc::new(removal.clone()))
         .with_updater(Arc::new(updater.clone()))
-        .with_traffic_meter(Box::new(meter.clone()))
-        .with_address_check(Box::new(blocks.clone()));
+        .with_traffic_meter(Box::new(meter.clone()));
     let server = Arc::new(server);
     Api {
         app: router(server.clone()),
@@ -462,7 +452,7 @@ fn open_api(dir: &Path, admin_key: String, providers: FakeProviders) -> Api {
         removal,
         updater,
         meter,
-        blocks,
+        connector,
     }
 }
 
@@ -1348,6 +1338,50 @@ async fn protocol_config_comes_from_the_node_with_secrets_hidden() {
         .admin("GET", &format!("/nodes/{node}/protocols/nope/config"), None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn routes_are_traced_from_nodes_for_their_users() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(dir.path());
+    let (node, _) = node_with_xray(&api, dir.path(), "203.0.113.10").await;
+    let (other, _) = node_with_xray(&api, dir.path(), "203.0.113.11").await;
+    let (_, alice) = api
+        .create_account(json!({ "name": "alice", "nodes": [node] }))
+        .await;
+    let key = alice["key"].as_str().unwrap();
+    let url = format!("/nodes/{node}/trace?host=example.com&port=8443");
+
+    let (status, trace) = api.call("GET", &url, Some(key), None).await;
+    assert_eq!(status, StatusCode::OK, "{trace}");
+    assert_eq!(trace["host"], "example.com");
+    assert!(trace["hops"].as_array().unwrap().is_empty());
+    assert_eq!(trace["reached"], false);
+    let (status, _) = api.admin("GET", &url, None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Not from a node the account may not use.
+    let (status, _) = api
+        .call(
+            "GET",
+            &format!("/nodes/{other}/trace?host=example.com"),
+            Some(key),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    for bad in ["-x", "a%20b", "a;b", ""] {
+        let (status, _) = api
+            .call(
+                "GET",
+                &format!("/nodes/{node}/trace?host={bad}"),
+                Some(key),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
 }
 
 #[tokio::test]
@@ -3784,8 +3818,21 @@ async fn pools_move_their_node_off_blocked_servers() {
     assert_eq!(pool["last_check"]["blocked"], false, "{pool}");
     assert_eq!(pool["server"], first.as_str());
 
-    // Once its address is blocked, the node moves to a new server and the old one goes.
-    api.blocks.block("198.51.100.10");
+    // Once this server can't reach it over SSH, on two checks in a row, the node moves to a
+    // new server and the old one goes.
+    api.connector.block("198.51.100.10");
+    api.admin("POST", &format!("/pools/{id}/check"), None).await;
+    let pool = wait_pool(&api, &id, |p| {
+        p["checking"].is_null() && p["last_check"]["blocked"] == true
+    })
+    .await;
+    assert_eq!(pool["status"], "active", "{pool}");
+    assert_eq!(pool["server"], first.as_str());
+    let finding = pool["last_check"]["findings"][0].as_str().unwrap();
+    assert!(
+        finding.starts_with("this server can't connect to it over SSH: 198.51.100.10:"),
+        "{pool}"
+    );
     api.admin("POST", &format!("/pools/{id}/check"), None).await;
     let pool = wait_pool(&api, &id, |p| p["replaced"] == 1).await;
     assert_eq!(pool["status"], "active", "{pool}");
@@ -3835,9 +3882,9 @@ async fn pools_move_their_node_off_blocked_servers() {
     .await;
     assert_eq!(auto[0]["config"]["address"], "198.51.100.20", "{auto}");
 
-    // A new server whose address is blocked already is let go; the next one takes over.
-    fake.give_ips(&["198.51.100.30", "198.51.100.40"]);
-    api.blocks.block("198.51.100.30");
+    // A new server that fails to set up (its SSH host key is not the one on its console) is let
+    // go; the next one takes over.
+    fake.give_ips(&[PICKY_HOST, "198.51.100.40"]);
     let (status, _) = api
         .admin("POST", &format!("/pools/{id}/replace"), None)
         .await;

@@ -397,7 +397,9 @@ fn cloud_servers_in_the_view() {
         check_minutes: 30,
         auto: true,
         status: PoolStatus::Replacing,
-        message: Some("203.0.113.10 is blocked: renting a server to take over".into()),
+        message: Some(
+            "203.0.113.10 can't be reached over SSH: renting a server to take over".into(),
+        ),
         node: Some("n1".into()),
         server: Some("c1".into()),
         pending: Some("c2".into()),
@@ -405,7 +407,10 @@ fn cloud_servers_in_the_view() {
             at: 100,
             ip: "203.0.113.10".into(),
             blocked: true,
-            findings: vec!["in Roskomnadzor's list of blocked subnets as 203.0.113.0/24".into()],
+            findings: vec![
+                "this server can't connect to it over SSH: 203.0.113.10:22: connection timed out"
+                    .into(),
+            ],
             error: None,
         }),
         checking: false,

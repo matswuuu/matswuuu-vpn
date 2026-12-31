@@ -1,9 +1,9 @@
-use axum::extract::{Path, State as AxState};
+use axum::extract::{Path, Query, State as AxState};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 
-use crate::api::{CheckResult, HostKey, Node, NodeKind, NodeSpec};
+use crate::api::{CheckResult, HostKey, HostTrace, Node, NodeKind, NodeSpec, TraceQuery};
 use crate::cloud;
 use crate::nodes;
 use crate::secrets;
@@ -233,6 +233,35 @@ async fn check_node(
     Ok(Json(CheckResult { info }))
 }
 
+/// The route from the node to a host: the routers on the way and their round trips, as the node
+/// sees them. For anyone who may use the node: it only reads, and changes nothing there.
+async fn trace_from_node(
+    AxState(s): AxState<Shared>,
+    Caller(c): Caller,
+    Path(id): Path<String>,
+    Query(q): Query<TraceQuery>,
+) -> ApiResult<Json<HostTrace>> {
+    if !c.can_use(&id) {
+        return Err(ApiErr::not_found("node"));
+    }
+    let host = q.host.trim();
+    if host.is_empty() {
+        return Err(ApiErr::bad_request(vpn_i18n::tr!("host is required")));
+    }
+    // What the node would refuse too, refused before connecting to it.
+    let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':');
+    if host.len() > 253 || host.starts_with('-') || !host.chars().all(name) || q.port == 0 {
+        return Err(ApiErr::bad_request(vpn_i18n::tr!(
+            "invalid address: {host:?}"
+        )));
+    }
+    let node = s.node_record(&id).await?;
+    let trace = s
+        .on_node(&node, async |conn| nodes::trace(conn, host, q.port).await)
+        .await?;
+    Ok(Json(trace))
+}
+
 async fn set_host_key(
     AxState(s): AxState<Shared>,
     caller: Caller,
@@ -297,6 +326,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/nodes", get(list_nodes).post(create_node))
         .route("/nodes/{id}", put(update_node).delete(delete_node))
         .route("/nodes/{id}/check", post(check_node))
+        .route("/nodes/{id}/trace", get(trace_from_node))
         .route("/nodes/{id}/host-key", put(set_host_key))
         .route("/nodes/{id}/usage/reset", post(reset_usage))
         .route("/map/positions", put(set_map_positions))

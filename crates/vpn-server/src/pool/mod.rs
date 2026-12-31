@@ -1,9 +1,9 @@
 //! Pools: a node on rented cloud servers, one at a time, moved to a new server once its
-//! address is blocked (see [`crate::api::PoolSpec`]).
+//! server is blocked: out of this server's SSH reach (see [`crate::api::PoolSpec`]).
 //!
 //! What a pool does runs in its steps ([`spawn_step`]), one at a time per pool: rent its first
-//! server, check the address when that is due (or asked for), rent a server to take over once
-//! the address is blocked, and move the node there when that server is ready ([`rebuild`]). A
+//! server, check it when that is due (or asked for), rent a server to take over once it is
+//! blocked, and move the node there when that server is ready ([`rebuild`]). A
 //! step runs when something happens to the pool (it is created, asked to check or to replace
 //! its server), and for every pool every few seconds ([`spawn`]): that is how a pool learns
 //! that its new server is ready or failed (see `cloud::routes::provision`), and how it picks
@@ -20,11 +20,12 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use vpn_i18n::tr;
 
-pub(crate) use check::{AddressCheck, AddressVerdict, BlockLists};
 pub(crate) use subscribe::subscribe_soon;
 
+use check::Reach;
+
 use crate::api::{
-    CloudServerStatus, Pool, PoolCheck, PoolSettings, PoolSpec, PoolStatus, DEFAULT_CLOUD_USER,
+    CloudServerStatus, Pool, PoolSettings, PoolSpec, PoolStatus, DEFAULT_CLOUD_USER,
     DEFAULT_POOL_CHECK_MINUTES, MAX_POOL_NAME, POOL_CHECK_MINUTES,
 };
 use crate::cloud::routes::{check_name, check_rules, launch, spawn_delete, Launch};
@@ -35,11 +36,14 @@ use crate::state::{CloudServerRecord, PoolRecord, State};
 use crate::util::now;
 
 /// Servers in a row that may fail to take over before the pool stops trying until its next
-/// check finds the address still blocked.
+/// check finds the server still blocked.
 const MAX_FAILURES: u32 = 3;
-/// Checks in a row that must find the address dropped by the DPI before it is replaced (a
-/// probe can miss once); being in the list of blocked subnets is enough at once.
+/// Checks in a row that must fail to connect over SSH before the server is replaced (one
+/// connection can fail by chance).
 const STRIKES: u32 = 2;
+/// Seconds until a server that could not be reached is checked again, instead of
+/// `check_minutes`: replaced soon if it stays out of reach.
+const RECHECK_SECS: u64 = 60;
 
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
@@ -310,7 +314,7 @@ async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Check the pool's address now (in the background: `202`); the answer is its `last_check`.
+/// Check the pool's server now (in the background: `202`); the answer is its `last_check`.
 async fn check_now(
     AxState(s): AxState<Shared>,
     caller: Caller,
@@ -463,7 +467,7 @@ impl Drop for Turn {
     }
 }
 
-/// Do what pool `id` needs next: set up a server, take one over, or check the address.
+/// Do what pool `id` needs next: set up a server, take one over, or check the current one.
 async fn step(s: &Shared, id: &str) {
     let Ok(Some((p, pending))) = s
         .read(|st| {
@@ -516,7 +520,7 @@ async fn step(s: &Shared, id: &str) {
 }
 
 /// Rent the pool's next server; it takes over once it is ready. The pool's message, set by
-/// whatever asked for it (a blocked address, say), stays.
+/// whatever asked for it (a blocked server, say), stays.
 async fn rent(s: &Shared, id: &str) -> ApiResult<()> {
     let server = secrets::new_id();
     let p = s
@@ -604,57 +608,35 @@ fn discard(st: &mut State, id: &str) -> Option<String> {
     Some(id.to_string())
 }
 
-/// Whether pool `p` checks its address now: asked to, or `check_minutes` after the last check.
+/// Whether pool `p` checks its server now: asked to, or `check_minutes` after the last check
+/// (a minute after one that could not reach it, see [`RECHECK_SECS`]).
 fn due(p: &PoolRecord, now: u64) -> bool {
     if p.pool.server.is_none() || p.pool.node.is_none() {
         return false;
     }
+    let every = if p.strikes > 0 {
+        RECHECK_SECS
+    } else {
+        u64::from(p.pool.check_minutes) * 60
+    };
     p.check_asked
         || p.pool
             .last_check
             .as_ref()
-            .is_none_or(|c| now >= c.at + u64::from(p.pool.check_minutes) * 60)
+            .is_none_or(|c| now >= c.at + every)
 }
 
-/// What a check of `ip` found, as kept on the pool.
-fn check_record(ip: &str, result: &Result<AddressVerdict, String>) -> PoolCheck {
-    match result {
-        Ok(v) => PoolCheck {
-            at: now(),
-            ip: ip.to_string(),
-            blocked: v.blocked(),
-            findings: v.findings.clone(),
-            error: None,
-        },
-        Err(e) => PoolCheck {
-            at: now(),
-            ip: ip.to_string(),
-            blocked: false,
-            findings: Vec::new(),
-            error: Some(e.clone()),
-        },
-    }
-}
-
-/// Check the address of pool `p`'s server; once it is blocked, and the pool replaces blocked
-/// servers, rent one to take over.
+/// Check pool `p`'s server: connect to its node over SSH. Once that fails [`STRIKES`] times in a
+/// row, and the pool replaces blocked servers, rent one to take over.
 async fn check(s: &Shared, p: &PoolRecord) {
     let id = &p.pool.id;
-    let ip = s
-        .read(|st| {
-            let server = p.pool.server.as_deref().and_then(|v| st.cloud_server(v));
-            server.and_then(|v| v.server.public_ip.clone()).or_else(|| {
-                p.pool
-                    .node
-                    .as_deref()
-                    .and_then(|n| st.node(n))
-                    .map(|n| n.host.clone())
-            })
-        })
+    let node = s
+        .read(|st| p.pool.node.as_deref().and_then(|n| st.node(n)).cloned())
         .await;
-    let Ok(Some(ip)) = ip else {
+    let Ok(Some(node)) = node else {
         return;
     };
+    let ip = node.host.as_str();
     let started = s
         .mutate(|st| {
             if let Some(p) = st.pool_mut(id) {
@@ -668,8 +650,9 @@ async fn check(s: &Shared, p: &PoolRecord) {
         eprintln!("vpn-server: pool {id}: {}", e.body.message);
         return;
     }
-    let result = s.check_address(&ip).await;
-    let record = check_record(&ip, &result);
+    let result = check::reach(s, &node).await;
+    let record = check::record(ip, &result, now());
+    let blocked = matches!(result, Ok(Reach::Unreachable(_)));
     let replace = s
         .mutate(|st| {
             let server = {
@@ -678,17 +661,11 @@ async fn check(s: &Shared, p: &PoolRecord) {
                 };
                 p.pool.checking = false;
                 p.pool.last_check = Some(record);
-                let Ok(v) = &result else {
+                if result.is_err() {
                     return Ok(false);
-                };
-                p.strikes = if !v.listed.is_empty() {
-                    STRIKES
-                } else if v.dropped {
-                    p.strikes + 1
-                } else {
-                    0
-                };
-                let replace = v.blocked()
+                }
+                p.strikes = if blocked { p.strikes + 1 } else { 0 };
+                let replace = blocked
                     && p.strikes >= STRIKES
                     && p.pool.auto
                     && p.pool.status != PoolStatus::Replacing;
@@ -696,11 +673,12 @@ async fn check(s: &Shared, p: &PoolRecord) {
                     p.pool.status = PoolStatus::Replacing;
                     p.pool.pending = None;
                     p.failures = 0;
-                    p.pool.message = Some(tr!("{ip} is blocked: renting a server to take over"));
+                    p.pool.message = Some(tr!(
+                        "{ip} can't be reached over SSH: renting a server to take over"
+                    ));
                 }
                 p.pool.server.clone()
             };
-            let blocked = result.as_ref().is_ok_and(AddressVerdict::blocked);
             if let Some(v) = server.and_then(|v| st.cloud_server_mut(&v)) {
                 v.server.blocked = blocked;
             }
@@ -717,25 +695,15 @@ async fn check(s: &Shared, p: &PoolRecord) {
 }
 
 /// Make server `v`, ready, the pool's: its first server becomes its node, a later one takes the
-/// node over (see [`rebuild::take_over`]). An address found blocked already doesn't.
+/// node over (see [`rebuild::take_over`]). Setting it up reached it over SSH (see
+/// `cloud::routes::provision`; one out of reach fails there), which is its first check.
 async fn take_over(s: &Shared, p: &PoolRecord, v: &CloudServerRecord) {
     let id = &p.pool.id;
     let Some(ip) = &v.server.public_ip else {
         failed(s, id, Some(v), tr!("its new server has no address")).await;
         return;
     };
-    let result = s.check_address(ip).await;
-    if let Ok(verdict) = &result {
-        if verdict.blocked() {
-            let message = tr!(
-                "the new server's address {ip} is blocked too: {}",
-                verdict.findings.join("; ")
-            );
-            failed(s, id, Some(v), message).await;
-            return;
-        }
-    }
-    let checked = check_record(ip, &result);
+    let checked = check::record(ip, &Ok(Reach::Reached), now());
     let moved = match &p.pool.node {
         None => rebuild::first_node(s, p, v, checked).await,
         Some(node) => rebuild::take_over(s, p, node, v, checked).await,
@@ -748,6 +716,7 @@ async fn take_over(s: &Shared, p: &PoolRecord, v: &CloudServerRecord) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::PoolCheck;
 
     fn pool(last: Option<u64>) -> PoolRecord {
         PoolRecord {
@@ -799,6 +768,11 @@ mod tests {
         let mut asked = pool(Some(1_000));
         asked.check_asked = true;
         assert!(due(&asked, 1_000));
+        // A server out of reach is checked again a minute later.
+        let mut struck = pool(Some(1_000));
+        struck.strikes = 1;
+        assert!(!due(&struck, 1_000 + RECHECK_SECS - 1));
+        assert!(due(&struck, 1_000 + RECHECK_SECS));
         // Nothing to check without a server.
         let mut starting = pool(None);
         starting.pool.server = None;

@@ -175,6 +175,22 @@ pub struct CheckResult {
     pub info: String,
 }
 
+/// Where to trace the route from a node to (`GET /nodes/{id}/trace`): a host, and the TCP port
+/// whose connect times its round trip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceQuery {
+    pub host: String,
+    #[serde(default = "default_trace_port")]
+    pub port: u16,
+}
+
+fn default_trace_port() -> u16 {
+    443
+}
+
+/// The route from a node to a host, as the node traced it.
+pub use vpn_api::trace::{HostTrace, TraceHop};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveByName {
     pub name: String,

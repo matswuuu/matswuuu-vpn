@@ -14,7 +14,7 @@ import {
 import { isTransient, PHASE_ICON, PHASE_TEXT, duration, type ConnectionPhase } from "../connection";
 import { q, useApp, type HomeSubPage } from "../context";
 import { useElapsed } from "../dialogs/common";
-import { ConnectionPicker, LocalConnectionPicker, PlaceAvatar, pingText } from "../dialogs/ConnectionPicker";
+import { ConnectionPicker, LocalConnectionPicker, PingTrailing, PlaceAvatar, pingText } from "../dialogs/ConnectionPicker";
 import { useT } from "../i18n";
 import { usePings, type Pings } from "../ping";
 import { Button, Icon, IconButton, ListButton, Spinner, type Detail } from "../m3/components";
@@ -261,7 +261,7 @@ export function ConnectionThrough({ choice, onSub }: { choice: ConnectionChoice;
           overline={overline}
           headline={local.name}
           supporting={local.subtitle}
-          trailing={ms ? <span className="conn-ping label-large">{ms}</span> : undefined}
+          trailing={<PingTrailing t={t} pings={pings} pinging={pinging} user={user} />}
           disabled={!canPick}
           label={`${overline}: ${[local.name, local.subtitle, ms].filter(Boolean).join(", ")}`}
           onClick={openPicker}
@@ -283,7 +283,7 @@ export function ConnectionThrough({ choice, onSub }: { choice: ConnectionChoice;
           overline={overline}
           headline={place.node}
           supporting={secondary || undefined}
-          trailing={ms ? <span className="conn-ping label-large">{ms}</span> : undefined}
+          trailing={<PingTrailing t={t} pings={pings} pinging={pinging} user={user} />}
           disabled={!canPick}
           label={`${overline}: ${[place.node, secondary, ms].filter(Boolean).join(", ")}`}
           onClick={openPicker}

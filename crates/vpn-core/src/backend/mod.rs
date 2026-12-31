@@ -17,6 +17,7 @@ pub mod self_steal;
 pub(crate) mod service;
 pub mod singbox;
 pub mod template;
+pub mod trace;
 pub mod types;
 pub(crate) mod uri;
 pub mod xhttp;

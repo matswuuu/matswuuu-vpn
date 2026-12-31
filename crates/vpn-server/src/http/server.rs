@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -34,10 +34,6 @@ pub struct Server {
     pub(crate) update: StdMutex<crate::update::Runtime>,
     /// Reads the protocol users' byte counters from the nodes.
     pub(crate) traffic: Box<dyn crate::traffic::TrafficMeter>,
-    /// Checks domains and addresses against the block lists and from this machine's network.
-    block_checker: Arc<vpn_blockcheck::BlockChecker>,
-    /// Whether a pool's address is blocked, by `block_checker`; tests put in a fake.
-    blocks: Box<dyn crate::pool::AddressCheck>,
     /// Pools whose steps run now (see [`crate::pool::spawn_step`]), with whether to run again.
     // korsai-ignore[field-leak]: the pool module's own bookkeeping of which pools run a step: no other field of `Server` depends on it or constrains it
     pub(crate) pool_runs: Mutex<HashMap<String, bool>>,
@@ -70,10 +66,6 @@ impl Server {
         if state.migration.is_none() && state.add_direct_connectors() && state_path.exists() {
             state.save(&state_path)?;
         }
-        let block_checker = Arc::new(vpn_blockcheck::BlockChecker::new(
-            data_dir_of(&state_path).join("blocklists"),
-        ));
-        let blocks = Box::new(crate::pool::BlockLists(block_checker.clone()));
         Ok(Self {
             loaded: Mutex::new(Loaded {
                 state,
@@ -89,26 +81,8 @@ impl Server {
             updater: crate::update::real(),
             update: StdMutex::default(),
             traffic: Box::new(crate::traffic::BackendMeter),
-            block_checker,
-            blocks,
             pool_runs: Mutex::default(),
         })
-    }
-
-    /// Tell blocked addresses with `blocks`: tests put in a fake.
-    #[cfg(test)]
-    pub(crate) fn with_address_check(mut self, blocks: Box<dyn crate::pool::AddressCheck>) -> Self {
-        self.blocks = blocks;
-        self
-    }
-
-    /// Whether `ip` is blocked, as this server sees it: by the block lists and from its own
-    /// network (see [`crate::pool::AddressCheck`]).
-    pub(crate) async fn check_address(
-        &self,
-        ip: &str,
-    ) -> Result<crate::pool::AddressVerdict, String> {
-        self.blocks.check(ip).await
     }
 
     /// Install updates with `updater`: tests put in a fake.
@@ -137,16 +111,6 @@ impl Server {
     /// The data directory: where the state file is.
     pub(crate) fn data_dir(&self) -> PathBuf {
         data_dir_of(&self.state_path)
-    }
-
-    /// Bring the block lists up to date if older than `max_age` (see [`crate::blockcheck`]),
-    /// and when they were downloaded.
-    pub(crate) async fn refresh_block_lists(
-        &self,
-        max_age: Duration,
-    ) -> Result<Option<SystemTime>, String> {
-        self.block_checker.refresh(max_age).await?;
-        Ok(self.block_checker.lists_updated())
     }
 
     /// Use `providers` for cloud providers, waiting as `timings` say: tests put in fakes.

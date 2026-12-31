@@ -154,6 +154,13 @@ which also holds the request and response types. Some behaviour to know about:
 - `GET /nodes/{id}/protocols/{pid}/config` (admins) reads the protocol's config
   from the node, like `xray show-config`: `{"path", "text"}`, secrets replaced by
   `<hidden>`.
+- `GET /nodes/{id}/trace?host=example.com&port=443` (anyone who may use the
+  node) traces the route from the node to `host`, as the app's route dialog
+  shows it past the node: `{"host", "ip", "hops": [{"ttl", "ip", "ms"}],
+  "reached", "connectMs"}`, `connectMs` being the best TCP connect to `port`
+  (443 if left out). It runs a small `python3` probe on the node (unprivileged
+  UDP probes, as `traceroute` does), else `traceroute -n` with `curl`; a node
+  with neither can't trace. Nothing on the node changes.
 - `POST /connectors` chains two protocols of its nodes, like `matswuuu-vpn
   connector install`: `{"type": "socks5", "settings": {...}, "a": {"node",
   "protocol"}, "b": {"node", "protocol"}}`, with protocol ids from the nodes
@@ -507,7 +514,7 @@ curl ... -X POST https://localhost:8443/api/v1/pools -d '{
 ```
 
 `machine`, `user`, `ssh_sources` and `firewall` are as for a server, and hold for every server
-of the pool. `check_minutes` (5-1440, default 30) is how often the address is checked. Names
+of the pool. `check_minutes` (5-1440, default 30) is how often the server is checked. Names
 are at most 56 characters: the servers are called `<name>-1`, `<name>-2` and so on, each with a
 random SSH port. The answer (`201`) is the pool with `status: "starting"`; its first server
 becomes its node (named like the pool) once it is ready. No SSH key is returned: only the node
@@ -515,19 +522,13 @@ keeps it. `GET /pools` lists the pools, with `status` (`starting`, `active`, `re
 `failed`), `message`, `node`, `server` (the one the node runs on), `pending` (one being set up),
 `last_check` and `replaced` (how often the node moved).
 
-**Blocked** means that **this vpn-server** found the address blocked. The devices using the node
-have no say. The check uses the block lists and probes of [`vpn-blockcheck`](../crates/vpn-blockcheck),
-from vpn-server's own network:
-
-- the address is in one of Roskomnadzor's blocked subnets: replaced at once;
-- or the traceroute past the DPI of vpn-server's network gets no answer (TSPU drops it) on two
-  checks in a row. This takes a vpn-server whose network has a DPI, that is one in Russia;
-  elsewhere the lists decide alone.
-
-Being in a CDN's throttled ranges is listed in `last_check.findings` but doesn't count: the
-provider's other addresses are in the same ranges. The probes need root or `CAP_NET_RAW`. The
-lists are downloaded when vpn-server starts, and checks fail (`last_check.error`) until they
-are in.
+**Blocked** means that **this vpn-server** can't connect to the pool's node over SSH. The
+devices using the node have no say. A check opens an SSH connection to the node and closes it
+again; a failed one (timed out, refused, the host key or the login no longer accepted) counts
+against the server, and `last_check.findings` says why. Once a check fails the next one is
+due a minute later instead of after `check_minutes`, and the server is replaced after two
+failed checks in a row; a check that connects starts the count over. So a pool's vpn-server
+should be where the node's users are: in Russia, for servers blocked from Russia.
 
 **Moving the node.** The blocked server may be out of reach, so nothing is copied from it. The
 pool keeps what was set up on its node through this API, and sets it up again on the new
@@ -538,8 +539,8 @@ addresses and keys in the subscriptions' configs change, and client apps pick th
 they next refresh their subscriptions. Then the node's DNS record moves to the new address,
 split routings through the node are applied again (their exit users on it are made anew), and
 the old server is deleted. A protocol that was not installed through vpn-server can't be set
-up again; the pool's `message` says so. The new server's address is checked first: if it is
-blocked too, the server is deleted and another one rented. After 3 failed servers in a row the
+up again; the pool's `message` says so. A new server vpn-server can't connect to over SSH
+while setting it up is deleted and another one rented. After 3 failed servers in a row the
 pool is `failed` and replaces nothing by itself until asked.
 
 | Call | What it does |

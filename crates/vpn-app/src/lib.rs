@@ -9,7 +9,6 @@
 
 mod app;
 mod app_update;
-mod blockcheck;
 mod cloud;
 mod commands;
 mod cores;

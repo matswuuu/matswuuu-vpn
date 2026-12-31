@@ -178,9 +178,7 @@ pub async fn serve(data: DataDir) -> Result<(), String> {
     crate::update::spawn_checks(server.clone());
     // Traffic of protocol users: counted for limits and their usage.
     crate::traffic::spawn(server.clone());
-    // The block lists: kept up to date for block checks.
-    crate::blockcheck::spawn(server.clone());
-    // Pools: their addresses checked when due, blocked servers replaced.
+    // Pools: their servers checked over SSH when due, unreachable ones replaced.
     crate::pool::spawn(server.clone());
 
     let acme = match &config.tls {

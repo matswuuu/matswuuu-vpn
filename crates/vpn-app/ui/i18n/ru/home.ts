@@ -58,6 +58,22 @@ export const home: Messages<typeof en> = {
   "home.route.slowest": "Самый медленный шаг",
   "home.route.approximate":
     "Время — путь туда и обратно от этого устройства. Где находятся маршрутизаторы, определено по их адресам, поэтому лишь приблизительно.",
+  "home.route.site": "Сайт",
+  "home.route.siteHint": "Адрес сайта или ссылка на него, чтобы увидеть и маршрут от {name} до него",
+  "home.route.trace": "Проследить",
+  "home.route.onward.title": "От {name} до {host}",
+  "home.route.onward.label": "Глобус с маршрутом от этого устройства через {name} до {host}",
+  "home.route.onward.steps": "Шаги маршрута дальше до {host}",
+  "home.route.onward.summary": {
+    one: "{count} шаг, {ms} от {name} до {host} и обратно",
+    few: "{count} шага, {ms} от {name} до {host} и обратно",
+    many: "{count} шагов, {ms} от {name} до {host} и обратно",
+    other: "{count} шага, {ms} от {name} до {host} и обратно",
+  },
+  "home.route.onward.unreached": "{host} не ответил серверу: маршрут показан до места, где он оборвался.",
+  "home.route.onward.total": "Около {ms} от этого устройства до {host} и обратно",
+  "home.route.onward.approximate":
+    "Время — путь туда и обратно: до {name} — от этого устройства, дальше — от {name}. Где находятся маршрутизаторы, определено по их адресам, поэтому лишь приблизительно.",
 
   "home.ip.title": "Ваш IP-адрес",
   "home.ip.dialogTitle": "IP-адрес",

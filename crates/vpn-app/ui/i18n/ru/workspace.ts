@@ -153,6 +153,13 @@ export const workspace: Messages<typeof en> = {
   "workspace.tunnel.noAnswer": "Нет ответа",
   "workspace.tunnel.pinging": "Измерение пинга…",
   "workspace.tunnel.measureAgain": "Измерить снова",
+  "workspace.tunnel.protocols": {
+    one: "{count} протокол",
+    few: "{count} протокола",
+    many: "{count} протоколов",
+    other: "{count} протокола",
+  },
+  "workspace.tunnel.protocolOf": "Протокол на {name}: {protocol}",
 
   "workspace.install.title": "Установка",
   "workspace.install.ok": "Установить",

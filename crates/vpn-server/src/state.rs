@@ -230,7 +230,7 @@ pub struct PoolRecord {
     pub users: Vec<PoolUser>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connectors: Vec<PoolConnector>,
-    /// Checks in a row that found the address dropped by the DPI (a probe can miss once).
+    /// Checks in a row that could not connect to the server over SSH (one can fail by chance).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub strikes: u32,
     /// Servers in a row that could not take over.

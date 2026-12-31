@@ -94,10 +94,10 @@
 //! forgotten, reinstalled or changes country, and when the entry is reinstalled.
 //!
 //! Pools (see [`PoolSpec`]): a node on rented cloud servers, one at a time. This server checks
-//! the current server's address against the block lists and with probes from its own network;
-//! once it is blocked, it rents a new server, moves the node there (protocols, subscriptions,
-//! connectors, split routing, DNS record) and deletes the old one. The node keeps its id, so
-//! everything that refers to it stays as it is.
+//! that it can still connect to the current server over SSH; once it can't (it is blocked), it
+//! rents a new server, moves the node there (protocols, subscriptions, connectors, split
+//! routing, DNS record) and deletes the old one. The node keeps its id, so everything that
+//! refers to it stays as it is.
 //!
 //! Moving the server to another machine: `export` freezes this server (from then on it changes
 //! nothing; see [`codes::MOVED`]) and returns everything it keeps, secrets included. `import`

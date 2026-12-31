@@ -23,12 +23,13 @@ use serde::Serialize;
 use vpn_server::api::{
     codes, Account, AccountSpec, CheckResult, CloudServer, CloudServerImport, CloudServerSpec,
     ConnectorResult, ConnectorSpec, DnsConfig, DnsProvider, DnsRecordSpec, ErrorBody, Firewall,
-    FirewallSpec, HostKey, InstallSpec, InstalledConnector, LocalConnector, LocalConnectorSpec,
-    MachineType, MapPositions, Me, Migration, MigrationBundle, MigrationComplete, MigrationImport,
-    MigrationImported, MigrationUninstall, MigrationUninstalled, NewAccount, NewCloudServer,
-    NewKey, NewProtocolUser, Node, NodeSpec, Pool, PoolSettings, PoolSpec, ProtocolConfig,
-    ProtocolInstalled, ProtocolUninstalled, ProtocolUser, Provider, ProviderSpec, Routing,
-    RoutingSpec, UpdateRequest, UpdateSettings, UpdateStarted, UpdateStatus, API_PREFIX,
+    FirewallSpec, HostKey, HostTrace, InstallSpec, InstalledConnector, LocalConnector,
+    LocalConnectorSpec, MachineType, MapPositions, Me, Migration, MigrationBundle,
+    MigrationComplete, MigrationImport, MigrationImported, MigrationUninstall,
+    MigrationUninstalled, NewAccount, NewCloudServer, NewKey, NewProtocolUser, Node, NodeSpec,
+    Pool, PoolSettings, PoolSpec, ProtocolConfig, ProtocolInstalled, ProtocolUninstalled,
+    ProtocolUser, Provider, ProviderSpec, Routing, RoutingSpec, UpdateRequest, UpdateSettings,
+    UpdateStarted, UpdateStatus, API_PREFIX,
 };
 use vpn_server::util::fingerprint;
 
@@ -890,6 +891,19 @@ impl Client {
 
     pub async fn check_node(&self, id: &str) -> Result<CheckResult, RemoteError> {
         self.post(&format!("/nodes/{id}/check"), &()).await
+    }
+
+    /// The route from node `id` to `host`, traced on the node; its round trip timed by TCP
+    /// connects to `port`. `host` is a checked name or address: nothing in it needs escaping.
+    pub async fn trace_from_node(
+        &self,
+        id: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<HostTrace, RemoteError> {
+        self.get(&format!("/nodes/{id}/trace?host={host}&port={port}"))
+            .await
+            .map_err(|e| missing_endpoint(e, &tr!("trace routes from servers")))
     }
 
     pub async fn set_host_key(

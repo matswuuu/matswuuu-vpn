@@ -12,11 +12,11 @@ pub const POOL_CHECK_MINUTES: std::ops::RangeInclusive<u32> = 5..=1440;
 pub const MAX_POOL_NAME: usize = 56;
 
 /// Create a pool (`POST /pools`): one node on servers rented from a cloud provider account,
-/// one at a time. This vpn-server checks the current server's address every `check_minutes`,
-/// against Russia's block lists and with probes from its own network (only from here: the
-/// devices using the node have no say). Once the address is blocked it rents a new server
-/// like the last one, moves the node there (its protocols, subscriptions, connectors, split
-/// routing and DNS record) and deletes the blocked server.
+/// one at a time. This vpn-server connects to the current server over SSH every
+/// `check_minutes` (only from here: the devices using the node have no say). Once it can't, on
+/// two checks in a row, the server counts as blocked: it rents a new server like the last one,
+/// moves the node there (its protocols, subscriptions, connectors, split routing and DNS
+/// record) and deletes the blocked server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolSpec {
     /// [`Provider::id`](super::Provider::id).
@@ -59,7 +59,7 @@ pub struct PoolSettings {
 pub enum PoolStatus {
     /// Renting and setting up its first server; it has no node yet.
     Starting,
-    /// Its node serves, and its address is checked every `check_minutes`.
+    /// Its node serves, and its server is checked every `check_minutes`.
     Active,
     /// Setting up a new server for its node, which still runs on the old one.
     Replacing,
@@ -68,15 +68,14 @@ pub enum PoolStatus {
     Failed,
 }
 
-/// The last check of a pool's address.
+/// The last check of a pool's server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolCheck {
     /// Unix time.
     pub at: u64,
-    /// The address checked.
+    /// The server's address.
     pub ip: String,
-    /// Found blocked: in Roskomnadzor's list of blocked subnets, or dropped by the DPI of this
-    /// server's network.
+    /// Found blocked: this server could not connect to it over SSH.
     pub blocked: bool,
     /// What was found, one line each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

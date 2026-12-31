@@ -247,6 +247,10 @@ export interface MenuItem {
   icon?: IconName;
   destructive?: boolean;
   disabled?: boolean;
+  /** Supporting text at the item's end, such as a ping. */
+  trailing?: string;
+  /** The current one of a choice: marked with a check. */
+  selected?: boolean;
   onClick: () => void;
 }
 
@@ -255,7 +259,7 @@ export interface MenuItem {
  * room below. Arrow keys move through the items; Escape, a click elsewhere, back and choosing
  * an item close it.
  */
-function Menu({ anchor, items, onClose }: { anchor: HTMLElement; items: MenuItem[]; onClose: () => void }) {
+export function Menu({ anchor, items, onClose }: { anchor: HTMLElement; items: MenuItem[]; onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const [at, setAt] = useState<CSSProperties>({ visibility: "hidden" });
   useBack(BackLevel.dialog, onClose);
@@ -306,12 +310,13 @@ function Menu({ anchor, items, onClose }: { anchor: HTMLElement; items: MenuItem
   };
   return createPortal(
     <div ref={ref} className="menu" role="menu" style={at} onKeyDown={onKeyDown}>
-      {items.map((item) => (
+      {items.map((item, i) => (
         <button
-          key={item.label}
+          key={`${i}:${item.label}`}
           type="button"
-          role="menuitem"
-          className={cx("menu-item state-layer label-large", item.destructive && "destructive")}
+          role={item.selected === undefined ? "menuitem" : "menuitemradio"}
+          aria-checked={item.selected}
+          className={cx("menu-item state-layer label-large", item.destructive && "destructive", item.selected && "selected")}
           disabled={item.disabled}
           onClick={() => {
             onClose();
@@ -319,7 +324,9 @@ function Menu({ anchor, items, onClose }: { anchor: HTMLElement; items: MenuItem
           }}
         >
           {item.icon && <Icon name={item.icon} />}
-          <span>{item.label}</span>
+          <span className="menu-label">{item.label}</span>
+          {item.trailing && <span className="menu-trailing body-medium">{item.trailing}</span>}
+          {item.selected && <Icon name="check" />}
         </button>
       ))}
     </div>,

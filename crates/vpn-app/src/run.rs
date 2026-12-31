@@ -44,7 +44,6 @@ pub fn run() {
             let dir = data_dir(app)?;
             crate::logs::init(&dir);
             app.manage(crate::app_update::Updater::new(&dir));
-            app.manage(crate::blockcheck::BlockCheck::new(&dir));
             app.manage(App::load(dir));
             app.manage(Tunnel::default());
             #[cfg(target_os = "android")]
