@@ -40,7 +40,8 @@ object TunnelBridge {
     val app = context.applicationContext ?: context
     val reply = JSONObject()
     try {
-      val json = if (args.isBlank()) JSONObject() else JSONObject(args)
+      // No arguments come as `null` (Rust's `()`), or nothing at all.
+      val json = if (args.isBlank() || args.trim() == "null") JSONObject() else JSONObject(args)
       reply.put("ok", run(app, command, json))
     } catch (e: Failure) {
       reply.put("error", e.message)

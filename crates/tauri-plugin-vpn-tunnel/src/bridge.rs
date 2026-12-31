@@ -37,7 +37,11 @@ pub(crate) async fn call<T: DeserializeOwned>(
     command: &'static str,
     args: impl Serialize,
 ) -> Result<T, String> {
-    let args = serde_json::to_string(&args).map_err(|e| e.to_string())?;
+    // `()` serializes as `null`, which `TunnelBridge` would not take as an object.
+    let args = match serde_json::to_value(&args).map_err(|e| e.to_string())? {
+        serde_json::Value::Null => "{}".to_owned(),
+        value => value.to_string(),
+    };
     let reply = tauri::async_runtime::spawn_blocking(move || call_blocking(command, &args))
         .await
         .map_err(|e| format!("{command}: {e}"))??;

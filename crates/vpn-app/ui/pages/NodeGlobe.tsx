@@ -46,6 +46,8 @@ const DEG = Math.PI / 180;
 const MAX_TILT = 75;
 /** Degrees per second the globe turns by itself while it has no server to show. */
 const IDLE_SPIN = 6;
+/** Milliseconds between frames while only the traffic on the links moves: it needs no more. */
+const TRAFFIC_FRAME_MS = 1000 / 30;
 /** How far a finger may move for a touch to still be a tap, in CSS pixels. */
 const TAP_SLOP = 8;
 /** This device's point on the globe (servers' ids are UUIDs). */
@@ -318,6 +320,8 @@ export function useNodeGlobe({ active, choice }: { active: boolean; choice: Conn
   const settingsRef = useRef({ still, wide, active });
   settingsRef.current = { still, wide, active };
   const frameRef = useRef(0);
+  /** The wait before the next frame while only the traffic moves. */
+  const timerRef = useRef(0);
   const lastRef = useRef(0);
   const kickRef = useRef<() => void>(() => {});
   /** Where the mouse is over the globe, or where it was tapped, in canvas pixels. */
@@ -421,15 +425,28 @@ export function useNodeGlobe({ active, choice }: { active: boolean; choice: Conn
         keepClear,
         highlight,
       });
-      if (active && (moving || idle || animated)) frameRef.current = requestAnimationFrame(frame);
+      if (active && (moving || idle)) frameRef.current = requestAnimationFrame(frame);
+      else if (active && animated)
+        // Only the traffic moves: fewer frames, not one every refresh of the screen.
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = 0;
+          if (frameRef.current === 0) frameRef.current = requestAnimationFrame(frame);
+        }, TRAFFIC_FRAME_MS);
       else lastRef.current = 0;
     };
     kickRef.current = () => {
+      // Something changed: the next frame comes now, not after the traffic's wait.
+      if (timerRef.current !== 0) {
+        clearTimeout(timerRef.current);
+        timerRef.current = 0;
+      }
       if (frameRef.current === 0) frameRef.current = requestAnimationFrame(frame);
     };
     return () => {
       cancelAnimationFrame(frameRef.current);
       frameRef.current = 0;
+      clearTimeout(timerRef.current);
+      timerRef.current = 0;
       kickRef.current = () => {};
     };
   }, []);
