@@ -134,17 +134,19 @@ fn check_tun_name(inbounds: &[Value], bound: &dyn Bound) -> Result<(), BackendEr
 
 fn outbound(bound: &dyn Bound, tag: &str) -> Result<Value, BackendError> {
     if let Some(socks) = bound.as_any().downcast_ref::<Socks5>() {
-        let mut server = json!({
+        // Flat `settings`: xray 26.12 rejects the nested `servers` form.
+        let mut settings = json!({
             "address": bare_host(&socks.address),
             "port": socks.port,
         });
         if let Some(auth) = &socks.auth {
-            server["users"] = json!([{ "user": auth.user, "pass": auth.pass }]);
+            settings["user"] = json!(auth.user);
+            settings["pass"] = json!(auth.pass);
         }
         return Ok(json!({
             "tag": tag,
             "protocol": "socks",
-            "settings": { "servers": [server] },
+            "settings": settings,
         }));
     }
     if let Some(iface) = bound.as_any().downcast_ref::<LinuxInterface>() {
@@ -616,9 +618,7 @@ mod tests {
             json!({
                 "tag": "connector-a-b-out",
                 "protocol": "socks",
-                "settings": { "servers": [{
-                    "address": "10.0.0.2", "port": 1080, "users": [{ "user": "u", "pass": "p" }]
-                }] }
+                "settings": { "address": "10.0.0.2", "port": 1080, "user": "u", "pass": "p" }
             })
         );
         assert_eq!(a["outbounds"][1]["tag"], "direct");

@@ -41,12 +41,12 @@ const NAME: &str = Protocol::SingBox.name();
 pub(crate) const PACKAGE: Package = Package {
     name: NAME,
     check: "command -v sing-box",
-    // `install` replaces a stock sing-box (`sing-box version`: `sing-box version 1.14.6`) with
-    // sing-box-extended (`... 1.14.6-extended-2.7.4`); the other commands work with either.
+    // `install` replaces a stock sing-box (`sing-box version`: `sing-box version 1.14.10`) with
+    // sing-box-extended (`... 1.14.10-extended-2.7.6`); the other commands work with either.
     install_check: Some("sing-box version 2>/dev/null | grep -q -- -extended-"),
     // The version is install.sh's `VERSION` (a test checks).
     pinned_check: Some(
-        "sing-box version 2>/dev/null | head -n 1 | grep -qxF 'sing-box version 1.14.6-extended-2.7.4'",
+        "sing-box version 2>/dev/null | head -n 1 | grep -qxF 'sing-box version 1.14.10-extended-2.7.6'",
     ),
     // The installer restarts the units that ran.
     restart_units: &[],
@@ -857,8 +857,8 @@ mod tests {
                 .unwrap()
                 .success()
         };
-        assert!(run("sing-box version 1.14.6-extended-2.7.4"));
-        assert!(!run("sing-box version 1.14.6"));
+        assert!(run("sing-box version 1.14.10-extended-2.7.6"));
+        assert!(!run("sing-box version 1.14.10"));
         assert!(!run(""));
     }
 

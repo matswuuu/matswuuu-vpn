@@ -317,5 +317,5 @@ pub(crate) static ENTRIES: &[(&str, &str)] = &[
     ("outbound {tag:?}: {}", "outbound {tag:?}: {}"),
     ("outbound {:?}: {}", "outbound {:?}: {}"),
     ("outbound {tag:?}: unsupported security {other:?}", "outbound {tag:?}: неподдерживаемый тип защиты {other:?}"),
-    ("outbound {:?}: flattened settings.vnext into {} outbound(s)", "outbound {:?}: settings.vnext развёрнут в {} outbound-ов"),
+    ("outbound {:?}: flattened {} into {} outbound(s)", "outbound {:?}: {} развёрнут в {} outbound-ов"),
 ];

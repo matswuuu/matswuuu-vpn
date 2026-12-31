@@ -17,8 +17,8 @@ matswuuu-vpn --ssh root@203.0.113.10 sing-box add-user bob --inbound ss-2022 --o
 
 The sing-box this project installs and connects with is
 [sing-box-extended](https://github.com/shtorm-7/sing-box-extended), a sing-box fork
-with more protocols and transports, at a pinned release (1.14.6-extended-2.7.4, based
-on sing-box 1.14.6).
+with more protocols and transports, at a pinned release (1.14.10-extended-2.7.6, based
+on sing-box 1.14.10).
 
 `install` installs curl if needed, then downloads sing-box-extended's release
 build for the server's architecture (amd64, arm64, armv7 or 386), checks it against

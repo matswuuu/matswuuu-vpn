@@ -7,7 +7,7 @@
 //! `min <= max`; negative, reversed, overflow and invalid strings are rejected. Real Xray
 //! would silently swap a reversed range and would treat `0` as "unset" in some places; we
 //! reject instead. Nothing here invents core fields: every rendered key exists in pinned
-//! Xray-core 26.11.9 / sing-box-extended 1.14.6-extended-2.7.4.
+//! Xray-core 26.12.31 / sing-box-extended 1.14.10-extended-2.7.6.
 //!
 //! Field sides (checked against pinned sources):
 //! - `xPadding*` / `x_padding_*`: both client and server read them (padding on requests and

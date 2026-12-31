@@ -149,15 +149,15 @@ mod tests {
     fn pinned_checks_tell_versions_apart() {
         let xray = |s| pinned_check_passes(Protocol::Xray, "xray version 2>/dev/null", s);
         assert!(xray(
-            "Xray 26.11.9 (Xray, Penetrates Everything.) 5f6a2 (go1.25 linux/amd64)"
+            "Xray 26.12.31 (Xray, Penetrates Everything.) 5f6a2 (go1.25 linux/amd64)"
         ));
-        assert!(!xray("Xray 26.11.19 (Xray, Penetrates Everything.)"));
+        assert!(!xray("Xray 26.12.3 (Xray, Penetrates Everything.)"));
         assert!(!xray("Xray 26.10.1 (Xray, Penetrates Everything.)"));
         assert!(!xray(""));
         let sb = |s| pinned_check_passes(Protocol::SingBox, "sing-box version 2>/dev/null", s);
-        assert!(sb("sing-box version 1.14.6-extended-2.7.4"));
-        assert!(!sb("sing-box version 1.14.6-extended-2.7.3"));
-        assert!(!sb("sing-box version 1.14.6"));
+        assert!(sb("sing-box version 1.14.10-extended-2.7.6"));
+        assert!(!sb("sing-box version 1.14.10-extended-2.7.5"));
+        assert!(!sb("sing-box version 1.14.10"));
     }
 
     #[tokio::test]
@@ -179,7 +179,7 @@ mod tests {
                 .await
                 .unwrap()
                 .as_deref(),
-            Some("upgraded xray to v26.11.9")
+            Some("upgraded xray to v26.12.31")
         );
         let calls = runner.calls();
         assert_eq!(calls[2].0, "bash");

@@ -117,13 +117,13 @@ pub const SERVER_CORES: [Core; 4] = [
     Core {
         name: "Xray",
         repo: "XTLS/Xray-core",
-        version: "v26.11.9",
+        version: "v26.12.31",
         source: Source::Release,
     },
     Core {
         name: "sing-box-extended",
         repo: "shtorm-7/sing-box-extended",
-        version: "v1.14.6-extended-2.7.4",
+        version: "v1.14.10-extended-2.7.6",
         source: Source::Release,
     },
     Core {
@@ -179,8 +179,8 @@ mod tests {
     #[test]
     fn versions() {
         let core = SERVER_CORES[1];
-        let v = core.version(Some("v1.14.9-extended-2.7.5"));
-        assert_eq!(v.current, "v1.14.6-extended-2.7.4");
+        let v = core.version(Some("v1.14.11-extended-2.7.7"));
+        assert_eq!(v.current, "v1.14.10-extended-2.7.6");
         assert!(v.available);
         assert!(!core.version(Some(core.version)).available);
         assert!(!core.version(None).available);

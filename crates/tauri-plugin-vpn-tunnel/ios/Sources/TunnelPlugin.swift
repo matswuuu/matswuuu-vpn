@@ -81,7 +81,7 @@ class TunnelPlugin: Plugin {
       manager.saveToPreferences { error in
         if let error = error {
           invoke.reject(
-            String(format: tr("could not save the VPN configuration: %@"), error.localizedDescription))
+            String(format: self.tr("could not save the VPN configuration: %@"), error.localizedDescription))
           return
         }
         // Saving invalidates the connection object until reloaded.
@@ -97,7 +97,7 @@ class TunnelPlugin: Plugin {
             ])
             invoke.resolve(Started(fd: nil))
           } catch {
-            invoke.reject(String(format: tr("could not start the VPN: %@"), error.localizedDescription))
+            invoke.reject(String(format: self.tr("could not start the VPN: %@"), error.localizedDescription))
           }
         }
       }

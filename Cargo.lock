@@ -5520,7 +5520,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-vpn-tunnel"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "jni 0.21.1",
  "ndk-context",
@@ -6177,7 +6177,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vpn-api"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "serde",
  "serde_json",
@@ -6190,7 +6190,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-app"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "base64 0.23.1",
  "http-body-util",
@@ -6221,7 +6221,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-cli"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "clap",
  "qrcode",
@@ -6233,7 +6233,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-core"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -6251,7 +6251,7 @@ dependencies = [
 
 [[package]]
 name = "vpn-i18n"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "serde",
  "serde_json",
@@ -6261,11 +6261,11 @@ dependencies = [
 
 [[package]]
 name = "vpn-i18n-macros"
-version = "0.0.22"
+version = "0.0.23"
 
 [[package]]
 name = "vpn-server"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "async-trait",
  "axum",

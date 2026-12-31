@@ -95,7 +95,10 @@ fn call_blocking(command: &str, args: &str) -> Result<String, String> {
 
 /// `TunnelBridge`, loaded through the app's class loader: a thread attached from native code
 /// finds only the system's classes by name.
-fn bridge_class(env: &mut jni::JNIEnv<'_>, context: &JObject<'_>) -> jni::errors::Result<GlobalRef> {
+fn bridge_class(
+    env: &mut jni::JNIEnv<'_>,
+    context: &JObject<'_>,
+) -> jni::errors::Result<GlobalRef> {
     static LOADED: OnceLock<GlobalRef> = OnceLock::new();
     if let Some(class) = LOADED.get() {
         return Ok(class.clone());

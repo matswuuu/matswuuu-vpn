@@ -6,23 +6,24 @@ use vpn_server::cores::{Core, Source};
 const XRAY: Core = Core {
     name: "Xray",
     repo: "XTLS/Xray-core",
-    version: "v26.11.9",
+    version: "v26.12.31",
     source: Source::Release,
 };
 
-/// iOS runs xray as a library, from libXray's release of the same version.
-#[cfg(target_os = "ios")]
+/// iOS runs xray as a library, from libXray's releases. They follow Xray-core's but can lag
+/// behind them: this is the newest one, which may be a version behind [`XRAY`].
+#[cfg(any(target_os = "ios", test))]
 const LIBXRAY: Core = Core {
     name: "Xray",
     repo: "XTLS/libXray",
-    version: "v26.11.9",
+    version: "v26.12.22",
     source: Source::Release,
 };
 
 const SING_BOX: Core = Core {
     name: "sing-box-extended",
     repo: "shtorm-7/sing-box-extended",
-    version: "v1.14.6-extended-2.7.4",
+    version: "v1.14.10-extended-2.7.6",
     source: Source::Release,
 };
 
@@ -30,7 +31,7 @@ const SING_BOX: Core = Core {
 const AMNEZIAWG: Core = Core {
     name: "AmneziaWG",
     repo: "amnezia-vpn/amneziawg-go",
-    version: "v3.1.20261116",
+    version: "v3.1.20261221",
     source: Source::Tag,
 };
 
@@ -57,7 +58,7 @@ mod tests {
         let fetch = std::fs::read_to_string(format!("{root}/scripts/fetch-cores.sh")).unwrap();
         let bare = |c: Core| c.version.trim_start_matches('v');
         assert!(fetch.contains(&format!("\nXRAY_VERSION={}\n", bare(XRAY))));
-        assert!(fetch.contains(&format!("\nLIBXRAY_VERSION={}\n", bare(XRAY))));
+        assert!(fetch.contains(&format!("\nLIBXRAY_VERSION={}\n", bare(LIBXRAY))));
         assert!(fetch.contains(&format!("\nSINGBOX_VERSION={}\n", bare(SING_BOX))));
         let go_mod = std::fs::read_to_string(format!(
             "{root}/crates/tauri-plugin-vpn-tunnel/amneziawg/go.mod"

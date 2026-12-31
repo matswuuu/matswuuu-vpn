@@ -46,16 +46,16 @@
           # scripts/fetch-cores.sh pins.
           sing-box-extended =
             let
-              version = "1.14.6-extended-2.7.4";
+              version = "1.14.10-extended-2.7.6";
               asset =
                 {
                   x86_64-linux = {
                     arch = "amd64";
-                    hash = "sha256-jLTlIwKaU8r4d6AdWWW7caKBjTknuw1Zz7T2uCeWOFc=";
+                    hash = "sha256-48sugqgBupXik/q4Q3r37lSbvtZ86pHonoMQrmB547M=";
                   };
                   aarch64-linux = {
                     arch = "arm64";
-                    hash = "sha256-ztpIj2xmhVS0StC+7vIkJdiENunboL6mNPyZUVP9y64=";
+                    hash = "sha256-+H852lN34jEXJveN1mzDglAoxOTGbxFuMR1lcxtjbSk=";
                   };
                 }
                 .${pkgs.stdenv.hostPlatform.system};
@@ -100,7 +100,7 @@
                 ];
               };
               # Changes with go.sum: set lib.fakeHash, build, and take the hash nix reports.
-              vendorHash = "sha256-f0D2lWoSuBQVgHAwU32jJMZB9ZMUo3EwKHryfeFZtO4=";
+              vendorHash = "sha256-lUH72OgtUF6KuR+laWI6F2LMO69xZHms1h/pTdbZKUk=";
               env.CGO_ENABLED = 0;
               ldflags = [
                 "-s"

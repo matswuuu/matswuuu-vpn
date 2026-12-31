@@ -53,7 +53,7 @@ pub struct NodeMaintenance {
     pub name: String,
     /// Unix time the upkeep finished.
     pub checked: u64,
-    /// What it did, one line each (`upgraded 12 packages`, `upgraded xray to v26.11.9`,
+    /// What it did, one line each (`upgraded 12 packages`, `upgraded xray to v26.12.31`,
     /// `built the amneziawg module for kernel ...`); empty when everything was current.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub done: Vec<String>,

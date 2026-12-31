@@ -5,13 +5,13 @@
 # ship. A sing-box package already there (the official installer's or the distro's) is removed
 # first; /etc/sing-box is kept, and units that ran or were enabled run and are enabled again.
 set -eo pipefail
-VERSION=1.14.6-extended-2.7.4
+VERSION=1.14.10-extended-2.7.6
 
 case "$(uname -m)" in
-  x86_64 | amd64) arch=amd64 sha=8cb4e523029a53caf877a01d5965bb71a2818d3927bb0d59cfb4f6b827963857 ;;
-  aarch64 | arm64) arch=arm64 sha=ceda488f6c668554b44ad0beeef22425d88436e9dba0bea634fc995153fdcbae ;;
-  armv7* | armv8l) arch=armv7 sha=56114952d6da32b23b6bf5527a80a450ab12a8c902c9adb9325a0d96d3635c10 ;;
-  i?86) arch=386 sha=84fa482dee7d7048b8de6b453d911ed071ba1c05416847c656797b25f8d43a6d ;;
+  x86_64 | amd64) arch=amd64 sha=e3cb2e82a801ba95e293fab8437af7ee549bbed67cea91e89e8310ae6079e3b3 ;;
+  aarch64 | arm64) arch=arm64 sha=f87f39da5377e2311726f78dd66cc3825028c4e4c66f116e311d65731b636d29 ;;
+  armv7* | armv8l) arch=armv7 sha=2781f9140da31f83957424d9ecbaf380c58e0c4067b8e4ef8d29ac9174740954 ;;
+  i?86) arch=386 sha=e4cf52928de657c5096668467be98cbc4089083c37fc7382f9a6948a96792149 ;;
   *)
     echo "sing-box-extended has no build for $(uname -m)" >&2
     exit 1

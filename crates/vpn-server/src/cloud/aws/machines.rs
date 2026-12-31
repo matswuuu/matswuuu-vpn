@@ -27,8 +27,7 @@ static TYPES: Cache<Vec<MachineType>> = Cache::new(Duration::from_secs(60 * 60))
 const PRICE_WAIT: Duration = Duration::from_secs(10);
 
 /// By region, held while its prices are being fetched.
-static FETCHING: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>> =
-    Mutex::new(BTreeMap::new());
+static FETCHING: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
 
 /// At most this many pages of either list (100 each; a region has about a thousand types).
 const PAGES: usize = 50;

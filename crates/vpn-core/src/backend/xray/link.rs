@@ -166,8 +166,9 @@ fn client_json_unchecked(p: &XrayClientConfig) -> Value {
             s.security = Some("auto".into());
             json!(s)
         }
+        // Flat `settings`: xray 26.12 rejects the nested `servers` form.
         InboundProtocol::Trojan => json!({
-            "servers": [{ "address": p.address, "port": p.port, "password": p.secret }]
+            "address": p.address, "port": p.port, "password": p.secret
         }),
     };
 
@@ -657,9 +658,8 @@ mod tests {
             reality(),
             "pw",
         ));
-        assert_eq!(
-            v["outbounds"][0]["settings"]["servers"][0]["password"],
-            "pw"
-        );
+        let settings = &v["outbounds"][0]["settings"];
+        assert_eq!(settings["password"], "pw");
+        assert!(settings.get("servers").is_none());
     }
 }

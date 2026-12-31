@@ -395,7 +395,7 @@ pub fn sniffing() -> Value {
 
 /// Repair the fixable findings of an xray config in place (see [`LintRule::fixable`]): enable
 /// sniffing, `IPOnDemand` with IP rules, no mux or vision on XHTTP, and flatten legacy
-/// `settings.vnext` outbounds into flat `settings`. `go` fingerprints are rejected, not
+/// `settings.vnext` / `settings.servers` outbounds into flat `settings`. `go` fingerprints are rejected, not
 /// converted. Returns what changed, one line each; nothing for a clean config.
 pub fn fix_xray(config: &mut Value) -> Vec<String> {
     let mut fixed = normalize_xray_outbounds(config);
@@ -453,9 +453,14 @@ pub fn fix_xray(config: &mut Value) -> Vec<String> {
     fixed
 }
 
-/// Normalize legacy `settings.vnext` outbounds into flat `settings`, expanding multiple
-/// `vnext` / `users` entries into separate outbound items. Flat outbounds and unrelated
-/// protocols stay untouched; a malformed `vnext` is reported instead of being dropped.
+/// Outbound protocols whose legacy `settings.servers[]` form xray 26.12 rejects (flat
+/// `settings` since).
+const XRAY_SERVERS_OUTBOUNDS: [&str; 4] = ["socks", "http", "trojan", "shadowsocks"];
+
+/// Normalize legacy `settings.vnext` (VLESS, VMess) and `settings.servers` (SOCKS, HTTP,
+/// Trojan, Shadowsocks) outbounds into flat `settings`, which xray 26.12 requires, expanding
+/// multiple servers / users into separate outbound items. Flat outbounds and unrelated
+/// protocols stay untouched; a malformed legacy block is reported instead of being dropped.
 fn normalize_xray_outbounds(config: &mut Value) -> Vec<String> {
     // korsai-ignore[untyped-json]: xray configs mix arbitrary protocol payloads; legacy outbounds are detected before typed settings parsing
     let Some(outbounds) = config.get_mut("outbounds").and_then(Value::as_array_mut) else {
@@ -464,22 +469,28 @@ fn normalize_xray_outbounds(config: &mut Value) -> Vec<String> {
     let mut normalized = Vec::with_capacity(outbounds.len());
     let mut messages = Vec::new();
     for outbound in std::mem::take(outbounds) {
-        let legacy = matches!(str_of(&outbound, "protocol"), "vless" | "vmess")
-            && outbound
-                .get("settings")
-                .is_some_and(|s| s.get("vnext").is_some());
-        let Some(settings) = legacy.then(|| outbound.get("settings")).flatten() else {
+        let protocol = str_of(&outbound, "protocol");
+        let legacy = match outbound.get("settings") {
+            Some(s) if matches!(protocol, "vless" | "vmess") && s.get("vnext").is_some() => {
+                Some(("settings.vnext", flat_vnext(s)))
+            }
+            Some(s) if XRAY_SERVERS_OUTBOUNDS.contains(&protocol) && s.get("servers").is_some() => {
+                Some(("settings.servers", flat_servers(protocol, s)))
+            }
+            _ => None,
+        };
+        let Some((what, parsed)) = legacy else {
             normalized.push(outbound);
             continue;
         };
         let tag = str_of(&outbound, "tag").to_string();
-        match super::xray::OutboundEndpoints::parse(settings) {
-            Ok(super::xray::OutboundEndpoints(endpoints)) => {
+        match parsed {
+            Ok(endpoints) => {
                 let count = endpoints.len();
                 for (i, endpoint) in endpoints.into_iter().enumerate() {
                     let mut item = outbound.clone();
                     if let Some(obj) = item.as_object_mut() {
-                        obj.insert("settings".into(), json!(endpoint));
+                        obj.insert("settings".into(), endpoint);
                         if i > 0 {
                             obj.insert("tag".into(), json!(format!("{tag}-{i}")));
                         }
@@ -487,8 +498,9 @@ fn normalize_xray_outbounds(config: &mut Value) -> Vec<String> {
                     normalized.push(item);
                 }
                 messages.push(tr!(
-                    "outbound {:?}: flattened settings.vnext into {} outbound(s)",
+                    "outbound {:?}: flattened {} into {} outbound(s)",
                     tag,
+                    what,
                     count
                 ));
             }
@@ -500,6 +512,55 @@ fn normalize_xray_outbounds(config: &mut Value) -> Vec<String> {
     }
     *outbounds = normalized;
     messages
+}
+
+/// Flat `settings` for each endpoint of a legacy `settings.vnext[].users[]`.
+fn flat_vnext(settings: &Value) -> Result<Vec<Value>, BackendError> {
+    let super::xray::OutboundEndpoints(endpoints) =
+        super::xray::OutboundEndpoints::parse(settings)?;
+    Ok(endpoints.into_iter().map(|e| json!(e)).collect())
+}
+
+/// Flat `settings` for each endpoint of a legacy `settings.servers[]`: the server's own keys
+/// (and the other keys of `settings`); SOCKS and HTTP servers also take one of their
+/// `users[]` (`user`, `pass`, `level`, `email`) each.
+fn flat_servers(protocol: &str, settings: &Value) -> Result<Vec<Value>, BackendError> {
+    let servers = super::xray::required_array(
+        settings.get("servers").and_then(Value::as_array),
+        "servers",
+        "outbound settings",
+    )?;
+    let mut rest = settings.as_object().cloned().unwrap_or_default();
+    rest.remove("servers");
+    let mut flat = Vec::new();
+    for server in servers {
+        let server = server
+            .as_object()
+            .ok_or_else(|| config_err(tr!("outbound settings must be an object")))?;
+        let mut base = rest.clone();
+        for (k, v) in server.iter().filter(|(k, _)| k.as_str() != "users") {
+            base.insert(k.clone(), v.clone());
+        }
+        let users = server
+            .get("users")
+            .and_then(Value::as_array)
+            .filter(|u| !u.is_empty() && matches!(protocol, "socks" | "http"));
+        let Some(users) = users else {
+            flat.push(Value::Object(base));
+            continue;
+        };
+        for user in users {
+            let user = user
+                .as_object()
+                .ok_or_else(|| config_err(tr!("outbound settings must be an object")))?;
+            let mut item = base.clone();
+            for (k, v) in user {
+                item.insert(k.clone(), v.clone());
+            }
+            flat.push(Value::Object(item));
+        }
+    }
+    Ok(flat)
 }
 
 /// Drop vision flows from an xray endpoint's users; whether there were any.
@@ -971,6 +1032,67 @@ mod tests {
         let messages = fix_xray(&mut bad);
         assert!(messages.iter().any(|m| m.contains("vnext")), "{messages:?}");
         assert_eq!(bad["outbounds"][0]["settings"]["vnext"], json!([]));
+    }
+
+    /// xray 26.12 rejects `settings.servers` (older connectors wrote it for SOCKS outbounds).
+    #[test]
+    fn legacy_servers_outbounds_are_flattened_and_expanded() {
+        let mut config = json!({
+            "outbounds": [
+                {
+                    "tag": "connector-a-b-out", "protocol": "socks",
+                    "settings": { "servers": [{
+                        "address": "10.0.0.2", "port": 1080,
+                        "users": [{ "user": "u", "pass": "p" }, { "user": "v", "pass": "q" }]
+                    }] }
+                },
+                {
+                    "tag": "t", "protocol": "trojan",
+                    "settings": { "servers": [{ "address": "t.example.com", "port": 443, "password": "pw" }] },
+                    "streamSettings": { "security": "tls" }
+                },
+                {
+                    "tag": "anon", "protocol": "socks",
+                    "settings": { "servers": [{ "address": "127.0.0.1", "port": 1081 }] }
+                },
+                { "tag": "flat", "protocol": "socks", "settings": { "address": "x", "port": 1 } }
+            ]
+        });
+        let fixed = fix_xray(&mut config);
+        assert_eq!(fixed.len(), 3, "{fixed:?}");
+        assert!(fixed[0].contains("settings.servers"), "{fixed:?}");
+        let outbounds = config["outbounds"].as_array().unwrap();
+        assert_eq!(outbounds.len(), 5);
+        assert_eq!(
+            outbounds[0]["settings"],
+            json!({ "address": "10.0.0.2", "port": 1080, "user": "u", "pass": "p" })
+        );
+        assert_eq!(outbounds[1]["tag"], "connector-a-b-out-1");
+        assert_eq!(outbounds[1]["settings"]["user"], "v");
+        assert_eq!(
+            outbounds[2]["settings"],
+            json!({ "address": "t.example.com", "port": 443, "password": "pw" })
+        );
+        assert_eq!(outbounds[2]["streamSettings"]["security"], "tls");
+        assert_eq!(
+            outbounds[3]["settings"],
+            json!({ "address": "127.0.0.1", "port": 1081 })
+        );
+        assert_eq!(
+            outbounds[4]["settings"],
+            json!({ "address": "x", "port": 1 })
+        );
+        assert!(fix_xray(&mut config).is_empty());
+
+        let mut bad = json!({
+            "outbounds": [{ "tag": "s", "protocol": "socks", "settings": { "servers": [] } }]
+        });
+        let messages = fix_xray(&mut bad);
+        assert!(
+            messages.iter().any(|m| m.contains("servers")),
+            "{messages:?}"
+        );
+        assert_eq!(bad["outbounds"][0]["settings"]["servers"], json!([]));
     }
 
     #[test]

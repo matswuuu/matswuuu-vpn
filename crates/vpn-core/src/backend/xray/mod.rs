@@ -28,7 +28,7 @@ use crate::runner::{CommandRunner, SystemRunner};
 pub use crate::backend::xhttp::XHttpTuning;
 pub use client::{ClientSecurity, XrayClientConfig};
 pub(crate) use link::xhttp_extra;
-pub(crate) use settings::OutboundEndpoints;
+pub(crate) use settings::{required_array, OutboundEndpoints};
 pub use settings::{
     Flow, InboundProtocol, InboundSettings, RealitySettings, Security, TlsSettings, Transport,
     XHttpMode, XrayClientOptions, VISION_FLOW,
@@ -49,9 +49,9 @@ pub(crate) const PACKAGE: Package = Package {
     name: NAME,
     check: "command -v xray",
     install_check: None,
-    // `xray version`: `Xray 26.11.9 (Xray, Penetrates Everything.) ...`; the version is
+    // `xray version`: `Xray 26.12.31 (Xray, Penetrates Everything.) ...`; the version is
     // install.sh's `VERSION` (a test checks).
-    pinned_check: Some("xray version 2>/dev/null | head -n 1 | grep -qF 'Xray 26.11.9 '"),
+    pinned_check: Some("xray version 2>/dev/null | head -n 1 | grep -qF 'Xray 26.12.31 '"),
     // The official installer restarts `xray`, but not the `xray@` instances.
     restart_units: &["xray.service", "xray@*.service"],
     // Installs curl if a fresh server lacks it, then runs the official XTLS installer.

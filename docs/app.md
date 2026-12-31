@@ -214,8 +214,8 @@ How it works:
 - **iOS**: the Packet Tunnel extension gets the xray config from the app and runs xray on the
   tunnel itself.
 
-The cores are pinned (xray 26.11.9, [sing-box-extended](https://github.com/shtorm-7/sing-box-extended)
-1.14.6-extended-2.7.4, LibXray 26.11.9) and checked against SHA-256 sums by
+The cores are pinned (xray 26.12.31, [sing-box-extended](https://github.com/shtorm-7/sing-box-extended)
+1.14.10-extended-2.7.6, LibXray 26.12.22) and checked against SHA-256 sums by
 `scripts/fetch-cores.sh`, which downloads them from their GitHub releases and builds the
 AmneziaWG program from source (amneziawg-go v3.1, pinned in that program's `go.sum`) with Go
 1.25+:

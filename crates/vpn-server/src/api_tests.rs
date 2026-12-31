@@ -960,7 +960,7 @@ async fn connectors_chain_two_nodes() {
     // A sends to B's address, with the password B got.
     let out = &a_config["outbounds"][0];
     assert_eq!(out["tag"], "connector-a-to-b-out");
-    assert_eq!(out["settings"]["servers"][0]["address"], "203.0.113.20");
+    assert_eq!(out["settings"]["address"], "203.0.113.20");
     let inbound = b_config["inbounds"]
         .as_array()
         .unwrap()
@@ -968,7 +968,7 @@ async fn connectors_chain_two_nodes() {
         .find(|i| i["tag"] == "connector-a-to-b-in")
         .expect("B's inbound");
     let pass = inbound["settings"]["accounts"][0]["pass"].as_str().unwrap();
-    assert_eq!(out["settings"]["servers"][0]["users"][0]["pass"], pass);
+    assert_eq!(out["settings"]["pass"], pass);
     assert!(!pass.contains("{{"));
 
     // The server remembers it, without its secrets.

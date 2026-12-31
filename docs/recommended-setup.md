@@ -34,8 +34,8 @@ which would open up to N connections; don't set both; `0` isn't rendered);
 `maxConcurrency=1`, `maxConnections`, reuse, `hMaxRequestTimes`, `hMaxReusableSecs`
 and keepalive are only rendered in core-accepted combinations.
 
-Fields (names verified against **pinned Xray-core 26.11.9** and
-**sing-box-extended 1.14.6-extended-2.7.4**; stock sing-box doesn't take XHTTP):
+Fields (names verified against **pinned Xray-core 26.12.31** and
+**sing-box-extended 1.14.10-extended-2.7.6**; stock sing-box doesn't take XHTTP):
 
 | `XHttpTuning` | Xray `xhttpSettings` | sing-box `transport` | Side | Applies `mode` | Security + transport | Requested-but-unsupported → error |
 |---|---|---|---|---|---|---|
@@ -74,7 +74,7 @@ etc. render per instance.
 Omitted `scMaxConcurrentPosts` / `scMaxReusableSecs`: pinned Xray-core has no such
 XHTTP fields (`hMaxReusableSecs`, `hMaxRequestTimes` are XMUX); don't render unknown
 JSON. `xPadding*`, `sc*` core version requirements: Xray-core `xhttpSettings`, pinned
-26.11.9; sing-box-extended XHTTP transport, pinned 1.14.6-extended-2.7.4; stock
+26.12.31; sing-box-extended XHTTP transport, pinned 1.14.10-extended-2.7.6; stock
 sing-box unsupported.
 - **A browser's TLS fingerprint**: Xray renders `fingerprint=chrome`; sing-box renders
   `tls.utls.fingerprint=chrome`; share links render `fp=chrome`. CLI `--fingerprint` /

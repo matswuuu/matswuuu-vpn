@@ -22,31 +22,31 @@ set -euo pipefail
 # shellcheck source=scripts/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-XRAY_VERSION=26.11.9
-SINGBOX_VERSION=1.14.6-extended-2.7.4
-LIBXRAY_VERSION=26.11.9
+XRAY_VERSION=26.12.31
+SINGBOX_VERSION=1.14.10-extended-2.7.6
+LIBXRAY_VERSION=26.12.22
 
 # SHA-256 of every release asset used (GitHub's asset digests). A function, not an
 # associative array: macOS ships bash 3.2.
 pinned_sha256() {
   case "$1" in
-    Xray-linux-64.zip) echo b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82 ;;
-    Xray-linux-arm64-v8a.zip) echo 64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be ;;
-    Xray-macos-64.zip) echo 488963e676e06f5e48547f9dd38116aaca8de4234959b4272ae8f284e658dfd0 ;;
-    Xray-macos-arm64-v8a.zip) echo 233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26 ;;
-    Xray-windows-64.zip) echo 1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d ;;
-    Xray-windows-arm64-v8a.zip) echo 9fdd48ff890e54ffdc37f92df9037c940fe4d4f914755b70cc644b97e9678a83 ;;
-    Xray-android-arm64-v8a.zip) echo edcefc25b9b3195b11e18624c8269a969d6aabc39c6298a9a5ab29de15d46f3b ;;
-    Xray-android-amd64.zip) echo 48c266cdb9660dade968814e2f91d84e6aff534b7c3762ca3e385fb8aa475bd8 ;;
-    sing-box-1.14.6-extended-2.7.4-linux-amd64.tar.gz) echo 8cb4e523029a53caf877a01d5965bb71a2818d3927bb0d59cfb4f6b827963857 ;;
-    sing-box-1.14.6-extended-2.7.4-linux-arm64.tar.gz) echo ceda488f6c668554b44ad0beeef22425d88436e9dba0bea634fc995153fdcbae ;;
-    sing-box-1.14.6-extended-2.7.4-darwin-amd64.tar.gz) echo 2d924ba71c65a93568707cadd747157a5e1e4474dcdf7e5257dafcfad06d85df ;;
-    sing-box-1.14.6-extended-2.7.4-darwin-arm64.tar.gz) echo 7a76026369818a580828567dec55ba6131c39e3dec203abe7630d8a1b9e562f8 ;;
-    sing-box-1.14.6-extended-2.7.4-windows-amd64.zip) echo 1b9d0420913d4606fdf941e1402f5fcf3d677cff5b7beca5be514788ba6eb8ca ;;
-    sing-box-1.14.6-extended-2.7.4-windows-arm64.zip) echo ba61755e087f6d4f82aac26f7535fbf028a5935996aa0e0732310b03dc32005a ;;
-    sing-box-1.14.6-extended-2.7.4-android-arm64.tar.gz) echo 6d7b11000bc3ce64d79c5400c82b04547cb1ea7d1702dd27ca3d078a0c9a7162 ;;
-    sing-box-1.14.6-extended-2.7.4-android-amd64.tar.gz) echo c079f9166f7afdb0ad27f8144fe4252b5d8288483249757560ead40e4e8e30a2 ;;
-    libxray-apple-cgo.zip) echo 7c58346709f1856782a48d8f9926fb815c8ad1bbaf9e5d9dec4ee0cd1f41ed6f ;;
+    Xray-linux-64.zip) echo 0bbcb82064445b3bac014f36769a5edb0450572648663980b37348c4ecd2b6dd ;;
+    Xray-linux-arm64-v8a.zip) echo 4ec39fc76592cc756f213157852600e2b973721367f84cae63015ddffa8b3b03 ;;
+    Xray-macos-64.zip) echo b0867179d26375fbb77849e4e55bcd82a153646eb240d462b78cf5d78ba5ad1d ;;
+    Xray-macos-arm64-v8a.zip) echo 02636a54a2ebc5c2783eff93607c038940eb60105a53ecf94e7fc3501d63a069 ;;
+    Xray-windows-64.zip) echo 541f954e95784443e84a0fe5fd09d636d139e155273b095cd810adc008bcd4b3 ;;
+    Xray-windows-arm64-v8a.zip) echo 79d7a4c270e22d763a8107d1e69b8d1ead834158650285d83c852f936ae5897d ;;
+    Xray-android-arm64-v8a.zip) echo cbe31e398a48ea0640705323e47df2a13c56d39f9f1c7447730718bca3675daa ;;
+    Xray-android-amd64.zip) echo 810b19dfb77c1950b6c120c4a9a66e8eb7681ee171b641a8425ae51be6e52523 ;;
+    sing-box-1.14.10-extended-2.7.6-linux-amd64.tar.gz) echo e3cb2e82a801ba95e293fab8437af7ee549bbed67cea91e89e8310ae6079e3b3 ;;
+    sing-box-1.14.10-extended-2.7.6-linux-arm64.tar.gz) echo f87f39da5377e2311726f78dd66cc3825028c4e4c66f116e311d65731b636d29 ;;
+    sing-box-1.14.10-extended-2.7.6-darwin-amd64.tar.gz) echo c016304cdbb7acd7f139afe542e83718c1cfaba248d42faed1fe752049982a38 ;;
+    sing-box-1.14.10-extended-2.7.6-darwin-arm64.tar.gz) echo 45794afa22407738f9657a032ccdccca7016451fe89f8cd87de73a87e5862728 ;;
+    sing-box-1.14.10-extended-2.7.6-windows-amd64.zip) echo 09177788088dae87eee6bd20b6d4a663c14d3c8ff72f9bc18f28536c6b08bb5e ;;
+    sing-box-1.14.10-extended-2.7.6-windows-arm64.zip) echo 4b000d4f08756747c7143a1a4845954987a395b9d0f666d2cc13c805a7ac69e6 ;;
+    sing-box-1.14.10-extended-2.7.6-android-arm64.tar.gz) echo 96b9b07382b662a095c6d3f500233c87b454a69ed0e5751923170bdf52182825 ;;
+    sing-box-1.14.10-extended-2.7.6-android-amd64.tar.gz) echo b7fe3f94eb280f6fefa34ffa6ec1e089ddd270ecec97acda1f176b1996ecec3b ;;
+    libxray-apple-cgo.zip) echo ad08b4efd2f47db48256fb65e0efa2d5b70ebfe6072cfc0f5273320d760c5de2 ;;
   esac
 }
 

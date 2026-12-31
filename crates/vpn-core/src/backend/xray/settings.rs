@@ -546,7 +546,7 @@ fn required_str(v: &Value, key: &str, what: &str) -> Result<String, BackendError
     optional_str(v, key).ok_or_else(|| config_err(tr!("{what}: {key} must be a non-empty string")))
 }
 
-fn required_array<'a>(
+pub(crate) fn required_array<'a>(
     items: Option<&'a Vec<Value>>,
     key: &str,
     what: &str,
