@@ -291,10 +291,8 @@
         default = pkgs.mkShell {
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.matswuuu-vpn-app ];
           packages = with pkgs; [
-            cargo
-            rustc
-            clippy
-            rustfmt
+            # Picks the toolchain pinned in rust-toolchain.toml (newer than nixpkgs' rustc).
+            rustup
             rust-analyzer
             # `cargo tauri dev` / `cargo tauri build`: the CLI from npm doesn't run on NixOS
             # (Android builds still need it: scripts/build-apk.sh points it at liblzma).
